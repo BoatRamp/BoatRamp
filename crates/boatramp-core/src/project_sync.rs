@@ -1472,8 +1472,10 @@ pub async fn apply_sync(
     //     domains-included carry already re-points the dest's routing index via the site write. The
     //     `domainverify/`/`alias/` PROOF records are runtime-EARNED (ACME/DNS control proofs) and
     //     environment-coupled; under `--identity fresh` the target RE-DERIVES them under its own
-    //     identity (like routing + TLS), so they are NOT carried. Only an `--identity adopt`
-    //     (same-environment recovery) carries the proofs verbatim.
+    //     identity (like routing + TLS), so they are NOT carried. Under `--identity adopt` the
+    //     stratum is sent, but the destination's import vet (`vet_imported_kv`) drops the
+    //     `domainverify/` proofs too — a proof is never trusted across a Project·Admin seam; the
+    //     target re-verifies. The `alias/` records still carry.
     if domains_included {
         if plan.identity_fresh {
             report.notes.push(

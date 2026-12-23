@@ -549,10 +549,18 @@ invocation).
 Declare the triggers a component expects on the handler that receives them — the
 host delivers each as `POST /`. The component registers nothing: a
 `boatramp function deploy` registers each declared trigger **only** when its config
-grants it (`--grant-trigger`), and refuses the deploy otherwise. Name a webhook's
-verifying secret by its project secret (`boatramp:<name>`, set with `boatramp
-secrets set`): a host environment variable is admitted only on a single-tenant
-node.
+grants it (`--grant-trigger`), and refuses the deploy otherwise.
+
+A webhook is verified by the host before your handler runs (see
+[Signed webhooks](./functions.md#signed-webhooks) for the signature, the secret
+reference and replay protection). Name its secret by its project secret
+(`boatramp:<name>`, set with `boatramp secrets set`) — a host environment variable
+is admitted only on a single-tenant node. `tolerance_secs` (TypeScript
+`toleranceSecs`) makes replay protection a requirement of the handler: the sender
+signs `"<timestamp>.<body>"` with an `X-Boatramp-Timestamp` header, and the deploy
+must set `--webhook-timestamp-tolerance-secs` to at most that window or it is
+refused. Even inside the window a captured delivery can be re-sent, so make the
+handler idempotent (key the work on an event id from the body).
 
 ```rust
 use boatramp_sdk::caller::host_trigger;
@@ -562,7 +570,7 @@ use boatramp_sdk::caller::host_trigger;
     queue("jobs"),                         // the function's own queue
     queue("bus:orders", group = "billing"),// the shared project bus, a fan-out group
     blob("uploads/"),                      // changes under a prefix of its blob namespace
-    webhook("boatramp:stripe-secret"),     // POST /_webhooks/<function>, verified
+    webhook("boatramp:stripe-secret", tolerance_secs = 300), // POST /_webhooks/<function>
 ])]
 fn on_event(_ctx: Ctx, req: Request) -> Result<Response> {
     match host_trigger(&req) {             // "cron" | "queue" | "blob" | "webhook"
@@ -579,7 +587,10 @@ import { handler, hostTrigger, trigger } from "@boatramp/sdk";
 handler({
   route: "POST /",
   authorize: "trigger",
-  triggers: [trigger.cron("*/5 * * * *"), trigger.queue("jobs"), trigger.blob("uploads/")],
+  triggers: [
+    trigger.cron("*/5 * * * *"), trigger.queue("jobs"), trigger.blob("uploads/"),
+    trigger.webhook("boatramp:stripe-secret", { toleranceSecs: 300 }),
+  ],
 }, (_ctx, req) => { const kind = hostTrigger(req); /* … */ return new Response(null, { status: 204 }); });
 ```
 

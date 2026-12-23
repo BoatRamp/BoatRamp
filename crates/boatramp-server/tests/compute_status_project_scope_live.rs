@@ -86,18 +86,21 @@ fn healthy_running(project: &str, workload: &str, ip: &str) -> ObservedInstance 
     }
 }
 
-/// A token [`Auth`] over a fresh keypair plus a token minted from it carrying `roles`
-/// (the default RBAC policy applies; no TTL).
-async fn token_auth(roles: &[GrantedRole]) -> (Auth, String) {
+/// A token [`Auth`] over `deploy`'s store and a fresh keypair, plus a token minted from it carrying
+/// `roles` bound to the targeted projects' current incarnations, as `token create` mints it (the
+/// default RBAC policy applies; no TTL).
+async fn token_auth(deploy: &DeployStore, roles: &[GrantedRole]) -> (Auth, String) {
     let signer = LocalSigner::generate(TokenAlg::Es256);
+    let (project_incarnations, _) = deploy.role_incarnation_bindings(roles).await.unwrap();
     let claims = Claims {
         roles: roles.to_vec(),
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: None,
         now_unix: 0,
+        project_incarnations,
     };
     let token = cose::mint(&claims, &signer).await.expect("mint token");
-    let auth = Auth::with_key(signer.public_key(), Arc::new(MemoryKv::new()));
+    let auth = Auth::with_key(signer.public_key(), deploy.kv().clone());
     (auth, token)
 }
 
@@ -174,7 +177,8 @@ async fn compute_status_project_scope_gate() {
 
     // 1 + 2. A project_admin:acme token reads its OWN project's compute status (200,
     // healthy+running present) and sees ZERO of globex's replicas.
-    let (acme_auth, acme_tok) = token_auth(&[GrantedRole::scoped("project_admin", "acme")]).await;
+    let (acme_auth, acme_tok) =
+        token_auth(&deploy, &[GrantedRole::scoped("project_admin", "acme")]).await;
     let (status, body) = get_as(
         &deploy,
         acme_auth.clone(),
@@ -219,7 +223,7 @@ async fn compute_status_project_scope_gate() {
     );
 
     // 5. Positive control: a node admin still reads the node-global status across tenants.
-    let (admin_auth, admin_tok) = token_auth(&[GrantedRole::global("admin")]).await;
+    let (admin_auth, admin_tok) = token_auth(&deploy, &[GrantedRole::global("admin")]).await;
     let (status, body) = get_as(&deploy, admin_auth, "/api/compute/status", &admin_tok).await;
     assert_eq!(
         status,

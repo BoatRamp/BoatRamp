@@ -97,7 +97,7 @@ response **without re-instantiating the handler** — the execution analogue of 
 compile cache. It's off by default; turn it on in the site's handler config:
 
 ```ron
-// boatramp.cfg — the site's handler config
+// SiteConfig (the site-scoped config in the KV, not boatramp.cfg) — its `handlers` section
 handlers: (
     enabled: true,
     cache: (

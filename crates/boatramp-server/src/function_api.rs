@@ -43,11 +43,12 @@ pub(super) async fn list_functions(
         // The EFFECTIVE tenancy of a site-derived route is its own declared tenancy when present,
         // else the site-level fallback — mirroring the serve path's route-vs-site selection — so the
         // reported `on_unresolved` matches what gets bound. One extra store read per site.
-        let site_cfg = deploy
-            .get_site_config(project.as_ref(), &site)
-            .await
-            .ok()
-            .flatten();
+        // An unreadable site config is an error here too (never a silently weaker report that
+        // omits the site-level tenancy fallback).
+        let site_cfg = match deploy.get_site_config(project.as_ref(), &site).await {
+            Ok(c) => c,
+            Err(err) => return deploy_error_response(err),
+        };
         let site_tenancy = site_cfg
             .as_ref()
             .and_then(|c| c.handlers.as_ref())
@@ -902,6 +903,21 @@ pub(super) async fn deploy_function(
     // invocation. (Falls back to the fail-closed `false` on a no-op runtime.)
     // Handlers-gated: without a wasm engine a function can't run, so there is no
     // resolution-time path to guard at deploy.
+    #[cfg(feature = "handlers")]
+    if let Some(webhook) = &body.config.webhook
+        && let Err(err) = crate::handler_dispatch::admit_webhook_secret(
+            &webhook.secret_env,
+            handlers.allow_env_secret_refs(),
+        )
+    {
+        // The webhook's secret is a tenant-authored ref like any other: a host-env ref reads the
+        // OPERATOR's environment, refused under the multi-tenant posture (delivery refuses it too).
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("function webhook: {err}\n"),
+        )
+            .into_response();
+    }
     #[cfg(feature = "handlers")]
     if let Err(err) = crate::handler_dispatch::admit_secret_refs(
         &body.config.secrets,
@@ -1848,5 +1864,26 @@ mod tests {
                 "host feature `{feature}` has no row in boatramp_sdk::requires::TABLE"
             );
         }
+    }
+
+    /// The streaming-lane pre-check reads the same manifest sections the `requires` admission
+    /// does: a route is streaming only when its own line says so, matched on the path part.
+    #[test]
+    fn a_streaming_route_is_detected_per_route() {
+        let module = module_with_manifest(
+            b"{\"name\":\"create\",\"triggers\":[{\"on\":\"http\",\"route\":\"POST /orders\"}]}\n\
+              {\"name\":\"watch\",\"triggers\":[{\"on\":\"http\",\"route\":\"GET /orders/watch\"}],\"streaming\":true,\"requires\":[\"streaming\"]}\n",
+        );
+        assert!(component_declares_streaming_route(&module, "/orders/watch"));
+        assert!(
+            !component_declares_streaming_route(&module, "/orders"),
+            "a non-streaming route stays non-streaming"
+        );
+        assert_eq!(component_requires(&module), vec!["streaming"]);
+        // No manifest at all: nothing is streaming.
+        assert!(!component_declares_streaming_route(
+            &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+            "/orders/watch"
+        ));
     }
 }

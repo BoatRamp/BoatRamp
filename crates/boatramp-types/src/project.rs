@@ -244,6 +244,121 @@ pub fn history_key(project: &str) -> String {
     format!("project-history/{project}")
 }
 
+/// KV prefix for a project's **incarnation** id (`projectinc/<name>` → id).
+///
+/// A project NAME can be deleted and created again; the incarnation tells the two apart. It is a
+/// random id minted when the project is created, never reused, and deleted with the project. Every
+/// piece of security state a project accrues outside its own `project/<name>/` prefix (a managed
+/// database's ownership proof, its soft-delete recovery material) is bound to the incarnation, so
+/// a later project of the same name can never inherit it. It lives beside the project record, not
+/// inside it, so a mixed-version cluster's older nodes (whose `Project` decoder refuses unknown
+/// fields) keep reading the record.
+pub const INCARNATION_PREFIX: &str = "projectinc/";
+
+/// The response header `GET /api/projects/{proj}` reports the project's incarnation in (the body
+/// stays the plain project record): what an offline-minted role token for the project binds to
+/// (`boatramp token mint --incarnation <project>=<id>`).
+pub const INCARNATION_HEADER: &str = "x-boatramp-project-incarnation";
+
+/// The incarnation of the reserved `default` project, which can never be deleted or re-created.
+pub const DEFAULT_INCARNATION: &str = "default";
+
+/// The incarnation of a project that has no project record (a pre-0.2 project that exists only as
+/// resource keys, or a name whose record was deleted). Never matches a created project's id.
+pub const IMPLICIT_INCARNATION: &str = "implicit";
+
+/// The incarnation reported for a project whose stored incarnation was minted for a DIFFERENT
+/// project record than the live one — the name was deleted and created again by a node that does
+/// not maintain incarnations (0.77 and earlier, during a rolling upgrade or after a rollback). It
+/// never equals a minted id, and every managed-database path REFUSES it until an operator
+/// resolves the name's leftovers (`boatramp db leftovers`).
+pub const STALE_INCARNATION: &str = "stale";
+
+/// The incarnation key for a project.
+pub fn incarnation_key(project: &str) -> String {
+    format!("{INCARNATION_PREFIX}{project}")
+}
+
+/// The incarnation of a project created before incarnations existed (0.77 and earlier): derived
+/// from its record's creation time — what tells a RE-CREATED project apart from an updated one (an
+/// update keeps `created_at`; a re-create stamps a new one). A 0.77 node updating the project (a new
+/// record hash, the same `created_at`) therefore keeps the id. Two projects of the same name created
+/// within the same second by a 0.77 node are indistinguishable (see the upgrade guide).
+pub fn legacy_incarnation(created_at: u64) -> String {
+    format!("legacy-{created_at}")
+}
+
+/// Whether managed-database state may be minted or served under `incarnation`: never for a
+/// record-less name ([`IMPLICIT_INCARNATION`]) or a stale one ([`STALE_INCARNATION`]).
+pub fn incarnation_admits_managed_db(incarnation: &str) -> bool {
+    incarnation != IMPLICIT_INCARNATION && incarnation != STALE_INCARNATION
+}
+
+/// Whether `incarnation` is a project's own (a created project, legacy or not, or the reserved
+/// `default`): not [`IMPLICIT_INCARNATION`] (no such project) nor [`STALE_INCARNATION`].
+pub fn is_live_incarnation(incarnation: &str) -> bool {
+    incarnation_admits_managed_db(incarnation)
+}
+
+/// Whether `incarnation` is a [`legacy_incarnation`] — a project created by 0.77 or earlier.
+pub fn is_legacy_incarnation(incarnation: &str) -> bool {
+    incarnation.starts_with("legacy-")
+}
+
+/// What a project-bound credential (a role grant, an S3 session, a run or target capability, …)
+/// says about the project incarnation it was minted for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialIncarnation<'a> {
+    /// Minted for this incarnation.
+    Bound(&'a str),
+    /// Minted by this version but carrying no binding for the project (it did not exist then).
+    Missing,
+    /// Minted before incarnations existed (0.77 and earlier): no binding at all.
+    PreIncarnation,
+}
+
+/// THE rule every project-bound credential is admitted by: whether a credential minted for project
+/// `project` with binding `minted` still holds now that the project's incarnation is `current`.
+/// - the reserved `default` project can never be deleted or re-created: always;
+/// - no such project, or a stale incarnation: never;
+/// - a bound credential: only for the very incarnation it names;
+/// - a pre-incarnation credential: only while the project is itself pre-incarnation (`legacy-*`),
+///   so a project created — or re-created — by this version never honours one.
+pub fn credential_incarnation_holds(
+    project: &str,
+    current: &str,
+    minted: CredentialIncarnation<'_>,
+) -> bool {
+    if project == DEFAULT_PROJECT {
+        return true;
+    }
+    if !is_live_incarnation(current) {
+        return false;
+    }
+    match minted {
+        CredentialIncarnation::Bound(inc) => inc == current,
+        CredentialIncarnation::Missing => false,
+        CredentialIncarnation::PreIncarnation => is_legacy_incarnation(current),
+    }
+}
+
+/// Whether `incarnation` predates incarnation tracking (a `legacy-*` record, the reserved
+/// `default` project, or a record-less project). State written by an older version under such a
+/// project carries no incarnation binding; it is adopted on first use unless a soft-delete
+/// tombstone shows it belonged to an earlier project of the same name.
+pub fn is_legacy_class_incarnation(incarnation: &str) -> bool {
+    incarnation == DEFAULT_INCARNATION
+        || incarnation == IMPLICIT_INCARNATION
+        || is_legacy_incarnation(incarnation)
+}
+
+/// Mint a fresh, never-reused incarnation id (128 random bits, hex).
+pub fn mint_incarnation() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).expect("system RNG");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The prefix under which **all** of a project's owned resources live (sites,
 /// functions, compute, …). A single-project sweep is `list_prefix(resource_prefix(p))`.
 pub fn resource_prefix(project: &str) -> String {

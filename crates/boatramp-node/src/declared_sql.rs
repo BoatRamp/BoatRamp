@@ -398,10 +398,12 @@ mod tests {
     async fn declared_cache_rebuilds_on_credential_epoch_bump() {
         let project = "acme-declared-epoch"; // unique: isolates the process-global epoch
         let d = deploy();
+        crate::managed_sql::create_test_projects(d.kv(), &[project]).await;
         d.set_project_database(ProjectRef::new(project), &single_default())
             .await
             .expect("seed declaration");
-        let r = resolver(d, &BTreeMap::new());
+        let kv = d.kv().clone();
+        let r = NodeDeclaredDbResolver::new(d, kv, Arc::new(ReverseEnvelope), &BTreeMap::new());
 
         // First resolve builds + caches the backend; a second is a cache HIT (same Arc).
         let a = r

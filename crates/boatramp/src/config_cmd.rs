@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use boatramp_core::daemon_config::{ConfigLimits, DaemonConfig, KernelRef};
 use clap::Subcommand;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::client;
 use crate::config::ProjectConfig;
@@ -113,6 +113,16 @@ enum ConfigCommand {
         /// Rewrite the file in place instead of printing to stdout.
         #[arg(long)]
         write: bool,
+    },
+    /// Check a daemon config file (`boatramp.cfg`, or the file named by the global `--config`)
+    /// OFFLINE against THIS binary's schema: every unknown key (with its section and a
+    /// did-you-mean), plus any other parse or validation error. Run the NEW binary's check
+    /// against your config before upgrading — v0.78+ refuses a config with an unknown key.
+    /// Exits non-zero when the file would be refused. Purely client-side; env is not applied.
+    Check {
+        /// Force the file format instead of detecting it from the extension (`.json` ⇒ JSON).
+        #[arg(long)]
+        format: Option<crate::config::ConfigFormat>,
     },
     /// Resolve the STATIC daemon config (`boatramp.cfg` + `BOATRAMP_*` env, via the layered
     /// config pipeline) and print it as JSON with secret-bearing fields REDACTED. Purely
@@ -231,6 +241,19 @@ pub enum ConfigOutput {
         written_to: Option<String>,
         manifest: String,
     },
+    /// `config check` — whether a daemon config file passes this binary's schema.
+    Check {
+        /// The checked file.
+        file: String,
+        /// The format it was read as (`"ron"` / `"json"`).
+        format: &'static str,
+        /// Whether the file would be accepted.
+        ok: bool,
+        /// Every key the schema does not know.
+        unknown_keys: Vec<CheckedUnknownKey>,
+        /// Any other refusal (syntax, type, validation), after the unknown keys.
+        error: Option<String>,
+    },
     /// `config dump` — the resolved STATIC config, secret fields redacted.
     Dump {
         /// The exact `dump_redacted` text, for byte-for-byte human fidelity (not in JSON).
@@ -264,6 +287,72 @@ pub enum ConfigOutput {
     },
 }
 
+/// One unknown key in a `config check` report.
+#[derive(Debug, Serialize)]
+pub struct CheckedUnknownKey {
+    /// Dotted section path (`serve`, `serve.listeners.web`); empty for the top level.
+    pub section: String,
+    /// The unknown key.
+    pub key: String,
+    /// The closest known key, when it is a likely typo.
+    pub did_you_mean: Option<String>,
+    /// The full human-readable line.
+    pub message: String,
+}
+
+impl ConfigArgs {
+    /// `Some(format)` when this is `config check` (dispatched before any project config loads,
+    /// since the file it checks is the DAEMON config the global `--config` names).
+    pub fn check_format(&self) -> Option<Option<crate::config::ConfigFormat>> {
+        match &self.command {
+            ConfigCommand::Check { format } => Some(*format),
+            _ => None,
+        }
+    }
+}
+
+/// `boatramp config check`: strictly parse + validate the daemon config file at `path`.
+pub fn check(
+    path: &std::path::Path,
+    format: Option<crate::config::ConfigFormat>,
+) -> Result<ConfigOutput> {
+    let fmt = crate::config::resolve_format(path, format);
+    let text = std::fs::read_to_string(path).map_err(|e| crate::config::ConfigError::File {
+        path: path.display().to_string(),
+        source: Box::new(e.into()),
+    })?;
+    let (ok, unknown_keys, error) = match crate::config::ServerConfig::parse_with_format(&text, fmt)
+    {
+        Ok(_) => (true, Vec::new(), None),
+        Err(err) => {
+            let unknown: Vec<CheckedUnknownKey> = err
+                .unknown_keys()
+                .iter()
+                .map(|k| CheckedUnknownKey {
+                    section: k.section.clone(),
+                    key: k.key.clone(),
+                    did_you_mean: k.suggestion.clone(),
+                    message: k.to_string(),
+                })
+                .collect();
+            let other = match &err {
+                crate::config::ConfigError::UnknownKeys { other, .. } => {
+                    other.as_ref().map(ToString::to_string)
+                }
+                e => Some(e.to_string()),
+            };
+            (false, unknown, other)
+        }
+    };
+    Ok(ConfigOutput::Check {
+        file: path.display().to_string(),
+        format: format_label(fmt),
+        ok,
+        unknown_keys,
+        error,
+    })
+}
+
 impl ConfigOutput {
     /// Whether a `config diff --exit-code` found drift — the process should exit non-zero
     /// AFTER [`crate::output::emit`] has rendered the diff.
@@ -276,6 +365,12 @@ impl ConfigOutput {
                 ..
             }
         )
+    }
+
+    /// Whether a `config check` found the file would be refused — the process exits non-zero
+    /// AFTER the report is rendered.
+    pub fn check_failed(&self) -> bool {
+        matches!(self, Self::Check { ok: false, .. })
     }
 }
 
@@ -366,6 +461,25 @@ impl crate::output::Rendered for ConfigOutput {
                     Ok(())
                 }
             }
+            Self::Check {
+                file,
+                ok,
+                unknown_keys,
+                error,
+                ..
+            } => {
+                if *ok {
+                    return writeln!(w, "{file}: OK");
+                }
+                writeln!(w, "{file}: REFUSED")?;
+                for k in unknown_keys {
+                    writeln!(w, "  - {}", k.message)?;
+                }
+                if let Some(e) = error {
+                    writeln!(w, "  - {e}")?;
+                }
+                Ok(())
+            }
             Self::Dump { text, .. } => writeln!(w, "{text}"),
             Self::Converted { text, .. } => {
                 // The converted document itself (so `… > out.json` captures it); the
@@ -427,6 +541,9 @@ pub async fn run(args: ConfigArgs, config: &ProjectConfig) -> Result<ConfigOutpu
         ConfigCommand::Migrate { file, write } => {
             return migrate_manifest(file, *write);
         }
+        ConfigCommand::Check { .. } => {
+            unreachable!("`config check` is dispatched before the project config loads")
+        }
         ConfigCommand::Dump { file, explain } => {
             let resolved = crate::config::ServerConfig::load(file, None)?;
             let text = resolved.dump_redacted()?;
@@ -481,6 +598,7 @@ pub async fn run(args: ConfigArgs, config: &ProjectConfig) -> Result<ConfigOutpu
         | ConfigCommand::Describe { .. }
         | ConfigCommand::Migrate { .. }
         | ConfigCommand::Dump { .. }
+        | ConfigCommand::Check { .. }
         | ConfigCommand::Convert { .. }
         | ConfigCommand::Diff { .. } => {
             unreachable!("handled above")
@@ -806,6 +924,79 @@ const DYNAMIC_KEYS: &[(&str, &str)] = &[
         "tighten-only: forbid shared-kernel (set false)",
     ),
 ];
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    fn check_text(name: &str, text: &str) -> ConfigOutput {
+        let path = std::env::temp_dir().join(format!("brcheck-{}-{name}", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let out = check(&path, None).expect("check runs");
+        let _ = std::fs::remove_file(&path);
+        out
+    }
+
+    #[test]
+    fn config_check_reports_every_unknown_key_and_fails() {
+        let out = check_text(
+            "bad.cfg",
+            r#"( bogus: 1, serve: ( control_lisen: None, addr: "0.0.0.0:80" ), handlers: ( serve_concurrensy: 2 ) )"#,
+        );
+        assert!(out.check_failed());
+        let ConfigOutput::Check {
+            unknown_keys,
+            error,
+            ..
+        } = &out
+        else {
+            panic!("check output")
+        };
+        let got: Vec<_> = unknown_keys
+            .iter()
+            .map(|k| {
+                (
+                    k.section.as_str(),
+                    k.key.as_str(),
+                    k.did_you_mean.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("", "bogus", None),
+                ("serve", "control_lisen", Some("control_listen")),
+                ("handlers", "serve_concurrensy", Some("serve_concurrency")),
+            ]
+        );
+        assert!(error.is_none());
+        let mut human = Vec::new();
+        crate::output::Rendered::render_human(&out, &mut human).unwrap();
+        let human = String::from_utf8(human).unwrap();
+        assert!(
+            human.contains("REFUSED")
+                && human.contains(r#"in [serve] (did you mean "control_listen"?)"#),
+            "{human}"
+        );
+    }
+
+    #[test]
+    fn config_check_passes_a_valid_file_and_reports_other_errors() {
+        assert!(!check_text("good.cfg", r#"( serve: ( addr: "0.0.0.0:80" ) )"#).check_failed());
+        let out = check_text("syntax.cfg", r#"( serve: ( addr: 5 ) )"#);
+        assert!(out.check_failed());
+        let ConfigOutput::Check {
+            unknown_keys,
+            error,
+            ..
+        } = &out
+        else {
+            panic!("check output")
+        };
+        assert!(unknown_keys.is_empty() && error.is_some());
+    }
+}
 
 #[cfg(test)]
 mod tests {

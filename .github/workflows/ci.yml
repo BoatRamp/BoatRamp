@@ -61,7 +61,15 @@ name: CI
 #                       matrix), test-orm-tenancy (in-site isolation on libsql),
 #                       test-orm-tenancy-sqlx (SAME on real Postgres + MySQL service
 #                       containers, per-dialect — now also the raw-SQL own/session
-#                       confinement gate + its mutation loop), test-rawsql-own-confinement
+#                       confinement gate + its mutation loop), test-export-import-live
+#                       (the project export/import + managed-DB ownership live suite in a NixOS
+#                       VM — real pgvector Postgres + MySQL, construens self-heal, cross-node;
+#                       exact passed counts + every marker), test-native-container-live
+#                       (the managed-DB root gates in a NixOS VM: cross-tenant isolation +
+#                       adoption/incarnation/stale guards, rls_session on pg + mysql, Single-mode
+#                       volume isolation + reconcile), test-boatramp-docker (docker backend VM),
+#                       test-admin-live + test-session-live (server-features matrix),
+#                       test-rawsql-own-confinement
 #                       (the P0 marker-escape fix on libsql, mutation-verified),
 #                       test-gdc-target + test-target-plain-wasm
 #                       (target-tenant read/write isolation + the #470 three-key gate),
@@ -465,6 +473,8 @@ jobs:
           - test-tcp-listener
           - test-engine-gates
           - test-session-egress
+          - test-admin-live
+          - test-session-live
           - test-tcp-egress
           - test-egress-register
           - test-mut-issuer-sysp-server
@@ -1172,26 +1182,25 @@ jobs:
             'SDK REQUIRES ADMISSION LIVE OK: host orm-subquery=false; orders (derived orm-subquery) REFUSED' -- \
             -p boatramp --no-default-features --features fs,slatedb,handlers \
             --test sdk_requires_admission_live -- --include-ignored --nocapture
-          gate admission-no-subquery 7 \
+          gate admission-no-subquery 4 \
             'SDK DECLARED TRIGGERS (site lane refused) OK' \
             'SDK REQUIRES ADMISSION (function lane, orm-subquery=false) OK' \
-            'SDK REQUIRES ADMISSION (route lane, orm-subquery=false) OK' \
-            'SDK REQUIRES ADMISSION (rollback + alias) OK' \
-            'SDK REQUIRES ADMISSION (site alias) OK' \
-            'SDK REQUIRES ADMISSION (bounded manifest read) OK' -- \
+            'SDK REQUIRES ADMISSION (route lane, orm-subquery=false) OK' -- \
             -p boatramp-server --features handlers --test sdk_acceptance -- --nocapture
-          gate admission-subquery-and-orders 8 \
+          gate admission-subquery-and-orders 5 \
             'SDK REQUIRES ADMISSION (function lane, orm-subquery=true) OK' \
             'SDK REQUIRES ADMISSION (route lane, orm-subquery=true) OK' \
             'SDK ORDERS E2E OK' -- \
             -p boatramp-server --features handlers,orm-subquery,oidc --test sdk_acceptance -- --nocapture
           # Handler-declared triggers, deploy-granted (owner decision 2026-12-21): per kind (cron,
-          # queue, blob, webhook) each fires the Rust-SDK guest with its sealed provenance, and the
-          # lifecycle (refused unless granted, removal unregisters, rollback re-applies, remove).
-          gate declared-triggers 5 \
+          # queue, blob, webhook — signed-timestamp mode on a `boatramp:` project secret) each fires the
+          # Rust-SDK guest with its sealed provenance; the lifecycle (refused unless granted, removal
+          # unregisters, rollback re-applies, remove); and the multi-tenant posture (the `boatramp:`
+          # webhook delivers, a raw component's host-env webhook is refused at deploy).
+          gate declared-triggers 6 \
             'DECLARED TRIGGER LIVE OK [cron][rust-sdk]' 'DECLARED TRIGGER LIVE OK [queue][rust-sdk]' \
             'DECLARED TRIGGER LIVE OK [blob][rust-sdk]' 'DECLARED TRIGGER LIVE OK [webhook][rust-sdk]' \
-            'DECLARED TRIGGER LIVE OK [lifecycle][rust-sdk]' -- \
+            'DECLARED TRIGGER LIVE OK [lifecycle][rust-sdk]' 'DECLARED TRIGGER LIVE OK [webhook-multi-tenant][rust-sdk]' -- \
             -p boatramp-server --features handlers --test declared_triggers_live -- --nocapture --test-threads=2
           gate golden-no-subquery 3 \
             'MYSQL REFUSAL CLASSIFICATION PINNED OK' -- \
@@ -1465,10 +1474,10 @@ jobs:
           gate subgraph-guarded-js 1 'GUARDED SUBGRAPH AUTO-REGISTRATION OK [js-sdk]' -- \
             -p boatramp-server --features handlers,oidc --test conformance a_guarded_subgraph_auto_registers_but_refuses_anonymous_introspection_js_sdk
           # Handler-declared triggers on the JS SDK guest (`triggers-js`): every kind + the lifecycle.
-          gate declared-triggers-js 5 \
+          gate declared-triggers-js 6 \
             'DECLARED TRIGGER LIVE OK [cron][js-sdk]' 'DECLARED TRIGGER LIVE OK [queue][js-sdk]' \
             'DECLARED TRIGGER LIVE OK [blob][js-sdk]' 'DECLARED TRIGGER LIVE OK [webhook][js-sdk]' \
-            'DECLARED TRIGGER LIVE OK [lifecycle][js-sdk]' -- \
+            'DECLARED TRIGGER LIVE OK [lifecycle][js-sdk]' 'DECLARED TRIGGER LIVE OK [webhook-multi-tenant][js-sdk]' -- \
             -p boatramp-server --features handlers --test declared_triggers_live js_sdk
           echo "js-sdk-data-plane live gate: GREEN"
 
@@ -2429,6 +2438,143 @@ jobs:
         if: failure()
         uses: ./.github/actions/host-health
 
+  # The project export/import + managed-DB live suite (real pgvector Postgres + MySQL, the
+  # ephemeral pg_dump/pg_restore/mysqldump client containers, the construens self-heal gates and
+  # the cross-node source-independence gate) as a MERGE gate, not only nightly/release-preflight:
+  # the v0.78.0 preflight caught two managed-DB ownership regressions here that every merge run had
+  # missed. The hermetic NixOS VM (its own docker daemon + an offline registry mirror) asserts the
+  # exact passed count AND every success marker of each binary, so a silent self-skip fails it.
+  test-export-import-live:
+    name: test (project export/import live — Postgres pgvector + MySQL, VM)
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
+          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
+          attic use boatramp || echo "attic unavailable; building from source"
+      - name: Build the export-import-live VM gate
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.export-import-live"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
+            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+          fi
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
+
+  # The managed-database ROOT gates (owner decision 2026-12-22: moved here from the manually
+  # disabled capability workflow): cross-tenant isolation with the adoption / incarnation / stale
+  # guards, the rls_session guard on Postgres and MySQL, Single-mode volume isolation and
+  # reconcile stability — root + the NATIVE container backend inside a NixOS VM (no host sudo),
+  # images fed offline from the pinned tarballs. Every gate runs before any is asserted; exact
+  # passed counts + every success marker.
+  test-native-container-live:
+    name: test (managed-DB root gates — native container backend, VM)
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
+          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
+          attic use boatramp || echo "attic unavailable; building from source"
+      - name: Build the native-container-live VM gate
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.native-container-live"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
+            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+          fi
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
+
+  # The docker compute backend gates in their NixOS VM (project-net DNS + isolation, recreate,
+  # guest-log forwarding/redaction, and the managed-DB drop → re-provision volume reclaim on the
+  # docker backend). Defined in the flake but never wired; a merge gate now.
+  test-boatramp-docker:
+    name: test (docker compute backend + managed-DB drop/re-provision, VM)
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
+          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
+          attic use boatramp || echo "attic unavailable; building from source"
+      - name: Build the test-boatramp-docker VM gate
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-boatramp-docker"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
+            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+          fi
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
+
+  # The project-sync blob-transfer robustness gate (mid-stream 503 ridden past) against a real
+  # S3 store (SeaweedFS in a NixOS VM) — moved here from the manually disabled capability workflow.
+  test-sync-blob-robustness-live:
+    name: test (project-sync blob-transfer robustness — SeaweedFS, VM)
+    runs-on: [self-hosted, boatramp-ci, kvm]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Wire the in-VM attic cache (substituter + push)
+        run: |
+          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
+          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
+          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
+          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
+          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
+          attic use boatramp || echo "attic unavailable; building from source"
+      - name: Build the sync-blob-robustness-live VM gate
+        run: nix build -L --print-build-logs ".#checks.x86_64-linux.sync-blob-robustness-live"
+      - name: Push build outputs to the in-VM attic (deps + result)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -e ./result ]; then
+            paths="$(nix-store --query --requisites --include-outputs \
+              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
+            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
+            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+          fi
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
+
   test-kv-sql-backend:
     name: test (kv-sql backend + shared-mode security gates)
     runs-on: [self-hosted, boatramp-ci, kvm]
@@ -2520,10 +2666,10 @@ jobs:
       # test-server-features's identical bracket for the rationale. Not a gate -- informational.
       - name: "/nix/store usage before the crane-check build (store-exhaustion diagnostic)"
         run: df -h /nix/store
-      - name: "Build test-cluster's 14 crane sub-gate checks (conformance markers, managed-db x2, async-shard-b10, s3/blob mutation gates, glibc leftovers) -- pinned OFF the isolated lane core(s)"
+      - name: "Build test-cluster's 16 crane sub-gate checks (conformance markers, requires admission, tenancy strict, managed-db x2, async-shard-b10, s3/blob mutation gates, glibc leftovers) -- pinned OFF the isolated lane core(s)"
         run: |
           set -eo pipefail
-          for check in test-conformance-markers test-managed-db-declare test-managed-db-authz test-async-shard-b10 test-mut-s3-ingress test-mut-s3-sealed-cred test-mut-blob-migrate test-mut-blob-drain test-mut-blob-fallback test-mut-blob-upload test-s3-ingress-cloud test-blob-purge test-config-json-node test-config-json-boatramp; do
+          for check in test-conformance-markers test-requires-admission test-tenancy-strict test-managed-db-declare test-managed-db-authz test-async-shard-b10 test-mut-s3-ingress test-mut-s3-sealed-cred test-mut-blob-migrate test-mut-blob-drain test-mut-blob-fallback test-mut-blob-upload test-s3-ingress-cloud test-blob-purge test-config-json-node test-config-json-boatramp; do
             echo "::group::nix build $check"
             nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
             mkdir -p "$NIX_GCROOT_DIR" || true
@@ -2556,14 +2702,15 @@ jobs:
       # (2026-12-04) that the bare, unfiltered run already executes all 5 of those named
       # tests; --nocapture is required to see their markers (cargo captures a passing
       # test's stdout by default).
-      # Per-RUN cargo dirs: the fixed /tmp/boatramp-cargo-cluster-raft was shared by every run on the
-      # runner (and by any other workflow mirroring this recipe), so an interrupted or concurrent run
-      # could leave a half-extracted registry crate behind — run 50511772229 died on `heck-0.5.0:
-      # no targets specified in the manifest` before compiling anything. Removed afterwards below.
+      # Per-JOB cargo dirs under the runner's own temp dir: the fixed, world-predictable
+      # /tmp/boatramp-cargo-cluster-raft was shared by every run on the runner (and any workflow
+      # mirroring this recipe), so an interrupted or concurrent run could leave a half-extracted
+      # registry crate behind (run 50511772229 died on `heck-0.5.0: no targets specified in the
+      # manifest` before compiling anything). Removed afterwards below.
       - name: "test-cluster: raft+http core suite (incl. cluster_purge, DLQ-matrix, B10-multinode)"
         env:
-          CARGO_TARGET_DIR: /tmp/boatramp-cargo-cluster-raft/${{ github.run_id }}-${{ github.run_attempt }}/target
-          CARGO_HOME: /tmp/boatramp-cargo-cluster-raft/${{ github.run_id }}-${{ github.run_attempt }}/cargo-home
+          CARGO_TARGET_DIR: ${{ runner.temp }}/boatramp-cargo-cluster-raft/target
+          CARGO_HOME: ${{ runner.temp }}/boatramp-cargo-cluster-raft/cargo-home
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
@@ -2603,9 +2750,9 @@ jobs:
           grep -qF 'ASYNC-SHARD MULTINODE NODE-LOSS OK' "$log" \
             || { echo "::error::cluster-raft-suite never reached its marker: ASYNC-SHARD MULTINODE NODE-LOSS OK" >&2; exit 1; }
           echo "cluster-raft-suite: GREEN"
-      - name: Clean the per-run cluster-raft cargo dirs
+      - name: Clean the per-job cluster-raft cargo dirs
         if: always()
-        run: rm -rf "/tmp/boatramp-cargo-cluster-raft/${{ github.run_id }}-${{ github.run_attempt }}" 2>/dev/null || true
+        run: rm -rf "${{ runner.temp }}/boatramp-cargo-cluster-raft" 2>/dev/null || true
 
       # #499 deploy-does-not-stall-healthz -- genuinely timing-sensitive (asserts a < 2s
       # healthz bound under a real compile batch on a 1-worker runtime) but NOT YET its

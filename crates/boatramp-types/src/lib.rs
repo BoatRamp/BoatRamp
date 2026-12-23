@@ -33,6 +33,7 @@ pub mod predicate;
 pub mod project;
 pub mod record_verify;
 pub mod route;
+pub mod secret_ref;
 pub mod security;
 pub mod site;
 pub mod tenancy;

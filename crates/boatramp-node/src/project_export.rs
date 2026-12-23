@@ -220,74 +220,6 @@ fn is_managed_binding(cfg: &ExternalDatabaseConfig) -> bool {
     cfg.compute.as_deref().is_some_and(|c| !c.is_empty())
 }
 
-/// The sealed-credential KV keys that THIS node's own managed-DB self-provisioning
-/// (`ensure_target_db_provisioned` → [`crate::tenant_sql::provision_tenant`], run during a clone's
-/// member restore) mints for the tenant `(project, "")` across `databases`.
-///
-/// Re-derived the SAME way `provision_tenant` seals them (via [`crate::tenant_sql::tenant_key`] +
-/// [`crate::tenant_sql::tenant_names`] + the credential-key helpers) — the established "re-derive the
-/// tenant's names rather than guess" pattern in this crate — so the set can never drift from what a
-/// fresh provision actually writes. It is the `--fresh` identity drop's keep-set: those creds are
-/// locally minted + sealed under THIS node's KEK and the live roles/containers already authenticate
-/// with them, so the drop must NOT delete them (dropping one desyncs the sealed credential from the
-/// live role → the cloned tenant's own role can no longer connect). Every other `managed-sql-cred`
-/// key under the project is source-carried (a `--include-identity` KV member) and IS dropped.
-///
-/// Mirrors `provision_tenant`'s scope rules: a site-scoped binding is skipped (the clone
-/// self-provision refuses it, so it mints nothing); a Shared DEFAULT tenant mints nothing (the
-/// superuser is the app user); a Shared non-default tenant mints the login + owner creds; a Single
-/// tenant mints its workload cred (under its own `(cred_project, workload)`).
-fn self_provisioned_managed_cred_keys(
-    databases: &std::collections::BTreeMap<String, ExternalDatabaseConfig>,
-    project: &str,
-) -> std::collections::BTreeSet<String> {
-    use crate::config::{TenantIsolation, TenantScope};
-    use crate::tenant_sql::{
-        credential_workload_key, owner_credential_workload_key, single_credential_project,
-        tenant_key, tenant_names,
-    };
-    // The KV key layout `ManagedSqlCredentials` seals under (kept in lockstep with
-    // `ManagedSqlCredentials::key`, which is private, and with the `managed-sql-cred/{project}/`
-    // prefix in `sealed_secret_prefixes`).
-    let cred_key = |project: &str, workload: &str| format!("managed-sql-cred/{project}/{workload}");
-
-    let mut keys = std::collections::BTreeSet::new();
-    for cfg in databases.values() {
-        let Some(compute) = cfg.compute.as_deref().filter(|c| !c.is_empty()) else {
-            continue; // bring-your-own url_env binding — not ours to provision.
-        };
-        if ExternalSqlKind::parse(&cfg.kind).is_none() {
-            continue; // config validation rejects this before serve.
-        }
-        // The clone self-provision only provisions a project-scoped binding (a site-scoped one is
-        // skipped by `ensure_target_db_provisioned`), so only that mints a credential.
-        if matches!(cfg.tenant_scope, TenantScope::Site) {
-            continue;
-        }
-        let database = cfg.database.as_deref().unwrap_or_default();
-        let (tenant_ident_raw, is_default) = tenant_key(cfg.tenant_scope, project, "");
-        let names = tenant_names(cfg.tenant, compute, database, &tenant_ident_raw, is_default);
-        match cfg.tenant {
-            TenantIsolation::Single => {
-                let cred_project = single_credential_project(project, is_default);
-                keys.insert(cred_key(&cred_project, &names.workload));
-            }
-            TenantIsolation::Shared => {
-                if is_default {
-                    continue; // the default shared tenant is the plain install — mints nothing.
-                }
-                let ident = boatramp_storage::tenant_provision::sanitize_ident(&tenant_ident_raw);
-                keys.insert(cred_key(project, &credential_workload_key(compute, &ident)));
-                keys.insert(cred_key(
-                    project,
-                    &owner_credential_workload_key(compute, &ident),
-                ));
-            }
-        }
-    }
-    keys
-}
-
 /// How a SIDECAR (non-chunked) MANAGED-engine dump member (pg OR mysql) must be applied on import —
 /// the narrowed post-HIGH-1 policy (the untrusted dump must never reach the bootstrap superuser). A
 /// pure (managed × [`ManagedRestore`]) decision, engine-agnostic, factored out so the narrowing is
@@ -1215,8 +1147,10 @@ impl NodeProjectExport {
             direct.as_deref(),
             self.published_endpoint,
         );
+        // READ-ONLY: a dump/restore connects as the credential this project incarnation owns;
+        // a foreign or absent one is refused, never minted.
         let password = ManagedSqlCredentials::new(self.kv.clone(), envelope.clone())
-            .password(&target.cred_project, &target.cred_workload)
+            .read(&target.cred_project, &target.cred_workload)
             .await
             .map_err(Perr::Other)?;
         // On the remote-Docker backend each project's workloads live on an ISOLATED per-project
@@ -3420,36 +3354,25 @@ impl ProjectExport for NodeProjectExport {
         {
             let prefixes =
                 boatramp_core::project_export::sealed_secret_prefixes(ProjectRef::new(project));
-            // The managed-SQL credential prefix needs special handling. This import's OWN managed-DB
-            // self-provisioning (`ensure_target_db_provisioned` → `provision_tenant`, run during
-            // member restore) MINTS the target tenant's login/owner (Shared) or workload (Single)
-            // credential under `managed-sql-cred/{project}/…`, sealed under THIS node's KEK, and
-            // sets the live role's password (or inits the container) to exactly it. Dropping one of
-            // THOSE would desync the sealed credential from the live role: the next
-            // `creds.password(...)` would mint a fresh random value that no longer authenticates the
-            // role (psql exit 2 — "password authentication failed", not "permission denied"), so the
-            // cloned tenant's own runtime/owner role could never connect. So keep exactly the keys
-            // this target's own self-provisioning owns (re-derived the same way `provision_tenant`
-            // seals them) and drop every OTHER managed cred under the prefix — a source-carried one
-            // (restored via a `--include-identity` KV member) is un-unsealable here and must go.
-            let managed_cred_prefix = format!("managed-sql-cred/{project}/");
-            let keep_managed = self_provisioned_managed_cred_keys(&self.databases, project);
+            // The managed-SQL credential prefix is NOT dropped: an import never writes a source
+            // credential (the vet drops managed-database security state from the slice), so every
+            // credential under it is this target's own — minted by its self-provisioning, sealed
+            // under THIS node's KEK, authenticating its live roles. Dropping one would desync it
+            // from its role.
+            let managed_cred_prefix = format!(
+                "{}{project}/",
+                boatramp_core::managed_sql_state::CRED_PREFIX
+            );
             let mut dropped = 0usize;
-            let mut kept_minted = 0usize;
-            for prefix in &prefixes {
+            for prefix in prefixes.iter().filter(|p| **p != managed_cred_prefix) {
                 for key in self.kv.list_prefix(prefix).await.map_err(other)? {
-                    if prefix == &managed_cred_prefix && keep_managed.contains(&key) {
-                        kept_minted += 1;
-                        continue;
-                    }
                     self.kv.delete_checkpointed(&key).await.map_err(other)?;
                     dropped += 1;
                 }
             }
             report.notes.push(format!(
-                "identity: --fresh dropped {dropped} source-sealed secret key(s); kept \
-                 {kept_minted} self-provisioned managed-DB credential(s) (they match the cloned \
-                 tenant's live roles); re-provision application secrets on the target"
+                "identity: --fresh dropped {dropped} source-sealed secret key(s); re-provision \
+                 application secrets on the target (managed-DB credentials are the target's own)"
             ));
         }
 
@@ -4598,7 +4521,7 @@ impl NodeProjectExport {
                     &decoded.entries,
                     ProjectRef::new(project),
                 )
-                .map_err(Perr::Other)?;
+                .map_err(Perr::Refused)?;
                 // SYSTEM-PRINCIPAL NEUTRALIZATION (Security F3, release-gating): `project import` is
                 // `Project·Admin`-gated exactly like `project sync`, so the control-plane slice must
                 // never WRITE a site's `current-principal/<site>` (`system:<id>`) marker — that would
@@ -4617,6 +4540,29 @@ impl NodeProjectExport {
                          KV slice (a Project·Admin import never grants a site the System principal; \
                          re-grant via a dest-side System·Admin activation)"
                     );
+                }
+                // MEDIUM-1 (round 3): VET the slice — security / node-runtime state is dropped (never
+                // written: credentials are re-provisioned, proofs re-earned), and every remaining
+                // record must decode as this version's type, or the WHOLE bundle is refused before
+                // anything is written (a planted record would otherwise be held by every reader).
+                let vetted = boatramp_core::project_export::vet_imported_kv(
+                    &mut decoded.entries,
+                    ProjectRef::new(project),
+                )
+                .map_err(Perr::Refused)?;
+                if !vetted.stripped.is_empty() {
+                    tracing::warn!(
+                        project = %project,
+                        count = vetted.stripped.len(),
+                        "project import: dropped security / node-runtime records from the \
+                         control-plane KV slice (never imported)"
+                    );
+                    report.notes.push(format!(
+                        "control-plane KV: {} security / node-runtime record(s) not imported \
+                         (managed-database credentials are re-provisioned, domain proofs \
+                         re-earned, replica state re-derived)",
+                        vetted.stripped.len()
+                    ));
                 }
                 if opts.apply {
                     match boatramp_core::kv_dump::apply_import(
@@ -4686,7 +4632,7 @@ impl NodeProjectExport {
                     &upserts,
                     ProjectRef::new(project),
                 )
-                .map_err(Perr::Other)?;
+                .map_err(Perr::Refused)?;
                 // SYSTEM-PRINCIPAL NEUTRALIZATION (Security F3): the delta's UPSERTS can carry a
                 // `current-principal/<site>` marker exactly like a full slice — strip it fail-closed
                 // (a delta tombstone that DELETES the marker is safe and left alone: it only ever
@@ -4702,6 +4648,19 @@ impl NodeProjectExport {
                     );
                 }
 
+                // The same VET as a full slice (MEDIUM-1): drop security / runtime state, refuse the
+                // bundle on any record that does not decode.
+                let vetted = boatramp_core::project_export::vet_imported_kv(
+                    &mut upserts,
+                    ProjectRef::new(project),
+                )
+                .map_err(Perr::Refused)?;
+                if !vetted.stripped.is_empty() {
+                    report.notes.push(format!(
+                        "kv delta: {} security / node-runtime record(s) not imported",
+                        vetted.stripped.len()
+                    ));
+                }
                 // TOMBSTONES: a deleted key is equally attacker-influenceable; a tombstone that
                 // escaped the target's owned scope would be a CROSS-TENANT DELETE. Re-key each then
                 // REFUSE fail-closed any key not under the target's owned prefixes.
@@ -4713,11 +4672,19 @@ impl NodeProjectExport {
                         &rk,
                         ProjectRef::new(project),
                     ) {
-                        return Err(Perr::Other(format!(
+                        return Err(Perr::Refused(format!(
                             "control-plane KV delta import refused: tombstone {k:?} is outside the \
                              target project {project}'s owned scope after re-key — a delta must not \
                              delete another tenant's or a global (routing / TLS / daemon) key"
                         )));
+                    }
+                    // A delta never deletes security / node-runtime state either (it never
+                    // carries it): such a tombstone is skipped, not applied.
+                    if !matches!(
+                        boatramp_core::project_export::import_class(&rk, ProjectRef::new(project)),
+                        Some(boatramp_core::project_export::ImportClass::Data)
+                    ) {
+                        continue;
                     }
                     delete_keys.push(rk);
                 }
@@ -6468,12 +6435,15 @@ impl NodeProjectExport {
     /// This classifies the occupant and picks the FAIL-SAFE option:
     /// - absent / EMPTY (the unrestored-orphan signature) ⇒ no-op — the swap replaces it (a
     ///   fresh-identity sync replacing an empty orphan is fine).
-    /// - POPULATED ⇒ do NOT clobber: SOFT-DEPROVISION it to a recoverable `__deleted_<ts>` tombstone
-    ///   (reusing the v0.59.3 soft-delete + grace machinery via [`crate::tenant_sql::deprovision_tenant`]),
-    ///   which terminates sessions, renames the live db aside (FREEING the derived name), marks it
-    ///   `NOLOGIN`, KEEPS the sealed credential, and writes the grace tombstone. The restore then
-    ///   lands on the now-free name, and the preserved data is recoverable within the grace window (or
-    ///   droppable via `db drop database --orphan` once the operator has confirmed it is disposable).
+    /// - POPULATED and the project's OWN tenant (its credential's ownership marker names the current
+    ///   incarnation) ⇒ do NOT clobber: rename it to a recoverable `__deleted_<ts>` grace tombstone
+    ///   ([`crate::tenant_sql::preserve_own_occupant_aside`] — the same superuser-reaped record the
+    ///   atomic swap leaves for the live db it replaces), FREEING the derived name while the tenant's
+    ///   roles and credentials stay with the live tenant the restore re-provisions. The preserved data
+    ///   is recoverable within the grace window (or droppable via `db drop database --orphan`).
+    /// - POPULATED and NOT provably this incarnation's (no credential, or a foreign one — an earlier
+    ///   project's leftover) ⇒ REFUSED, the occupant untouched: an import never replaces, records or
+    ///   takes over a database it cannot prove is its own.
     ///
     /// SCOPE: the Shared recoverable cell only — a non-default Shared tenant (`shared_reprovision`
     /// is `Some`), whose per-tenant database is the deterministically-named thing a prior rm orphaned.
@@ -6521,23 +6491,21 @@ impl NodeProjectExport {
              recoverable `__deleted_` tombstone (grace recovery) instead of clobbering it, then landing \
              the restore on the freed name"
         );
-        crate::tenant_sql::deprovision_tenant(
+        // Only the project's OWN tenant is moved aside (its roles and credentials stay with the
+        // live tenant the restore re-provisions); an occupant this incarnation does not own is
+        // refused, never renamed, recorded or replaced.
+        crate::tenant_sql::preserve_own_occupant_aside(
             &self.deploy,
             &self.kv,
             envelope,
-            // No volume reclaim here: this is the `Shared`-Postgres soft-deprovision
-            // (non-zero grace → a recoverable `__deleted_` tombstone), which never routes
-            // to the `SingleDrop` arm, so no backend registry is needed.
-            None,
             cfg,
             project,
-            "",
             crate::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS,
         )
         .await
         .map_err(|e| {
             Perr::Other(format!(
-                "fresh-dest reconcile: failed to soft-deprovision the populated orphan at {:?} \
+                "fresh-dest reconcile: the populated database at {:?} was not moved aside \
                  (refusing to clobber real data; live left intact): {e}",
                 plan.live_db
             ))
@@ -6928,8 +6896,15 @@ impl NodeProjectExport {
                     .expect("recoverable ⇒ shared_reprovision is Some");
                 let compute = rp.binding.compute.as_deref().unwrap_or_default();
                 let superuser = rp.binding.user.as_deref().unwrap_or_default();
+                let envelope = self.envelope.as_ref().ok_or_else(|| {
+                    Perr::Unavailable(
+                        "pg swap: registering the grace record needs a [secrets] envelope"
+                            .to_string(),
+                    )
+                })?;
                 crate::tenant_sql::register_crash_tombstone(
                     &self.kv,
+                    envelope,
                     &rp.project,
                     compute,
                     superuser,
@@ -10524,93 +10499,6 @@ mod tests {
         assert!(capture_entry_shielded(now + 5, 0, now, ttl));
     }
 
-    /// The `--fresh` drop's keep-set: `self_provisioned_managed_cred_keys` must name EXACTLY the
-    /// managed-SQL credential keys this node's own self-provisioning mints for `(project, "")` — so
-    /// the drop keeps the freshly cloned tenant's live-matching creds and drops only source-carried
-    /// ones. Regression for the clone live gate's 4th issue (fresh tenant's own role could not
-    /// connect because the drop wiped its just-minted credential).
-    #[test]
-    fn self_provisioned_managed_cred_keys_names_only_this_tenants_own_creds() {
-        use crate::config::{ExternalDatabaseConfig, TenantIsolation, TenantScope};
-        use boatramp_core::project::DEFAULT_PROJECT;
-        use std::collections::BTreeMap;
-
-        let binding = |tenant, scope| ExternalDatabaseConfig {
-            kind: "postgres".into(),
-            compute: Some("pg".into()),
-            database: Some("appdb".into()),
-            user: Some("postgres".into()),
-            tenant,
-            tenant_scope: scope,
-            ..Default::default()
-        };
-
-        // Shared, project-scoped, NON-default tenant → the login + owner creds (both under the
-        // project, the owner one carrying the `/owner` suffix) — and NOTHING else.
-        let shared = BTreeMap::from([(
-            "app".to_string(),
-            binding(TenantIsolation::Shared, TenantScope::Project),
-        )]);
-        let keys = self_provisioned_managed_cred_keys(&shared, "acme");
-        assert_eq!(
-            keys.len(),
-            2,
-            "shared non-default mints login + owner: {keys:?}"
-        );
-        assert!(
-            keys.iter()
-                .all(|k| k.starts_with("managed-sql-cred/acme/pg/")),
-            "keys are scoped to the project + compute: {keys:?}"
-        );
-        assert_eq!(
-            keys.iter().filter(|k| k.ends_with("/owner")).count(),
-            1,
-            "exactly one owner-role credential: {keys:?}"
-        );
-
-        // No managed bindings → NOTHING is self-provisioned, so a source-carried managed cred
-        // restored under this project IS dropped (the `adopt_..._fresh_drops_source_secrets` path).
-        assert!(
-            self_provisioned_managed_cred_keys(&BTreeMap::new(), "acme").is_empty(),
-            "no bindings → empty keep-set"
-        );
-
-        // A SITE-scoped binding is skipped by the clone self-provision, so it mints nothing.
-        let site = BTreeMap::from([(
-            "app".to_string(),
-            binding(TenantIsolation::Shared, TenantScope::Site),
-        )]);
-        assert!(
-            self_provisioned_managed_cred_keys(&site, "acme").is_empty(),
-            "site-scoped binding mints nothing"
-        );
-
-        // The reserved DEFAULT project (shared) is the plain install — the superuser is the app
-        // user, so no per-tenant cred is minted.
-        assert!(
-            self_provisioned_managed_cred_keys(&shared, DEFAULT_PROJECT).is_empty(),
-            "the default shared tenant mints nothing"
-        );
-
-        // Single, project-scoped → ONE workload credential (no `/owner` role — the container is the
-        // isolation), keyed under the tenant's project.
-        let single = BTreeMap::from([(
-            "app".to_string(),
-            binding(TenantIsolation::Single, TenantScope::Project),
-        )]);
-        let keys = self_provisioned_managed_cred_keys(&single, "acme");
-        assert_eq!(
-            keys.len(),
-            1,
-            "single mints exactly one workload cred: {keys:?}"
-        );
-        let k = keys.iter().next().unwrap();
-        assert!(
-            k.starts_with("managed-sql-cred/acme/pg-") && !k.ends_with("/owner"),
-            "single's cred is the per-tenant workload, not an owner role: {k}"
-        );
-    }
-
     /// Drive the streaming export into an in-memory buffer (the v2 bundle bytes) — the
     /// in-process stand-in for the HTTP response the handler wires the sink to.
     async fn export_to_buf(
@@ -11182,7 +11070,8 @@ mod tests {
     /// I/O (no network connection), so this is provable without a live Postgres.
     #[tokio::test]
     async fn ensure_target_db_provisioned_registers_a_fresh_single_tenant_workload() {
-        let (drv, deploy, _kv) = provision_fixture();
+        let (drv, deploy, kv) = provision_fixture();
+        crate::managed_sql::create_test_projects(&kv, &["acme-fresh"]).await;
         let cfg = ExternalDatabaseConfig {
             kind: "postgres".into(),
             compute: Some("pg".into()),
@@ -12046,17 +11935,32 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
         // Source: a sealed secret, a per-tenant secret, a reserved `_cp/*` key (must NOT
         // export), and a non-secret control-plane key (routing — kept on fresh).
         let src_kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        // Records in their real stored shapes (the import decode-validates every one).
+        let secret = |v: &str| {
+            format!(
+                r#"{{"version":1,"created_at":1,"updated_at":1,"revision":1,"sealed":{:?}}}"#,
+                v.as_bytes()
+            )
+            .into_bytes()
+        };
+        let email = format!(
+            r#"{{"version":1,"created_at":1,"updated_at":1,"revision":1,"config":{{"host":"smtp.example","port":587,"security":"starttls","username":"u","from":"a@example.com","durable":false}},"sealed_password":{:?}}}"#,
+            b"sealed-pw"
+        )
+        .into_bytes();
         for (k, v) in [
-            ("project/acme/secret/api-key", &b"sealed"[..]),
-            ("project/acme/tenant-secret/t1/token", &b"sealed-t"[..]),
-            ("project/acme/email/smtp", &b"sealed-pw"[..]), // H1: email is sealed → dropped on fresh
-            ("managed-sql-cred/acme/pg", &b"sealed-cred"[..]), // H1: DB cred → dropped on fresh
-            ("_cp/leader", &b"node-1"[..]),
+            ("project/acme/secret/api-key", secret("sealed")),
+            ("project/acme/tenant-secret/t1/token", secret("sealed-t")),
+            ("project/acme/email/smtp", email), // H1: email is sealed → dropped on fresh
+            // Managed-DB security state: NEVER exported nor imported (round 3 MEDIUM-1) — the
+            // target provisions its own credential.
+            ("managed-sql-cred/acme/pg", b"sealed-cred".to_vec()),
+            ("_cp/leader", b"node-1".to_vec()),
             // A real OWNED, non-secret control-plane key — kept on fresh (and scoped into the
             // export, unlike a synthetic non-owned key which the C1 allowlist would exclude).
-            ("project/acme/config/tenancy", &b"{}"[..]),
+            ("project/acme/config/tenancy", b"{}".to_vec()),
         ] {
-            src_kv.put(k, v.to_vec()).await.unwrap();
+            src_kv.put(k, v).await.unwrap();
         }
         let src_blobs: Arc<dyn Storage> = Arc::new(FsStorage::new(tmp.path().join("src-blobs")));
         let src = NodeProjectExport::new(
@@ -12138,13 +12042,16 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
             "adopt keeps the sealed secret (it unseals under the adopted KEK)"
         );
         assert!(
-            a_kv.get("project/acme/email/smtp").await.unwrap().is_some()
-                && a_kv
-                    .get("managed-sql-cred/acme/pg")
-                    .await
-                    .unwrap()
-                    .is_some(),
-            "adopt keeps the sealed email profile + managed-DB credential"
+            a_kv.get("project/acme/email/smtp").await.unwrap().is_some(),
+            "adopt keeps the sealed email profile"
+        );
+        assert!(
+            a_kv.get("managed-sql-cred/acme/pg")
+                .await
+                .unwrap()
+                .is_none(),
+            "a managed-DB credential is never carried, even on adopt (the target provisions its \
+             own; a carried one would hand the importer a password to someone's roles)"
         );
         assert!(
             a_kv.get("_cp/leader").await.unwrap().is_none(),
@@ -12189,7 +12096,7 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
                 .await
                 .unwrap()
                 .is_none(),
-            "fresh dropped the source managed-DB credential (H1)"
+            "the source managed-DB credential was never carried (H1, round 3)"
         );
         assert!(
             f_kv.get("project/acme/config/tenancy")
@@ -12456,11 +12363,11 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
         .await;
         // Non-secret, environment-neutral owned KV (survives a `--identity fresh` import) for each.
         src_kv
-            .put("project/acme/config/tenancy", b"{\"acme\":1}".to_vec())
+            .put("project/acme/current/tenancy", b"{\"acme\":1}".to_vec())
             .await
             .unwrap();
         src_kv
-            .put("project/globex/config/tenancy", b"{\"globex\":1}".to_vec())
+            .put("project/globex/current/tenancy", b"{\"globex\":1}".to_vec())
             .await
             .unwrap();
 
@@ -12531,7 +12438,7 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
             "acme's blob landed byte-identical under the target scope"
         );
         assert_eq!(
-            tgt_kv.get("project/acme/config/tenancy").await.unwrap(),
+            tgt_kv.get("project/acme/current/tenancy").await.unwrap(),
             Some(b"{\"acme\":1}".to_vec()),
             "acme's owned control-plane KV landed on the target"
         );
@@ -12551,7 +12458,7 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
         );
         assert!(
             tgt_kv
-                .get("project/globex/config/tenancy")
+                .get("project/globex/current/tenancy")
                 .await
                 .unwrap()
                 .is_none(),
@@ -12578,7 +12485,7 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
             "source globex blob intact + untouched by acme's clone"
         );
         assert_eq!(
-            src_kv.get("project/globex/config/tenancy").await.unwrap(),
+            src_kv.get("project/globex/current/tenancy").await.unwrap(),
             Some(b"{\"globex\":1}".to_vec()),
             "source globex KV intact"
         );
@@ -12697,11 +12604,11 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
         )
         .await;
         src_kv
-            .put("project/preview-a/config/tenancy", b"{\"a\":1}".to_vec())
+            .put("project/preview-a/current/tenancy", b"{\"a\":1}".to_vec())
             .await
             .unwrap();
         src_kv
-            .put("project/other/config/tenancy", b"{\"other\":1}".to_vec())
+            .put("project/other/current/tenancy", b"{\"other\":1}".to_vec())
             .await
             .unwrap();
 
@@ -12757,7 +12664,7 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
         // The owned KV re-keyed too (project/preview-a/… → project/preview-b/…).
         assert_eq!(
             tgt_kv
-                .get("project/preview-b/config/tenancy")
+                .get("project/preview-b/current/tenancy")
                 .await
                 .unwrap(),
             Some(b"{\"a\":1}".to_vec()),
@@ -13347,10 +13254,10 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
         let (src, kv_s, blobs_s) = mk_delta_driver(tmp.path(), &shared_base, "src");
 
         // Seed the source: two KV config keys + two blobs (all project-owned/scoped).
-        kv_s.put("project/acme/config/a", b"one".to_vec())
+        kv_s.put("project/acme/current/a", b"one".to_vec())
             .await
             .unwrap();
-        kv_s.put("project/acme/config/b", b"two".to_vec())
+        kv_s.put("project/acme/current/b", b"two".to_vec())
             .await
             .unwrap();
         seed_blob(blobs_s.as_ref(), "hblob/acme/web/x", b"X-v1").await;
@@ -13362,13 +13269,13 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
             .expect("full base export");
 
         // DRIFT: change b, add c, delete a; change x's bytes, add z, delete y.
-        kv_s.put("project/acme/config/b", b"TWO".to_vec())
+        kv_s.put("project/acme/current/b", b"TWO".to_vec())
             .await
             .unwrap();
-        kv_s.put("project/acme/config/c", b"new".to_vec())
+        kv_s.put("project/acme/current/c", b"new".to_vec())
             .await
             .unwrap();
-        kv_s.delete("project/acme/config/a").await.unwrap();
+        kv_s.delete("project/acme/current/a").await.unwrap();
         seed_blob(blobs_s.as_ref(), "hblob/acme/web/x", b"X-v2-longer").await;
         seed_blob(blobs_s.as_ref(), "hblob/acme/web/z", b"Z-v1").await;
         blobs_s.delete("hblob/acme/web/y").await.unwrap();
@@ -13448,16 +13355,16 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
 
         // Final KV state = base + delta: a DELETED, b CHANGED, c ADDED.
         assert_eq!(
-            kv_t.get("project/acme/config/a").await.unwrap(),
+            kv_t.get("project/acme/current/a").await.unwrap(),
             None,
             "a was tombstoned"
         );
         assert_eq!(
-            kv_t.get("project/acme/config/b").await.unwrap().as_deref(),
+            kv_t.get("project/acme/current/b").await.unwrap().as_deref(),
             Some(b"TWO".as_slice())
         );
         assert_eq!(
-            kv_t.get("project/acme/config/c").await.unwrap().as_deref(),
+            kv_t.get("project/acme/current/c").await.unwrap().as_deref(),
             Some(b"new".as_slice())
         );
         // Final blob state: x CHANGED, z ADDED, y DELETED.
@@ -13493,10 +13400,10 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
         let (src, kv_s, blobs_s) = mk_delta_driver(tmp.path(), &shared_base, "src");
 
         // Base: k1, k2 + blob p.
-        kv_s.put("project/acme/config/k1", b"1".to_vec())
+        kv_s.put("project/acme/current/k1", b"1".to_vec())
             .await
             .unwrap();
-        kv_s.put("project/acme/config/k2", b"2".to_vec())
+        kv_s.put("project/acme/current/k2", b"2".to_vec())
             .await
             .unwrap();
         seed_blob(blobs_s.as_ref(), "hblob/acme/web/p", b"P1").await;
@@ -13505,7 +13412,7 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
             .expect("base");
 
         // d1 (incremental vs base): change k1, add blob q.
-        kv_s.put("project/acme/config/k1", b"1b".to_vec())
+        kv_s.put("project/acme/current/k1", b"1b".to_vec())
             .await
             .unwrap();
         seed_blob(blobs_s.as_ref(), "hblob/acme/web/q", b"Q1").await;
@@ -13521,8 +13428,8 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
             .expect("d1");
 
         // d2 (incremental vs d1): delete k2, delete blob p, add k3.
-        kv_s.delete("project/acme/config/k2").await.unwrap();
-        kv_s.put("project/acme/config/k3", b"3".to_vec())
+        kv_s.delete("project/acme/current/k2").await.unwrap();
+        kv_s.put("project/acme/current/k3", b"3".to_vec())
             .await
             .unwrap();
         blobs_s.delete("hblob/acme/web/p").await.unwrap();
@@ -13551,16 +13458,22 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
 
         // k1 changed (d1), k2 deleted (d2), k3 added (d2); blob p deleted (d2), q present (d1).
         assert_eq!(
-            kv_t.get("project/acme/config/k1").await.unwrap().as_deref(),
+            kv_t.get("project/acme/current/k1")
+                .await
+                .unwrap()
+                .as_deref(),
             Some(b"1b".as_slice())
         );
         assert_eq!(
-            kv_t.get("project/acme/config/k2").await.unwrap(),
+            kv_t.get("project/acme/current/k2").await.unwrap(),
             None,
             "k2 tombstoned in d2"
         );
         assert_eq!(
-            kv_t.get("project/acme/config/k3").await.unwrap().as_deref(),
+            kv_t.get("project/acme/current/k3")
+                .await
+                .unwrap()
+                .as_deref(),
             Some(b"3".as_slice())
         );
         assert_eq!(
@@ -13592,14 +13505,14 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
         let (src, kv_s, blobs_s) = mk_delta_driver(tmp.path(), &shared_base, "src");
 
         // A valid base + one incremental delta, both for project "acme".
-        kv_s.put("project/acme/config/k1", b"1".to_vec())
+        kv_s.put("project/acme/current/k1", b"1".to_vec())
             .await
             .unwrap();
         seed_blob(blobs_s.as_ref(), "hblob/acme/web/p", b"P1").await;
         src.export_resumable("acme", &ExportOptions::default(), "base")
             .await
             .expect("base");
-        kv_s.put("project/acme/config/k1", b"1b".to_vec())
+        kv_s.put("project/acme/current/k1", b"1b".to_vec())
             .await
             .unwrap();
         src.export_resumable(
@@ -13668,7 +13581,7 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
         // A hostile delta: a legit target upsert, but a tombstone pointed at the victim's key.
         let hostile = KvDelta {
             upserts: vec![KvDumpEntry {
-                key: "project/acme/config/ok".to_string(),
+                key: "project/acme/current/ok".to_string(),
                 value: b"v".to_vec(),
                 version: 1,
             }],

@@ -84,24 +84,10 @@ pub(crate) async fn admit_declared(
             {
                 problems.push(format!("{}: not a valid cron schedule", t.label()));
             }
-            // The webhook's verifying-secret ref passes the SAME secret-ref posture the host applies
-            // to every secret ref: a host-env ref (bare / `env:`) is refused under the multi-tenant
-            // posture (it would read the operator's environment); `boatramp:<name>` (the project
-            // secret store) is always admissible.
-            DeclaredTrigger::Webhook { secret_env } => {
-                let refs =
-                    std::collections::BTreeMap::from([("webhook".to_string(), secret_env.clone())]);
-                if let Err(err) = crate::handler_dispatch::admit_secret_refs(
-                    &refs,
-                    handlers.allow_env_secret_refs(),
-                ) {
-                    problems.push(format!(
-                        "{}: {err} (declare `webhook(\"boatramp:<name>\")` and set it with \
-                         `boatramp secrets set <name>`)",
-                        t.label()
-                    ));
-                }
-            }
+            // A declared webhook is granted only when it names exactly the function's
+            // `webhook.secret_env` (`check_declared`), and THAT reference is admitted by the deploy
+            // gate's one check (`handler_dispatch::admit_webhook_secret`, posture included) before
+            // this runs — no second copy of the secret-ref policy here.
             DeclaredTrigger::Blob { .. } => {
                 let watchable = handlers
                     .inner
@@ -474,7 +460,7 @@ mod tests {
         }
         let config: boatramp_core::function::FunctionConfig = serde_json::from_value(serde_json::json!({
             "trigger_grants": { "cron": ["* * * * *"], "queue": ["jobs"], "blob": ["uploads/*"] },
-            "webhook": { "secret_env": "BR_TRIGGERS_WEBHOOK_SECRET" },
+            "webhook": { "secret_env": "boatramp:triggers-webhook", "timestamp_tolerance_secs": 300 },
         }))
         .unwrap();
         (rt, deploy, hashes.remove(0), hashes.remove(0), config)

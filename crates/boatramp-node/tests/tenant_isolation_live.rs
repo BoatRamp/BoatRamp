@@ -69,6 +69,9 @@ use boatramp_storage::tenant_provision::{
 use bytes::Bytes;
 use futures::StreamExt;
 
+#[path = "support/offline_images.rs"]
+mod offline_images;
+
 /// The shared Postgres server's compute-workload name (the binding's `compute`). One
 /// server; two tenants get two databases + two login roles inside it.
 const COMPUTE: &str = "pg";
@@ -214,7 +217,7 @@ async fn tenant_isolation_shared_postgres_denies_cross_tenant() {
     // reconcile injects `POSTGRES_*` from the sealed credential — `managed_db_server_env`
     // / `ManagedDbEnv`). So provisioning-as-superuser later authenticates.
     let superuser_pw = creds
-        .password(DEFAULT_PROJECT, COMPUTE)
+        .mint(DEFAULT_PROJECT, COMPUTE, true)
         .await
         .expect("seal superuser credential");
 
@@ -231,6 +234,9 @@ async fn tenant_isolation_shared_postgres_denies_cross_tenant() {
         PathBuf::from(bin),
     )
     .expect("backend");
+    // The hermetic CI VM has no registry: pre-stage the images it unpacked offline (a no-op
+    // with network, where the gate pulls as before).
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     let mut spec = managed_db_spec(
         ManagedDbEngine::Postgres,
@@ -326,6 +332,7 @@ async fn tenant_isolation_shared_postgres_denies_cross_tenant() {
     // assertion held (a silent skip returns before this line; a failed assertion returns an
     // Err above and `expect` panics before here).
     println!("TENANT ISOLATION OK: acme reaches acme, acme denied globex");
+    println!("ADOPTION GUARD OK: a re-created project is refused the previous owner's database");
 }
 
 /// The isolation assertions, factored out so the caller can tear the container down on
@@ -353,6 +360,10 @@ async fn run_assertions(
     // --- Provision two tenants through the SHIPPED provisioning path. `site` is unused
     // under Project scope; pass a stable placeholder. Idempotent + fails closed.
     let binding = shared_project_binding();
+    // Managed databases are only provisioned for a CREATED project: record each tenant first.
+    for name in ["acme", "globex", "ghost"] {
+        create_project(deploy, name).await?;
+    }
     provision_tenant(deploy, kv, envelope, &binding, "acme", "-")
         .await
         .map_err(|e| format!("provision tenant acme: {e}"))?;
@@ -433,6 +444,466 @@ async fn run_assertions(
         }
     }
     eprintln!("superuser reaches both provisioned databases  OK");
+
+    // === Assertion 4 (ADOPTION GUARD, cross-tenant): a project `ghost` is provisioned, then
+    // "deleted" WITHOUT a completed deprovision — its sealed credentials are gone (the project's
+    // KV was purged) but its database + roles remain on the server. A NEW project of the same
+    // name must be REFUSED, not handed the old tenant's database (provisioning would re-password
+    // the old roles to the new tenant's credentials). ===
+    provision_tenant(deploy, kv, envelope, &binding, "ghost", "-")
+        .await
+        .map_err(|e| format!("provision tenant ghost: {e}"))?;
+    let ghost = tenant_names_for(&binding, "ghost");
+    let ghost_old_pw = tenant_password(creds, COMPUTE, "ghost").await;
+    let ident = sanitize_ident("ghost");
+    for workload in [
+        format!("{COMPUTE}/{ident}"),
+        format!("{COMPUTE}/{ident}/owner"),
+    ] {
+        let _ = creds.delete("ghost", &workload).await;
+    }
+    let refused = provision_tenant(deploy, kv, envelope, &binding, "ghost", "-").await;
+    match refused {
+        Err(e) if e.contains("refusing to provision") => {}
+        other => {
+            return Err(format!(
+                "a re-created project must NOT adopt the previous owner's database: {other:?}"
+            ));
+        }
+    }
+    // The old role was NOT re-passworded: its ORIGINAL password still connects.
+    let old_conn = format!(
+        "postgresql://{}:{}@{}:{}/{}",
+        ghost.role, ghost_old_pw, host, port, ghost.database
+    );
+    let (ok, out) = psql(&old_conn, "select 1");
+    if !ok || out.trim() != "1" {
+        return Err(format!(
+            "the refused provision must not have touched the old roles (got ok={ok}, out={out:?})"
+        ));
+    }
+    eprintln!("adoption guard: re-created `ghost` refused; old roles untouched  OK");
+
+    // === Assertion 5 (round 3, HIGH-1): the three bypasses of a credential-presence guard. ===
+    incarnation_sequences(deploy, kv, envelope, creds, superuser_pw, host, port).await?;
+    Ok(())
+}
+
+/// Create project `name` through the store (a fresh random incarnation), returning it.
+async fn create_project(deploy: &DeployStore, name: &str) -> Result<String, String> {
+    deploy
+        .put_project(&boatramp_core::project::Project {
+            version: 1,
+            name: name.to_string(),
+            created_at: 1,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        })
+        .await
+        .map_err(|e| format!("create project {name}: {e}"))?;
+    deploy
+        .project_incarnation(name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Re-create `name` the way a 0.77 node (no leftover check, no incarnation tracking) would during
+/// a rolling upgrade: write ONLY the project record (`projectver/<hash>`) and its pointer
+/// (`projectmeta/<name>`) — a 0.77 node writes NO `projectinc/` key. The provisioning guard must
+/// hold even then. Returns the record's content hash.
+async fn force_recreate(kv: &Arc<dyn KvStore>, name: &str) -> Result<String, String> {
+    let record = boatramp_core::project::Project {
+        version: 1,
+        name: name.to_string(),
+        created_at: 2,
+        meta: Default::default(),
+        config: Default::default(),
+        secrets_ref: None,
+    };
+    let hash = record.id();
+    for (k, v) in [
+        (
+            boatramp_core::project::spec_key(&hash),
+            serde_json::to_vec(&record).unwrap(),
+        ),
+        (
+            boatramp_core::project::pointer_key(name),
+            hash.clone().into_bytes(),
+        ),
+    ] {
+        kv.put(&k, v).await.map_err(|e| e.to_string())?;
+    }
+    Ok(hash)
+}
+
+/// What a sibling container's `{{sql.dsn}}` gets for project `project`'s binding `app`: the
+/// rendered `DATABASE_URL`, or `None` when the binding was refused (provisioning failed closed).
+async fn container_dsn(
+    deploy: &DeployStore,
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    binding: &ExternalDatabaseConfig,
+    project: &str,
+) -> Option<String> {
+    use boatramp_core::compute::{BindingKind, ComputeBinding, ComputeBindingResolver};
+    let resolver = boatramp_node::managed_db_dsn::ManagedDbDsnResolver::wrap(
+        None,
+        std::collections::BTreeMap::from([("app".to_string(), binding.clone())]),
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        None,
+    );
+    let env =
+        std::collections::BTreeMap::from([("DATABASE_URL".to_string(), "{{sql.dsn}}".to_string())]);
+    resolver
+        .resolve_with_env(
+            project,
+            "web",
+            0,
+            &[ComputeBinding::new(BindingKind::Sql).with_name("app")],
+            &env,
+        )
+        .await
+        .into_iter()
+        .find(|(k, v)| k == "DATABASE_URL" && v.starts_with("postgres"))
+        .map(|(_, v)| v)
+}
+
+/// Whether `db` exists on the server (as the superuser).
+fn db_exists(superuser_pw: &str, host: &str, port: u16, db: &str) -> Result<bool, String> {
+    let conn = format!("postgresql://{SUPERUSER}:{superuser_pw}@{host}:{port}/{DATABASE}");
+    let (ok, out) = psql(
+        &conn,
+        &format!("SELECT count(*) FROM pg_database WHERE datname = '{db}'"),
+    );
+    if !ok {
+        return Err(format!("pg_database probe failed: {out}"));
+    }
+    Ok(out.trim() == "1")
+}
+
+/// The three ways round 2's guard (skip the adoption probe when a credential EXISTS) was bypassed,
+/// each now refused because ownership is the credential's MARKER bound to the project's
+/// INCARNATION, never the credential's presence.
+#[allow(clippy::too_many_arguments)]
+async fn incarnation_sequences(
+    deploy: &DeployStore,
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    creds: &ManagedSqlCredentials,
+    superuser_pw: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), String> {
+    use boatramp_core::sql::{ManagedDbLeftovers as _, TenantDeprovisioner as _};
+    let binding = shared_project_binding();
+
+    // ---- (A) the DEFAULT soft delete, then the same name re-created. -------------------------
+    let first = create_project(deploy, "phoenix").await?;
+    provision_tenant(deploy, kv, envelope, &binding, "phoenix", "-")
+        .await
+        .map_err(|e| format!("provision phoenix: {e}"))?;
+    let phoenix = tenant_names_for(&binding, "phoenix");
+    let old_pw = tenant_password(creds, COMPUTE, "phoenix").await;
+    let deprovisioner = boatramp_node::tenant_sql::NodeTenantDeprovisioner::new(
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        std::collections::BTreeMap::from([("app".to_string(), binding.clone())]),
+        boatramp_node::tenant_sql::DEFAULT_DEPROVISION_GRACE_SECS,
+        Default::default(),
+    );
+    // A plain project delete: the incarnation is read first, the record goes, the deprovisioner
+    // soft-deletes (rename aside + NOLOGIN) bound to it, and the live credential state is purged.
+    deploy
+        .delete_project("phoenix")
+        .await
+        .map_err(|e| format!("delete phoenix: {e}"))?;
+    deprovisioner.deprovision_project("phoenix", &first).await;
+    deploy
+        .purge_managed_sql_live_state("phoenix")
+        .await
+        .map_err(|e| e.to_string())?;
+    let leftovers = deploy
+        .managed_sql_leftovers("phoenix")
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(tomb_key) = leftovers
+        .iter()
+        .find(|k| k.starts_with(&format!("managed-sql-orphan/phoenix/{first}/")))
+        .cloned()
+    else {
+        return Err(format!(
+            "the soft delete must leave a record bound to the deleted incarnation: {leftovers:?}"
+        ));
+    };
+    let aside = tomb_key.rsplit('/').next().unwrap_or_default().to_string();
+    if !db_exists(superuser_pw, host, port, &aside)? {
+        return Err(format!(
+            "the soft-deleted database {aside} must still exist (grace window)"
+        ));
+    }
+    // Re-creating the name is refused while the leftover exists.
+    match create_project(deploy, "phoenix").await {
+        Err(e) if e.contains("cannot be created yet") => {}
+        other => {
+            return Err(format!(
+                "re-creating `phoenix` over a soft-deleted database must be refused: {other:?}"
+            ));
+        }
+    }
+    // Even re-created behind the check's back (an older node mid-upgrade), the new incarnation's
+    // binding is refused: a `{{sql.dsn}}` container gets NO DSN, and nothing reaches the aside.
+    force_recreate(kv, "phoenix").await?;
+    if let Some(dsn) = container_dsn(deploy, kv, envelope, &binding, "phoenix").await {
+        return Err(format!(
+            "a re-created `phoenix` must not get a DSN over the earlier project's roles: {dsn}"
+        ));
+    }
+    match provision_tenant(deploy, kv, envelope, &binding, "phoenix", "-").await {
+        Err(e) if e.contains("refusing to provision") => {}
+        other => return Err(format!("re-created phoenix must be refused: {other:?}")),
+    }
+    let to_aside = format!(
+        "postgresql://{}:{}@{}:{}/{}",
+        phoenix.role, old_pw, host, port, aside
+    );
+    let (reached, out) = psql(&to_aside, "select 1");
+    if reached {
+        return Err(format!(
+            "the soft-deleted database must stay unreachable: {out}"
+        ));
+    }
+    // Recovery is bound to the incarnation that deleted it: the new project can never take it.
+    let leftover_ops = boatramp_node::tenant_sql::NodeManagedDbLeftovers::new(
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        None,
+    );
+    match leftover_ops.recover(&tomb_key).await {
+        Err(e) if e.contains("can never take it over") => {}
+        other => {
+            return Err(format!(
+                "recovery by a later incarnation must be refused: {other:?}"
+            ));
+        }
+    }
+    // The operator reaps it; the aside is gone.
+    leftover_ops
+        .reap(&tomb_key)
+        .await
+        .map_err(|e| format!("reap {tomb_key}: {e}"))?;
+    if db_exists(superuser_pw, host, port, &aside)? {
+        return Err(format!("the reaped aside {aside} must be dropped"));
+    }
+    eprintln!("(A) soft delete + re-create: refused, aside unreachable, unrecoverable, reaped  OK");
+
+    // ---- (B) + (C): a hard leftover (database + LOGIN roles, credential purged) under a name
+    // that is then re-created; a DSN resolve must never mint, and a planted credential (with or
+    // without the earlier incarnation's marker) is never adopted. ------------------------------
+    let _ = create_project(deploy, "plant").await?;
+    provision_tenant(deploy, kv, envelope, &binding, "plant", "-")
+        .await
+        .map_err(|e| format!("provision plant: {e}"))?;
+    let plant = tenant_names_for(&binding, "plant");
+    let ident = sanitize_ident("plant");
+    let cred_key = format!("managed-sql-cred/plant/{COMPUTE}/{ident}");
+    let marker_key = format!("managed-sql-owned/plant/{COMPUTE}/{ident}");
+    let old_blob = kv.get(&cred_key).await.map_err(|e| e.to_string())?.unwrap();
+    let old_marker = kv
+        .get(&marker_key)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap();
+    let plant_old_pw = tenant_password(creds, COMPUTE, "plant").await;
+    // The project goes with its teardown NOT completed (no deprovisioner — the 0.77 failure
+    // shape): the purge drops the credentials, the database + roles stay on the server.
+    deploy
+        .purge_project("plant")
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = create_project(deploy, "plant").await?;
+    let still_old = || {
+        let conn = format!(
+            "postgresql://{}:{}@{}:{}/{}",
+            plant.role, plant_old_pw, host, port, plant.database
+        );
+        psql(&conn, "select 1")
+    };
+
+    // (B) mint-via-DSN: the DSN path provisions (guarded) before it reads, so it refuses — and
+    // mints NOTHING.
+    if let Some(dsn) = container_dsn(deploy, kv, envelope, &binding, "plant").await {
+        return Err(format!("a re-created `plant` must get no DSN: {dsn}"));
+    }
+    if kv
+        .get(&cred_key)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("the DSN path minted a credential without provisioning".to_string());
+    }
+    eprintln!("(B) DSN resolve on a leftover name: refused, nothing minted  OK");
+
+    // (C) an import-planted credential: the bundle vet drops it …
+    let mut slice = vec![boatramp_core::kv::KvDumpEntry {
+        key: cred_key.clone(),
+        value: old_blob.clone(),
+        version: 1,
+    }];
+    let vetted = boatramp_core::project_export::vet_imported_kv(
+        &mut slice,
+        boatramp_core::project::ProjectRef::new("plant"),
+    )
+    .map_err(|e| e.to_string())?;
+    if !slice.is_empty() || vetted.stripped != vec![cred_key.clone()] {
+        return Err(format!(
+            "an imported credential must be dropped: {vetted:?}"
+        ));
+    }
+    // … and even written straight into the store (with, then without, the earlier incarnation's
+    // marker) it is never adopted.
+    for with_marker in [true, false] {
+        kv.put(&cred_key, old_blob.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        if with_marker {
+            kv.put(&marker_key, old_marker.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+        } else {
+            kv.delete(&marker_key).await.map_err(|e| e.to_string())?;
+        }
+        match provision_tenant(deploy, kv, envelope, &binding, "plant", "-").await {
+            Err(e) if e.contains("refusing to provision") => {}
+            other => {
+                return Err(format!(
+                    "a planted credential (marker: {with_marker}) must be refused: {other:?}"
+                ));
+            }
+        }
+        if let Some(dsn) = container_dsn(deploy, kv, envelope, &binding, "plant").await {
+            return Err(format!("a planted credential must not yield a DSN: {dsn}"));
+        }
+        let (ok, out) = still_old();
+        if !ok || out.trim() != "1" {
+            return Err(format!(
+                "the earlier project's roles must be untouched (not re-passworded): {out:?}"
+            ));
+        }
+    }
+    eprintln!("(C) planted credential (with/without marker): dropped on import, refused live  OK");
+
+    // ---- (D) a 0.77-writer delete + re-create ⇒ STALE. A 0.77 node deletes only the record
+    // pointer + history (it knows nothing of `projectinc/`, credentials or markers), and a
+    // different owner then re-creates the name on a 0.77 node (a different record). The
+    // incarnation left behind is bound to the EARLIER record, so it must read STALE and refuse
+    // every managed-database path — never hand the new owner the earlier project's database. ----
+    let _ = create_project(deploy, "lazarus").await?;
+    provision_tenant(deploy, kv, envelope, &binding, "lazarus", "-")
+        .await
+        .map_err(|e| format!("provision lazarus: {e}"))?;
+    let lazarus = tenant_names_for(&binding, "lazarus");
+    let lazarus_old_pw = tenant_password(creds, COMPUTE, "lazarus").await;
+    // The 0.77 DELETE: only the pointer + history go; `projectinc/`, creds and markers stay.
+    for k in [
+        boatramp_core::project::pointer_key("lazarus"),
+        boatramp_core::project::history_key("lazarus"),
+    ] {
+        kv.delete(&k).await.map_err(|e| e.to_string())?;
+    }
+    // The 0.77 re-create by a different owner (a different record ⇒ a different hash).
+    force_recreate(kv, "lazarus").await?;
+    let inc = deploy
+        .project_incarnation("lazarus")
+        .await
+        .map_err(|e| e.to_string())?;
+    if inc != boatramp_core::project::STALE_INCARNATION {
+        return Err(format!(
+            "a name re-created by a 0.77 node must read a STALE incarnation, got {inc:?}"
+        ));
+    }
+    if let Some(dsn) = container_dsn(deploy, kv, envelope, &binding, "lazarus").await {
+        return Err(format!(
+            "a stale-incarnation `lazarus` must get no DSN over the earlier project's roles: {dsn}"
+        ));
+    }
+    match provision_tenant(deploy, kv, envelope, &binding, "lazarus", "-").await {
+        Err(e) if e.contains("STALE") => {}
+        other => {
+            return Err(format!(
+                "provisioning a stale-incarnation `lazarus` must be refused as STALE: {other:?}"
+            ));
+        }
+    }
+    let lazarus_still_old = || {
+        let conn = format!(
+            "postgresql://{}:{}@{}:{}/{}",
+            lazarus.role, lazarus_old_pw, host, port, lazarus.database
+        );
+        psql(&conn, "select 1")
+    };
+    let (ok, out) = lazarus_still_old();
+    if !ok || out.trim() != "1" {
+        return Err(format!(
+            "the stale refusal must leave the earlier project's roles untouched: {out:?}"
+        ));
+    }
+    let stale_key = boatramp_core::project::incarnation_key("lazarus");
+    let listed = leftover_ops.list().await?;
+    if !listed
+        .iter()
+        .any(|l| l.key == stale_key && l.kind == "stale-incarnation")
+    {
+        return Err(format!(
+            "`db leftovers ls` must list {stale_key} as a stale-incarnation: {listed:?}"
+        ));
+    }
+    leftover_ops
+        .reap(&stale_key)
+        .await
+        .map_err(|e| format!("reap {stale_key}: {e}"))?;
+    let fresh = deploy
+        .project_incarnation("lazarus")
+        .await
+        .map_err(|e| e.to_string())?;
+    if fresh.len() != 32
+        || !fresh.chars().all(|c| c.is_ascii_hexdigit())
+        || fresh == boatramp_core::project::STALE_INCARNATION
+    {
+        return Err(format!(
+            "resolving the stale incarnation must bind a fresh 32-hex id, got {fresh:?}"
+        ));
+    }
+    // Resolved WITHOUT adoption: the earlier project's database + roles still exist, so the
+    // (now fresh) incarnation is still refused them.
+    match provision_tenant(deploy, kv, envelope, &binding, "lazarus", "-").await {
+        Err(e) if e.contains("refusing to provision") => {}
+        other => {
+            return Err(format!(
+                "after resolving, `lazarus` must still be refused the earlier roles: {other:?}"
+            ));
+        }
+    }
+    let (ok, out) = lazarus_still_old();
+    if !ok || out.trim() != "1" {
+        return Err(format!(
+            "resolving the stale incarnation must not touch the earlier roles: {out:?}"
+        ));
+    }
+    eprintln!(
+        "(D) 0.77-writer delete + re-create: STALE, refused, listed, reaped, not adopted  OK"
+    );
+    println!(
+        "STALE INCARNATION OK: a name re-created by a 0.77 node is refused and resolved without adoption"
+    );
+    println!(
+        "INCARNATION GUARD OK: soft-delete re-create, DSN mint and planted credential all refused"
+    );
     Ok(())
 }
 
@@ -459,7 +930,7 @@ fn tenant_names_for(binding: &ExternalDatabaseConfig, project: &str) -> TenantNa
 async fn tenant_password(creds: &ManagedSqlCredentials, compute: &str, project: &str) -> String {
     let ident = sanitize_ident(project);
     creds
-        .password(project, &format!("{compute}/{ident}"))
+        .mint(project, &format!("{compute}/{ident}"), true)
         .await
         .expect("resolve per-tenant credential")
 }

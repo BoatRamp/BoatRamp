@@ -81,6 +81,25 @@ fn conn(user: &str, password: &str, host: &str, port: u16, db: &str) -> PgConnec
     }
 }
 
+/// Create each named project's record on `deploy` — managed databases are only provisioned (and a
+/// clone only self-provisions its target) for a CREATED project, so every non-default tenant a gate
+/// provisions or imports into is created first, exactly as `boatramp project create` would.
+async fn create_projects<S: AsRef<str>>(deploy: &boatramp_core::deploy::DeployStore, names: &[S]) {
+    for name in names {
+        deploy
+            .put_project(&boatramp_core::project::Project {
+                version: 1,
+                name: name.as_ref().to_string(),
+                created_at: 1,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("create project {}: {e}", name.as_ref()));
+    }
+}
+
 /// Run `psql -v ON_ERROR_STOP=1 -tA -f -` (SQL fed on stdin) in an ephemeral container,
 /// returning `(exit_code, output_trimmed)`. Wrapped in `sh -c '… 2>&1'` so a failed
 /// statement's stderr merges into the sink — like `mysql_run`, because `run_ephemeral`
@@ -2648,6 +2667,7 @@ async fn project_sync_managed_mysql_shared_shadow_land_live() {
     }
 
     // === Provision the SOURCE + the pre-existing sibling tenant through the SHIPPED path. ===
+    create_projects(&deploy, &[&src_project, &fresh_project, &other_project]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
         .await
         .expect("provision source tenant");
@@ -2757,7 +2777,7 @@ async fn project_sync_managed_mysql_shared_shadow_land_live() {
     let fresh_ident = sanitize_ident(&fresh_project);
     let fresh_role = tenant_role_name(COMPUTE, &fresh_ident);
     let fresh_pw = creds
-        .password(&fresh_project, &format!("{COMPUTE}/{fresh_ident}"))
+        .mint(&fresh_project, &format!("{COMPUTE}/{fresh_ident}"), true)
         .await
         .expect("fresh login credential (minted at self-provision)");
     let (c, got) = mysql_run(
@@ -2778,7 +2798,7 @@ async fn project_sync_managed_mysql_shared_shadow_land_live() {
     let other_ident = sanitize_ident(&other_project);
     let other_role = tenant_role_name(COMPUTE, &other_ident);
     let other_pw = creds
-        .password(&other_project, &format!("{COMPUTE}/{other_ident}"))
+        .mint(&other_project, &format!("{COMPUTE}/{other_ident}"), true)
         .await
         .expect("sibling login credential");
     let (code, out) = mysql_run(
@@ -3112,6 +3132,7 @@ async fn project_sync_shared_rls_force_replicate_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&a_src, &a_fresh]).await;
     provision_tenant(&deploy, &kv, &envelope, &a_binding, &a_src, "")
         .await
         .expect("provision ARM-A (non-owner) source tenant");
@@ -3238,7 +3259,7 @@ async fn project_sync_shared_rls_force_replicate_live() {
     let a_login = tenant_role_name(COMPUTE, &a_fresh_ident);
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
     let a_login_pw = creds
-        .password(&a_fresh, &format!("{COMPUTE}/{a_fresh_ident}"))
+        .mint(&a_fresh, &format!("{COMPUTE}/{a_fresh_ident}"), true)
         .await
         .expect("ARM A fresh login credential (minted at self-provision)");
     let a_login_conn = conn(&a_login, &a_login_pw, &host, port, &a_dest_db);
@@ -3281,6 +3302,7 @@ async fn project_sync_shared_rls_force_replicate_live() {
     }
     // Owner posture ⇒ provisioning installs the FORCE trigger (the retroactive sweep + zero-assert run
     // on the empty db — a no-op there).
+    create_projects(&deploy, &[&b_src, &b_fresh]).await;
     provision_tenant(&deploy, &kv, &envelope, &b_binding, &b_src, "")
         .await
         .expect("provision ARM-B (owner) source tenant");
@@ -3557,7 +3579,11 @@ async fn project_sync_shared_rls_force_replicate_live() {
 ///    tears down a project's OWN DECLARED managed database. MUTATION: pre-fix it walked only the
 ///    static map, so the declared db was orphaned ("owns nothing").
 /// 4. GAP 4 — the operator `db drop database` verb (`drop_database`) clears an orphaned managed
-///    database, hard, scoped to the project's derived name.
+///    database, hard, scoped to the project's derived name. The hard drop takes BOTH derived roles,
+///    so the project's next provision of the tenant is a clean first provision.
+/// 5. GAP 5 — a re-provision after the SAME project's SOFT drop reclaims the tenant's own roles (its
+///    leftover record holds their credentials) instead of refusing them, and the dropped data stays
+///    recoverable aside.
 ///
 /// Emits `PROJECT SYNC IDEMPOTENCY ORPHAN OK`.
 #[tokio::test]
@@ -3735,6 +3761,7 @@ async fn project_sync_idempotency_orphan_recovery_live() {
     }
 
     // === Provision the three static-binding tenants (shared keyspace: ≥2 tenants). ===
+    create_projects(&deploy, &[&src, &dest, &sibling, &decl]).await;
     for p in [&src, &dest, &sibling] {
         provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
             .await
@@ -3980,7 +4007,10 @@ async fn project_sync_idempotency_orphan_recovery_live() {
         // arm, so no backend registry / volume reclaim is exercised here.
         BTreeMap::new(),
     );
-    deprovisioner.deprovision_project(&decl).await;
+    let decl_incarnation = deploy.project_incarnation(&decl).await.unwrap();
+    deprovisioner
+        .deprovision_project(&decl, &decl_incarnation)
+        .await;
     let (_c, after_rm) = psql(
         backend.as_ref(),
         &image,
@@ -3992,6 +4022,30 @@ async fn project_sync_idempotency_orphan_recovery_live() {
         after_rm.trim().is_empty(),
         "GAP 1: `project rm`'s deprovisioner (empty static map) MUST drop the PROJECT-DECLARED db — \
          pre-fix it walked only the static map and orphaned it"
+    );
+    // The hard drop takes BOTH derived roles with the database (and only then the credentials):
+    // a surviving role with no credential is exactly what the adoption guard refuses as a
+    // stranger's on the project's next provision of this tenant (GAP 4 below). MUTATION: drop only
+    // the login role (the pre-0.78 DDL) and the `_owner` role is left here.
+    let decl_ident = sanitize_ident(&decl);
+    let decl_roles = [
+        boatramp_storage::tenant_provision::tenant_role_name(&decl_compute, &decl_ident),
+        boatramp_storage::tenant_provision::tenant_owner_role_name(&decl_compute, &decl_ident),
+    ];
+    let (_c, left_roles) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!(
+            "SELECT rolname FROM pg_roles WHERE rolname IN ('{}', '{}')",
+            decl_roles[0], decl_roles[1]
+        ),
+    )
+    .await;
+    assert!(
+        left_roles.trim().is_empty(),
+        "GAP 1: the hard drop must take BOTH derived roles (login + owner) with the database; \
+         left: {left_roles:?}"
     );
 
     // === GAP 4: the operator orphan-drop verb (`db drop database`) clears an orphan. ===
@@ -4044,6 +4098,121 @@ async fn project_sync_idempotency_orphan_recovery_live() {
         "the default project's install db must never be droppable"
     );
 
+    // === GAP 5: re-provision after a SOFT drop by the SAME project. The soft delete renames the db
+    //     aside, leaves the derived roles (NOLOGIN) and moves the credentials into a leftover record
+    //     bound to this incarnation; the next provision of the tenant meets those roles with no live
+    //     credential. They are provably this incarnation's (its own record holds their
+    //     credentials), so the provision reclaims them — instead of refusing its own roles as a
+    //     stranger's — while the soft-deleted data stays recoverable aside. MUTATION: without the
+    //     reclaim this provision is refused by the adoption guard. ===
+    provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
+        .await
+        .expect("GAP 5: provision the declared tenant");
+    seed(decl_db.clone(), "('D','first-life')").await;
+    deprovision_tenant(
+        &deploy,
+        &kv,
+        &envelope,
+        None,
+        &decl_binding,
+        &decl,
+        "",
+        DEFAULT_DEPROVISION_GRACE_SECS,
+    )
+    .await
+    .expect("GAP 5: soft-drop the declared tenant");
+    // Only an AUTHENTICATED record is evidence: the same record with its MAC stripped (as if
+    // planted, or written before records were MAC'd) reclaims nothing — the guard refuses.
+    // MUTATION: skip the reclaim's MAC check and this provision succeeds.
+    let decl_record = boatramp_node::tenant_tombstone::list(&kv)
+        .await
+        .expect("list leftover records")
+        .into_iter()
+        .find(|t| t.project == decl && !t.sealed_creds.is_empty())
+        .expect("GAP 5: the soft drop recorded the credentials");
+    let mut stripped = decl_record.clone();
+    stripped.mac.clear();
+    kv.put(&stripped.key(), serde_json::to_vec(&stripped).unwrap())
+        .await
+        .unwrap();
+    let refused = provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
+        .await
+        .expect_err("GAP 5: an unauthenticated leftover record must not reclaim the roles");
+    assert!(
+        refused.contains("holds no credential"),
+        "the adoption guard refuses: {refused}"
+    );
+    boatramp_node::tenant_tombstone::put(&kv, &envelope, &decl_record)
+        .await
+        .expect("re-MAC the record");
+    provision_tenant(&deploy, &kv, &envelope, &decl_binding, &decl, "")
+        .await
+        .expect(
+            "GAP 5: re-provision after this project's own soft drop MUST reclaim its own roles \
+             (they are this incarnation's: its leftover record holds their credentials)",
+        );
+    let (_c, fresh_tables) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &decl_db),
+        "SELECT count(*) FROM pg_tables WHERE tablename = 'marker'",
+    )
+    .await;
+    assert_eq!(
+        fresh_tables.trim(),
+        "0",
+        "GAP 5: the re-provisioned tenant starts on a FRESH database (the dropped one stays aside)"
+    );
+    let decl_aside_like = format!("{}%__deleted_%", &decl_db[..decl_db.len().min(30)]);
+    let (_c, decl_asides) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("SELECT datname FROM pg_database WHERE datname LIKE '{decl_aside_like}'"),
+    )
+    .await;
+    let decl_aside = decl_asides
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .expect("GAP 5: the soft-dropped database stays recoverable aside")
+        .to_string();
+    let (_c, aside_rows) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &decl_aside),
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        aside_rows, "D:first-life",
+        "GAP 5: the aside keeps its data"
+    );
+    // The roles now belong to the live tenant: the leftover record keeps only the aside database,
+    // so its reap can never drop a role the live tenant uses.
+    let records: Vec<_> = boatramp_node::tenant_tombstone::list(&kv)
+        .await
+        .expect("list leftover records")
+        .into_iter()
+        .filter(|t| t.project == decl && t.renamed_db == decl_aside)
+        .collect();
+    assert_eq!(records.len(), 1, "GAP 5: one leftover record for the aside");
+    assert!(
+        records[0].role.is_empty()
+            && records[0].owner_role.is_empty()
+            && records[0].sealed_creds.is_empty(),
+        "GAP 5: the reclaimed roles and credentials left the record: {:?}",
+        records[0]
+    );
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE IF EXISTS \"{decl_aside}\""),
+    )
+    .await;
+    let _ = declare.drop_database(&decl, "idemapp").await;
+
     // === FINAL ISOLATION RE-CHECK: the sibling survived every dest/decl operation intact. ===
     let (_c, sib_final) = psql(
         backend.as_ref(),
@@ -4091,8 +4260,10 @@ async fn project_sync_idempotency_orphan_recovery_live() {
 ///    the target name) → the real `pg_restore` into the shadow → the atomic swap into the live name →
 ///    the SOURCE rows are genuinely present + correct in the live dest DB afterward (exact rows).
 /// 2. **FAIL-SAFE reconciliation (fix #1; DATA-LOSS-SENSITIVE, flagged for Security)**: a POPULATED
-///    orphan occupying the target name is NOT silently clobbered — it is soft-deprovisioned to a
-///    recoverable `__deleted_<ts>` tombstone (grace recovery), which still holds its REAL data.
+///    database occupying the target name that is the project's OWN tenant (its credential's
+///    ownership marker names the current incarnation) is NOT silently clobbered — it is moved to a
+///    recoverable `__deleted_<ts>` tombstone (grace recovery), which still holds its REAL data, while
+///    the tenant's roles and credentials stay with the restored live tenant.
 ///    MUTATION WITNESS: without the fix the orphan's data is destroyed with no recoverable aside — so
 ///    the "the preserved tombstone holds the real data" assertion fails on the unfixed code (the
 ///    construens silent-data-loss wall; the v0.59.2 restore mechanism itself had never completed
@@ -4102,6 +4273,11 @@ async fn project_sync_idempotency_orphan_recovery_live() {
 ///    through all the dest churn, and (this binding being the DEFAULT `serve_as: non-owner` posture)
 ///    the restored dest carries NO FORCE-on-ENABLE fence trigger: v0.59.4 "Option C" installs the
 ///    fence for the owner posture ONLY, since a non-owner runtime is already bound by plain `ENABLE`.
+/// 5. **Ownership, not presence (0.78 adoption guard)**: a populated database at a project's derived
+///    name that the project holds NO credential for (an earlier owner's leftover) is REFUSED — never
+///    moved aside, recorded against the project or replaced — and keeps its data at its name.
+/// 6. **The database must be the tenant's too**: with the tenant credential held, an occupant owned
+///    by another role is refused the same way.
 /// 4. **Raw UNDECLARED-ORPHAN drop (fix #2)**: `drop_orphan_database` clears an orphan whose binding
 ///    is GONE (the "no CLI path" case `drop_database` `NotDeclared`s), deriving the physical db +
 ///    `_owner`/login roles STRUCTURALLY from `(project, name)` (never a raw name), and REFUSES the
@@ -4274,6 +4450,7 @@ async fn project_sync_undeclared_orphan_reconcile_live() {
     }
 
     // === Provision the three tenants (shared keyspace: ≥2 tenants, each a SEPARATE physical db). ===
+    create_projects(&deploy, &[&src, &dest, &sibling]).await;
     for p in [&src, &dest, &sibling] {
         provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
             .await
@@ -4449,6 +4626,177 @@ async fn project_sync_undeclared_orphan_reconcile_live() {
     )
     .await;
 
+    // === (5) NOT PROVABLY THIS PROJECT'S ⇒ REFUSED, UNTOUCHED. The occupant above was the dest
+    //     project's OWN tenant (it provisioned it: its credential's marker names the current
+    //     incarnation), so moving it aside was right. A populated database at a project's derived
+    //     name that the project holds NO credential for — an earlier owner's leftover (planted here
+    //     directly as the superuser) — must never be renamed, recorded against this project or
+    //     replaced by an import: that would hand this project another tenant's data. The import's
+    //     target provision (which runs first) refuses it at the adoption guard; the fresh-dest
+    //     reconcile re-checks ownership before it would move anything. MUTATION: disable the
+    //     adoption guard and the import adopts the occupant (it is then "owned") and lands. ===
+    let foreign = format!("uorph-foreign-{s}");
+    let foreign_db = db_name(&foreign);
+    create_projects(&deploy, &[&foreign]).await;
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("CREATE DATABASE \"{foreign_db}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "plant the earlier owner's database: {o}");
+    seed(foreign_db.clone(), "('F','earlier-owner')").await;
+    // Every database on the server before the import — the import must add none of the earlier
+    // owner's (no aside, no swap), whatever other runs left on a shared server.
+    let list_dbs = || async {
+        let (_c, out) = psql(
+            backend.as_ref(),
+            &image,
+            &maint,
+            "SELECT datname FROM pg_database ORDER BY datname",
+        )
+        .await;
+        out.lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let dbs_before = list_dbs().await;
+    let mut body = futures::io::Cursor::new(bundle.clone());
+    let refused = driver
+        .import(
+            &foreign,
+            &mut body,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                skip_control_plane_kv: true,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await;
+    let err = match refused {
+        Ok(_) => panic!(
+            "an import onto a populated database the project holds no credential for MUST be refused"
+        ),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("holds no credential"),
+        "the refusal names the missing ownership proof: {err}"
+    );
+    let (_c, still) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &foreign_db),
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        still, "F:earlier-owner",
+        "the earlier owner's database stays at its name with its data (never moved or replaced)"
+    );
+    let added: Vec<_> = list_dbs().await.difference(&dbs_before).cloned().collect();
+    assert!(
+        added.is_empty(),
+        "nothing of the earlier owner's database was moved aside or swapped: {added:?}"
+    );
+    assert!(
+        boatramp_node::tenant_tombstone::list(&kv)
+            .await
+            .expect("list leftover records")
+            .iter()
+            .all(|t| t.project != foreign),
+        "nothing of the earlier owner's database is recorded against this project"
+    );
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE IF EXISTS \"{foreign_db}\""),
+    )
+    .await;
+
+    // === (6) THE CREDENTIAL IS NOT ENOUGH: the DATABASE must be the tenant's own too. The project
+    //     holds its tenant credential (it provisioned it), but the database at the derived name is
+    //     owned by another role (re-created there by another hand). It is not this project's
+    //     database, so the import refuses it and leaves it untouched. MUTATION: drop the owner
+    //     check in `preserve_own_occupant_aside` and it is moved aside into this project's
+    //     leftovers. ===
+    let alien = format!("uorph-alien-{s}");
+    let alien_db = db_name(&alien);
+    create_projects(&deploy, &[&alien]).await;
+    provision_tenant(&deploy, &kv, &envelope, &binding, &alien, "")
+        .await
+        .expect("provision the alien-occupant tenant");
+    let (c, o) = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("ALTER DATABASE \"{alien_db}\" OWNER TO \"{superuser}\""),
+    )
+    .await;
+    assert_eq!(c, 0, "re-own the occupant: {o}");
+    seed(alien_db.clone(), "('Z','not-the-tenants')").await;
+    let dbs_before = list_dbs().await;
+    let mut body = futures::io::Cursor::new(bundle.clone());
+    let refused = driver
+        .import(
+            &alien,
+            &mut body,
+            ImportOptions {
+                apply: true,
+                overwrite: true,
+                skip_control_plane_kv: true,
+                expected_managed_restore: Some(ManagedRestore::ShadowSwap),
+                ..Default::default()
+            },
+        )
+        .await;
+    let err = match refused {
+        Ok(_) => panic!(
+            "an import onto a populated database not owned by the tenant's owner role MUST be refused"
+        ),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("not by this tenant's owner role"),
+        "the refusal names the ownership mismatch: {err}"
+    );
+    let (_c, still) = psql(
+        backend.as_ref(),
+        &image,
+        &conn(&superuser, &su_pw, &host, port, &alien_db),
+        "SELECT tid || ':' || v FROM marker ORDER BY tid",
+    )
+    .await;
+    assert_eq!(
+        still, "Z:not-the-tenants",
+        "the occupant keeps its data at its name"
+    );
+    let added: Vec<_> = list_dbs().await.difference(&dbs_before).cloned().collect();
+    assert!(
+        added.is_empty(),
+        "nothing was moved aside or swapped: {added:?}"
+    );
+    assert!(
+        boatramp_node::tenant_tombstone::list(&kv)
+            .await
+            .expect("list leftover records")
+            .iter()
+            .all(|t| t.project != alien),
+        "nothing of the occupant is recorded against this project"
+    );
+    let _ = psql(
+        backend.as_ref(),
+        &image,
+        &maint,
+        &format!("DROP DATABASE IF EXISTS \"{alien_db}\""),
+    )
+    .await;
+
     // === (4) RAW UNDECLARED-ORPHAN DROP (fix #2). Provision a tenant via the DERIVED (declarative)
     //     binding, DON'T declare it (⇒ UNDECLARED), prove `drop_database` can't reach it, then
     //     `drop_orphan_database` clears it by reconstructed derivation. ===
@@ -4490,6 +4838,7 @@ async fn project_sync_undeclared_orphan_reconcile_live() {
         connect_timeout_secs: Some(10),
         ..Default::default()
     };
+    create_projects(&deploy, &[&orphanp]).await;
     provision_tenant(&deploy, &kv, &envelope, &orphan_binding, &orphanp, "")
         .await
         .expect("provision the (to-be-orphaned) tenant");
@@ -4784,6 +5133,7 @@ async fn project_sync_orphan_drop_clears_object_owning_roles_live() {
         .await;
     }
 
+    create_projects(&deploy, &[&src, &orphan]).await;
     for p in [&src, &orphan] {
         provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
             .await
@@ -5021,6 +5371,7 @@ async fn project_sync_orphan_drop_clears_object_owning_roles_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&shar]).await;
     provision_tenant(&deploy, &kv, &envelope, &b1, &shar, "")
         .await
         .unwrap_or_else(|e| panic!("provision B1: {e}"));
@@ -5209,6 +5560,7 @@ async fn project_sync_orphan_drop_clears_object_owning_roles_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&shar_c]).await;
     provision_tenant(&deploy, &kv, &envelope, &c1, &shar_c, "")
         .await
         .unwrap_or_else(|e| panic!("provision C1 (orphan): {e}"));
@@ -5536,6 +5888,7 @@ async fn project_sync_colliding_orphan_reconcile_roles_live() {
         .await;
     }
 
+    create_projects(&deploy, &[&src, &dest]).await;
     for p in [&src, &dest] {
         provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
             .await
@@ -5763,6 +6116,7 @@ async fn project_sync_colliding_orphan_reconcile_roles_live() {
         .await;
     }
     // Provision the two bindings on `shar` (shared roles own both dbs) + the source's B1.
+    create_projects(&deploy, &[&shar, &shar_src]).await;
     provision_tenant(&deploy, &kv, &envelope, &b1, &shar, "")
         .await
         .unwrap_or_else(|e| panic!("provision B1: {e}"));
@@ -6264,6 +6618,7 @@ async fn project_sync_self_heal_tangle_live() {
         let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
         let src_db = tenant_db_name(BASE, &sanitize_ident(&src));
 
+        create_projects(&deploy, &[&src, &dest]).await;
         for p in [&src, &dest] {
             provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
                 .await
@@ -6446,6 +6801,7 @@ async fn project_sync_self_heal_tangle_live() {
         let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
         let src_db = tenant_db_name(BASE, &sanitize_ident(&src));
 
+        create_projects(&deploy, &[&src, &dest]).await;
         for p in [&src, &dest] {
             provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
                 .await
@@ -6555,6 +6911,7 @@ async fn project_sync_self_heal_tangle_live() {
         let owner_role = tenant_owner_role_name(COMPUTE, &ident);
         let login_role = tenant_role_name(COMPUTE, &ident);
 
+        create_projects(&deploy, &[&src, &dest]).await;
         for p in [&src, &dest] {
             provision_tenant(&deploy, &kv, &envelope, &binding, p, "")
                 .await
@@ -6672,6 +7029,7 @@ async fn project_sync_self_heal_tangle_live() {
         );
         let d1_src_db = tenant_db_name(DB1, &sanitize_ident(&shar_src));
 
+        create_projects(&deploy, &[&shar, &shar_src]).await;
         provision_tenant(&deploy, &kv, &envelope, &d1, &shar, "")
             .await
             .unwrap_or_else(|e| panic!("provision D1: {e}"));
@@ -6913,6 +7271,7 @@ async fn project_sync_self_heal_restore_failure_recoverable_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision dest: {e}"));
@@ -7219,6 +7578,7 @@ async fn project_sync_self_heal_absent_primary_recoverable_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision: {e}"));
@@ -7481,6 +7841,7 @@ async fn project_sync_self_heal_drop_soft_deleted_keeps_orphan_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision: {e}"));
@@ -7704,6 +8065,7 @@ async fn project_sync_startup_sweep_preserves_populated_old_live() {
         .expect("seed replica");
 
     let proj = format!("shswp-hhhhhhhhhhhhhhhhhhhh-{s}");
+    create_projects(&deploy, &[&proj]).await;
     let binding = mk_shared_binding(&superuser, COMPUTE, BASE);
     let databases = BTreeMap::from([(BINDING.to_string(), binding.clone())]);
     let dest_db = tenant_db_name(BASE, &sanitize_ident(&proj));
@@ -7982,6 +8344,7 @@ async fn project_sync_self_heal_tombstone_reaped_recovered_live() {
                 )
                 .await;
             }
+            create_projects(&deploy, &[&dest]).await;
             provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
                 .await
                 .unwrap_or_else(|e| panic!("provision {dest}: {e}"));
@@ -8043,9 +8406,14 @@ async fn project_sync_self_heal_tombstone_reaped_recovered_live() {
         let dest = format!("shrp-reap-rrrrrrrrrrrrrrrrrrrr-{s}");
         let (dest_db, owner_role, login_role, tomb) = mint(dest.clone(), "reap-keep").await;
         // The KV grace record was written (the lifecycle-unification fix) — the reaper's input.
-        let rec = tenant_tombstone::get(&kv, &dest, &tomb)
-            .await
-            .expect("get tombstone record");
+        let rec = tenant_tombstone::get(
+            &kv,
+            &dest,
+            &deploy.project_incarnation(&dest).await.unwrap(),
+            &tomb,
+        )
+        .await
+        .expect("get tombstone record");
         assert!(
             rec.is_some(),
             "a self-heal-minted tombstone MUST have a KV grace-reaper record (lifecycle unification)"
@@ -8076,10 +8444,15 @@ async fn project_sync_self_heal_tombstone_reaped_recovered_live() {
             "the reaper MUST drop the self-heal tombstone db once due"
         );
         assert!(
-            tenant_tombstone::get(&kv, &dest, &tomb)
-                .await
-                .expect("re-get")
-                .is_none(),
+            tenant_tombstone::get(
+                &kv,
+                &dest,
+                &deploy.project_incarnation(&dest).await.unwrap(),
+                &tomb
+            )
+            .await
+            .expect("re-get")
+            .is_none(),
             "the reaper must delete the KV tombstone record"
         );
         // The reaper NEVER touched the reprovisioned LIVE tenant (its db + roles survive).
@@ -8157,10 +8530,15 @@ async fn project_sync_self_heal_tombstone_reaped_recovered_live() {
             "recover_tenant must bring the preserved rows back to the live name"
         );
         assert!(
-            tenant_tombstone::get(&kv, &dest, &tomb)
-                .await
-                .expect("re-get")
-                .is_none(),
+            tenant_tombstone::get(
+                &kv,
+                &dest,
+                &deploy.project_incarnation(&dest).await.unwrap(),
+                &tomb
+            )
+            .await
+            .expect("re-get")
+            .is_none(),
             "recover_tenant must consume (delete) the KV tombstone record"
         );
 
@@ -8335,6 +8713,7 @@ async fn project_sync_self_heal_tombstone_configured_grace_live() {
                     )
                     .await;
                 }
+                create_projects(&deploy, &[&dest]).await;
                 provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
                     .await
                     .unwrap_or_else(|e| panic!("provision {dest}: {e}"));
@@ -8375,10 +8754,15 @@ async fn project_sync_self_heal_tombstone_configured_grace_live() {
                     }
                     other => panic!("expected Healed for {dest}, got {other:?}"),
                 };
-                let rec = tenant_tombstone::get(&kv, &dest, &tomb)
-                    .await
-                    .expect("get")
-                    .expect("record present");
+                let rec = tenant_tombstone::get(
+                    &kv,
+                    &dest,
+                    &deploy.project_incarnation(&dest).await.unwrap(),
+                    &tomb,
+                )
+                .await
+                .expect("get")
+                .expect("record present");
                 for db in [&dest_db, &old_stray, &tomb] {
                     let _ = psql(
                         backend.as_ref(),
@@ -8553,6 +8937,7 @@ async fn project_sync_self_heal_recover_occupied_clear_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision: {e}"));
@@ -8774,6 +9159,7 @@ async fn project_sync_boot_preserved_old_tracked_next_sync_live() {
         )
         .await;
     }
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &dest, "")
         .await
         .unwrap_or_else(|e| panic!("provision: {e}"));
@@ -8863,10 +9249,15 @@ async fn project_sync_boot_preserved_old_tracked_next_sync_live() {
         "the next sync must convert (rename) the preserved `__old_`"
     );
     assert!(
-        tenant_tombstone::get(&kv, &dest, &tomb)
-            .await
-            .expect("get")
-            .is_some(),
+        tenant_tombstone::get(
+            &kv,
+            &dest,
+            &deploy.project_incarnation(&dest).await.unwrap(),
+            &tomb
+        )
+        .await
+        .expect("get")
+        .is_some(),
         "the converted tombstone MUST be KV-tracked by the next sync (approach b: bounded via the sync)"
     );
     let (_c, rows) = psql(
@@ -9092,6 +9483,7 @@ async fn project_sync_tenancy_mismatch_fail_closed_live() {
 
     // Provision the TARGET Shared tenant + seed a POPULATED occupant (the data a mismatch must NOT
     // clobber).
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &tgt_binding, &dest, "")
         .await
         .expect("provision target Shared tenant");
@@ -9387,6 +9779,7 @@ async fn project_sync_delta_tenancy_mismatch_fail_closed_live() {
     assert_eq!(c, 0, "seed src dedicated: {o}");
 
     // Provision the TARGET Shared tenant + seed a POPULATED occupant (what a mismatch must NOT clobber).
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &tgt_binding, &dest, "")
         .await
         .expect("provision target Shared tenant");
@@ -9713,6 +10106,7 @@ async fn project_sync_mysql_delta_tenancy_mismatch_refused_live() {
     assert_eq!(c, 0, "seed src mysql: {o}");
 
     // Provision the TARGET Shared mysql tenant + seed a POPULATED occupant.
+    create_projects(&deploy, &[&dest]).await;
     provision_tenant(&deploy, &kv, &envelope, &tgt_binding, &dest, "")
         .await
         .expect("provision target Shared mysql tenant");
@@ -9990,6 +10384,7 @@ async fn project_export_mysql_routines_triggers_live() {
         .await;
     }
 
+    create_projects(&deploy, &[&src_project, &fresh_project]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
         .await
         .expect("provision source tenant");
@@ -10392,6 +10787,7 @@ async fn project_export_mysql_view_name_injection_refused_live() {
         .await;
     }
 
+    create_projects(&deploy, &[&src_project, &fresh_project, &other_project]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
         .await
         .expect("provision source tenant");
@@ -10946,19 +11342,24 @@ async fn project_export_cross_tenant_leak_gate() {
     let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
 
     // --- acme's OWNED control-plane keyspace (travels) ---
-    kv.put("project/acme/config/tenancy", b"{\"acme\":true}".to_vec())
-        .await
-        .unwrap();
+    // Records in their real stored shapes: an import decode-validates every one (round 3).
+    kv.put(
+        "project/acme/config/tenancy",
+        br#"{"default_tenant_key":"tenant_id"}"#.to_vec(),
+    )
+    .await
+    .unwrap();
     kv.put(
         "project/acme/secret/api-key",
-        b"acme-sealed-secret".to_vec(),
+        br#"{"version":1,"created_at":1,"updated_at":1,"revision":1,"sealed":[97,99,109,101]}"#
+            .to_vec(),
     )
     .await
     .unwrap();
     // A real content-addressed site config: the pointer stores the body's sha256, the body
     // lives at `siteconfig/<that-hash>`. Both must survive a legit clone (and the body must
     // pass the import-side content-address check).
-    let acme_site_body = b"{\"acme\":\"site config body\"}".to_vec();
+    let acme_site_body = br#"{"domains":{"primary":"acme-site.example"}}"#.to_vec();
     let acme_site_key = siteconfig_key(&acme_site_body);
     let acme_site_hash = acme_site_key
         .strip_prefix("siteconfig/")
@@ -14519,6 +14920,7 @@ async fn project_export_clone_self_provisions_a_fresh_shared_tenant_live() {
 
     // === Provision + seed the SOURCE and the OTHER (pre-existing sibling) tenant through the
     // SHIPPED path — exactly as a normal first managed-sql access would. ===
+    create_projects(&deploy, &[&src_project, &fresh_project, &other_project]).await;
     provision_tenant(&deploy, &kv, &envelope, &binding, &src_project, "")
         .await
         .expect("provision source tenant");
@@ -14579,7 +14981,7 @@ async fn project_export_clone_self_provisions_a_fresh_shared_tenant_live() {
     let other_ident = sanitize_ident(&other_project);
     let other_role = tenant_role_name(COMPUTE, &other_ident);
     let other_pw = creds
-        .password(&other_project, &format!("{COMPUTE}/{other_ident}"))
+        .mint(&other_project, &format!("{COMPUTE}/{other_ident}"), true)
         .await
         .expect("sibling login credential");
     let other_login = conn(
@@ -14780,12 +15182,16 @@ async fn project_export_clone_self_provisions_a_fresh_shared_tenant_live() {
     let fresh_ident = sanitize_ident(&fresh_project);
     let fresh_login_role = tenant_role_name(COMPUTE, &fresh_ident);
     let fresh_login_pw = creds
-        .password(&fresh_project, &format!("{COMPUTE}/{fresh_ident}"))
+        .mint(&fresh_project, &format!("{COMPUTE}/{fresh_ident}"), true)
         .await
         .expect("fresh login credential (minted at self-provision)");
     let fresh_owner_role = tenant_owner_role_name(COMPUTE, &fresh_ident);
     let fresh_owner_pw = creds
-        .password(&fresh_project, &format!("{COMPUTE}/{fresh_ident}/owner"))
+        .mint(
+            &fresh_project,
+            &format!("{COMPUTE}/{fresh_ident}/owner"),
+            true,
+        )
         .await
         .expect("fresh owner credential (minted at self-provision)");
 

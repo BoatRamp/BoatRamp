@@ -49,7 +49,7 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
 name = "boatramp-connect-frame"
-version = "0.77.3"
+version = "0.78.1"
 
 [[package]]
 name = "boatramp-example-graphql-run-caller"
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "boatramp-sdk"
-version = "0.77.3"
+version = "0.78.1"
 dependencies = [
  "async-graphql-parser",
  "async-graphql-value",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "boatramp-sdk-macros"
-version = "0.77.3"
+version = "0.78.1"
 dependencies = [
  "proc-macro2",
  "quote",

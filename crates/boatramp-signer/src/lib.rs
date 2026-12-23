@@ -273,6 +273,7 @@ pub(crate) async fn assert_signs_and_verifies(signer: &dyn Signer) {
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: Some(300),
         now_unix: now,
+        project_incarnations: Default::default(),
     };
     let token = cose::mint(&claims, signer)
         .await

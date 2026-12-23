@@ -144,6 +144,31 @@ async fn handle_inner(state: &S3IngressState, req: S3Request, now_unix: i64) -> 
         Err(reason) => return refuse(&reason),
     };
 
+    // (h) A session writes only into the project INCARNATION it was minted for — never into a later
+    // project created under the same name. A session minted before incarnations existed (no binding)
+    // is honoured only while the project is itself of that era.
+    let project = &authed.session.scope.project;
+    let current = match boatramp_core::deploy::cached_project_incarnation(
+        state.deploy.kv().as_ref(),
+        project,
+    )
+    .await
+    {
+        Ok(inc) => inc,
+        Err(_) => return refuse("project incarnation unreadable"),
+    };
+    let minted = match &authed.session.scope.incarnation {
+        Some(inc) => boatramp_core::project::CredentialIncarnation::Bound(inc),
+        // `honour_unbound_tokens` off: an unbound session binds nothing.
+        None if !state.honour_unbound_sessions => {
+            boatramp_core::project::CredentialIncarnation::Missing
+        }
+        None => boatramp_core::project::CredentialIncarnation::PreIncarnation,
+    };
+    if !boatramp_core::project::credential_incarnation_holds(project, &current, minted) {
+        return refuse("the session's project no longer exists (deleted, or created again)");
+    }
+
     // Opt-in revocation (async KV lookup) — fail-closed.
     if state.revocation_enabled
         && let Err(reason) =
@@ -1131,8 +1156,40 @@ mod e2e {
         body: &[u8],
         content_type: Option<&str>,
     ) -> S3Request {
+        signed_request_for(
+            h,
+            ("default", None),
+            method,
+            container,
+            target,
+            perms,
+            constraints,
+            uri_path,
+            query,
+            body,
+            content_type,
+        )
+        .await
+    }
+
+    /// [`signed_request`] for a session of `(project, incarnation)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn signed_request_for(
+        h: &Harness,
+        (project, incarnation): (&str, Option<String>),
+        method: &str,
+        container: &str,
+        target: S3Target,
+        perms: Vec<S3Perm>,
+        constraints: S3Constraints,
+        uri_path: &str,
+        query: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+    ) -> S3Request {
         let scope = S3SessionScope {
-            project: "default".into(),
+            incarnation,
+            project: project.into(),
             site: "blog".into(),
             container: container.into(),
             target,
@@ -1195,6 +1252,87 @@ mod e2e {
         }
     }
 
+    /// (h) / MEDIUM-1 (round 5): an S3 session writes only into the project INCARNATION it was
+    /// minted for. Once the project is deleted — or created again under the same name — the session
+    /// is refused; a session minted before incarnations existed (no binding) is honoured only on a
+    /// project of that era.
+    #[tokio::test]
+    async fn a_session_never_outlives_its_project_incarnation() {
+        let h = harness();
+        async fn mk(h: &Harness, incarnation: Option<String>) -> S3Request {
+            signed_request_for(
+                h,
+                ("acme", incarnation),
+                "PUT",
+                "photos",
+                S3Target::Key("a.jpg".into()),
+                vec![S3Perm::Put],
+                S3Constraints::default(),
+                "/photos/a.jpg",
+                "",
+                b"bytes",
+                None,
+            )
+            .await
+        }
+        let project = |at: u64| boatramp_core::project::Project {
+            version: 1,
+            name: "acme".into(),
+            created_at: at,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        };
+        let deploy = &h.state.deploy;
+        // No such project: refused.
+        let resp = handle(&h.state, mk(&h, Some("x".into())).await, NOW).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "no project");
+        deploy.put_project(&project(1)).await.unwrap();
+        let first = deploy.project_incarnation("acme").await.unwrap();
+        let resp = handle(&h.state, mk(&h, Some(first.clone())).await, NOW).await;
+        assert_eq!(resp.status(), StatusCode::OK, "bound to the live project");
+        let resp = handle(&h.state, mk(&h, None).await, NOW).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "an unbound session never reaches a project this version created"
+        );
+        // Deleted, then created again by someone else.
+        assert!(deploy.delete_project("acme").await.unwrap());
+        let resp = handle(&h.state, mk(&h, Some(first.clone())).await, NOW).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "deleted");
+        deploy.put_project(&project(2)).await.unwrap();
+        let resp = handle(&h.state, mk(&h, Some(first)).await, NOW).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "re-created");
+        let second = deploy.project_incarnation("acme").await.unwrap();
+        let resp = handle(&h.state, mk(&h, Some(second)).await, NOW).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the new owner's session");
+        // A pre-0.78 project (no incarnation record) honours a pre-0.78 session.
+        deploy
+            .kv()
+            .delete(&boatramp_core::project::incarnation_key("acme"))
+            .await
+            .unwrap();
+        let resp = handle(&h.state, mk(&h, None).await, NOW).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "legacy project, legacy session"
+        );
+        // Round 7 (d): with `honour_unbound_tokens` off, the unbound session writes nowhere.
+        let strict = harness_with(|s| s.with_unbound_sessions(false));
+        strict.state.deploy.put_project(&project(1)).await.unwrap();
+        strict
+            .state
+            .deploy
+            .kv()
+            .delete(&boatramp_core::project::incarnation_key("acme"))
+            .await
+            .unwrap();
+        let resp = handle(&strict.state, mk(&strict, None).await, NOW).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "switch off: refused");
+    }
+
     #[tokio::test]
     async fn put_object_lands_at_guest_readable_key() {
         // A signed single-shot PUT to container "photos", key "avatars/u1.jpg" succeeds and lands at
@@ -1232,6 +1370,7 @@ mod e2e {
         // Cross-container: mint a credential for container "photos" but sign+send it to bucket "docs"
         // in the URL. The scope authorization (bucket must == the SIGNED scope's container) refuses it.
         let scope = S3SessionScope {
+            incarnation: None,
             project: "default".into(),
             site: "blog".into(),
             container: "photos".into(),
@@ -1431,6 +1570,7 @@ mod e2e {
         // guest-readable hblob key.
         let h = harness();
         let scope = S3SessionScope {
+            incarnation: None,
             project: "default".into(),
             site: "blog".into(),
             container: "photos".into(),

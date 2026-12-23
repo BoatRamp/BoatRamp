@@ -117,7 +117,20 @@ pub(super) async fn get_project(
     Path(proj): Path<String>,
 ) -> Response {
     match deploy.get_project(&proj).await {
-        Ok(Some(project)) => Json(project).into_response(),
+        Ok(Some(project)) => {
+            // The project's incarnation rides in a header (the body stays the plain record every
+            // client version decodes): what an offline-minted token for the project binds to.
+            let incarnation = match deploy.project_incarnation(&proj).await {
+                Ok(i) => i,
+                Err(err) => return deploy_error_response(err),
+            };
+            let mut resp = Json(project).into_response();
+            if let Ok(value) = axum::http::HeaderValue::from_str(&incarnation) {
+                resp.headers_mut()
+                    .insert(boatramp_core::project::INCARNATION_HEADER, value);
+            }
+            resp
+        }
         Ok(None) => (StatusCode::NOT_FOUND, format!("no project `{proj}`\n")).into_response(),
         Err(err) => deploy_error_response(err),
     }
@@ -180,23 +193,60 @@ pub(super) async fn delete_project(
         return force_delete_project(&deploy, deprovisioner, volumes, snapshot_store, &proj).await;
     }
 
-    // The failsafe path — unchanged: delete only an empty project.
-    match deploy.delete_project(&proj).await {
-        Ok(true) => {
-            // The project is gone from the store. Best-effort: drop its managed
-            // databases + roles + sealed credentials (the tenant's, nothing else).
-            // A failure is logged inside the deprovisioner and never affects this
-            // response — an orphaned DB is a lesser evil than a failed delete.
-            if let Some(deprovisioner) = deprovisioner {
-                deprovisioner.deprovision_project(&proj).await;
-            }
-            StatusCode::NO_CONTENT.into_response()
+    // The failsafe path: delete only an empty project. The incarnation is read BEFORE anything is
+    // removed, so whatever the deprovision leaves behind stays bound to THIS project; the purge
+    // scope is fixed up front too (see `DeployStore::project_purge_scope`).
+    let incarnation = match deploy.project_incarnation(&proj).await {
+        Ok(i) => i,
+        Err(err) => return deploy_error_response(err),
+    };
+    match deploy.check_project_deletable(&proj).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return (StatusCode::NOT_FOUND, format!("no project `{proj}`\n")).into_response();
         }
-        Ok(false) => (StatusCode::NOT_FOUND, format!("no project `{proj}`\n")).into_response(),
         Err(DeployError::Conflict(msg)) => {
-            (StatusCode::CONFLICT, format!("{msg}\n")).into_response()
+            return (StatusCode::CONFLICT, format!("{msg}\n")).into_response();
         }
-        Err(err) => deploy_error_response(err),
+        Err(err) => return deploy_error_response(err),
+    }
+    let scope = match deploy.project_purge_scope(&proj).await {
+        Ok(scope) => scope,
+        Err(DeployError::Conflict(msg)) => {
+            return (
+                StatusCode::CONFLICT,
+                format!("{msg} (nothing was deleted)\n"),
+            )
+                .into_response();
+        }
+        Err(err) => return deploy_error_response(err),
+    };
+    // Best-effort: drop its managed databases + roles + sealed credentials (the tenant's, nothing
+    // else). A failure is logged inside the deprovisioner and never affects this response — what
+    // it could not drop is recorded against this incarnation.
+    if let Some(deprovisioner) = deprovisioner {
+        deprovisioner.deprovision_project(&proj, &incarnation).await;
+    }
+    // Everything else under the NAME goes too — the live managed-database credentials, the data
+    // plane outside `project/<p>/` (KV, messaging, sessions, caches, GraphQL registry), the node's
+    // blob objects + per-site SQL files, parked snapshots — so a later project of the same name
+    // inherits nothing. (Leftover records for databases that still exist are kept.) The data goes
+    // FIRST and the project record LAST: a failed purge leaves the project in place for a retry.
+    if let Some(snapshot_store) = &snapshot_store
+        && let Err(err) = snapshot_store.remove_project(&proj).await
+    {
+        tracing::warn!(project = %proj, error = %err, "project delete: parked snapshots not swept");
+    }
+    match deploy.purge_project_scoped(&proj, &scope).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => {
+            tracing::error!(
+                project = %proj,
+                error = %err,
+                "project delete: could not purge the project's data; the project is kept — retry"
+            );
+            deploy_error_response(err)
+        }
     }
 }
 
@@ -212,6 +262,22 @@ async fn force_delete_project(
 ) -> Response {
     use boatramp_core::project::ProjectRef;
 
+    // 0. Nothing is torn down for a name whose name-keyed data the default project still shares
+    //    (its default-scope re-home unfinished): the final purge would refuse anyway, and a
+    //    half-deleted project would be the result.
+    //    The purge SCOPE is fixed here, while the project's sites still attribute its data to it.
+    let scope = match deploy.project_purge_scope(proj).await {
+        Ok(scope) => scope,
+        Err(DeployError::Conflict(msg)) => {
+            return (
+                StatusCode::CONFLICT,
+                format!("{msg} (nothing was deleted)\n"),
+            )
+                .into_response();
+        }
+        Err(err) => return deploy_error_response(err),
+    };
+
     // 1. Snapshot the plan up front — volume names must be captured BEFORE the
     //    workloads (and thus their spec pointers) are deleted.
     let plan = match deploy.enumerate_project_resources(proj).await {
@@ -225,16 +291,68 @@ async fn force_delete_project(
         Err(err) => return deploy_error_response(err),
     };
     if !exists && plan.is_empty() {
-        return (StatusCode::NOT_FOUND, format!("no project `{proj}`\n")).into_response();
+        // Nothing of a live project — but an earlier project of the name may have left data
+        // behind (that is what blocks re-creating the name): purge it.
+        let leftover = match deploy.project_name_data_leftovers(proj, 1).await {
+            Ok(l) => !l.is_empty(),
+            Err(err) => return deploy_error_response(err),
+        };
+        if !leftover {
+            return (StatusCode::NOT_FOUND, format!("no project `{proj}`\n")).into_response();
+        }
+    }
+
+    // An INCOMPLETE plan (a record this build cannot decode — a managed-database declaration whose
+    // database cannot be deprovisioned, or a workload whose volumes are unknown) REFUSES the whole
+    // cascade before anything is touched: purging such a declaration would orphan its database,
+    // roles and data. The keys are the operator's own project's, so they are named.
+    // An operator ACKNOWLEDGEMENT (`compute ack-undecodable <key>`, System·Admin, audited) lets the
+    // cascade proceed past that one record: it is purged with the project, and whatever it stood
+    // for is the operator's to clear.
+    let mut blocking = Vec::new();
+    for key in &plan.undecodable_records {
+        match deploy.undecodable_acknowledged(key).await {
+            Ok(true) => tracing::warn!(
+                target: "boatramp::audit",
+                project = %proj,
+                key = %key,
+                "project force-delete proceeds past an ACKNOWLEDGED undecodable record"
+            ),
+            Ok(false) => blocking.push(key.clone()),
+            Err(err) => return deploy_error_response(err),
+        }
+    }
+    if !blocking.is_empty() {
+        tracing::warn!(
+            project = %proj,
+            keys = ?blocking,
+            "project force-delete refused: records this build cannot decode"
+        );
+        return (
+            StatusCode::CONFLICT,
+            format!(
+                "project `{proj}` cannot be force-deleted by this server version: {} stored \
+                 record(s) cannot be decoded (written by a newer version?), so their databases / \
+                 volumes cannot be torn down: {}. Clear what they stand for by hand, then \
+                 acknowledge each (`boatramp compute ack-undecodable <key>`) to proceed.\n",
+                blocking.len(),
+                blocking.join(", ")
+            ),
+        )
+            .into_response();
     }
 
     let pref = ProjectRef::new(proj);
 
     // 2. Deprovision managed DBs/roles/creds FIRST (best-effort, logged; a failure
-    //    must not abort the cascade — an orphaned DB is a lesser evil than a
-    //    half-deleted project).
+    //    must not abort the cascade — what could not be dropped is recorded against this
+    //    project's incarnation, so a later project of the same name can never adopt it).
     if let Some(deprovisioner) = &deprovisioner {
-        deprovisioner.deprovision_project(proj).await;
+        let incarnation = match deploy.project_incarnation(proj).await {
+            Ok(i) => i,
+            Err(err) => return deploy_error_response(err),
+        };
+        deprovisioner.deprovision_project(proj, &incarnation).await;
     }
 
     // 3. Compute workloads.
@@ -312,8 +430,9 @@ async fn force_delete_project(
     }
 
     // 8. Purge any residual KV (incl. the graphql registry/safelist) + the project
-    //    pointer/history/reverse-index.
-    if let Err(err) = deploy.purge_project(proj).await {
+    //    pointer/history/reverse-index. The default-scope collision was checked at step 0, while
+    //    the project's sites still attributed its data to it.
+    if let Err(err) = deploy.purge_project_scoped(proj, &scope).await {
         return deploy_error_response(err);
     }
 
@@ -383,7 +502,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl TenantDeprovisioner for RecordingDeprovisioner {
-        async fn deprovision_project(&self, project: &str) {
+        async fn deprovision_project(&self, project: &str, _incarnation: &str) {
             self.projects.lock().unwrap().push(project.to_string());
         }
         async fn deprovision_site(&self, _project: &str, _site: &str) {}
@@ -578,6 +697,59 @@ mod tests {
         assert!(deploy.get_project("acme").await.unwrap().is_some());
     }
 
+    /// A managed-database declaration this build cannot decode makes the teardown plan
+    /// INCOMPLETE: the dry-run names it, and the force cascade REFUSES (409) before touching
+    /// anything — it used to deprovision nothing ("best-effort") and then purge every declaration,
+    /// orphaning every managed database, role and its data.
+    #[tokio::test]
+    async fn force_delete_refuses_on_an_undecodable_database_declaration() {
+        let deploy = deploy();
+        seed_full_project(&deploy, "acme").await;
+        let decl = "project/acme/database/app";
+        deploy
+            .kv()
+            .put(
+                decl,
+                b"{\"name\":\"app\",\"kind\":\"from-the-future\"}".to_vec(),
+            )
+            .await
+            .unwrap();
+        let deprov = Arc::new(RecordingDeprovisioner::default());
+        let vols = Arc::new(RecordingVolumes::default());
+        let call = |force: bool, dry_run: bool| {
+            delete_project(
+                State(deploy.clone()),
+                Extension(Some(deprov.clone() as Arc<dyn TenantDeprovisioner>)),
+                Extension(Some(vols.clone() as Arc<dyn ComputeVolumes>)),
+                Extension(None),
+                Path("acme".to_string()),
+                Query(DeleteProjectQuery { force, dry_run }),
+            )
+        };
+        let (st, plan) = body_json(call(false, true).await).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(plan["undecodable_records"], serde_json::json!([decl]));
+
+        let before = deploy.kv().list_prefix("").await.unwrap().len();
+        let resp = call(true, false).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(decl));
+        assert!(
+            deprov.projects.lock().unwrap().is_empty(),
+            "nothing deprovisioned"
+        );
+        assert!(vols.removed.lock().unwrap().is_empty(), "no volume removed");
+        assert_eq!(
+            deploy.kv().list_prefix("").await.unwrap().len(),
+            before,
+            "nothing purged — the declaration survives"
+        );
+        assert!(deploy.kv().get(decl).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn force_cascades_and_leaves_other_projects_untouched() {
         let deploy = deploy();
@@ -680,6 +852,88 @@ mod tests {
         assert!(deploy.get_project("acme").await.unwrap().is_none());
     }
 
+    /// HIGH-1 (round 3), end to end through the API: deleting a project passes its incarnation to
+    /// the deprovisioner (read BEFORE the record goes); a plain delete then drops the live
+    /// managed-database state left under the name; and re-creating the name is REFUSED (409) while
+    /// a leftover record from the earlier project exists — the new project gets a fresh incarnation
+    /// once it is gone.
+    #[tokio::test]
+    async fn a_deleted_projects_leftovers_block_recreation_and_are_bound_to_its_incarnation() {
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<(String, String)>>);
+        #[async_trait::async_trait]
+        impl TenantDeprovisioner for Seen {
+            async fn deprovision_project(&self, project: &str, incarnation: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((project.to_string(), incarnation.to_string()));
+            }
+            async fn deprovision_site(&self, _project: &str, _site: &str) {}
+        }
+        let deploy = deploy();
+        let create = |name: &str| {
+            create_project(
+                State(deploy.clone()),
+                Json(CreateProjectRequest {
+                    name: name.to_string(),
+                    display: String::new(),
+                    description: String::new(),
+                    region: None,
+                }),
+            )
+        };
+        assert_eq!(create("acme").await.status(), StatusCode::CREATED);
+        let first = deploy.project_incarnation("acme").await.unwrap();
+        let kv = deploy.kv();
+        kv.put("managed-sql-cred/acme/pg/x", b"live".to_vec())
+            .await
+            .unwrap();
+        kv.put("managed-sql-orphan/acme/i/db__deleted_1", b"{}".to_vec())
+            .await
+            .unwrap();
+
+        let seen = Arc::new(Seen::default());
+        let resp = delete_project(
+            State(deploy.clone()),
+            Extension(Some(seen.clone() as Arc<dyn TenantDeprovisioner>)),
+            Extension(None),
+            Extension(None),
+            Path("acme".to_string()),
+            Query(DeleteProjectQuery::default()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            *seen.0.lock().unwrap(),
+            vec![("acme".to_string(), first.clone())],
+            "the deprovisioner is handed the DELETED project's incarnation"
+        );
+        assert!(
+            kv.get("managed-sql-cred/acme/pg/x")
+                .await
+                .unwrap()
+                .is_none(),
+            "live credentials under the name are dropped with the project"
+        );
+
+        let resp = create("acme").await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("managed-sql-orphan/acme/"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        kv.delete("managed-sql-orphan/acme/i/db__deleted_1")
+            .await
+            .unwrap();
+        assert_eq!(create("acme").await.status(), StatusCode::CREATED);
+        assert_ne!(deploy.project_incarnation("acme").await.unwrap(), first);
+    }
+
     #[tokio::test]
     async fn non_force_nonempty_is_409_with_enumeration() {
         let deploy = deploy();
@@ -710,6 +964,67 @@ mod tests {
         );
         // The failsafe refused — the project is still there.
         assert!(deploy.get_project("acme").await.unwrap().is_some());
+    }
+
+    /// Round 7 (a): the plain delete purges the project's data FIRST and removes the record LAST —
+    /// a failing data purge leaves the project in place (an error, never a silent 204), and the
+    /// retry succeeds.
+    #[tokio::test]
+    async fn plain_delete_removes_the_record_only_after_the_data_purge() {
+        struct Flaky(std::sync::atomic::AtomicBool);
+        #[async_trait::async_trait]
+        impl boatramp_core::deploy::ProjectDataPurger for Flaky {
+            async fn purge_project_data(
+                &self,
+                _: &str,
+                _: &boatramp_core::deploy::PurgeScope,
+            ) -> Result<usize, String> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err("object store unreachable".into())
+                } else {
+                    Ok(0)
+                }
+            }
+            async fn project_data_remains(&self, _: &str) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+        }
+        let deploy = deploy();
+        deploy
+            .put_project(&Project {
+                version: boatramp_core::SCHEMA_VERSION,
+                name: "acme".into(),
+                created_at: 1,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .unwrap();
+        let flaky = Arc::new(Flaky(std::sync::atomic::AtomicBool::new(true)));
+        deploy.set_project_data_purger(flaky.clone());
+        let delete = || {
+            delete_project(
+                State(deploy.clone()),
+                Extension(None),
+                Extension(None),
+                Extension(None),
+                Path("acme".to_string()),
+                Query(DeleteProjectQuery {
+                    force: false,
+                    dry_run: false,
+                }),
+            )
+        };
+        let resp = delete().await;
+        assert!(!resp.status().is_success(), "{}", resp.status());
+        assert!(
+            deploy.get_project("acme").await.unwrap().is_some(),
+            "the project survives a failed data purge"
+        );
+        flaky.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(delete().await.status(), StatusCode::NO_CONTENT);
+        assert!(deploy.get_project("acme").await.unwrap().is_none());
     }
 
     #[tokio::test]

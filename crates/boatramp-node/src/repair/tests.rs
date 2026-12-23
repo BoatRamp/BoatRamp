@@ -766,6 +766,7 @@ fn mysql_external_ddl_identity_distinctness() {
 async fn credential_sealed_dry_run_never_writes() {
     use boatramp_core::kv::{KvStore, MemoryKv};
     let kv: std::sync::Arc<dyn KvStore> = std::sync::Arc::new(MemoryKv::new());
+    crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
     let creds = ManagedSqlCredentials::new(kv.clone(), {
         use boatramp_core::envelope::{EnvelopeError, KeyEnvelope};
         struct Rev;
@@ -1068,19 +1069,27 @@ async fn dry_run_repair_over_unsealed_tenant_writes_no_kv_keys() {
         ("managed-mysql", managed_mysql_binding()),
     ] {
         let (deploy, creds, kv) = dry_run_harness();
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         // Pre-seal ONLY the superuser/maintenance credential (`managed-sql-cred/default/pg`) — the
         // maintenance connection reads it; a pre-sealed key is a no-op read, never a new write.
         // The per-tenant owner/runtime credentials are deliberately absent (the pre-v0.4.25 shape).
         creds
-            .password(boatramp_core::project::DEFAULT_PROJECT, "pg")
+            .mint(boatramp_core::project::DEFAULT_PROJECT, "pg", true)
             .await
             .expect("pre-seal the superuser credential");
 
         let before = snapshot(&kv).await;
+        let sealed: Vec<&String> = before
+            .iter()
+            .filter(|k| k.starts_with("managed-sql-cred/") || k.starts_with("managed-sql-owned/"))
+            .collect();
         assert_eq!(
-            before,
-            vec!["managed-sql-cred/default/pg".to_string()],
-            "{label}: only the superuser credential is pre-sealed"
+            sealed,
+            vec![
+                "managed-sql-cred/default/pg",
+                "managed-sql-owned/default/pg"
+            ],
+            "{label}: only the superuser credential (+ its ownership marker) is pre-sealed"
         );
 
         let report = repair_tenant(

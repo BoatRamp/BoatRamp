@@ -1417,6 +1417,8 @@ async fn federation_gateway(
                 domain_context: domain_context.map(str::to_string),
                 target_handle: target_handle.map(str::to_string),
                 capability_anchor,
+                project_incarnation: current_incarnation(inner, project).await,
+                honour_unbound: honour_unbound_credentials(inner),
             }));
         }
     }
@@ -2597,6 +2599,23 @@ impl BindingsTiming {
     }
 }
 
+/// The `honour_unbound_tokens` posture knob as wired on the runtime (unset ⇒ the 0.78 default, on).
+fn honour_unbound_credentials(inner: &HandlerRuntimeInner) -> bool {
+    inner
+        .honour_unbound_credentials
+        .get()
+        .copied()
+        .unwrap_or(true)
+}
+
+/// The current incarnation of `project` (a cached, invalidated read), for admitting a credential
+/// bound to it; an unreadable one is reported as no project at all (nothing bound admits).
+async fn current_incarnation(inner: &HandlerRuntimeInner, project: &str) -> String {
+    boatramp_core::deploy::cached_project_incarnation(inner.kv.as_ref(), project)
+        .await
+        .unwrap_or_else(|_| boatramp_core::project::IMPLICIT_INCARNATION.to_string())
+}
+
 #[allow(clippy::too_many_arguments)] // host-trusted inputs threaded from dispatch; a params struct would only obscure the plumbing
 pub(super) async fn build_bindings(
     inner: &HandlerRuntimeInner,
@@ -2910,6 +2929,8 @@ pub(super) async fn build_bindings(
                 // bearer verified as a signed capability envelope bound to THIS project + this route's
                 // `public` subset (both honor the route's `write` grant); `handle` = a guest-named
                 // public slug resolved against the operator's registry, read-only + world-public only.
+                // A capability source must have been minted by THIS project incarnation.
+                let project_incarnation = current_incarnation(inner, project.as_str()).await;
                 let resolved = schema.as_ref().and_then(|sc| {
                     crate::tenant_resolve::resolve_target_via(
                         via,
@@ -2923,6 +2944,8 @@ pub(super) async fn build_bindings(
                         session_anchor.as_ref(),
                         target_handle,
                         project.as_str(),
+                        &project_incarnation,
+                        honour_unbound_credentials(inner),
                         boatramp_core::time::now_unix(),
                     )
                 });
@@ -3463,6 +3486,7 @@ pub(super) async fn build_bindings(
         ) {
             let minter = std::sync::Arc::new(ServerCapabilityMinter {
                 signer: signer.clone(),
+                incarnations: inner.kv.clone(),
             });
             bindings = bindings.with_capability(project.as_str(), minter, max_ttl);
         }
@@ -3493,6 +3517,7 @@ pub(super) async fn build_bindings(
                         signer: signer.clone(),
                         secret: cfg.secret.clone(),
                         config: cfg.face.clone(),
+                        incarnations: Some(inner.kv.clone()),
                     })
                         as std::sync::Arc<dyn boatramp_handlers::BlobUploadMinter>
                 })
@@ -3739,7 +3764,7 @@ pub(super) async fn resolve_secret_env(
         match parse_secret_ref(secret_ref) {
             // Bare / `env:` — the operator's own namespace. Permitted only when
             // the config author IS the operator (single-tenant/dev).
-            SecretRef::Env(host_var) => {
+            SecretRef::HostEnv(host_var) => {
                 if !allow_env_secret_refs {
                     return Err(format!(
                         "host-env secret ref {guest_name:?} → {host_var:?} is not permitted \
@@ -3764,7 +3789,7 @@ pub(super) async fn resolve_secret_env(
             // host env or another tenant's secret), so it is not gated on
             // `allow_env_secret_refs`. Fail-closed if no store is configured; a
             // missing secret is warned + skipped (like a missing env var).
-            SecretRef::Boatramp(name) => {
+            SecretRef::Project(name) => {
                 if secret_store.is_none() {
                     return Err(format!(
                         "secret ref {guest_name:?} → boatramp:{name} cannot be resolved: no \
@@ -3841,7 +3866,7 @@ pub(super) fn admit_secret_refs(
 ) -> Result<(), String> {
     for (guest_name, secret_ref) in secrets {
         match parse_secret_ref(secret_ref) {
-            SecretRef::Env(host_var) => {
+            SecretRef::HostEnv(host_var) => {
                 if !allow_env_secret_refs {
                     return Err(format!(
                         "host-env secret ref {guest_name:?} → {host_var:?} is not permitted \
@@ -3853,7 +3878,7 @@ pub(super) fn admit_secret_refs(
             // `boatramp:` is the project-scoped store — always admissible (it can't
             // reach the host env or another tenant). Its value isn't checked here;
             // the secret may be set after deploy, resolved (or warned-missing) at run.
-            SecretRef::Boatramp(_) => {}
+            SecretRef::Project(_) => {}
             SecretRef::Unsupported(scheme) => {
                 return Err(format!(
                     "secret ref {guest_name:?} uses the {scheme:?} scheme, which is not yet \
@@ -3863,6 +3888,28 @@ pub(super) fn admit_secret_refs(
         }
     }
     Ok(())
+}
+
+/// THE deploy-time admission of a function webhook's verifying-secret reference — the ONE check
+/// both the function deploy gate (`config.webhook.secret_env`, for every function, raw or SDK) and
+/// the declared-trigger admission rely on: a well-formed reference ([`boatramp_core::secret_ref`])
+/// that the node's secret-ref posture admits ([`admit_secret_refs`]: a host-env ref is refused
+/// under the multi-tenant posture; `boatramp:<name>` is always admissible).
+#[cfg(feature = "handlers")]
+pub(super) fn admit_webhook_secret(
+    secret_ref: &str,
+    allow_env_secret_refs: bool,
+) -> Result<(), String> {
+    if let Some(why) = boatramp_core::secret_ref::malformed(secret_ref) {
+        return Err(why);
+    }
+    admit_secret_refs(
+        &std::collections::BTreeMap::from([(
+            "webhook.secret_env".to_string(),
+            secret_ref.to_string(),
+        )]),
+        allow_env_secret_refs,
+    )
 }
 
 /// Deploy-time admission for a guest's per-guest **secret allowlist** (task #492): every
@@ -3992,37 +4039,52 @@ pub(super) fn admit_unscoped_writes(
     Ok(warnings)
 }
 
-/// A parsed secret reference from a `secrets` map value.
+/// Resolve ONE secret reference for `project` under the same rules as [`resolve_secret_env`]:
+/// `boatramp:NAME` from the project's sealed store; a host env var (bare / `env:VAR`) only when
+/// `allow_env_secret_refs`; any other scheme refused. `Ok(None)` when the referent is unset.
 #[cfg(feature = "handlers")]
-enum SecretRef<'a> {
-    /// A bare `HOST_VAR` or explicit `env:HOST_VAR` — the serve process's own
-    /// environment (the operator's namespace). Carries the host variable name.
-    Env(&'a str),
-    /// `boatramp:NAME` — the project-scoped internal secret store. Resolves only
-    /// within the request's own project (multi-tenant-safe). Carries the secret name.
-    Boatramp(&'a str),
-    /// A reserved-but-unimplemented scheme — anything before the first `:` that we
-    /// don't yet resolve (an external manager). Carries the scheme keyword for the
-    /// error message.
-    Unsupported(&'a str),
-}
-
-/// Parse a `secrets` map value into a [`SecretRef`]. A **colon-free** value is a
-/// bare host-env var name (back-compat). Otherwise the part before the first `:` is
-/// a **scheme**: `env` is the explicit host-env form, `boatramp` the project-scoped
-/// internal store; every other scheme is reserved (a future external secret manager)
-/// and is surfaced as unsupported rather than misread as a host var. We deliberately
-/// do not enumerate external provider names — any `scheme:` we don't resolve is
-/// refused, so a value containing a colon is never silently treated as an env var.
-#[cfg(feature = "handlers")]
-fn parse_secret_ref(secret_ref: &str) -> SecretRef<'_> {
-    match secret_ref.split_once(':') {
-        Some(("env", host_var)) => SecretRef::Env(host_var),
-        Some(("boatramp", name)) => SecretRef::Boatramp(name),
-        Some((scheme, _)) => SecretRef::Unsupported(scheme),
-        None => SecretRef::Env(secret_ref),
+pub(crate) async fn resolve_one_secret_ref(
+    project: boatramp_core::project::ProjectRef<'_>,
+    secret_ref: &str,
+    allow_env_secret_refs: bool,
+    secret_store: Option<&boatramp_core::secret_store::SecretStore>,
+    env_source: &dyn boatramp_core::env::EnvSource,
+) -> Result<Option<String>, String> {
+    match parse_secret_ref(secret_ref) {
+        SecretRef::HostEnv(host_var) => {
+            if !allow_env_secret_refs {
+                return Err(format!(
+                    "host-env secret ref {host_var:?} is not permitted under the multi-tenant \
+                     posture (it would read the operator's environment); use a project-scoped \
+                     `boatramp:` secret instead"
+                ));
+            }
+            Ok(env_source.get(host_var))
+        }
+        SecretRef::Project(name) => {
+            let Some(store) = secret_store else {
+                return Err(format!(
+                    "boatramp:{name} cannot be resolved: no internal secret store is configured"
+                ));
+            };
+            match store.get(project, name).await {
+                Ok(Some(bytes)) => String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| format!("boatramp:{name} is not valid UTF-8")),
+                Ok(None) => Ok(None),
+                Err(e) => Err(format!("boatramp:{name}: {e}")),
+            }
+        }
+        SecretRef::Unsupported(scheme) => {
+            Err(format!("the {scheme:?} secret scheme is not yet supported"))
+        }
     }
 }
+
+// The secret-ref grammar is defined ONCE, in `boatramp_core::secret_ref` (shared with the
+// declared-trigger checks); the host only decides what each form resolves to and admits.
+#[cfg(feature = "handlers")]
+use boatramp_core::secret_ref::{SecretRef, parse as parse_secret_ref};
 
 /// Process one claimed batch for a consumer subscribed to `namespaced_topic`
 /// (the substrate topic, `{scope}/{topic}`). Claims up to `batch` messages,
@@ -4406,7 +4468,7 @@ impl PersonaScanCache {
 /// Such a persona is kept only when it can have come from one issuer alone: under the project's
 /// current config every persona-sealing verifier trusts a single issuer. If any trusts several
 /// (multi-issuer `issuer_trust`), the persona is dropped — it may be another trusted org's role.
-/// Applied where the envelope is resolved, so every reader (SDK, shim, a subgraph's
+/// Applied where the envelope is resolved, so every reader (`current-principal()`, a subgraph's
 /// `sealed-principal()`) sees the same result. A seal that names its issuer passes unchanged.
 #[cfg(feature = "handlers")]
 pub(super) async fn admit_legacy_persona(
@@ -4481,6 +4543,57 @@ mod persona_seal_gate {
 
     fn now() -> u64 {
         boatramp_core::time::now_unix()
+    }
+
+    /// The legacy-persona scan must judge on the WHOLE project: a stored function record this build
+    /// cannot decode (e.g. a newer version wrote a multi-issuer `token_claims` + a field this build
+    /// refuses) used to be silently skipped, so the project looked single-issuer and an issuer-less
+    /// persona was kept (fail-open). It now reads as "cannot prove single issuer" → false.
+    #[tokio::test]
+    async fn the_persona_scan_fails_closed_on_an_undecodable_function_record() {
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::kv::KvStore;
+        use boatramp_core::project::ProjectRef;
+        let kv = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let deploy = DeployStore::new(Arc::new(crate::tests::MemStorage::default()), kv.clone());
+        let p = ProjectRef::new("acme");
+        // A decodable single-issuer function: the project is single-issuer.
+        let f = boatramp_core::function::Function::new(
+            "svc",
+            boatramp_core::function::Owner::Project("acme".into()),
+            "c0ffee",
+            serde_json::from_value(serde_json::json!({
+                "token_claims": { "issuer": "https://a.example", "jwks_env": "J",
+                                  "token_persona_claim": "role" }
+            }))
+            .unwrap(),
+            boatramp_core::function::Lifecycle::Independent,
+            1,
+        );
+        deploy.put_function(p, &f).await.unwrap();
+        assert!(project_personas_single_issuer(&deploy, p).await);
+        // A second function record from a newer version (multi-issuer + an unknown tenancy key).
+        kv.put(
+            &boatramp_core::function::keys::meta("acme", "partner"),
+            serde_json::to_vec(&serde_json::json!({
+                "name": "partner", "owner": {"project": "acme"}, "versions": [], "active": "",
+                "config": {
+                    "token_claims": {
+                        "issuer_trust": { "allow": ["https://a.example", "https://b.example"] },
+                        "jwks": { "template": "{iss}/keys" }, "token_persona_claim": "role",
+                        "persona_issuer": "https://a.example"
+                    },
+                    "tenancy": { "mode": "disabled", "namespacex": 1 }
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !project_personas_single_issuer(&deploy, p).await,
+            "an undecodable function record means the project cannot be proven single-issuer"
+        );
     }
 
     /// Legacy (pre-0.17, issuer-less) seals, two issuers: the persona is kept while every
@@ -5328,6 +5441,8 @@ mod sql_grant_tests {
 #[cfg(feature = "capability")]
 struct ServerCapabilityMinter {
     signer: Arc<dyn boatramp_core::cose::Signer>,
+    /// Where the minting project's incarnation is read: the capability is bound to it.
+    incarnations: Arc<dyn boatramp_core::kv::KvStore>,
 }
 
 #[cfg(feature = "capability")]
@@ -5341,9 +5456,21 @@ impl boatramp_handlers::CapabilityMinter for ServerCapabilityMinter {
         app_context: &std::collections::BTreeMap<String, String>,
         ttl_secs: u64,
     ) -> Result<String, String> {
+        // Bound to the minting project's current INCARNATION: never redeemable at a later project
+        // created under the same name.
+        let incarnation =
+            boatramp_core::deploy::load_project_incarnation(self.incarnations.as_ref(), project)
+                .await
+                .map_err(|e| e.to_string())?;
+        if !boatramp_core::project::is_live_incarnation(&incarnation) {
+            return Err(format!(
+                "project {project:?} has no live incarnation; no capability is minted"
+            ));
+        }
         boatramp_core::cose::mint_capability(
             target_tenant,
             project, // audience = the minting project (host-forced by the binding, R1)
+            Some(&incarnation),
             public_subset,
             app_context,
             ttl_secs,
@@ -5352,6 +5479,51 @@ impl boatramp_handlers::CapabilityMinter for ServerCapabilityMinter {
         )
         .await
         .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(all(test, feature = "capability"))]
+mod capability_minter_tests {
+    use super::*;
+
+    /// MEDIUM-1 (round 5): the host's capability minter binds every capability to the minting
+    /// project's CURRENT incarnation — refused for a name with no project, and never redeemable at a
+    /// project re-created under the same name.
+    #[tokio::test]
+    async fn a_minted_capability_is_bound_to_the_minting_incarnation() {
+        use boatramp_handlers::CapabilityMinter as _;
+        let kv: Arc<dyn boatramp_core::kv::KvStore> = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let signer: Arc<dyn boatramp_core::cose::Signer> = Arc::new(
+            boatramp_core::cose::LocalSigner::generate(boatramp_core::cose::TokenAlg::Es256),
+        );
+        let public = signer.public_key();
+        let minter = ServerCapabilityMinter {
+            signer,
+            incarnations: kv.clone(),
+        };
+        let no_context = std::collections::BTreeMap::new();
+        let mint = || minter.mint("shop", "tenant_B", "storefront", &no_context, 300);
+        assert!(mint().await.is_err(), "no such project: nothing minted");
+        let first = crate::test_support::create_projects(&kv, &["shop"]).await["shop"].clone();
+        let cap = mint().await.unwrap();
+        let now = boatramp_core::time::now_unix();
+        assert!(
+            boatramp_core::cose::verify_capability(&cap, &public, now, "shop", &first, true)
+                .is_ok()
+        );
+
+        let deploy = DeployStore::new(
+            Arc::new(crate::test_support::MemStorage::default()),
+            kv.clone(),
+        );
+        deploy.purge_project("shop").await.unwrap();
+        let second = crate::test_support::create_projects(&kv, &["shop"]).await["shop"].clone();
+        assert_ne!(first, second);
+        assert!(
+            boatramp_core::cose::verify_capability(&cap, &public, now, "shop", &second, true)
+                .is_err(),
+            "the earlier incarnation's capability is never redeemed at the re-created project"
+        );
     }
 }
 

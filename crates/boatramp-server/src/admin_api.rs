@@ -373,16 +373,35 @@ pub(super) enum DomainGuard {
 /// site-config path so **neither** can attach an unverified domain — the routing-hijack guard.
 /// Diffs on the *canonical* host form (case/trailing-dot folded, wildcard `*.` preserved) so it
 /// agrees with the normalizing verification lookup and a case-variant can't launder a host in.
+#[cfg(feature = "admin")]
 pub(super) async fn check_added_domains_verified(
     deploy: &DeployStore,
     project: boatramp_core::project::ProjectRef<'_>,
     site: &str,
     next: &SiteConfig,
 ) -> Result<DomainGuard, boatramp_core::error::DeployError> {
-    let current = deploy
-        .get_site_config(project, site)
-        .await?
-        .unwrap_or_default();
+    check_added_domains_verified_with(deploy, project, site, next, false).await
+}
+
+/// [`check_added_domains_verified`]; with `without_contexts`, the CURRENT config is read without
+/// its per-host context overlay (the context-replacing repair write must not fail on an
+/// undecodable contexts record). Context hosts are never counted as "existing" there, so the check
+/// is only ever STRICTER.
+pub(super) async fn check_added_domains_verified_with(
+    deploy: &DeployStore,
+    project: boatramp_core::project::ProjectRef<'_>,
+    site: &str,
+    next: &SiteConfig,
+    without_contexts: bool,
+) -> Result<DomainGuard, boatramp_core::error::DeployError> {
+    let current = if without_contexts {
+        deploy
+            .get_site_config_without_contexts(project, site)
+            .await?
+    } else {
+        deploy.get_site_config(project, site).await?
+    }
+    .unwrap_or_default();
     let existing: std::collections::BTreeSet<String> = current
         .domains
         .exact_hosts()
@@ -435,6 +454,12 @@ pub(super) async fn check_added_domains_verified(
 pub(super) struct PutSiteConfigQuery {
     #[serde(default)]
     dry_run: bool,
+    /// `replace_contexts=true`: the body's `domains.contexts` is the site's COMPLETE per-host
+    /// tenant-context map — the stored map is replaced (hosts it omits lose their binding), never
+    /// merged. Also the REPAIR path for a stored contexts record this server cannot decode, which
+    /// otherwise refuses every write to the site's config: this write never decodes it.
+    #[serde(default)]
+    replace_contexts: bool,
 }
 
 // Axum extractors: the `dry_run` Query is the 8th, one past clippy's default — a handler signature,
@@ -467,7 +492,15 @@ pub(super) async fn put_site_config(
         )
             .into_response();
     }
-    match check_added_domains_verified(&deploy, project.as_ref(), &site, &config).await {
+    match check_added_domains_verified_with(
+        &deploy,
+        project.as_ref(),
+        &site,
+        &config,
+        opts.replace_contexts,
+    )
+    .await
+    {
         Ok(DomainGuard::Ok) => {}
         Ok(DomainGuard::Unverified(reason)) => {
             return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
@@ -512,7 +545,14 @@ pub(super) async fn put_site_config(
         }
         // Compare against the CURRENT stored overlay to detect an EDIT (add OR remove); fail-closed on
         // a read error. One cache-backed read of the fresh pointer.
-        let current = match deploy.get_site_config(project.as_ref(), &site).await {
+        let current = if opts.replace_contexts {
+            deploy
+                .get_site_config_without_contexts(project.as_ref(), &site)
+                .await
+        } else {
+            deploy.get_site_config(project.as_ref(), &site).await
+        };
+        let current = match current {
             Ok(c) => c.unwrap_or_default(),
             Err(err) => return deploy_error_response(err),
         };
@@ -574,15 +614,21 @@ pub(super) async fn put_site_config(
     // Cooperative (apply-merge-contexts): a whole-config PUT preserves imperatively-written
     // `domains.contexts`/`aliases` the incoming config doesn't mention — so a declarative `apply`
     // (which calls this) can't wipe a tenant's runtime host routing. Removal stays via `domain rm`.
-    match deploy
-        .set_site_config_cooperative_if_egress_unchanged(
-            project.as_ref(),
-            &site,
-            &config,
-            &expected_egress,
-        )
-        .await
-    {
+    let written = if opts.replace_contexts {
+        deploy
+            .set_site_config_replacing_contexts(project.as_ref(), &site, &config, &expected_egress)
+            .await
+    } else {
+        deploy
+            .set_site_config_cooperative_if_egress_unchanged(
+                project.as_ref(),
+                &site,
+                &config,
+                &expected_egress,
+            )
+            .await
+    };
+    match written {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         // LOW-3: a `Conflict` here is a concurrent egress-overlay edit in the read→write window; it
         // maps to 409 (the client re-reads + retries) rather than clobbering under a stale authz view.
@@ -1028,9 +1074,13 @@ async fn check_op_in_site_subset(
 ) -> Result<(), Response> {
     let cfg = match deploy.get_site_config(project.as_ref(), site).await {
         Ok(Some(cfg)) => cfg,
-        // No such site yet, or a transient read error: the config PUT validates the subset itself —
-        // don't block a register-only call on it.
-        Ok(None) | Err(_) => return Ok(()),
+        // No such site yet: the config PUT validates the subset itself — don't block a
+        // register-only call on it.
+        Ok(None) => return Ok(()),
+        // A site config that exists but cannot be read (a backend fault, or a body this build
+        // cannot decode — e.g. written by a newer version before a rollback) FAILS CLOSED: the
+        // subset restriction it may carry is never skipped.
+        Err(err) => return Err(deploy_error_response(err)),
     };
     let Some(subset) = cfg
         .handlers
@@ -1495,6 +1545,12 @@ pub(super) async fn put_compute(
     if let Err(reason) = request.spec.validate_ephemeral_mounts() {
         return (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response();
     }
+    // Two bindings injecting the same env var (several named `blob:<container>` binds without
+    // their own `url_env`, say) would leave all but one unreachable — only one value per name
+    // reaches the workload. Refused, naming the bindings.
+    if let Err(reason) = request.spec.validate_binding_env() {
+        return (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response();
+    }
     // A kernel applies only to the micro-VM source (`RootSource::Rootfs` boots
     // `vmlinux` + a rootfs image). For an OCI image (docker/cloudflare) or a tar
     // rootfs (native container) the kernel is ignored, so we neither require nor
@@ -1735,8 +1791,11 @@ async fn compute_priority_dry_run(
 ) -> Response {
     use boatramp_core::compute::{Readiness, ReplicaPhase};
     let (class_name, class) = catalog.resolve(priority);
+    // Tenant-reachable: a record another project holds that this build cannot decode never fails
+    // (or leaks into) this preview — held workloads are simply not candidate victims (reconcile
+    // never preempts them either).
     let all = match deploy.list_compute_workloads_all().await {
-        Ok(w) => w,
+        Ok(w) => w.rows,
         Err(err) => return deploy_error_response(err),
     };
     let mut same: Vec<PreviewVictim> = Vec::new();
@@ -4245,7 +4304,9 @@ fn resumable_error_response(e: boatramp_core::project_export::ProjectExportError
         )
             .into_response(),
         E::Commingle(m) => (StatusCode::CONFLICT, format!("{m}\n")).into_response(),
+        E::Refused(m) => (StatusCode::BAD_REQUEST, format!("{m}\n")).into_response(),
         E::Other(m) => (StatusCode::BAD_REQUEST, format!("{m}\n")).into_response(),
+        _ => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
     }
 }
 
@@ -4622,6 +4683,12 @@ pub(super) async fn project_import(
         Err(boatramp_core::project_export::ProjectExportError::Unavailable(m)) => {
             (StatusCode::NOT_IMPLEMENTED, format!("{m}\n")).into_response()
         }
+        // The bundle's own content was refused (LOW-3): the caller's input, a 4xx.
+        Err(boatramp_core::project_export::ProjectExportError::Refused(m)) => (
+            StatusCode::BAD_REQUEST,
+            format!("project import refused: {m}\n"),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("project import failed: {e}\n"),
@@ -5695,6 +5762,7 @@ pub(super) async fn compute_status(
                 .list_compute_workloads_all()
                 .await
                 .unwrap_or_default()
+                .rows
                 .into_iter()
                 .map(|(proj, wl)| ((proj, wl.name.clone()), wl.priority))
                 .collect();
@@ -6002,6 +6070,189 @@ pub(super) async fn compute_reap(
     }
 }
 
+/// Defense-in-depth for the managed-database leftover verbs: re-derive the right the
+/// authoritative table requires and assert it is node-global `System·Admin` (the leftovers of
+/// EVERY project are listed and destroyed here).
+fn assert_db_leftovers_is_system_admin(method: &str, path: &str) -> Option<Response> {
+    use boatramp_core::authz::{Action, Resource, Right};
+    match Right::required(method, path) {
+        Some(right)
+            if right.resource == Resource::System
+                && right.target.is_none()
+                && right.action == Action::Admin =>
+        {
+            None
+        }
+        _ => Some(
+            (
+                StatusCode::FORBIDDEN,
+                "managed-database leftovers require System·Admin\n",
+            )
+                .into_response(),
+        ),
+    }
+}
+
+/// `GET /api/compute/maintenance/db-leftovers` — every managed-database leftover on the node
+/// (soft-deleted databases, failed teardowns, undecodable records), each with the project and
+/// incarnation that left it. Read-only; never returns a credential.
+pub(super) async fn db_leftovers_list(
+    Extension(cap): Extension<Option<Arc<dyn boatramp_core::sql::ManagedDbLeftovers>>>,
+) -> Response {
+    if let Some(forbidden) =
+        assert_db_leftovers_is_system_admin("GET", "/api/compute/maintenance/db-leftovers")
+    {
+        return forbidden;
+    }
+    let Some(cap) = cap else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "managed-database leftovers are not available on this node (no [secrets] envelope)\n",
+        )
+            .into_response();
+    };
+    match cap.list().await {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("list leftovers: {e}\n")).into_response(),
+    }
+}
+
+/// Body of `POST /api/compute/maintenance/db-leftovers/{action}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DbLeftoverActionBody {
+    /// The leftover's key, as `db-leftovers` lists it.
+    key: String,
+}
+
+/// `POST /api/compute/maintenance/db-leftovers/{reap|recover|forget}` — act on ONE leftover:
+/// `reap` destroys it now (IRREVERSIBLE), `recover` restores a soft-deleted database into the
+/// incarnation that deleted it (refused for any other), `forget` drops the record only.
+/// System·Admin, audited by the node.
+pub(super) async fn db_leftover_action(
+    Extension(cap): Extension<Option<Arc<dyn boatramp_core::sql::ManagedDbLeftovers>>>,
+    Path(action): Path<String>,
+    Json(body): Json<DbLeftoverActionBody>,
+) -> Response {
+    let path = format!("/api/compute/maintenance/db-leftovers/{action}");
+    if let Some(forbidden) = assert_db_leftovers_is_system_admin("POST", &path) {
+        return forbidden;
+    }
+    let Some(cap) = cap else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "managed-database leftovers are not available on this node (no [secrets] envelope)\n",
+        )
+            .into_response();
+    };
+    let result = match action.as_str() {
+        "reap" => cap.reap(&body.key).await,
+        "recover" => cap.recover(&body.key).await,
+        "forget" => cap.forget(&body.key).await,
+        other => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("unknown leftover action {other:?} (want reap / recover / forget)\n"),
+            )
+                .into_response();
+        }
+    };
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if e.contains("not a leftover key") || e.starts_with("no leftover") => {
+            (StatusCode::NOT_FOUND, format!("{e}\n")).into_response()
+        }
+        Err(e) if e.contains("can never take it over") || e.contains("not a recoverable") => {
+            (StatusCode::CONFLICT, format!("{e}\n")).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("{action}: {e}\n")).into_response(),
+    }
+}
+
+/// Body of `POST /api/compute/maintenance/undecodable-acks{,/withdraw}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UndecodableAckBody {
+    /// The undecodable record's key (as a held-record alert, a refused prune or force-delete
+    /// names it).
+    key: String,
+    /// Why it is acknowledged (kept with the acknowledgement; audited).
+    #[serde(default)]
+    note: String,
+}
+
+/// `GET /api/compute/maintenance/undecodable-acks` — every operator acknowledgement of an
+/// undecodable record (System·Admin).
+pub(super) async fn undecodable_acks_list(State(deploy): State<DeployStore>) -> Response {
+    if let Some(forbidden) =
+        assert_db_leftovers_is_system_admin("GET", "/api/compute/maintenance/undecodable-acks")
+    {
+        return forbidden;
+    }
+    match deploy.list_undecodable_acks().await {
+        Ok(acks) => Json(acks).into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
+/// `POST /api/compute/maintenance/undecodable-acks` — ACKNOWLEDGE an undecodable record so the
+/// blob prune, the volume / orphan-replica reaper and a project force-delete stop holding it (the
+/// operator has dealt with it — e.g. a record planted by a restore). Refused for a record that
+/// decodes. System·Admin, audited.
+pub(super) async fn undecodable_ack(
+    State(deploy): State<DeployStore>,
+    Json(body): Json<UndecodableAckBody>,
+) -> Response {
+    if let Some(forbidden) =
+        assert_db_leftovers_is_system_admin("POST", "/api/compute/maintenance/undecodable-acks")
+    {
+        return forbidden;
+    }
+    match deploy.acknowledge_undecodable(&body.key, &body.note).await {
+        Ok(()) => {
+            tracing::warn!(
+                target: "boatramp::audit",
+                key = %body.key,
+                note = %body.note,
+                "operator acknowledged an undecodable record (no longer held by prune / reaper / \
+                 force-delete)"
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(err) => deploy_error_response(err),
+    }
+}
+
+/// `POST /api/compute/maintenance/undecodable-acks/withdraw` — withdraw an acknowledgement
+/// (System·Admin, audited). `404` if there was none.
+pub(super) async fn undecodable_ack_withdraw(
+    State(deploy): State<DeployStore>,
+    Json(body): Json<UndecodableAckBody>,
+) -> Response {
+    if let Some(forbidden) = assert_db_leftovers_is_system_admin(
+        "POST",
+        "/api/compute/maintenance/undecodable-acks/withdraw",
+    ) {
+        return forbidden;
+    }
+    match deploy.unacknowledge_undecodable(&body.key).await {
+        Ok(true) => {
+            tracing::warn!(
+                target: "boatramp::audit",
+                key = %body.key,
+                "operator withdrew an undecodable-record acknowledgement"
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            format!("no acknowledgement for {:?}\n", body.key),
+        )
+            .into_response(),
+        Err(err) => deploy_error_response(err),
+    }
+}
+
 /// Attempt a TCP connect to `host:port` with a short timeout — an active reachability
 /// probe. `ToSocketAddrs` resolves both a literal IP (the co-located container case)
 /// and a hostname; a resolve/connect failure or timeout ⇒ `false`.
@@ -6183,6 +6434,7 @@ struct ExchangeResponse {
 /// Needs both the OIDC verifier and the issuing key; otherwise `501`.
 #[cfg(feature = "oidc")]
 pub(super) async fn auth_exchange(
+    State(deploy): State<DeployStore>,
     Extension(issuer): Extension<Issuer>,
     Extension(oidc): Extension<OidcState>,
     headers: HeaderMap,
@@ -6228,11 +6480,19 @@ pub(super) async fn auth_exchange(
                 .into_response();
         }
     }
+    // Each project-scoped role is bound to the project's CURRENT incarnation; a role on a project
+    // that does not exist (now) is minted unbound and so grants nothing — the IdP's mapping names
+    // projects, and the exchange never extends it to a later project of the same name.
+    let project_incarnations = match deploy.role_incarnation_bindings(&roles).await {
+        Ok((bindings, _)) => bindings,
+        Err(err) => return deploy_error_response(err),
+    };
     let claims = Claims {
         roles,
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: Some(EXCHANGE_TTL_SECS),
         now_unix: now_unix(),
+        project_incarnations,
     };
     match cose::mint(&claims, &*signer).await {
         Ok(token) => Json(ExchangeResponse {
@@ -6770,11 +7030,28 @@ pub(super) async fn kv_stratum_write(
     // (re)granted by a dest-side System·Admin activation. `current/`/`history/` still carry.
     let neutralized = boatramp_core::project_export::strip_system_principal_markers(&mut entries);
 
+    // MEDIUM-1 (round 3): the SAME vet as `project import` — security / node-runtime state is
+    // dropped (reported as skipped, never written), and a record that does not decode as this
+    // version's type refuses the whole slice (a 400: the caller's input).
+    let vetted = match boatramp_core::project_export::vet_imported_kv(&mut entries, pr) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response(),
+    };
+
     // Coherence: drop any entry under an engine-supplied exclude prefix (uncarried-site dependants),
     // and — for the HISTORY piece — any per-site pointer whose site has no config body on the dest
     // (the `current/`/`history/` → `siteconfig/<hash>` dependency, PLAN rule 3). Skipped, reported,
     // never written; the dest's prior state for the entry stays intact.
-    let mut skipped: Vec<KvStratumSkip> = Vec::new();
+    let mut skipped: Vec<KvStratumSkip> = vetted
+        .stripped
+        .into_iter()
+        .map(|key| KvStratumSkip {
+            key,
+            reason: "security / node-runtime state — never carried (re-provisioned, re-earned or \
+                     re-derived on the destination)"
+                .to_string(),
+        })
+        .collect();
     let mut ops: Vec<WriteOp> = Vec::with_capacity(entries.len());
     for e in entries {
         // Engine coherence excludes (uncarried-site dependants): drop + report.
@@ -6957,6 +7234,151 @@ pub(super) struct InvalidateRequest {
 mod tests {
     use super::*;
 
+    /// A stored per-host tenant-context record this server cannot decode blocks every ordinary
+    /// write to the site's config (its tenant bindings are unknown — fail closed). The repair path is
+    /// a full contexts overwrite, `PUT …/config?replace_contexts=true`: it never decodes the old
+    /// record, replaces it with the body's map, and the site config reads cleanly again.
+    #[tokio::test]
+    async fn a_corrupt_contexts_record_is_repaired_by_a_full_contexts_overwrite() {
+        use boatramp_core::kv::KvStore;
+        let kv = std::sync::Arc::new(boatramp_core::kv::MemoryKv::new());
+        let deploy = DeployStore::new(
+            std::sync::Arc::new(crate::test_support::MemStorage::default()),
+            kv.clone(),
+        );
+        let project = boatramp_core::project::ProjectRef::DEFAULT;
+        let mut cfg = SiteConfig::default();
+        cfg.domains
+            .contexts
+            .insert("tenant.example.net".into(), "t1".into());
+        deploy.set_site_config(project, "web", &cfg).await.unwrap();
+        // Corrupt the stored contexts record (key format owned by the store).
+        let ctx_keys: Vec<String> = kv
+            .list_prefix("")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.contains("context"))
+            .collect();
+        assert_eq!(ctx_keys.len(), 1, "{ctx_keys:?}");
+        for k in &ctx_keys {
+            kv.put(k, b"\xff not json".to_vec()).await.unwrap();
+        }
+        assert!(deploy.get_site_config(project, "web").await.is_err());
+        let put = |replace_contexts: bool, cfg: SiteConfig| {
+            put_site_config(
+                State(deploy.clone()),
+                Extension(ProjectContext::default_project()),
+                Extension(crate::auth::Auth::disabled()),
+                Extension(Arc::new(crate::HandlerRuntime::disabled())),
+                None,
+                Path("web".to_string()),
+                Query(PutSiteConfigQuery {
+                    dry_run: false,
+                    replace_contexts,
+                }),
+                Json(cfg),
+            )
+        };
+        // An ordinary write stays refused (fail closed).
+        assert!(
+            put(false, SiteConfig::default())
+                .await
+                .status()
+                .is_server_error()
+        );
+        // The full overwrite repairs it.
+        let mut fixed = SiteConfig::default();
+        fixed
+            .domains
+            .contexts
+            .insert("tenant.example.net".into(), "t2".into());
+        let resp = put(true, fixed).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let read = deploy
+            .get_site_config(project, "web")
+            .await
+            .expect("reads cleanly after the repair")
+            .unwrap();
+        assert_eq!(
+            read.domains
+                .contexts
+                .get("tenant.example.net")
+                .map(String::as_str),
+            Some("t2")
+        );
+        // LOW-2 (round 3): the record is readable again, so the wholesale replace is REFUSED (409,
+        // telling the client to use a normal write) — it would silently drop the bindings the body
+        // omits — and the stored map is untouched.
+        let resp = put(true, SiteConfig::default()).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("normal config write"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            deploy
+                .get_site_config(project, "web")
+                .await
+                .unwrap()
+                .unwrap()
+                .domains
+                .contexts
+                .get("tenant.example.net")
+                .map(String::as_str),
+            Some("t2"),
+            "the readable map was not replaced"
+        );
+        // A normal write merges as usual.
+        assert_eq!(
+            put(false, SiteConfig::default()).await.status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    /// The tenant-reachable `compute set --dry-run` preview never fails because ANOTHER project
+    /// holds a workload record this build cannot decode, and never names that project / workload
+    /// (it used to return the cross-project listing's error, keys included, to the tenant).
+    #[tokio::test]
+    async fn the_dry_run_preview_is_isolated_from_another_projects_undecodable_workload() {
+        use boatramp_core::kv::KvStore;
+        let kv = std::sync::Arc::new(boatramp_core::kv::MemoryKv::new());
+        let deploy = DeployStore::new(
+            std::sync::Arc::new(crate::test_support::MemStorage::default()),
+            kv.clone(),
+        );
+        kv.put(
+            &boatramp_core::compute::workload_key("othertenant", "secretworkload"),
+            b"{\"name\":\"secretworkload\",\"replicas\":\"many\"}".to_vec(),
+        )
+        .await
+        .unwrap();
+        let catalog = boatramp_core::compute::PriorityClassCatalog::builtin();
+        let resp = compute_priority_dry_run(
+            &deploy,
+            &catalog,
+            "acme",
+            "w",
+            &boatramp_core::compute::Priority::default(),
+            None,
+        )
+        .await;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !body.contains("othertenant") && !body.contains("secretworkload"),
+            "{body}"
+        );
+    }
+
     #[test]
     fn egress_overlay_edit_requires_facet_qualified_handler_policy_right() {
         // PLAN-egress-runtime-authz (#12): editing the overlay requires `HandlerPolicy·Write` on the
@@ -7123,7 +7545,10 @@ mod tests {
             Extension(Arc::new(crate::HandlerRuntime::disabled())),
             None,
             Path("web".to_string()),
-            Query(PutSiteConfigQuery { dry_run: false }),
+            Query(PutSiteConfigQuery {
+                dry_run: false,
+                replace_contexts: false,
+            }),
             Json(bad),
         )
         .await;
@@ -7204,7 +7629,10 @@ mod tests {
             Extension(Arc::new(crate::HandlerRuntime::disabled())),
             None,
             Path("web".to_string()),
-            Query(PutSiteConfigQuery { dry_run: true }),
+            Query(PutSiteConfigQuery {
+                dry_run: true,
+                replace_contexts: false,
+            }),
             Json(bad),
         )
         .await;
@@ -7234,7 +7662,10 @@ mod tests {
             Extension(Arc::new(crate::HandlerRuntime::disabled())),
             None,
             Path("web".to_string()),
-            Query(PutSiteConfigQuery { dry_run: true }),
+            Query(PutSiteConfigQuery {
+                dry_run: true,
+                replace_contexts: false,
+            }),
             Json(good),
         )
         .await;

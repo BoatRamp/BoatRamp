@@ -433,6 +433,8 @@ pub(crate) fn resolve_target_via(
     capability_anchor: Option<&boatramp_core::cose::TokenPublicKey>,
     handle_slug: Option<&str>,
     audience: &str,
+    audience_incarnation: &str,
+    honour_unbound: bool,
     now_unix: u64,
 ) -> Option<ResolvedTarget> {
     // The target tenant is refused on a whitespace edge too (see `tenant_id_edges_are_clean`).
@@ -446,6 +448,8 @@ pub(crate) fn resolve_target_via(
         capability_anchor,
         handle_slug,
         audience,
+        audience_incarnation,
+        honour_unbound,
         now_unix,
     )
     .filter(|t| {
@@ -471,6 +475,8 @@ fn resolve_target_via_unchecked(
     capability_anchor: Option<&boatramp_core::cose::TokenPublicKey>,
     handle_slug: Option<&str>,
     audience: &str,
+    audience_incarnation: &str,
+    honour_unbound: bool,
     now_unix: u64,
 ) -> Option<ResolvedTarget> {
     use boatramp_core::tenancy::TargetSource;
@@ -487,8 +493,14 @@ fn resolve_target_via_unchecked(
             }
             TargetSource::Capability => {
                 if let (Some(token), Some(anchor)) = (capability, capability_anchor)
-                    && let Ok(grant) =
-                        boatramp_core::cose::verify_capability(token, anchor, now_unix, audience)
+                    && let Ok(grant) = boatramp_core::cose::verify_capability(
+                        token,
+                        anchor,
+                        now_unix,
+                        audience,
+                        audience_incarnation,
+                        honour_unbound,
+                    )
                 {
                     // The capability must grant EXACTLY this route's public subset (a capability
                     // for another subset can't be redeemed here).
@@ -1266,6 +1278,8 @@ mod tests {
                 None,
                 None,
                 "shop",
+                "i1",
+                true,
                 1000,
             )
             .map(|t| t.value)
@@ -1849,6 +1863,7 @@ mod tests {
         let cap = mint_capability(
             "tenant_B",
             "shop",
+            Some("i1"),
             "products",
             &Default::default(),
             300,
@@ -1874,6 +1889,8 @@ mod tests {
                 Some(&anchor),
                 hnd,
                 aud,
+                "i1",
+                true,
                 now,
             )
         };
@@ -3208,6 +3225,62 @@ mod tests {
         );
     }
 
+    /// Round 7 (d): `honour_unbound_tokens` reaches the capability source — a capability minted
+    /// before incarnations existed (no audience incarnation) resolves on a pre-0.78 project only
+    /// while the switch is on; a bound one is unaffected.
+    #[tokio::test]
+    async fn the_unbound_switch_reaches_the_capability_source() {
+        use boatramp_core::cose::{LocalSigner, Signer as _, TokenAlg, mint_capability};
+        use boatramp_core::tenancy::{TableScope, TargetSource, TenancySchema};
+        use std::collections::BTreeMap;
+        let signer = LocalSigner::generate(TokenAlg::Es256);
+        let anchor = signer.public_key();
+        let schema = TenancySchema {
+            default_tenant_key: "tenant_id".into(),
+            tables: BTreeMap::from([("invoices".into(), TableScope::Tenant)]),
+            ..Default::default()
+        };
+        let resolve = |cap: &str, inc: &str, honour: bool| {
+            resolve_target_via(
+                &[TargetSource::Capability],
+                "client-invoices",
+                &[],
+                &schema,
+                None,
+                Some(cap),
+                Some(&anchor),
+                None,
+                "shop",
+                inc,
+                honour,
+                1000,
+            )
+            .is_some()
+        };
+        let mint = |inc: Option<&'static str>| {
+            let signer = &signer;
+            async move {
+                mint_capability(
+                    "tenant_B",
+                    "shop",
+                    inc,
+                    "client-invoices",
+                    &BTreeMap::new(),
+                    300,
+                    1000,
+                    signer,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let unbound = mint(None).await;
+        assert!(resolve(&unbound, "legacy-5", true));
+        assert!(!resolve(&unbound, "legacy-5", false));
+        let bound = mint(Some("i1")).await;
+        assert!(resolve(&bound, "i1", false));
+    }
+
     /// **Live** proof (R4/D8 5c ruling A) that a **`via: [capability]`-only** target field with NO
     /// declared public subset confines to `tenant = B` alone — the capability is the authorization —
     /// on a REAL libsql engine: both the `orm` and the raw-`sql` (AST-rewritten) reads return ALL of
@@ -3498,6 +3571,7 @@ mod tests {
         let cap = mint_capability(
             "tenant_B",
             "shop",
+            Some("i1"),
             "client-invoices",
             &app_context,
             300,
@@ -3525,6 +3599,8 @@ mod tests {
             Some(&anchor),
             None,
             "shop",
+            "i1",
+            true,
             1000,
         )
         .expect("the capability resolves at its own project");
@@ -3547,6 +3623,8 @@ mod tests {
                 Some(&anchor),
                 None,
                 "other-project",
+                "i1",
+                true,
                 1000,
             )
             .is_none(),

@@ -102,6 +102,9 @@ use boatramp_storage::sql_sqlx::PerTenantSqlResolver;
 use bytes::Bytes;
 use futures::StreamExt;
 
+#[path = "support/offline_images.rs"]
+mod offline_images;
+
 /// The shared Postgres server's compute-workload name (the binding's `compute`).
 const COMPUTE: &str = "pg";
 /// The binding's configured database name (the per-tenant base; `appdb_<ident>`).
@@ -227,6 +230,18 @@ async fn rls_session_guard_holds_live_postgres() {
     let deploy = DeployStore::new(storage, kv.clone());
     let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+    // Managed databases are only provisioned for a CREATED project: record the tenant first.
+    deploy
+        .put_project(&boatramp_core::project::Project {
+            version: 1,
+            name: TENANT_PROJECT.into(),
+            created_at: 1,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        })
+        .await
+        .expect("create the tenant's project record");
 
     // The superuser credential is sealed under the SAME key the server-init env injector
     // + the Shared provisioning path read: `(DEFAULT_PROJECT, COMPUTE)`. Materialise it
@@ -234,7 +249,7 @@ async fn rls_session_guard_holds_live_postgres() {
     // reconcile injects `POSTGRES_*` from the sealed credential), so provisioning as the
     // superuser later authenticates.
     let superuser_pw = creds
-        .password(DEFAULT_PROJECT, COMPUTE)
+        .mint(DEFAULT_PROJECT, COMPUTE, true)
         .await
         .expect("seal superuser credential");
 
@@ -251,6 +266,9 @@ async fn rls_session_guard_holds_live_postgres() {
         PathBuf::from(bin),
     )
     .expect("backend");
+    // The hermetic CI VM has no registry: pre-stage the images it unpacked offline (a no-op
+    // with network, where the gate pulls as before).
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     let mut spec = managed_db_spec(
         ManagedDbEngine::Postgres,

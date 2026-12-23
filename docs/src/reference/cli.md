@@ -330,6 +330,14 @@ shift-left CI gate — it scans a component's manifest `requires` and exits
 non-zero if this build is missing any required capability (needs the `handlers`
 feature).
 
+The server applies the same check at deploy time, on every path that makes a
+component reachable. It refuses with `422` and changes nothing when a component's
+`requires` names a capability the host lacks. The paths are: a site route's
+activation (including queue consumers), `PUT /api/functions/{name}`, a function
+rollback or alias, and a site alias. The manifest is read as a stream, capped at
+1 MiB and 32 nesting levels; a larger or deeper one is refused rather than
+guessed.
+
 | Flag | Description |
 | --- | --- |
 | `--check <component.wasm>` | Scan a component's `requires` against this build and exit non-zero on a gap (CI gating), instead of printing the surface. |
@@ -1205,6 +1213,7 @@ fleet-wide without a restart. See the
 | `apply -f <file>` | Replace the whole dynamic config from a JSON file. |
 | `list` | List the dynamic (runtime-settable) keys. |
 | `describe <key>` | A key's change class (`dynamic` vs `restart`). |
+| `check [--format <ron\|json>]` | Check the daemon config file (`boatramp.cfg`, or the global `--config <path>`) against **this binary's** schema: lists **every** unknown key with its section and a did-you-mean, plus any other parse/validation error; exits non-zero when the file would be refused. Run the **new** binary's check before upgrading. **Client-side only**; env is not applied. |
 | `dump [--file boatramp.cfg] [--explain]` | Print the resolved **static** daemon config (`boatramp.cfg` + `BOATRAMP_*` env) as JSON, secrets redacted. **Client-side only** — no server is contacted. |
 | `migrate <file> [--write]` | Upgrade an [`apply`](#boatramp-apply) manifest to the current schema. **Client-side only** — no server is contacted. |
 | `convert <file> --to <ron\|json>` | Convert a config file between RON and JSON (node or project kind); source format auto-detected (`--from`/`--kind` to force). Lossless at the typed level; comments/formatting are dropped. **Client-side only**, prints to stdout. |

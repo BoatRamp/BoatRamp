@@ -591,8 +591,15 @@ async fn reconcile_blob_watchers(
     let mut desired = std::collections::HashSet::new();
     for project_name in projects {
         let project = ProjectRef::new(&project_name);
-        let functions = match deploy.list_stored_functions(project).await {
-            Ok(f) => f,
+        // Lossy on purpose: keep watching every DECODABLE function's blobs; a record this build
+        // cannot decode (written by a newer version) cannot be run here anyway, and is logged.
+        let functions = match deploy.list_stored_functions_lossy(project).await {
+            Ok((f, undecodable)) => {
+                for key in &undecodable {
+                    tracing::warn!(%key, "blob triggers: a stored function record this build cannot decode — not watched");
+                }
+                f
+            }
             Err(_) => continue,
         };
         for function in functions {
@@ -1399,7 +1406,13 @@ pub(super) async fn run_scheduler_tick(
         let leader = inner.cron_leader_gate.get().is_none_or(|gate| gate());
         for project_name in &projects {
             let project = ProjectRef::new(project_name);
-            for function in deploy.list_stored_functions(project).await? {
+            // Lossy on purpose: drain every DECODABLE function's queue (one undecodable record —
+            // e.g. written by a newer version — must not stall the whole project), and log it.
+            let (functions, undecodable) = deploy.list_stored_functions_lossy(project).await?;
+            for key in &undecodable {
+                tracing::warn!(%key, "async drain: a stored function record this build cannot decode — not drained");
+            }
+            for function in functions {
                 let owns = match async_pass {
                     AsyncPass::Legacy => leader,
                     AsyncPass::Sharded => {

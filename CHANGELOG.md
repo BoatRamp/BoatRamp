@@ -9,22 +9,8 @@ versions.
 
 ### Breaking changes (public library crates and the guest WIT)
 
-These affect code that depends on the published crates. Nothing changes for an
-existing deployment's config, data or guests.
-
-- **`boatramp-core`:** `orm::OrmError` gains `DialectUnsupported` and `UnsafeMysqlUpsert`, and
-  `orm::Expr` gains `ExactValue` (a byte-exact comparison value). An exhaustive `match` on either
-  enum needs new arms. New module
-  `boatramp_core::host_headers`, which holds the reserved `x-boatramp-*` header names
-  (`RESERVED`, `is_reserved`).
-- **`boatramp-handlers`:** `HandlerError` is now `Clone`, which is additive.
-  `HandlerEngine::serve_admission` is now `async` and returns a `KeyedPermit` instead of a
-  semaphore. New `host_headers` module with `HostHeader`, `HostAssertions`, `seal` and
-  `strip_reserved`.
-- **`boatramp-cluster`:** `Forwarder::ensure_linearizable` now returns `LocalView`
-  (`Linearized` | `NeedsBarrier`) instead of `()`. There is also a new provided method,
-  `Forwarder::local_metrics`.
 - **`boatramp-sdk`:** `SqlError` gains `Unsupported`.
+
 - **Guest WIT:** `boatramp:handlers` `0.17.0` adds `tenancy.current-principal-issuer()`. The change
   is append-only: already-deployed guests keep working, and a guest that imports it requires a
   0.17-capable host.
@@ -49,6 +35,7 @@ existing deployment's config, data or guests.
     turns it into golden SQL for SQLite, Postgres and MySQL. That chain is gated.
   - Examples: `sql-counter`, `sql-named`, `orders` and their `-js` twins. See *Write handlers with the
     SDK*.
+
 - **Handler SDKs (P2–P4): every native capability, Connect serving and GraphQL subgraphs.** Both
   SDKs now wrap the whole `boatramp:handlers` surface — `migrate`, `kv`, `blob`, `messaging`
   (publish + consumers), `http` / `http.dynamic`, `email`, `invoke`, `graphql`, `run`, `session`,
@@ -75,18 +62,21 @@ existing deployment's config, data or guests.
   - Only the request the host delivered carries a verified caller: an identity header on a request
     the app built verifies nothing (`testing::host` / `@boatramp/sdk/testing` simulate the host off
     host; `function build` refuses a component that bundles the JS test harness).
+
 - **`function build` prints the deploy grants a component needs** (`imports:`; `function routes`:
   `imports to grant:`), from the same table `sync` enforces.
 
 - **Handler-declared triggers, deploy-granted.** An SDK handler declares the triggers it receives
   — `#[handler(route = "POST /", authorize = "trigger", triggers = [cron("*/5 * * * *"),
-  queue("jobs"), blob("uploads/"), webhook("boatramp:stripe-secret")])]` / `handler({ …, triggers:
+  queue("jobs"), blob("uploads/"), webhook("boatramp:stripe-secret", tolerance_secs = 300)])]` / `handler({ …, triggers:
   [trigger.cron(…)] })` — and the component registers nothing itself: `boatramp function deploy`
   registers each declared trigger only when its config grants it (`--grant-trigger
   <kind>[:<target>]`: a cron grant is an exact schedule, queue/blob targets take `*` wildcards; a
-  webhook via `--webhook-secret-env`, its secret a `boatramp:<name>` project secret — a host env
-  var is admitted only under the single-tenant secret-ref posture) and refuses the deploy
-  otherwise, naming the exact grants. The
+  webhook via `--webhook-secret-env`, its secret a `boatramp:<name>` project secret, admitted by
+  the same single check as every function webhook — a host env var only under the single-tenant
+  secret-ref posture; a declared `tolerance_secs` / `toleranceSecs` requires the deploy's
+  `--webhook-timestamp-tolerance-secs` replay window to be on and no looser) and refuses the
+  deploy otherwise, naming the exact grants. The
   function's deploy-managed (`decl-`) triggers always equal the active version's declarations: the
   ones a version drops are unregistered BEFORE it activates (a failure refuses the activation), the
   ones it adds after; the scheduler re-syncs them against the active version + config, so drift
@@ -108,8 +98,10 @@ existing deployment's config, data or guests.
   at the CLI's version, two routes, an off-host test) instead of a raw `wasi:http` component with
   a copied WIT tree. `--sdk-path <checkout>` builds against a boatramp checkout's SDK. The Python
   template is unchanged. The round-trip gates now deploy and serve both templates.
+
 - **`boatramp-overlay-client`'s published description says "client library", not "SDK"** ("SDK"
   in boatramp now means the handler SDK). No code change.
+
 - **Roles are issuer-bound.** With `verify_caller`, the host now sends the verified issuer-trust
   verdict alongside the verified claims, in the new reserved header
   `x-boatramp-verified-issuer-trust`.
@@ -118,22 +110,7 @@ existing deployment's config, data or guests.
     (`role_issuers`).
   - Async-lane personas carry their sealed issuer, which guests read with
     `tenancy.current-principal-issuer()`.
-- **`[serve.control_listen]`: the whole control surface on its own listener.** Set it and `/api`,
-  the console and `/mcp` are served only on a dedicated TCP address (for example a mesh IP) or a
-  local unix socket.
-  - The public listener answers those paths with a terminal `404` that never reaches host routing.
-  - The control listener binds fail-closed before any background work starts, and it is
-    supervised and drained together with the public listener.
-  - A unix socket is held to strict ownership and mode checks on every directory of its path. The
-    checks are aware of user namespaces and of macOS ACLs.
-  - Default (unset): unchanged, with everything merged on `addr`.
-- **`[serve.s3_ingress_containers]`: per-container policy for the local S3-ingress face.** Each
-  `(project, site, container)` entry sets a CORS allow-list and the `max_object_bytes`,
-  `max_concurrent_uploads` and `staging_gc_ttl_secs` caps.
-  - This is the operator config path that was previously missing: cross-origin browser `PUT`s to
-    the local face were always blocked.
-  - A `*` origin and duplicate entries are refused at load time.
-  - Empty (the default): unchanged.
+
 - **The SDKs report a MySQL engine refusal as its own error kind:** Rust `SqlError::Unsupported`,
   TypeScript `SqlError` with kind `"unsupported"`. Two `orm` queries are refused on MySQL, and the
   message names the fix:
@@ -161,62 +138,6 @@ existing deployment's config, data or guests.
   `crate_order` name or an `@boatramp/*` npm package has a foreign owner (a name that does not
   exist yet is fine: the publish claims it).
 
-- **Host-authority `x-boatramp-*` request headers can no longer be forged (MEDIUM).** The
-  `x-boatramp-stream-principal` header a `guest_mediated` stream authorizer receives was never
-  stripped from client- or guest-originated requests, so anyone who could reach the authorizer
-  function — a site route proxying to it, `POST /api/functions/<name>/invoke`, or another guest's
-  in-process `invoke` — could hand it a forged principal. The same gap held for the cron
-  `x-boatramp-trigger: cron` marker, and the nonce-stamped `x-boatramp-egress-depth` marker leaked
-  its per-process nonce to a self-called guest (enough to forge a re-entrant depth and skip serve
-  admission). The host is now the SOLE writer of every reserved header
-  (`boatramp_handlers::host_headers::RESERVED`): the engine's single guest-boundary choke point
-  (`serve_lane`, which every guest-bound request passes) strips all of them and re-inserts only
-  values the host attached over a typed, unforgeable request-extension channel
-  (`HostAssertions`). The guest ABI is unchanged (still a plain request header).
-
-  Follow-ups from the independent review:
-  - **Self-egress depth:** the early strip (dispatch entry / invoke path) no longer erases the
-    nonce-verified `x-boatramp-egress-depth` before its host consumers read it. It is pinned as a typed
-    request extension first. Without this, loopback self-calls lost their serve-admission re-entrancy
-    exemption (deadlock under a burst) and their recursion cap.
-  - **Request trailers:** reserved headers are stripped from request trailers at the guest boundary
-    too.
-  - **Proxied upstreams:** the absolute-URL proxy, gateway TCP / unix / WebSocket and the splice fast
-    path never forward a client-sent reserved `x-boatramp-*` header to an upstream. The reserved names
-    now live in `boatramp_core::host_headers`.
-- **MySQL tenant comparisons are byte-exact.** Every host-injected tenant/session comparison (the ORM's
-  scope predicates, the upsert guard, `promote`, `is_own`, and the raw-SQL AST confinement) now renders
-  `tenant = CAST(? AS BINARY)` on MySQL. Before, a MySQL text column compared under its collation, so
-  tenants differing only by case / accent / trailing space (`acme`, `ACME`, `acmé`, `acme `) could read
-  and write each other's rows. The tenant index is still used. Declared public-subset `=` terms (`visibility = 'public'`) are byte-exact too. The ORM gains
-  `Expr::ExactValue` (a
-  new public variant, so exhaustive matches on `orm::Expr` need an arm).
-- **Tenant-scoped MySQL upserts are admitted only when provably safe.** MySQL runs a table's UPDATE
-  triggers on the duplicate-key branch even when the tenant guard makes the update a no-op on another
-  tenant's row. MySQL also hides triggers from accounts without the TRIGGER privilege, so a trigger
-  lookup alone would let a DML-only app user through. The ORM binding now checks, in the same
-  transaction, that either every unique key includes a byte-exact tenant column (an omitted
-  `AUTO_INCREMENT` key is fine), or the account holds TRIGGER on the table and it has no UPDATE
-  trigger. A global TRIGGER grant counts only while `partial_revokes` is OFF, because a partial
-  revoke isn't visible in `information_schema`. Upserts through a view are refused. Otherwise it
-  refuses with the new `OrmError::UnsafeMysqlUpsert`, which names both fixes.
-- **Whitespace-edged tenant IDs are refused.** A tenant ID (own or target) with leading or trailing
-  whitespace no longer resolves a principal. MySQL `CHAR(n)` columns and PAD SPACE collations would
-  otherwise merge it with the unpadded ID. The docs now recommend `VARCHAR`/`VARBINARY` tenant
-  columns, and the upsert check logs a warning when it finds a `CHAR` tenant column.
-
-- **`x-boatramp-verified-issuer-trust` is a reserved host-authority header.** It goes through the
-  same sole-writer seal as the verified claims, so a client- or guest-forged `single` never reaches
-  a guest. A forged `single` would otherwise grant a bare SDK `role(x)`.
-- **Non-canonical paths never reach a guest.**
-  - Handler routes, the internal invoke lane and cron routes refuse paths with dot segments or
-    backslashes before any guest code runs.
-  - Routing matches on the raw path with a linear matcher, so two routes can no longer silently tie.
-  - The manifest scan caps nesting depth, and an alias refusal leaks no route names.
-- **The split control surface keeps every host-authority property.** `/api/functions/<name>/invoke`
-  on the control listener still strips reserved headers and pins the nonce-verified egress depth,
-  and the engine seals every guest-bound request whichever listener it came in on.
-
 ### Fixed
 
 - **`function rm` no longer leaks a blob trigger's cloud notification pipeline.** Removing a
@@ -225,52 +146,597 @@ existing deployment's config, data or guests.
   (which retracts the pipeline) before the function is deleted; when a retract fails, the trigger
   `DELETE` and `function rm` fail (`502`) and keep everything for a retry, never orphaning the
   pipeline.
+
 - **A removed function cron can no longer reappear.** The scheduler stamped a fired cron trigger
   with a blind write, which re-created a trigger removed while it fired; the stamp is now a
   compare-and-swap on the stored record's raw bytes (so a record in an older serialized shape is
   still stamped), retried once against the fresh record, and never applied to a trigger removed or
   rewritten into another one.
 
-- **A consumer group could miss a message published right after it registered on another node
-  (cluster).**
-  - **Cause:** a publisher decided whether to retain a message for the topic's groups from its OWN
-    applied view, which can lag a registration just committed elsewhere. A stale "no groups" left
-    the message out of the group's log permanently.
-  - **Fix:** a "no groups" answer is now confirmed against a linearizable view before retention is
-    skipped. On the leader, or in-process, this is a read-index. On a follower behind the HTTP or
-    overlay mesh, it is a replicated barrier write the node waits to see applied. The barrier is an
-    ordinary `Put`, so mixed-version replicas apply it identically.
-  - **Cost:** topics that already have groups pay nothing extra. Plain work-queue publishes pay
-    one confirm round: a leader read-index on the leader, about one replication round on a
-    networked follower. Concurrent publishes coalesce into at most one running plus one queued
-    round, and a `publish_batch` confirms once for the whole batch.
-- **Purge and retention-sweep delete sets on networked followers.** They now really wait for a
-  linearizable view. Before, the HTTP and overlay forwarders made that step a no-op.
-- **Serve-path cold compiles are single-flighted.**
-  - A burst of requests to a cold component used to run one compile per request on the async
-    workers, which could starve already-running guests into `504` timeouts.
-  - Now one compile per `(lane, component)` runs off the async workers, under a node-wide compile
-    cap.
-  - Deterministic failures are negative-cached for 5 seconds. Transient ones are never cached.
-  - The per-component gate maps are reaped, so they no longer grow with every deploy.
 - **`boatramp function build` for JS works when `$HOME` is read-only.** The wizer pre-initializer
   inside ComponentizeJS aborted when it could not create its wasmtime cache. The cache now falls
   back to `<project>/.boatramp/cache` when the default location is not writable.
-- **CI: the in-VM attic cache is a cache, not a dependency.** Every attic step sets
-  `fallback = true`, so an erroring cache builds from source instead of failing the job.
 
+## [0.78.1] — 2026-12-23
+
+The first published 0.78 release (0.78.0 was tagged but not released). A minor release: it
+closes several cross-project security gaps, tightens what the API and config accept, and changes
+some public library-crate APIs. No store migration is needed. Read
+**Breaking changes (behaviour)** and the
+[0.77.x → 0.78.x upgrade notes](docs/src/how-to/upgrade-boatramp.md#upgrading-077x--078x) before
+you roll, and run the 0.78 binary's `boatramp config check --config <path>` against every node's
+config first.
+
+**Rolling upgrades and rollback.** 0.78 refuses every unknown config key; 0.77 does not.
+- `token_claims.persona_issuer` is refused by a 0.77 node and by the 0.77 `apply`.
+- `[serve].control_listen`, `[serve].s3_ingress_containers` and
+  `[handlers].serve_compile_concurrency` are silently ignored by a 0.77 `serve`. A 0.77 node with
+  `control_listen` set keeps the control surface on its public listener.
+- Project create and delete through a 0.77 node are unsupported (see **Breaking changes
+  (behaviour)**).
+
+Finish the upgrade on every node before you use the new keys, and keep this in mind when rolling
+back.
+
+### Security
+
+- **A deleted project's managed database could be taken over by a project re-created with the
+  same name (0.77 and earlier).**
+  - **The risk:** a managed database's name and roles derive from the project name. The only
+    proof of ownership was that a sealed credential existed under the name, and that proof
+    outlived the project in four ways:
+    - the default soft delete kept the credential for its 7-day recovery window, so the re-created
+      project re-enabled the old roles, which still reach the renamed data;
+    - a failed teardown left the database, the roles and the credential;
+    - a container `{{sql.dsn}}` minted a credential without provisioning, after which provisioning
+      skipped the check;
+    - `project import --force` (only `Project·Admin`) could plant a credential.
+  - **The fix:** every project now has an **incarnation**, a random id minted at creation and
+    never reused.
+    - Every managed-database credential carries an ownership marker: an HMAC under a dedicated,
+      domain-separated key, binding the credential to its key, to the incarnation that minted it,
+      and to the credential itself. A credential is used only when its marker matches.
+    - Only provisioning mints; serving and the DSN path read, and provision first through the
+      guarded path. A first provision probes for the derived database and roles before any DDL
+      and refuses if any exist. A first credential is minted put-if-absent, so two nodes converge
+      on one; ownership reads are fresh (linearizable on Raft).
+    - Soft-deleted databases and failed teardowns become **leftover records** bound to the
+      deleted incarnation, with the credentials moved into them. Only that incarnation can
+      recover them, and the reaper retries a failed teardown. A project cannot be created under a
+      name with leftovers; clear them with `boatramp db leftovers`.
+    - Repair and `db ensure/drop user` refuse a database the project does not own.
+    - A Single tenant of a project created on 0.78 names its data volume after the incarnation.
+    - Single and Shared, Postgres and MySQL, project- and site-scoped tenants are all covered.
+  - **Stale incarnations:** an incarnation is bound to the project record's name and
+    `created_at`, so a 0.77 node UPDATING the project keeps it, while a name deleted and re-created
+    by a 0.77 node (a rolling upgrade or a rollback) reads **stale**, never the old id. Its managed
+    databases and project-bound credentials are refused and an alert fires; the operator resolves
+    it with `boatramp db leftovers reap projectinc/<name>`, which moves the name's live credentials
+    into a `detached` leftover (`recover` puts them back if it is the same owner; `reap`/`forget`
+    drops them). A name with no project record is refused outright.
+  - **The marker key:** its master secret (`managed-sql-mac/master`) is never silently re-minted
+    once markers exist. A lost master refuses every managed database and raises the
+    `undecodable_records` alert until the operator re-marks the live credentials under their
+    projects' current incarnations (`boatramp db leftovers reap managed-sql-mac/master`,
+    System·Admin, audited).
+  - **0.77 tombstones** bind to the current project only with a marker proof, or with a creation
+    time clearly before the delete (one-hour margin); never by a close or skewed clock.
+  - **Leftover records are authenticated:** each `managed-sql-orphan/…` record (it holds sealed
+    credentials and names the databases the reaper drops as the superuser) is MAC'd under its own
+    key derived from the marker master. A record without a valid MAC is never reclaimed,
+    recovered or reaped automatically: the reaper holds it and raises the
+    `managed-sql-leftover-unverified` alert, `boatramp db leftovers ls` marks it unverifiable, and
+    an operator can still reap or forget it.
+  - **The project's own drops stay its own:** a hard drop takes both derived roles with the
+    database and deletes the credentials only once both are gone (a role another of the tenant's
+    databases still uses is kept, with its credentials). After a soft drop while the project lives
+    (a dropped declaration or site), the next provision of that tenant by the SAME incarnation
+    takes its credentials back from its own authenticated leftover record; the dropped data stays
+    recoverable aside. Any other project, including one re-created under the name, is refused.
+  - **`project sync` onto an occupied name:** a populated database at the derived name is moved
+    aside (a recoverable grace tombstone) only when it is provably the project's own — its
+    credential's marker names the current incarnation AND the database is owned by the tenant's
+    owner role. Any other occupant is refused and left untouched, never replaced or recorded
+    against the project.
+  - **Operator advisory:** after upgrading, run `boatramp db leftovers ls` (or
+    `boatramp project doctor`) and audit your shared servers for orphaned databases. See
+    [Managed databases: ownership is bound to the project](docs/src/how-to/upgrade-boatramp.md#managed-databases-ownership-is-bound-to-the-project-not-its-name),
+    which also covers what 0.78 cannot detect (a 0.77-era failed teardown under a name re-created
+    on 0.77).
+- **A deleted project's NAME no longer carries anything to the next owner (0.77 and earlier).**
+  - **What a project re-created under a deleted name inherited:** the earlier owner's role tokens
+    on it; its handler KV, blob objects and per-site SQL databases; its pending messages, dead
+    letters and consumer offsets; its sessions and run streams; its GraphQL registry (after a plain
+    delete); and byte-identical compute-shim tokens.
+  - **Data:** a project delete, plain or forced, purges everything keyed by the name, including
+    the messaging payload objects in the blob store (`mqp/<p>/`, `mqgp/<p>/`). The data is purged
+    first and the project record removed last, so a failed purge keeps the project (retry the
+    delete). Creating a name is refused while anything of an earlier project remains;
+    `project rm --force <name>` purges it.
+  - **Credentials:** every project-bound credential is bound to the project's incarnation, so a
+    project re-created under the name never honours the earlier one's — no clock involved:
+    - role tokens carry the incarnation of every project their scoped grants target (a new
+      `br_pinc` claim, so the role encoding is unchanged for older nodes); a grant holds only
+      while its project still has that incarnation. This covers PoP/DPoP-bound and delegated
+      tokens, OIDC-exchange re-mints and MCP;
+    - S3-ingress sessions and target capabilities carry the incarnation they were minted under;
+    - a compute shim admits a token only while its project still has the incarnation the token
+      was minted under (a replica of the deleted project still running cannot reach the new one);
+    - a write is authorized on a fresh (linearizable) read of the incarnation, so a lagging node
+      never lets an earlier owner's token mutate a just re-created project; a read may lag by the
+      same coherence window as the policy.
+  - **Pre-0.78 credentials** (no binding) are honoured only by a project created before 0.78. A
+    node cannot tell such a project from one re-created by a 0.77 node, so the new posture knob
+    `[security] honour_unbound_tokens` (`BOATRAMP_SECURITY_HONOUR_UNBOUND_TOKENS`, on in 0.78)
+    turns that off once every such token has been re-minted — for role tokens, S3-ingress
+    sessions and target capabilities alike. `boatramp_unbound_token_uses_total` and a
+    `boatramp::audit` line naming each token id show when that is safe. See
+    [Retire pre-0.78 tokens](docs/src/how-to/upgrade-boatramp.md#retire-pre-078-tokens-after-the-upgrade).
+  - **Residuals:** remote sqld per-site namespaces are dropped by hand. Cloud-native blob-upload
+    credentials (AWS/GCS/Azure, enforced by the cloud provider on the `hblob/<p>/…` prefix) run to
+    their short, clamped expiry. See
+    [Known limits](docs/src/how-to/upgrade-boatramp.md#known-limits).
+- **A function webhook's secret could be read from the operator's environment (0.77 and
+  earlier).** A webhook's `secret_env` named a host env var and was read with no posture check, so
+  a `Project·Deploy` principal could point it at any operator variable (`AWS_SECRET_ACCESS_KEY`,
+  …): `503 not configured` versus `401 invalid signature` told which variables exist, and a
+  low-entropy value could be guessed through the HMAC. Now:
+  - `secret_env` is a secret REFERENCE like a function's `secrets`: `boatramp:NAME` reads the
+    project's sealed store (the multi-tenant-safe form); a host env var (bare / `env:VAR`) is
+    honoured only when `allow_env_secret_refs` allows it — refused at deploy (`400`) under the
+    multi-tenant posture, and at delivery too.
+  - An unset, refused or unreadable secret answers the same `401 invalid webhook signature` as a
+    bad or missing signature.
+  - Opt-in replay protection: `timestamp_tolerance_secs` (CLI `--webhook-timestamp-tolerance-secs`)
+    requires an `x-boatramp-timestamp` header (Unix seconds) within the window and a signature
+    over `"<timestamp>.<body>"`; the body-only signature keeps working without it.
+- **A project named like a default-project site could reach, or purge, the default project's data
+  (store not yet re-homed).** Until the default-scope migration is finished (an un-migrated store,
+  or migration 2's dual soak), the default project's data plane lives at the bare
+  `{family}{site}/…` spelling, which is exactly a project's name-keyed scope. While the re-home is
+  unfinished:
+  - a project whose name collides is not created, deleted, purged or counted for leftovers
+    (`409`, "finish `boatramp migrate` first"). A name collides when it matches a default-project
+    site or compute workload, a reserved scope (`fn` — where the default project's functions live
+    —, `bus`, `_compute`, any `_…`), or when its KV, messaging, blob or per-site SQL data holds an
+    item the project of that name does not own;
+  - the `default` project gets no new site or compute workload named like an existing project;
+  - a project that may be deleted is purged only within the segments it owns, never the whole
+    name prefix.
+
+  Once the re-home is finalized the namespaces are disjoint and both are allowed.
+- **`project import` / `project sync` no longer trust the records in a bundle.**
+  - **Dropped, never written:** managed-database credentials, ownership markers and leftover
+    records, the system-principal marker, domain-ownership proofs (the target re-earns them), and
+    observed replica, placement, metering and managed-DNS records. Export no longer carries them.
+  - **Validated:** every other record must decode as this version's type (strict tenancy
+    included), or the whole bundle is refused with `400` and nothing is written. Before, a bundle
+    could plant a record every reader would hold, which wedged the prune or the reaper.
+  - A bundle that writes outside the target's scope is now `400` (it was `500`).
+- **Host-authority `x-boatramp-*` request headers can no longer be forged (MEDIUM).**
+  - **Before:** the `x-boatramp-stream-principal` header a `guest_mediated` stream authorizer
+    receives was never stripped from client- or guest-originated requests, so anyone who could
+    reach the authorizer function — a site route proxying to it,
+    `POST /api/functions/<name>/invoke`, or another guest's in-process `invoke` — could hand it a
+    forged principal. The same gap held for the cron `x-boatramp-trigger: cron` marker, and the
+    nonce-stamped `x-boatramp-egress-depth` marker leaked its per-process nonce to a self-called
+    guest (enough to forge a re-entrant depth and skip serve admission).
+  - **Now:** the host is the SOLE writer of every reserved header
+    (`boatramp_core::host_headers`). The engine's single guest-boundary choke point strips all of
+    them, from headers and trailers, and re-inserts only values the host attached over a typed,
+    unforgeable request extension. The nonce-verified egress depth is pinned before the early
+    strip, so loopback self-calls keep their admission exemption and recursion cap. The
+    absolute-URL proxy, gateway TCP / unix / WebSocket and the splice fast path never forward a
+    client-sent reserved header upstream. The guest ABI is unchanged.
+  - `x-boatramp-verified-issuer-trust` is reserved too, but this release only strips it and never
+    sets it, so a forged copy never reaches a guest or upstream on a 0.78 host.
+- **The async-lane persona is issuer-bound (MEDIUM).**
+  - **Before:** under multi-issuer `issuer_trust` with `token_persona_claim`, the host sealed the
+    persona from any trusted issuer's bearer. Issuer B's `"role": "admin"` then reached every async
+    consumer as if issuer A had minted it, including `current-principal()` and a subgraph reading
+    `sealed-principal()` through the gateway's sub-fetches.
+  - **Now:** `boatramp apply` refuses `token_persona_claim` under multi-issuer trust unless the new
+    `token_claims.persona_issuer` names an exact `issuer_trust.allow` member. The host seals a
+    persona only for that issuer's bearers, and the envelope records the verified issuer and the
+    host's verdict on it. A persona riding a `multi` seal is dropped.
+  - **Legacy seals:** a seal minted before this release carries no issuer and stays valid for up
+    to 48 hours. Its persona is kept only while every persona-sealing verifier in the project
+    trusts a single issuer, including site-level verifiers (cached per project for 30 seconds).
+- **Non-canonical paths never reach a handler guest (MEDIUM).** The host matches handler routes on
+  the raw path. A guest that re-parses its URL (such as JavaScript's WHATWG `URL`) collapses
+  `..` / `%2e%2e` / `\`, so `/partner/../admin/x` could pass a `/partner/**` route and its
+  `verify_caller`, then run the guest's admin route. The host now refuses such a path with `400`
+  before dispatch on site routes and on the internal invoke funnel (also used by the stream
+  authorizer). A cron `route` must be canonical: it is refused at `sync`, and the scheduler never
+  fires one.
+- **`requires` is admitted on every path that makes a component reachable.** It was only checked
+  at a site route's activation. `PUT /api/functions/{name}`, function rollback and alias, and site
+  alias now refuse a component needing a feature this host lacks, with `422` and nothing changed.
+  The manifest is read by a streaming parser capped at 1 MiB and 32 nesting levels. A site alias's
+  refusal names routes only for a deploy that site has run.
+- **MySQL tenant comparisons are byte-exact.** Every host-injected tenant/session comparison (the
+  ORM's scope predicates, the upsert guard, `promote`, `is_own`, and the raw-SQL AST confinement)
+  now renders `tenant = CAST(? AS BINARY)` on MySQL. Before, a MySQL text column compared under its
+  collation, so tenants differing only by case, accent or trailing space (`acme`, `ACME`, `acmé`,
+  `acme `) could read and write each other's rows. The tenant index is still used. Declared
+  public-subset `=` terms (`visibility = 'public'`) are byte-exact too.
+- **Tenant-scoped MySQL upserts are admitted only when provably safe.** MySQL runs a table's UPDATE
+  triggers on the duplicate-key branch even when the tenant guard makes the update a no-op on
+  another tenant's row, and hides triggers from accounts without the TRIGGER privilege. The ORM
+  binding now checks, in the same transaction, that either every unique key includes a byte-exact
+  tenant column (an omitted `AUTO_INCREMENT` key is fine), or the account holds TRIGGER on the
+  table and it has no UPDATE trigger. A global TRIGGER grant counts only while `partial_revokes`
+  is OFF. Upserts through a view are refused. Otherwise the upsert is refused with the new
+  `OrmError::UnsafeMysqlUpsert`, which names both fixes.
+- **Whitespace-edged tenant IDs are refused.** A tenant ID (own or target) with leading or trailing
+  whitespace no longer resolves a principal; MySQL `CHAR(n)` columns and PAD SPACE collations would
+  otherwise merge it with the unpadded ID. The docs now recommend `VARCHAR`/`VARBINARY` tenant
+  columns, and the upsert check warns when it finds a `CHAR` tenant column.
+- **The split control surface keeps every host-authority property.** On the new control listener,
+  `/api/functions/<name>/invoke` still strips reserved headers and pins the nonce-verified egress
+  depth, and the engine seals every guest-bound request whichever listener it arrived on.
+
+### Breaking changes (behaviour)
+
+- **Project create and delete through a 0.77 node are unsupported during a rolling upgrade, and
+  after a rollback to 0.77.** Route them through 0.78 nodes (or make none). A name a 0.77 node
+  deletes and re-creates reads as a **stale** incarnation, and its managed databases and
+  project-bound credentials are refused until an operator resolves it (see **Security**).
+- **A project delete purges everything keyed by the project's name**: handler KV, blobs, per-site
+  SQL files, messages (index and payload objects) and offsets, sessions, run state and caches, the
+  GraphQL registry and safelist. It also deprovisions the project's site-scoped managed databases
+  and drops the live managed-database credentials left under the name. Re-creating the name is
+  refused while any of it remains, or while leftover managed databases exist (`409`, naming the
+  records and `boatramp db leftovers`).
+- **Project-scoped credentials are bound to the project's incarnation.**
+  - A role token minted by 0.78 grants on a project only while the project still has the
+    incarnation the token was minted for: deleting the project (or re-creating its name) voids it.
+  - A project-scoped token minted BEFORE 0.78 keeps working only on a project created before 0.78;
+    on a project created by 0.78 it grants nothing. Re-mint such tokens after creating a project on
+    0.78 (`boatramp token create`).
+  - `token create`/`token bootstrap` refuse a role on a project that does not exist (`409`): create
+    the project first. An OIDC exchange mints a role on a nonexistent project unbound (it grants
+    nothing).
+  - `token mint` (offline) needs `--incarnation <project>=<id>` for every project a scoped role
+    targets; `boatramp project show <project>` prints the id (the `x-boatramp-project-incarnation`
+    response header of `GET /api/projects/<project>`).
+- **Until the default-scope migration is finished, project create and delete are refused for a
+  colliding name** (`409`, "finish `boatramp migrate` first"), and the `default` project gets no
+  new site or compute workload named like an existing project. See **Security**.
+- **A managed database is never adopted by a re-created project.** A first provision of a new
+  incarnation refuses if the derived database or roles already exist, and a credential this
+  incarnation did not mint is refused outright. Existing tenants are adopted on first use, as
+  described in the upgrade notes.
+- **A project force-delete refuses an incomplete teardown plan.** When a managed-database
+  declaration or a compute workload cannot be decoded, the cascade answers `409`, naming the
+  records, before touching anything. It used to skip deprovisioning and purge the declarations,
+  orphaning every managed database and its data. The plan and the dry-run now list `databases`
+  and `undecodable_records`.
+- **`project import` drops managed-database credentials, domain proofs and replica/placement
+  state**, and refuses a bundle with any record this version cannot decode. See **Security**.
+- **A function webhook's host-env secret is refused under the multi-tenant posture** (`400` at
+  deploy; refused at delivery). Move it to a project secret: `boatramp secrets set <name> --stdin`,
+  then `--webhook-secret-env boatramp:<name>`. A webhook whose secret is unset now answers `401`
+  (was `503`).
+- **Compute env collisions are refused** (`400`).
+  - A spec whose bindings would inject the same env var (two bindings of any kinds, or a binding
+    and a literal `env` entry) is refused, naming the bindings and the variable; see **Fixed**.
+  - A literal `env` value for a variable a binding injects is refused. Before, the literal
+    silently won and the binding's value (say the `BOATRAMP_BLOB_URL_AUTH_TOKEN` token) never
+    reached the workload. To keep a variable under your control, TEMPLATE it from the binding —
+    `env: {"BOATRAMP_BLOB_URL": "{{blob.url}}"}` (or `{{blob.<container>.token}}`, …) — or give the
+    binding its own `url_env`. Only a complete `{{ name }}` placeholder makes a value a template; a
+    stray `{{` is a literal.
+  - A spec stored before 0.78 keeps running unchanged and raises the `compute_env_collision`
+    alert.
+- **`boatramp.cfg` refuses unknown and duplicate keys.**
+  - A key the schema does not know, in any section and at any depth, fails the load with its
+    section and a did-you-mean (for example
+    `unknown key "control_lisen" in [serve] (did you mean "control_listen"?)`). Most sections used
+    to drop such a key silently. Run `boatramp config check --config <path>` BEFORE upgrading; it
+    lists every unknown key at once and exits non-zero. An unknown `BOATRAMP_*` environment
+    variable is still ignored.
+  - A typo in a repo-scoped `[compute].registry_auth` credential (for example `repo:` for `repos:`)
+    is refused instead of silently making the credential host-wide.
+  - Duplicate keys are refused at every level, in RON and JSON. They used to be last-wins, so
+    `"control_listen"` set and then set to `null` loaded as unset.
+- **`token_persona_claim` under multi-issuer `issuer_trust` now requires `persona_issuer`.**
+  `boatramp apply` refuses the config until `persona_issuer` names an exact `issuer_trust.allow`
+  entry. A config already active from 0.77 keeps serving, but seals no persona until you add it.
+  Tokens still seal their tenant.
+- **Tenancy config refuses unknown keys.** A handler route's or site's `tenancy` block (including
+  every `sources` entry) and the project tenancy schema (`PUT /api/tenancy`: table scopes and
+  public-subset terms) now refuse a key they do not know.
+  - **Upload:** a deployment, site config or schema with a stale or misspelled tenancy key is
+    rejected with `422` naming the key, and nothing is stored. Before, the key was silently
+    dropped. Some dropped keys weakened tenancy: a host that dropped `TenantSource::Token`'s
+    `namespace` or `extract` keyed tenants on the raw claim, so tenants from different identity
+    providers could share keys.
+  - **Duplicates and bare words:** a duplicate tenancy key is refused at every depth, including
+    inside a token source's `extract` (it used to keep the last one). So is a bare RON identifier
+    where a string belongs (`namespace: idpa`), which used to read as "not set". A JSON `null` for
+    an optional field (`"namespace": null`) still reads as absent.
+  - **Stored values:** a stored site config, deployment or schema this build cannot decode (for
+    example, written by a newer version before a rollback) fails closed. The site is not served
+    (5xx), the admin reads error, and a handler's schema lookup denies all. The function view
+    (`GET /api/functions`) and the persisted-operation subset check also error instead of
+    silently skipping an unreadable site config.
+- **Stored records this build cannot decode are never silently skipped where that weakens a
+  decision.** Such records include ones written by a newer version before a rollback. Before,
+  several readers dropped them, which could delete live data or admit a persona:
+  - **Prune:** a live or in-grace deployment manifest, retained deployment history or stored
+    function record that cannot be decoded is HELD. Before, the prune treated what that record
+    referenced as garbage and deleted the blobs and the function's component.
+    - **A JSON record:** the prune keeps every string the record holds as a live id or hash, and
+      runs. One project's unreadable record no longer stops the prune for everyone.
+    - **A record that is not JSON:** the prune is refused and nothing is deleted, until an
+      operator acknowledges the record (`boatramp compute ack-undecodable <key>`).
+    - A dry run lists held records (`undecodable_records`), and `boatramp prune` prints them.
+      `blob verify` errors naming them.
+  - **Persona check:** the project-wide check that decides whether a legacy, issuer-less persona
+    is kept fails closed on an undecodable function record. Before, it skipped the record, so the
+    project could look single-issuer.
+  - **Records that now error:** compute workload records, declared managed databases, a project's
+    backend policy and a site's per-host tenant-context map now error instead of reading as
+    partial, absent or empty. Each of them feeds a reconcile, quota, placement or tenancy
+    decision.
+  - **Shared-mode cache coherence:** an invalidation entry that cannot be read or decoded is a poll
+    error; it used to be skipped, leaving the keys it named cached. An undecodable entry trips the
+    authorization fences, flushes the whole cache and reloads the dynamic daemon config. A store
+    read error trips the fences but no longer flushes the cache (avoiding a flush every second
+    during an outage).
+  - **Records that stay readable:** a token whose metadata cannot be decoded can still be revoked.
+    The project-delete cascade still removes an undecodable function. The scheduler keeps running
+    every decodable function and logs the others by key.
+  - **Repair for a corrupt site tenant-context record:**
+    `PUT /api/sites/<site>/config?replace_contexts=true` replaces the per-host context map wholesale
+    and never decodes the old record. Until such a repair, a corrupt record refuses every other
+    write to that site's config. While the record is readable the parameter is refused with `409`
+    (use an ordinary write).
+- **One undecodable compute workload never halts compute fleet-wide.**
+  - **The held workload:** a workload record this build cannot decode (common during a
+    mixed-version rolling upgrade) is HELD. Its replicas are left running and its IPs and volumes
+    kept. It is never rescheduled or preempted, and it is reported (`ReconcileReport.held`, an
+    ERROR log).
+  - **Everything else** reconciles normally, including the orphan reaper, the volume reaper and
+    the health alert's desired set. The tenant-reachable `compute set --dry-run` preview is
+    unaffected by another project's record.
+  - **Volumes:** a held workload whose volumes cannot be named holds only its own project's scoped
+    volumes and the flat (unattributable) ones, not every volume on the node.
+  - **Acknowledging:** `boatramp compute ack-undecodable <key>` (System·Admin, audited) lets the
+    blob prune, the volume and orphan-replica reaper, and a project force-delete proceed past a
+    record you have dealt with. Every held record raises the node-health `undecodable_records`
+    alert while it stays held.
+  - **Public errors:** a stored-record decode error now answers a generic public body (keys only
+    in the server log), as do KV backend errors.
+- **MySQL tenancy is stricter** (see **Security**).
+  - Tenant comparisons are byte-exact: a deployment whose stored tenant values relied on collation
+    folding (a token's `ACME` reading rows stored as `acme`) stops seeing those rows. Normalize the
+    stored values before upgrading.
+  - Scoped MySQL upserts need a unique key that includes the tenant column, or an account holding
+    `TRIGGER` with no `UPDATE` trigger on the table; otherwise they fail with
+    `OrmError::UnsafeMysqlUpsert`. Upserts through a view are always refused.
+  - Tenant IDs with leading or trailing whitespace are refused.
+- **Handler paths with `.`, `..` (including `%2e`) or a backslash get `400`**, and a cron `route`
+  must be canonical (refused at `sync`).
+- **`requires` is checked on function `PUT`, rollback and alias, and on site alias** (`422`).
+- **Reserved `x-boatramp-*` headers sent by a client, a guest or an `invoke` caller are stripped**
+  before any guest or proxied upstream sees them.
+
+### Breaking changes (public library crates)
+
+An exhaustive `match` on an enum that gains a variant, or a struct literal of a struct that gains
+a field, needs updating. Structs that derive `Default` but are not `#[non_exhaustive]` keep
+compiling with `..Default::default()`.
+
+- **`boatramp-types`:**
+  - `project`: `CredentialIncarnation`, `credential_incarnation_holds`, `is_live_incarnation`,
+    `is_legacy_incarnation`, `is_legacy_class_incarnation`, `incarnation_admits_managed_db`,
+    `incarnation_key`, `mint_incarnation`, `INCARNATION_PREFIX`, `INCARNATION_HEADER`,
+    `DEFAULT_INCARNATION`, `IMPLICIT_INCARNATION`, `STALE_INCARNATION`; `legacy_incarnation`
+    takes only the creation time.
+  - `authz`: `target_project`, `bound_grant_projects`, and
+    `retain_current_incarnation_grants(roles, bindings, current, honour_unbound)`.
+  - `security::{SecurityPosture, PostureOverrides}` gain `honour_unbound_tokens` (a struct literal
+    of `SecurityPosture` needs it).
+  - `compute`: `ComputeBinding::{injected_env, label}`, `ComputeSpec::validate_binding_env`,
+    `is_env_template`.
+  - `function::WebhookConfig` gains `timestamp_tolerance_secs` and `timestamp_header`.
+  - `HandlerGraphqlTokenClaims` gains `persona_issuer` (derives `Default`).
+  - `tenancy::{Tenancy, TenantSource, TableScope, TenancyClass, PublicTerm, PublicPredicate}`
+    refuse unknown fields, including an extra key beside a unit variant's tag. Their
+    `Serialize`/`Deserialize` are hand-written impls over the derived code; the wire shape is
+    unchanged. A RON entry point must decode through the new `tenancy::{decoding_ron,
+    ron_from_str}`, because `de_opt_tenancy` no longer sniffs the deserializer and defaults to
+    JSON rules.
+- **`boatramp-core`:**
+  - `orm::OrmError` gains `DialectUnsupported` and `UnsafeMysqlUpsert`; `orm::Expr` gains
+    `ExactValue`.
+  - `error::DeployError` (not `#[non_exhaustive]`) gains `UndecodableRecords { what, keys }`.
+  - `cose`: `VerifiedContext` gains `issuer: Option<SealedIssuer>`; new `SealedIssuer`,
+    `IssuerTrustMode`, `mint_context_from_issuer`. `Claims` gains `project_incarnations` (the
+    `br_pinc` claim); `VerifiedToken` and `VerifiedChain` gain
+    `project_incarnations: Option<…>`; `S3SessionScope` gains `incarnation`; `mint_capability`
+    takes the audience's incarnation, and `verify_capability` the redeeming project's current one
+    and `honour_unbound`.
+  - New modules `host_headers` (the reserved `x-boatramp-*` names), `path_trust` and
+    `managed_sql_state`.
+  - `kv::KvStore` gains `get_fresh` (default = `get`).
+  - `deploy`: new `IncarnationRecord` (`{v: 2, id, name, created_at}`), `load_project_incarnation`,
+    `cached_project_incarnation`, `ProjectDataPurger` (`purge_project_data` takes a `PurgeScope`;
+    `first_unowned` defaulted), `PurgeScope`, `COMPUTE_SCOPE_SEGMENT`,
+    `project_data_plane_prefixes`, `possible_references`, `ACK_UNDECODABLE_PREFIX`,
+    `UndecodableAck`, `ComputeWorkloadsAll`, `HeldWorkload` (with `references` and
+    `acknowledged`). `GcReport` gains `undecodable_records`; `ProjectTeardownPlan` gains
+    `databases` and `undecodable_records`.
+  - `DeployStore`:
+    - new `project_incarnation`, `stored_project_incarnation`, `role_incarnation_bindings`,
+      `stale_incarnations`, `reset_stale_incarnation` (refuses while live credentials remain under
+      the name), `default_scope_rehome_unfinished`, `default_scope_name_collision`,
+      `project_purge_scope`, `purge_project_scoped`, `check_project_deletable`,
+      `project_data_plane_leftovers`, `project_name_data_leftovers`, `purge_project_data_plane`,
+      `set_project_data_purger`, `managed_sql_leftovers`, `purge_managed_sql_live_state`,
+      `acknowledge_undecodable`, `unacknowledge_undecodable`, `list_undecodable_acks`,
+      `undecodable_acknowledged`, `list_stored_functions_lossy`, `list_compute_workloads_lossy`,
+      `set_site_config_replacing_contexts` (refuses a readable contexts record) and
+      `get_site_config_without_contexts`;
+    - `list_stored_functions` errors on an undecodable record; `list_compute_workloads_all`
+      returns `ComputeWorkloadsAll { rows, held }`; `get_compute_workload` reports an undecodable
+      record as `UndecodableRecords`; `put_project` refuses to create a project over leftovers
+      (`Conflict`).
+  - `sql`: `TenantDeprovisioner::deprovision_project` takes the deleted project's incarnation;
+    new `ManagedDbLeftovers` and `LeftoverInfo` (`#[non_exhaustive]`); `SqlBackends` gains
+    `purge_project(project, only)`, `project_databases` and `first_unowned_scope_item` (all
+    defaulted).
+  - `compute::ReconcileReport` gains `held`; `cache_coherence::Changelog::poll_checked` returns
+    the new `Poll`; `registry_auth::OperatorRegistryAuth` refuses unknown fields in its scoped
+    form.
+  - `project_export::ProjectExportError` is now `#[non_exhaustive]` and gains `Refused`; new
+    `project_export::{vet_imported_kv, import_class, ImportClass, VetReport}`.
+  - `health_alert`: new `held_records`, the signal `UNDECODABLE_RECORDS`,
+    `signal::COMPUTE_ENV_COLLISION` and `COMPUTE_ENV_COLLISION_SOURCE`.
+- **`boatramp-handlers`:**
+  - `SealedPrincipal::{Tenant, System}` each gain an `issuer` field, with new `PrincipalIssuer` /
+    `PrincipalIssuerTrust` types.
+  - `HandlerEngine::serve_admission` is now `async` and returns a `KeyedPermit`.
+  - `HandlerError` is now `Clone` (additive).
+  - New `host_headers` module: `HostHeader`, `HostAssertions`, `seal`, `strip_reserved`.
+- **`boatramp-cluster`:** `Forwarder::ensure_linearizable` returns `LocalView`
+  (`Linearized` | `NeedsBarrier`) instead of `()`; new provided method `Forwarder::local_metrics`.
+- **`boatramp-node`:**
+  - `ServeConfig` gains `control_listen` and `s3_ingress_containers`; `HandlersConfig` gains
+    `serve_compile_concurrency`.
+  - `config::ConfigError` (not `#[non_exhaustive]`) gains `UnknownKeys`, with the new
+    `config::UnknownKey` and `ConfigError::unknown_keys()`. `ServerConfig`, `ServeConfig`,
+    `HandlersConfig`, `ClusterConfig`, `BindingsConfig`, `SqlBindingConfig` and `S3IngressCloud`
+    `deny_unknown_fields`.
+  - `ManagedSqlCredentials::password` is removed. Use `mint(project, key, provisioned)` for
+    provisioning, `read` for serving, `superuser_password` for the install's own servers, and
+    `state` / `mark_provisioned` / `unit_blobs` / `delete_unit` / `restore_unit`.
+  - New `tenant_sql::{deprovision_tenant_bound, reap_due_with, NodeManagedDbLeftovers}` and
+    `project_data::NodeProjectDataPurger` (`new` takes the messaging payload store).
+  - `spawn_tenant_tombstone_reaper` takes the compute backends.
+  - `tenant_tombstone` records are keyed `managed-sql-orphan/<project>/<incarnation>/<id>`: `get`
+    takes the incarnation; new fields (`markers`), `LeftoverKind` (with `Detached`), `list_all`,
+    `migrate_legacy` (takes the envelope) and `detach_stale_state`.
+- **`boatramp-server`:** `ServerOptions` gains `control_listen`, `control_bound` and
+  `managed_db_leftovers`. `spawn_sql_shim`, `spawn_blob_shim` and `spawn_messaging_shim` take the
+  control-plane store the incarnations are read from, and each shim resolver gains
+  `with_incarnations`.
+
+### Added
+
+- **`boatramp db leftovers ls | reap <key> -y | recover <key> | forget <key> -y`**
+  (System·Admin): list and act on managed-database leftovers — soft-deleted databases, failed
+  teardowns, detached credentials and unreadable records, each bound to the project incarnation
+  that left it. Also reported by `boatramp project doctor`, and served at
+  `/api/compute/maintenance/db-leftovers`.
+- **`boatramp compute ack-undecodable [<key>] [--note …] [--withdraw]`** (System·Admin): list,
+  add or withdraw operator acknowledgements of undecodable records
+  (`/api/compute/maintenance/undecodable-acks`).
+- **Node-health alerts** `undecodable_records` (per source: compute reconcile, volume reaper, blob
+  prune, managed-database leftovers), `managed-sql-leftover-unverified` and
+  `compute_env_collision`.
+- **`boatramp config check`**: checks a `boatramp.cfg` offline against this binary's schema, lists
+  every unknown key (with its section and a did-you-mean) plus any other parse or validation
+  error, and exits non-zero when the file would be refused.
+- **`[security] honour_unbound_tokens`** and the `boatramp_unbound_token_uses_total` metric, to
+  retire pre-0.78 credentials (see **Security**).
+- **Project incarnation ids:** `boatramp project show` prints a project's incarnation (also the
+  `x-boatramp-project-incarnation` header of `GET /api/projects/<project>`); `token mint` takes
+  `--incarnation <project>=<id>`.
+- **`compute set --bind <kind>:<name>=<ENV>`** gives a binding its own `url_env`.
+- **Webhook replay protection:** `timestamp_tolerance_secs` / `timestamp_header` on a function
+  webhook (CLI `--webhook-timestamp-tolerance-secs`).
+- **`[serve.control_listen]`: the whole control surface on its own listener.**
+  - Set it and `/api`, the console and `/mcp` are served only on a dedicated TCP address (for
+    example a mesh IP) or a local unix socket. The public listener answers those paths with a
+    terminal `404` and never hands them to host routing.
+  - The control listener binds fail-closed before any background work starts, and it is
+    supervised and drained together with the public listener.
+  - Every directory on a unix socket's path is checked for ownership and mode, aware of user
+    namespaces and of macOS ACLs.
+  - Unset (the default): nothing changes, and the control surface stays merged on `addr`.
+- **`[serve.s3_ingress_containers]`: per-container policy for the local S3-ingress face.** Each
+  `(project, site, container)` entry sets a CORS allow-list and the `max_object_bytes`,
+  `max_concurrent_uploads` and `staging_gc_ttl_secs` caps. Until now cross-origin browser `PUT`s
+  to the local face were always blocked. A `*` origin and duplicate entries are refused at load
+  time. Empty (the default): nothing changes.
+- **`token_claims.persona_issuer`**, which binds the sealed async-lane persona to one issuer (see
+  **Security**).
+- **`[handlers] serve_compile_concurrency`**, the node-wide cap on serve-path cold compiles (see
+  **Fixed**).
+
+### Fixed
+
+- **A compute workload with several bindings of one kind reached only one of them (0.77.3 and
+  earlier).**
+  - **Cause:** every binding injects its endpoint as its `url_env` (default
+    `BOATRAMP_<KIND>_URL`) and its token as `<url_env>_AUTH_TOKEN`. Several named
+    `blob:<container>` bindings without their own `url_env` (or a bare `blob` beside a named one)
+    all wrote the same pair; the launch kept the first value per name and silently dropped the
+    rest, so the container got one container-bound token and every other bound container
+    answered `403`.
+  - **Fix:** such a spec is refused with `400` (see **Breaking changes (behaviour)**). Give each
+    binding its own `url_env` (`compute set --bind blob:assets=ASSETS_URL`), template the binding
+    into the variable you need (`{{blob.<container>.token}}`), or bind the kind once without a
+    name (namespace-wide). Workloads stored before 0.78 keep running exactly as before (the first
+    value wins) and raise `compute_env_collision` until the spec is fixed.
 - **ORM upserts and `RETURNING` on MySQL.** The ORM compiler rendered Postgres-only
-  `ON CONFLICT … DO UPDATE/NOTHING` and `RETURNING` for the MySQL dialect, so every ORM upsert or
-  returning write against an external MySQL failed with a syntax error. MySQL now gets
-  `INSERT … ON DUPLICATE KEY UPDATE` (the proposed row `excluded.<col>` renders as `VALUES(<col>)` —
-  the MySQL-8.0 + MariaDB portable form, valid for `INSERT … SELECT` too); `DO NOTHING` renders as a
-  no-op self-assignment of the conflict column (never `INSERT IGNORE`, which would also swallow
-  NOT NULL / FK / truncation errors); a tenant-scoped upsert — previously refused on MySQL — is now
-  bounded in-line (`col = IF(<table>.<tenant> = ?, <new>, <table>.col)`), so a conflict on another
-  tenant's row is a no-op exactly like the Postgres `DO UPDATE … WHERE`. `RETURNING` on MySQL (which
-  has none) is refused at compile time with the new typed `OrmError::DialectUnsupported` instead of
-  emitting invalid SQL. Postgres/SQLite output is unchanged. (`OrmError` gains a variant — an
-  exhaustive `match` on it outside this workspace needs a new arm.)
+  `ON CONFLICT … DO UPDATE/NOTHING` and `RETURNING` for MySQL, so every ORM upsert or returning
+  write against an external MySQL failed with a syntax error.
+  - MySQL now gets `INSERT … ON DUPLICATE KEY UPDATE`; the proposed row `excluded.<col>` renders
+    as `VALUES(<col>)` (the MySQL 8.0 + MariaDB portable form, valid for `INSERT … SELECT` too).
+  - `DO NOTHING` renders as a no-op self-assignment of the conflict column, never
+    `INSERT IGNORE` (which would also swallow NOT NULL / FK / truncation errors).
+  - A tenant-scoped upsert, previously refused on MySQL, is bounded in-line
+    (`col = IF(<table>.<tenant> = ?, <new>, <table>.col)`), so a conflict on another tenant's row
+    is a no-op exactly like the Postgres `DO UPDATE … WHERE` (subject to the admission check in
+    **Security**).
+  - `RETURNING` on MySQL is refused at compile time with `OrmError::DialectUnsupported` instead of
+    emitting invalid SQL. Postgres and SQLite output is unchanged.
+- **A consumer group could miss a message published right after it registered on another node
+  (cluster).**
+  - **Cause:** a publisher decided whether to retain a message for the topic's groups from its own
+    applied view, which can lag a registration just committed elsewhere. A stale "no groups" left
+    the message out of the group's log permanently.
+  - **Fix:** a "no groups" answer is confirmed against a linearizable view before retention is
+    skipped: a read-index on the leader or in-process, and on a follower behind the HTTP or
+    overlay mesh a replicated barrier write the node waits to see applied. The barrier is an
+    ordinary `Put`, so replicas on different versions apply it identically.
+  - **Cost:** topics that already have groups pay nothing extra. A plain work-queue publish pays
+    one confirm round; concurrent publishes coalesce into at most one running plus one queued
+    round, and a `publish_batch` confirms once. Each round has a 45-second deadline and fails
+    retryably instead of hanging.
+  - **Barrier keys** (`mqlinearize/…`) are excluded from KV export, import and migrate, and a
+    revoked node's barrier keys are swept with its trust keys.
+- **Purge and retention-sweep delete sets on networked followers** now really wait for a
+  linearizable view. Before, the HTTP and overlay forwarders made that step a no-op.
+- **Serve-path cold compiles are single-flighted.** A burst of requests to a cold component ran
+  one compile per request on the async workers, which could starve running guests into `504`
+  timeouts. Now one compile runs per `(lane, component)`, off the async workers, under a node-wide
+  cap (`[handlers] serve_compile_concurrency`). Deterministic failures are negative-cached for 5
+  seconds; transient ones are never cached. The per-component gate maps are reaped, so they no
+  longer grow with every deploy.
+- **CI:**
+  - The in-VM attic cache is a cache, not a dependency: if it is down, the job builds from source
+    instead of failing. Substituter `fallback` is set in the pool VMs' system nix config, never
+    appended per job.
+  - A failed pool job dumps host health so infrastructure faults can be diagnosed.
+  - The cluster raft suite uses per-job cargo directories under `$RUNNER_TEMP`.
+  - Every third-party action on the release path is pinned to a full commit SHA.
+  - The merge gate now runs the project export/import + managed-database live suite (with the
+    construens self-heal and cross-node gates), the managed-database root gates (cross-tenant
+    isolation with the adoption / incarnation / stale guards, `rls_session` on Postgres and MySQL,
+    Single-mode volume isolation and reconcile), the docker compute backend gates, the sync
+    blob-robustness gate and the admin / session capability gates — NixOS VM and crane checks,
+    one definition each — instead of only nightly, the release preflight or the disabled
+    capability workflow. The multi-binary preflight run no longer stops at the first failing
+    binary.
+
+## [0.78.0] — 2026-12-22
+
+0.78.0 — tagged but not released (the release preflight failed; its contents ship in 0.78.1).
 
 ## [0.77.3] — 2026-12-03
 

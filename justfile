@@ -320,7 +320,8 @@ bump-version version:
     perl -0pi -e 's/("name": "\@boatramp\/sdk",\s*"version": ")[^"]*"/${1}'"$v"'"/g' examples/handlers/*-js/package-lock.json
     # The Rust SDK examples (workspace-excluded, built with `--locked` in CI) lock the in-repo
     # boatramp-sdk / boatramp-sdk-macros path deps by version too.
-    perl -0pi -e 's/(name = "boatramp-sdk(?:-macros|-build)?"\nversion = ")[^"]*"/${1}'"$v"'"/g' examples/handlers/*/Cargo.lock
+    # (…and the in-repo boatramp-connect-frame / -connect-client the SDK pulls in.)
+    perl -0pi -e 's/(name = "boatramp-(?:sdk|sdk-macros|sdk-build|connect-frame|connect-client)"\nversion = ")[^"]*"/${1}'"$v"'"/g' examples/handlers/*/Cargo.lock examples/*/Cargo.lock
     # The codegen tool (its own workspace) locks the in-repo boatramp-sdk-build path dep by version.
     perl -0pi -e 's/(name = "boatramp-sdk-build"\nversion = ")[^"]*"/${1}'"$v"'"/g' tools/connect-codegen/Cargo.lock
     # Refresh the lockfiles' workspace-member versions.

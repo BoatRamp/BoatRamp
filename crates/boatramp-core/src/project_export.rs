@@ -167,6 +167,13 @@ pub fn scope_entries_to_project(
     entries
         .into_iter()
         .filter(|e| project_owns_key(&e.key, project) || referenced_siteconfig.contains(&e.key))
+        // Security + node-runtime state is never exported (an import would drop it anyway).
+        .filter(|e| {
+            !matches!(
+                import_class(&e.key, project),
+                Some(ImportClass::Security | ImportClass::Runtime)
+            )
+        })
         .collect()
 }
 
@@ -266,6 +273,272 @@ pub fn enforce_target_scoped_kv(
         ));
     }
     Ok(())
+}
+
+/// What [`vet_imported_kv`] did to an imported control-plane slice: the entries it dropped
+/// because they are security or node-runtime state a bundle must never write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VetReport {
+    /// Keys dropped as security / node-runtime state (never written).
+    pub stripped: Vec<String>,
+}
+
+/// How [`vet_imported_kv`] treats one family of an imported control-plane slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportClass {
+    /// Tenant data: carried, after its value decodes as this version's type.
+    Data,
+    /// Security state — what proves or grants something (managed-database credentials, their
+    /// ownership markers and leftover records, the system-principal activation marker, domain
+    /// ownership proofs): never imported; the target provisions / re-earns its own.
+    Security,
+    /// Node-runtime state the target derives for itself (observed replicas, placement, metering,
+    /// the managed-DNS ledger): never imported.
+    Runtime,
+}
+
+/// The import class of a key under the target's owned prefixes (see [`project_owned_prefixes`]),
+/// by family. `None` = a family this version does not know — the bundle is refused.
+#[must_use]
+pub fn import_class(key: &str, target: ProjectRef<'_>) -> Option<ImportClass> {
+    if crate::managed_sql_state::is_state_key(key) {
+        return Some(ImportClass::Security);
+    }
+    if let Some(rest) = key.strip_prefix(&format!("project/{target}/")) {
+        let family = rest.split('/').next().unwrap_or_default();
+        return match family {
+            "current-principal" | "domainverify" => Some(ImportClass::Security),
+            "compute_state" | "compute_placement" | "metering" | "dnsmanaged" => {
+                Some(ImportClass::Runtime)
+            }
+            "site"
+            | "current"
+            | "alias"
+            | "history"
+            | "sitecontexts"
+            | "secret"
+            | "tenant-secret"
+            | "tenant-secret-index"
+            | "dns-zone-cred"
+            | "email"
+            | "bus-webhook-sink"
+            | "config"
+            | "database"
+            | "compute"
+            | "functions"
+            | "blobnotify"
+            | "workflows" => Some(ImportClass::Data),
+            _ => None,
+        };
+    }
+    if key.starts_with(&format!("graphql/{target}/"))
+        || key.starts_with(&format!("hapq/{target}/"))
+        || key.starts_with("siteconfig/")
+    {
+        return Some(ImportClass::Data);
+    }
+    None
+}
+
+/// Whether `value` decodes as the type this version stores under `key` (a [`ImportClass::Data`]
+/// key of `target`). `Err` names what is wrong, never the value.
+fn decode_validate(key: &str, value: &[u8], target: ProjectRef<'_>) -> Result<(), String> {
+    fn json<T: serde::de::DeserializeOwned>(v: &[u8]) -> Result<T, String> {
+        serde_json::from_slice::<T>(v).map_err(|e| e.to_string())
+    }
+    fn text(v: &[u8]) -> Result<&str, String> {
+        let s = std::str::from_utf8(v).map_err(|_| "not UTF-8".to_string())?;
+        if s.trim().is_empty() || s.chars().any(char::is_control) {
+            return Err("not a single-line non-empty string".to_string());
+        }
+        Ok(s)
+    }
+    fn hex64(v: &[u8]) -> Result<(), String> {
+        let s = text(v)?.trim();
+        if s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Ok(())
+        } else {
+            Err("not a content hash".to_string())
+        }
+    }
+    if let Some(hash) = key.strip_prefix("siteconfig/") {
+        let cfg = crate::config::SiteConfig::from_json(value).map_err(|e| e.to_string())?;
+        if let Some(gw) = &cfg.gateway {
+            crate::gateway::validate_site_gateway(gw).map_err(|e| e.to_string())?;
+        }
+        let computed = hex::encode(Sha256::digest(value));
+        return if computed == hash {
+            Ok(())
+        } else {
+            Err("body does not hash to its key".to_string())
+        };
+    }
+    if let Some(rest) = key.strip_prefix(&format!("hapq/{target}/")) {
+        let query = std::str::from_utf8(value).map_err(|_| "not UTF-8".to_string())?;
+        return if hex::encode(Sha256::digest(query.as_bytes())) == rest {
+            Ok(())
+        } else {
+            Err("persisted query does not hash to its key".to_string())
+        };
+    }
+    if let Some(rest) = key.strip_prefix(&format!("graphql/{target}/")) {
+        /// Mirror of the server's subgraph-backend record.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+        #[allow(clippy::large_enum_variant)] // decoded once, then dropped
+        enum Backend {
+            Function,
+            Sql {
+                #[allow(dead_code)]
+                site: String,
+                #[allow(dead_code)]
+                config: crate::config::HandlerGraphqlDataConfig,
+            },
+        }
+        let family = rest.split('/').next().unwrap_or_default();
+        return match family {
+            "subgraph" | "pending" => std::str::from_utf8(value)
+                .map(|_| ())
+                .map_err(|_| "SDL is not UTF-8".to_string()),
+            "subgraph-hash" | "pending-hash" => text(value).map(|_| ()),
+            "subgraph-backend" => json::<Backend>(value).map(|_| ()),
+            "version" if rest == "version" => {
+                if value.len() == 8 {
+                    Ok(())
+                } else {
+                    Err("composition version is not 8 bytes".to_string())
+                }
+            }
+            _ => Err("unknown graphql record".to_string()),
+        };
+    }
+    let rest = key
+        .strip_prefix(&format!("project/{target}/"))
+        .ok_or_else(|| "outside the target project".to_string())?;
+    let segs: Vec<&str> = rest.split('/').collect();
+    match segs.as_slice() {
+        ["site", _] => hex64(value),
+        ["current", _] | ["alias", _, _] => text(value).map(|_| ()),
+        ["history", _] => json::<Vec<crate::deploy::HistoryEntry>>(value).map(|_| ()),
+        ["sitecontexts", _] => {
+            json::<std::collections::BTreeMap<String, String>>(value).map(|_| ())
+        }
+        ["secret", _] | ["tenant-secret", _, _] => {
+            if crate::secret_store::is_valid_secret_record(value) {
+                Ok(())
+            } else {
+                Err("not a sealed secret record".to_string())
+            }
+        }
+        ["tenant-secret-index", _] => {
+            if crate::secret_store::is_valid_tenant_name_index(value) {
+                Ok(())
+            } else {
+                Err("not a tenant secret-name index".to_string())
+            }
+        }
+        ["dns-zone-cred", _, _] => {
+            if crate::secret_store::is_valid_dns_cred_record(value) {
+                Ok(())
+            } else {
+                Err("not a sealed DNS credential record".to_string())
+            }
+        }
+        ["email", _] => {
+            if crate::email_config::EmailProfileStore::is_valid_record(value) {
+                Ok(())
+            } else {
+                Err("not an email profile record".to_string())
+            }
+        }
+        ["bus-webhook-sink", _] => json::<crate::config::WebhookSink>(value)?
+            .validate()
+            .map_err(|e| e.to_string()),
+        ["config", "tenancy"] => json::<crate::tenancy::TenancySchema>(value)?.validate(),
+        ["config", "backend_policy"] => {
+            json::<crate::compute::ProjectBackendPolicy>(value).map(|_| ())
+        }
+        ["config", "log_redaction"] => {
+            json::<crate::compute::ProjectLogRedaction>(value).map(|_| ())
+        }
+        ["database", _] => json::<crate::compute::ApplyDatabase>(value).map(|_| ()),
+        ["compute", _] => json::<crate::compute::ComputeWorkload>(value).map(|_| ()),
+        ["functions", _] => json::<crate::function::Function>(value).map(|_| ()),
+        ["functions", _, "versions", _] => {
+            json::<crate::function::FunctionVersion>(value).map(|_| ())
+        }
+        ["functions", _, "alias", _] | ["functions", _, "idem", _] => text(value).map(|_| ()),
+        ["functions", _, "triggers", _] => {
+            json::<crate::function::FunctionTrigger>(value).map(|_| ())
+        }
+        ["functions", _, "invocations", _] => {
+            json::<crate::function::Invocation>(value).map(|_| ())
+        }
+        ["blobnotify", ..] => crate::blob_notify::ManagedNotification::from_json(value)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        ["workflows", _] => json::<crate::workflow::Workflow>(value)?.validate(),
+        ["workflows", _, "runs", _] => json::<crate::workflow::WorkflowRun>(value).map(|_| ()),
+        _ => Err("unknown record kind".to_string()),
+    }
+}
+
+/// VET an imported control-plane KV slice — the trust boundary of `project import` / `project
+/// sync`, gated only `Project·Admin`: a bundle is attacker-controlled bytes, and these records are
+/// later READ (and acted on) by every part of the node. Applied after [`enforce_target_scoped_kv`]
+/// (so every key is the target's own), before anything is written.
+///
+/// 1. **Security and node-runtime state is dropped**, never written ([`import_class`]): managed-
+///    database credentials / ownership markers / leftover records (the target provisions its own —
+///    a copied credential would hand the importer a password to someone's roles), the
+///    system-principal activation marker, domain ownership proofs (re-earned by the target), and
+///    observed replica / placement / metering / DNS-ledger records (the target derives its own).
+/// 2. **Every remaining record must decode** as the type this version stores under its key
+///    (strict decoders included: tenancy, deny-unknown-fields, content-addressed hashes). A single
+///    record that does not — or a family this version does not know — REFUSES THE WHOLE BUNDLE
+///    (nothing written): a record the node cannot read would be HELD by every reader (a workload
+///    never reconciled, a prune refused) — a planted record could wedge the node.
+///
+/// Sealed payloads (secrets, the DNS credential, the SMTP password) are checked for their record
+/// shape; the payload itself is only verifiable by unsealing, which the reader does (fail closed).
+pub fn vet_imported_kv(
+    entries: &mut Vec<crate::kv::KvDumpEntry>,
+    target: ProjectRef<'_>,
+) -> Result<VetReport, String> {
+    let mut report = VetReport::default();
+    let mut bad: Vec<String> = Vec::new();
+    entries.retain(|e| match import_class(&e.key, target) {
+        Some(ImportClass::Security | ImportClass::Runtime) => {
+            report.stripped.push(e.key.clone());
+            false
+        }
+        Some(ImportClass::Data) => true,
+        None => {
+            bad.push(format!("{}: unknown record kind", e.key));
+            true
+        }
+    });
+    for e in entries.iter() {
+        if import_class(&e.key, target) == Some(ImportClass::Data)
+            && let Err(why) = decode_validate(&e.key, &e.value, target)
+        {
+            bad.push(format!("{}: {why}", e.key));
+        }
+    }
+    if !bad.is_empty() {
+        let shown: Vec<&str> = bad.iter().take(10).map(String::as_str).collect();
+        return Err(format!(
+            "control-plane KV import refused (nothing written): {} record(s) do not decode as this \
+             version's types — {}{}",
+            bad.len(),
+            shown.join("; "),
+            if bad.len() > shown.len() { "; …" } else { "" }
+        ));
+    }
+    Ok(report)
 }
 
 /// What a project bundle CARRIES — its control-plane SCOPE. The FIRST of the two orthogonal
@@ -775,6 +1048,7 @@ impl ImportReport {
 
 /// Why a project export/import failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ProjectExportError {
     /// The node has no managed-DB/compute context to export or import (no sql bindings /
     /// no compute backend) — the capability is not available here.
@@ -792,6 +1066,11 @@ pub enum ProjectExportError {
     /// (the commingle guard).
     #[error("{0}")]
     Commingle(String),
+    /// The bundle's own content was refused (nothing written): a control-plane record outside the
+    /// target's scope, one that does not decode as this version's type, a poisoned site config.
+    /// The caller's input is at fault — a `4xx`, never a server error.
+    #[error("{0}")]
+    Refused(String),
     /// Any other failure (a backend error, an engine dump/restore failure, a bundle error).
     #[error("{0}")]
     Other(String),
@@ -1139,7 +1418,7 @@ mod tests {
             "project/acme/site/web",
             "graphql/acme/subgraph/users",
             "hapq/acme/abc123",
-            "managed-sql-cred/acme/pg",
+            // NOT `managed-sql-cred/acme/pg`: managed-database security state is never exported.
             "siteconfig/HASHACME",
         ]
         .into_iter()
@@ -1426,6 +1705,84 @@ mod tests {
     /// them, leaving `current/` + `history/` (and everything else) untouched — the fail-closed
     /// neutralization every control-plane IMPORT/WRITE side applies so a `Project·Admin` seam can
     /// never GRANT a site the System principal.
+    fn entry(key: &str, value: &[u8]) -> crate::kv::KvDumpEntry {
+        crate::kv::KvDumpEntry {
+            key: key.to_string(),
+            value: value.to_vec(),
+            version: 1,
+        }
+    }
+
+    /// MEDIUM-1 (round 3): an imported control-plane slice DROPS managed-database security state,
+    /// other security / node-runtime state, and keeps tenant data — and REFUSES THE WHOLE SLICE when
+    /// any remaining record does not decode as this version's type or is of an unknown kind.
+    #[test]
+    fn vet_drops_security_state_and_refuses_undecodable_records() {
+        let target = ProjectRef::new("acme");
+        let hash = "a".repeat(64);
+        let mut entries = vec![
+            entry("managed-sql-cred/acme/pg/x", b"planted"),
+            entry("managed-sql-owned/acme/pg/x", b"planted"),
+            entry("managed-sql-orphan/acme/i/db", b"{}"),
+            entry("tenant-tombstone/acme/db", b"{}"),
+            entry("project/acme/current-principal/web", b"system:1"),
+            entry("project/acme/domainverify/web/victim.example", b"{}"),
+            entry("project/acme/compute_state/pg/0", b"{}"),
+            entry("project/acme/dnsmanaged/web/h", b"{}"),
+            entry("project/acme/site/web", hash.as_bytes()),
+            entry("project/acme/current/web", b"dep-1"),
+            entry("project/acme/config/tenancy", b"{}"),
+        ];
+        let report = vet_imported_kv(&mut entries, target).expect("valid slice");
+        let kept: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            kept,
+            vec![
+                "project/acme/site/web",
+                "project/acme/current/web",
+                "project/acme/config/tenancy"
+            ]
+        );
+        assert_eq!(report.stripped.len(), 8, "{:?}", report.stripped);
+
+        // One undecodable record (a workload with a field this version does not know), one of an
+        // unknown kind, and a site pointer that is not a hash: the WHOLE slice is refused, every
+        // offender named.
+        for bad in [
+            entry(
+                "project/acme/compute/web",
+                br#"{"version":1,"name":"web","active":"x","replicas":1,"newer":true}"#,
+            ),
+            entry("project/acme/config/k1", b"1"),
+            entry("project/acme/somefamily/x", b"1"),
+            entry("project/acme/site/web", b"not-a-hash"),
+            entry(
+                "project/acme/config/tenancy",
+                br#"{"tables":{},"tables":{}}"#,
+            ),
+            entry("siteconfig/0000", b"{}"),
+        ] {
+            let mut slice = vec![entry("project/acme/current/web", b"dep-1"), bad.clone()];
+            let err = vet_imported_kv(&mut slice, target).expect_err(&bad.key);
+            assert!(err.contains(&bad.key), "{err}");
+            assert!(err.contains("refused (nothing written)"), "{err}");
+        }
+    }
+
+    /// Export never carries security / node-runtime state either.
+    #[test]
+    fn export_scope_excludes_security_and_runtime_state() {
+        let entries = vec![
+            entry("managed-sql-cred/acme/pg/x", b"s"),
+            entry("project/acme/domainverify/web/h", b"{}"),
+            entry("project/acme/compute_state/pg/0", b"{}"),
+            entry("project/acme/current/web", b"dep"),
+        ];
+        let kept = scope_entries_to_project(entries, ProjectRef::new("acme"));
+        let keys: Vec<&str> = kept.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["project/acme/current/web"]);
+    }
+
     #[test]
     fn strip_system_principal_markers_drops_only_the_marker() {
         let mut entries = vec![

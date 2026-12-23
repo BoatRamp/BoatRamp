@@ -222,8 +222,16 @@ async fn docker_single_tenant_drop_reclaims_volume_and_reprovision_authenticates
     for handle in &outcome.handles {
         let _ = backend.stop(handle).await;
     }
-    // Reclaim the named volume on either outcome (idempotent; `Ok(false)` if already gone).
-    let _ = backend.remove_volume(&workload).await;
+    // Reclaim the named volume on either outcome (idempotent; `Ok(false)` if already gone). It
+    // carries the project's incarnation (`<workload>-<12 hex>`), so match on the workload prefix.
+    if let Ok(vols) = backend.list_volumes().await {
+        for v in vols
+            .iter()
+            .filter(|v| v.name == workload || v.name.starts_with(&format!("{workload}-")))
+        {
+            let _ = backend.remove_volume(&v.name).await;
+        }
+    }
 
     outcome
         .result
@@ -299,6 +307,9 @@ async fn drive(
     // `initdb`s the APP user with EXACTLY the credential the resolver will present).
     let handle = launch_from_registered_spec(deploy, creds, backend, &workload_name).await?;
     handles.push(handle);
+    // The named volume the registered spec stages: keyed to the workload AND the project's
+    // incarnation (`<workload>-<12 hex>`), read back from what `provision_tenant` registered.
+    let volume_name = registered_volume_name(deploy, &workload_name).await?;
 
     // === Assertion 2: the SHIPPED resolver authenticates (reachable on the published
     // host-loopback port, credential the container was initdb'd with). ===
@@ -310,7 +321,7 @@ async fn drive(
         ));
     }
     let old_pw = creds
-        .password(TENANT, &workload_name)
+        .mint(TENANT, &workload_name, true)
         .await
         .map_err(|e| format!("read the pre-drop credential: {e}"))?;
     eprintln!("assertion 2: resolver SELECT current_user = {user_before:?} (reachable)  OK");
@@ -320,10 +331,10 @@ async fn drive(
     // afresh. ===
     // Pre-check: the backend reports the named volume `boatramp-<workload>` (listed under
     // its boatramp name — the `boatramp-` prefix stripped), proving it was staged.
-    if !backend_lists_volume(backend, &workload_name).await? {
+    if !backend_lists_volume(backend, &volume_name).await? {
         return Err(format!(
             "pre-drop: the docker backend should list the tenant's named volume \
-             {workload_name:?} (it was staged at launch)"
+             {volume_name:?} (it was staged at launch)"
         ));
     }
 
@@ -343,9 +354,9 @@ async fn drive(
     // The named volume must be GONE — the stale-credential cluster can no longer be
     // re-attached (a docker backend without `remove_volume`, the pre-fix state, would
     // leave this listed).
-    if backend_lists_volume(backend, &workload_name).await? {
+    if backend_lists_volume(backend, &volume_name).await? {
         return Err(format!(
-            "PAPERCUT: the drop left the docker named volume {workload_name:?} behind — a \
+            "PAPERCUT: the drop left the docker named volume {volume_name:?} behind — a \
              same-name re-provision would re-attach the stale, old-credential cluster (the \
              docker backend's `remove_volume` reclaim did not fire)"
         ));
@@ -358,14 +369,14 @@ async fn drive(
     {
         return Err("the drop did not remove the tenant's workload desired-state".to_string());
     }
-    eprintln!("assertion 3a: drop reclaimed the FLAT docker named volume {workload_name:?}  OK");
+    eprintln!("assertion 3a: drop reclaimed the FLAT docker named volume {volume_name:?}  OK");
 
     // Re-provision the SAME tenant: a FRESH credential (the drop deleted the old sealed one).
     provision_tenant(deploy, kv, envelope, &binding, TENANT, "")
         .await
         .map_err(|e| format!("re-provision after drop: {e}"))?;
     let new_pw = creds
-        .password(TENANT, &workload_name)
+        .mint(TENANT, &workload_name, true)
         .await
         .map_err(|e| format!("read the re-provisioned credential: {e}"))?;
     if new_pw == old_pw {
@@ -392,6 +403,25 @@ async fn drive(
     );
 
     Ok(())
+}
+
+/// The data-volume name of the tenant's registered Single workload (its active spec's first
+/// volume) — what the docker backend stages as `boatramp-<name>`.
+async fn registered_volume_name(
+    deploy: &DeployStore,
+    workload_name: &str,
+) -> Result<String, String> {
+    let workload = deploy
+        .get_compute_workload(ProjectRef::new(TENANT), workload_name)
+        .await
+        .map_err(|e| format!("read workload: {e}"))?
+        .ok_or_else(|| "the per-tenant Single workload is not registered".to_string())?;
+    deploy
+        .get_compute_spec(&workload.active)
+        .await
+        .map_err(|e| format!("read spec: {e}"))?
+        .and_then(|spec| spec.volumes.first().map(|v| v.name.clone()))
+        .ok_or_else(|| "the managed Single spec must carry a data volume".to_string())
 }
 
 /// Whether the docker backend's `list_volumes` reports a volume by its boatramp `name`
@@ -431,7 +461,7 @@ async fn launch_from_registered_spec(
         .ok_or_else(|| "the workload's active spec is missing".to_string())?;
 
     let tenant_pw = creds
-        .password(TENANT, workload_name)
+        .mint(TENANT, workload_name, true)
         .await
         .map_err(|e| format!("resolve per-tenant credential: {e}"))?;
     // Apply the SAME rootless privilege directive production's reconcile applies to a

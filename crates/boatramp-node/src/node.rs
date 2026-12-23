@@ -430,6 +430,10 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // when the operator posture allows it. A minted capability is verified against the same fleet
     // signer as the session cookie (wired just above), so this only enables the mint path + the TTL
     // ceiling; posture-off (or a zero ceiling) ⇒ not offered (a guest `mint` is access-denied).
+    // Whether a target capability minted before project incarnations existed is still redeemed on
+    // a pre-0.78 project (`honour_unbound_tokens`).
+    #[cfg(feature = "handlers")]
+    handlers.set_honour_unbound_credentials(options.posture.honour_unbound_tokens);
     #[cfg(feature = "capability")]
     if options.posture.allow_guest_mint_capability {
         handlers.set_capability_minting(options.posture.max_guest_capability_ttl_secs);
@@ -520,6 +524,14 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // so a function granted `invoke` can call a sibling in-process (FI).
     #[cfg(feature = "handlers")]
     handlers.set_invoker(deploy.clone());
+    // A project delete purges the project's blob objects + per-site SQL databases too, and a
+    // project cannot be created over what an earlier project of the name left there.
+    #[cfg(feature = "handlers")]
+    deploy.set_project_data_purger(Arc::new(crate::project_data::NodeProjectDataPurger::new(
+        handlers.blob_backends(),
+        handlers.raw_default_blob_backend(),
+        handlers.sql_backends(),
+    )));
 
     // Compute reconcile loop. Single-node is always the "leader". Backends are
     // built from the `[compute]` config + capability detection; a no-op when none
@@ -625,6 +637,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
         let shim = boatramp_server::sql_shim::spawn_sql_shim(
             handlers.sql_backends(),
             config.compute.as_ref().and_then(|c| c.sql_shim_url.clone()),
+            Some(kv.clone()),
         )
         .await;
         #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
@@ -682,6 +695,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                 .as_ref()
                 .and_then(|c| c.blob_shim_max_object_bytes),
             mint_slot,
+            Some(kv.clone()),
         )
         .await
     };
@@ -700,6 +714,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
             .compute
             .as_ref()
             .and_then(|c| c.messaging_shim_url.clone()),
+        Some(kv.clone()),
     )
     .await;
     #[cfg(not(feature = "handlers"))]
@@ -778,6 +793,9 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // one on hard-drop.
     #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
     let reaper_envelope = secrets_envelope.clone();
+    // …and one for the operator leftover verbs (`db leftovers reap` drops with the superuser).
+    #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+    let leftovers_envelope = secrets_envelope.clone();
     // …and a clone for the declarative managed-database capability (#501 Stage B): it
     // provisions the declared DB + seals its credential server-side, so it needs a real
     // envelope; wired only when one is present (fail-closed like every managed-DB path).
@@ -1198,6 +1216,12 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
         }
     };
 
+    // The tombstone reaper retries a failed Single teardown, which stops the tenant's container
+    // and reclaims its volume — it needs the backends too (cloned before the reconcile takes them).
+    #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+    let reaper_backends = Some(compute_backends.clone());
+    #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+    let leftovers_backends = Some(compute_backends.clone());
     let compute_reconcile = boatramp_server::spawn_compute_reconcile(
         deploy.clone(),
         compute_backends,
@@ -1214,27 +1238,23 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     );
 
     // Tenant tombstone reaper: leader-gated hard-drop of soft-deleted Shared-Postgres
-    // tenants past their grace window (safe deprovision — see `tenant_sql`). Wired only
-    // when a compute-backed managed database + a secrets envelope are both present
-    // (same gating as the deprovisioner); each tombstone carries its own server +
-    // superuser, so the reaper needs no per-binding config. A `0` grace never writes a
-    // tombstone, so the sweep is simply inert then.
+    // tenants past their grace window, and retry of failed teardowns (safe deprovision — see
+    // `tenant_sql`). Wired whenever a secrets envelope is present (same gating as the
+    // deprovisioner): a project's OWN declared databases are torn down — and so may leave
+    // records — even on a node with no node-level `sql` bindings. Each record carries its own
+    // server + superuser (a failed teardown its binding), so the reaper needs no per-binding
+    // config; with nothing recorded the sweep is inert.
     #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
-    let tombstone_reaper: Option<tokio::task::JoinHandle<()>> = config
-        .handlers
-        .as_ref()
-        .and_then(|h| h.bindings.sql.as_ref())
-        .filter(|sql| !sql.databases.is_empty())
-        .zip(reaper_envelope)
-        .map(|(_sql, envelope)| {
-            crate::tenant_sql::spawn_tenant_tombstone_reaper(
-                deploy.clone(),
-                kv.clone(),
-                envelope,
-                is_leader.clone(),
-                crate::tenant_sql::TOMBSTONE_REAPER_TICK,
-            )
-        });
+    let tombstone_reaper: Option<tokio::task::JoinHandle<()>> = reaper_envelope.map(|envelope| {
+        crate::tenant_sql::spawn_tenant_tombstone_reaper(
+            deploy.clone(),
+            kv.clone(),
+            envelope,
+            reaper_backends,
+            is_leader.clone(),
+            crate::tenant_sql::TOMBSTONE_REAPER_TICK,
+        )
+    });
     #[cfg(not(any(feature = "sql-postgres", feature = "sql-mysql")))]
     let tombstone_reaper: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -1436,6 +1456,17 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     options.snapshot_store = snapshot_store;
     // The orphaned-replica reaper backs `POST /api/compute/maintenance/reap` (System·Admin).
     options.compute_reaper = Some(compute_reaper);
+    #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+    {
+        options.managed_db_leftovers = leftovers_envelope.map(|envelope| {
+            Arc::new(crate::tenant_sql::NodeManagedDbLeftovers::new(
+                deploy.clone(),
+                kv.clone(),
+                envelope,
+                leftovers_backends,
+            )) as Arc<dyn boatramp_core::sql::ManagedDbLeftovers>
+        });
+    }
     // The internal secret store backs the admin secrets API (set/list/delete). Not
     // handlers-gated — it must be reachable even on a lean node.
     options.secret_store = secret_store;

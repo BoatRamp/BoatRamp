@@ -139,7 +139,7 @@ the TXT record or token file is published the host goes live on its own — no
   posture is deliberately not a runtime change):
 
   ```ron
-  security: ( require_domain_verification: false ),
+  security: ( overrides: ( require_domain_verification: false ) ),
   ```
 
 - Attach **one** host without a proof — an **admin-only** override that asserts

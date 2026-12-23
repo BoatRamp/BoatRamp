@@ -133,6 +133,8 @@ fn build_app_routers(
     // The orphaned-replica reaper (node-health-alerting Stage 2) — `None` ⇒ the reap
     // endpoint fails closed with a 501. Backs `POST /api/compute/maintenance/reap`.
     let compute_reaper_cap = options.compute_reaper.clone();
+    // The managed-database leftover verbs — `None` ⇒ the endpoints fail closed with a 501.
+    let db_leftovers_cap = options.managed_db_leftovers.clone();
     // The project-scoped internal secret store (`None` when no `[secrets]` envelope
     // is configured — the admin secrets endpoints then fail closed with a clear 501).
     // Rides as an `api` extension read by the secrets handlers; not handlers-gated.
@@ -157,6 +159,10 @@ fn build_app_routers(
     // posture forward). Enforced in `Auth::authorize` against the presented channel
     // key the serving stack surfaces.
     let auth = auth.with_channel_binding(posture.require_channel_bound_tokens);
+    // Whether a pre-0.78 role token (no project incarnation bindings) keeps its grants on a project
+    // created before 0.78 (`honour_unbound_tokens`; on by default — turn it off once every such
+    // token has been re-minted, see `boatramp_unbound_token_uses_total`).
+    let auth = auth.with_unbound_tokens(posture.honour_unbound_tokens);
     // The listener's own scheme, for deriving the request scheme when
     // `X-Forwarded-Proto` isn't from a trusted proxy.
     let served_over_tls = ServedOverTls(options.served_over_tls);
@@ -549,6 +555,27 @@ fn build_app_routers(
         // handler; dry-run by default. `maintenance/reap` is swept by the existing
         // `maintenance/*` matcher, so authz needs no new arm.
         .route("/api/compute/maintenance/reap", post(compute_reap))
+        // Managed-database leftovers (soft-deleted databases + failed teardowns, bound to the
+        // incarnation that left them): list / reap / recover / forget. System·Admin via the same
+        // `maintenance/*` matcher, re-asserted in the handlers.
+        .route(
+            "/api/compute/maintenance/db-leftovers",
+            get(db_leftovers_list),
+        )
+        .route(
+            "/api/compute/maintenance/db-leftovers/{action}",
+            post(db_leftover_action),
+        )
+        // Operator acknowledgements of undecodable records (prune / reaper / force-delete stop
+        // holding an acknowledged one). System·Admin via `maintenance/*`, re-asserted + audited.
+        .route(
+            "/api/compute/maintenance/undecodable-acks",
+            get(undecodable_acks_list).post(undecodable_ack),
+        )
+        .route(
+            "/api/compute/maintenance/undecodable-acks/withdraw",
+            post(undecodable_ack_withdraw),
+        )
         .route(
             "/api/compute/{name}",
             get(get_compute).put(put_compute).delete(delete_compute),
@@ -1033,6 +1060,7 @@ fn build_app_routers(
         .layer(Extension(compute_control_cap))
         .layer(Extension(snapshot_store_cap))
         .layer(Extension(compute_reaper_cap))
+        .layer(Extension(db_leftovers_cap))
         .layer(Extension(secret_store_cap))
         .layer(Extension(tenant_secret_store_cap))
         .layer(Extension(email_store_cap))

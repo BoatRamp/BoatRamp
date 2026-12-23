@@ -1796,9 +1796,78 @@ pub async fn remove_voter(
     Ok(())
 }
 
+/// How long a fresh read waits for its replicated barrier to apply on this node.
+const FRESH_BARRIER_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::from_secs(10)
+};
+
 #[async_trait::async_trait]
 impl boatramp_core::kv::KvStore for RaftKv {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, boatramp_core::kv::KvError> {
+        Ok(self.state.get(key).await)
+    }
+
+    async fn get_fresh(&self, key: &str) -> Result<Option<Vec<u8>>, boatramp_core::kv::KvError> {
+        // Linearizable: catch this node's applied state up to the leader's read index first, so
+        // a follower never answers from behind a committed write. Where that cannot be
+        // established locally, commit a replicated barrier and wait for it to apply HERE — every
+        // write committed before the call precedes it in the log.
+        let view = self
+            .forward
+            .ensure_linearizable()
+            .await
+            .map_err(|e| boatramp_core::kv::KvError::Backend(e.to_string()))?;
+        if view == LocalView::NeedsBarrier {
+            // A unique key per barrier (randomly-seeded std hashers + a process counter; no
+            // crypto needed — it only has to differ from every other node's barrier).
+            use std::hash::{BuildHasher, Hasher};
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            h.write_u32(std::process::id());
+            let mut h2 = std::collections::hash_map::RandomState::new().build_hasher();
+            h2.write_u64(h.finish());
+            let barrier = format!("_cp/kvfresh/{:016x}{:016x}", h.finish(), h2.finish());
+            self.propose(WriteOp::Put {
+                key: barrier.clone(),
+                value: Vec::new(),
+            })
+            .await?;
+            let deadline = std::time::Instant::now() + FRESH_BARRIER_WAIT;
+            let mut metrics = self.forward.local_metrics();
+            loop {
+                if let Some(rx) = metrics.as_mut() {
+                    rx.borrow_and_update();
+                }
+                if self.state.get(&barrier).await.is_some() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    // The barrier key is cleaned up on this path too (best-effort, like below).
+                    let _ = self.propose(WriteOp::Delete { key: barrier }).await;
+                    return Err(boatramp_core::kv::KvError::Backend(
+                        "fresh read: the replicated barrier did not apply on this node in time"
+                            .to_string(),
+                    ));
+                }
+                match metrics.as_mut() {
+                    Some(rx) => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(200),
+                            rx.changed(),
+                        )
+                        .await;
+                    }
+                    None => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                }
+            }
+            let value = self.state.get(key).await;
+            // Best-effort cleanup; a leftover barrier key is inert (reserved `_cp/` keyspace).
+            let _ = self.propose(WriteOp::Delete { key: barrier }).await;
+            return Ok(value);
+        }
         Ok(self.state.get(key).await)
     }
 
@@ -2087,6 +2156,130 @@ mod tests {
         );
         assert_eq!(now_ok, WriteResponse::Admitted(AdmitOutcome::Admitted));
         assert!(data.contains_key(&trust_key_hex(7, "dd04")), "re-admitted");
+    }
+
+    /// LOW-3 (round 4): a FRESH read on a follower whose applied state LAGS a committed write never
+    /// answers from behind it — it commits a replicated barrier and waits for it to apply locally
+    /// (here, the lagged write applies together with the barrier) — while a plain read returns the
+    /// lagging value. An ownership decision is never made on a stale view.
+    #[tokio::test]
+    async fn get_fresh_on_a_lagging_follower_waits_for_a_barrier() {
+        use std::sync::Mutex as StdMutex;
+        /// A follower's applied state: `pending` holds a write committed on the leader but not yet
+        /// applied here; it applies with the next committed entry (the barrier).
+        #[derive(Default)]
+        struct Lagging {
+            applied: StdMutex<BTreeMap<String, Vec<u8>>>,
+            pending: StdMutex<Vec<(String, Vec<u8>)>>,
+        }
+        #[async_trait::async_trait]
+        impl AppliedState for Lagging {
+            async fn get(&self, key: &str) -> Option<Vec<u8>> {
+                self.applied.lock().unwrap().get(key).cloned()
+            }
+            async fn list_prefix(&self, prefix: &str) -> Vec<String> {
+                self.applied
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect()
+            }
+        }
+        struct FollowerForwarder(Arc<Lagging>);
+        #[async_trait::async_trait]
+        impl Forwarder for FollowerForwarder {
+            async fn commit(&self, op: WriteOp) -> Result<WriteResponse, ForwardError> {
+                let state = &self.0;
+                let mut applied = state.applied.lock().unwrap();
+                for (k, v) in state.pending.lock().unwrap().drain(..) {
+                    applied.insert(k, v);
+                }
+                match op {
+                    WriteOp::Put { key, value } => {
+                        applied.insert(key, value);
+                    }
+                    WriteOp::Delete { key } => {
+                        applied.remove(&key);
+                    }
+                    _ => {}
+                }
+                Ok(WriteResponse::Kv)
+            }
+            async fn ensure_linearizable(&self) -> Result<LocalView, ForwardError> {
+                Ok(LocalView::NeedsBarrier)
+            }
+        }
+        let state = Arc::new(Lagging::default());
+        state
+            .applied
+            .lock()
+            .unwrap()
+            .insert("projectinc/x".into(), b"old".to_vec());
+        state
+            .pending
+            .lock()
+            .unwrap()
+            .push(("projectinc/x".into(), b"new".to_vec()));
+        let kv = RaftKv::new(Arc::new(FollowerForwarder(state.clone())), state.clone());
+        use boatramp_core::kv::KvStore as _;
+        assert_eq!(
+            kv.get("projectinc/x").await.unwrap().as_deref(),
+            Some(&b"old"[..])
+        );
+        assert_eq!(
+            kv.get_fresh("projectinc/x").await.unwrap().as_deref(),
+            Some(&b"new"[..]),
+            "a fresh read reflects every write committed before it"
+        );
+        assert!(
+            state.list_prefix("_cp/kvfresh/").await.is_empty(),
+            "the barrier key is cleaned up"
+        );
+    }
+
+    /// LOW (round 5): a fresh read whose barrier never applies here times out with an error — and
+    /// still removes its barrier key (never left behind in `_cp/kvfresh/`).
+    #[tokio::test]
+    async fn get_fresh_cleans_up_its_barrier_on_timeout() {
+        use std::sync::Mutex as StdMutex;
+        #[derive(Default)]
+        struct Never {
+            deleted: StdMutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl AppliedState for Never {
+            async fn get(&self, _: &str) -> Option<Vec<u8>> {
+                None
+            }
+            async fn list_prefix(&self, _: &str) -> Vec<String> {
+                Vec::new()
+            }
+        }
+        struct Stuck(Arc<Never>);
+        #[async_trait::async_trait]
+        impl Forwarder for Stuck {
+            async fn commit(&self, op: WriteOp) -> Result<WriteResponse, ForwardError> {
+                // Committed, but never applied on this node.
+                if let WriteOp::Delete { key } = op {
+                    self.0.deleted.lock().unwrap().push(key);
+                }
+                Ok(WriteResponse::Kv)
+            }
+            async fn ensure_linearizable(&self) -> Result<LocalView, ForwardError> {
+                Ok(LocalView::NeedsBarrier)
+            }
+        }
+        let state = Arc::new(Never::default());
+        let kv = RaftKv::new(Arc::new(Stuck(state.clone())), state.clone());
+        use boatramp_core::kv::KvStore as _;
+        assert!(kv.get_fresh("projectinc/x").await.is_err());
+        let deleted = state.deleted.lock().unwrap().clone();
+        assert!(
+            deleted.len() == 1 && deleted[0].starts_with("_cp/kvfresh/"),
+            "the barrier is deleted on the timeout path: {deleted:?}"
+        );
     }
 
     /// Spin up an in-process 3-node cluster, elect a leader, replicate a write,

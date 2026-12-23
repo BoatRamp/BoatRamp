@@ -392,7 +392,7 @@ async fn rls_cold_boot_serve_path_provisions_the_app_role_then_serves() {
     // The base superuser credential is UNCHANGED (provision-then-serve never rotates it).
     assert_eq!(
         ManagedSqlCredentials::new(kv.clone(), envelope.clone())
-            .password(DEFAULT_PROJECT, COMPUTE)
+            .mint(DEFAULT_PROJECT, COMPUTE, true)
             .await
             .unwrap(),
         su_pw,
@@ -450,7 +450,7 @@ async fn rls_live_apply_engages_via_serving_cache_invalidation() {
     // SAME password — so the provisioning/serve connections (which connect as `<DB_NAME>`)
     // authenticate, exactly as a turnkey-initdb'd container would.
     let su2 = creds
-        .password(DEFAULT_PROJECT, &workload)
+        .mint(DEFAULT_PROJECT, &workload, true)
         .await
         .expect("mint the cell superuser credential");
     su.run_script(&format!(

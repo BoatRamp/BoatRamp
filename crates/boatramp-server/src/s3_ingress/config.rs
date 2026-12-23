@@ -86,6 +86,9 @@ pub struct S3IngressState {
     pub guard: Arc<crate::limits::UploadGuard>,
     /// Opt-in `cti` revocation on the verify path: when `true`, verified sessions additionally check
     /// `authz/revoked/<cti>`. Off by default to keep the stateless fast path (PLAN credential model).
+    /// Whether a session minted before project incarnations existed (no binding) still writes into
+    /// a project created before 0.78 — the `honour_unbound_tokens` posture knob (default on).
+    pub honour_unbound_sessions: bool,
     pub revocation_enabled: bool,
     /// The global default per-container object-size ceiling (bytes). `None` ⇒ unbounded (still bounded
     /// by the `UploadGuard`'s `max_upload_bytes` and each credential's own `max_bytes`).
@@ -113,11 +116,19 @@ impl S3IngressState {
             deploy,
             guard,
             revocation_enabled: false,
+            honour_unbound_sessions: true,
             default_max_object_bytes: None,
             default_max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_UPLOADS_PER_CONTAINER,
             default_staging_gc_ttl: DEFAULT_STAGING_GC_TTL,
             container_policies: HashMap::new(),
         }
+    }
+
+    /// Whether an unbound (pre-0.78) session is still honoured on a pre-0.78 project — the
+    /// `honour_unbound_tokens` posture knob.
+    pub fn with_unbound_sessions(mut self, honour: bool) -> Self {
+        self.honour_unbound_sessions = honour;
+        self
     }
 
     /// Enable opt-in `cti` revocation on the verify path.

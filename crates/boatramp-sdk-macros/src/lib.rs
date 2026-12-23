@@ -139,19 +139,32 @@ fn parse_trigger(input: ParseStream<'_>) -> syn::Result<serde_json::Value> {
     let target: LitStr = content.parse()?;
     let value = target.value();
     let mut group = String::new();
+    let mut tolerance: Option<u64> = None;
     if content.peek(Token![,]) {
         content.parse::<Token![,]>()?;
         if !content.is_empty() {
             let key: Ident = content.parse()?;
-            if key != "group" || kind != "queue" {
+            content.parse::<Token![=]>()?;
+            if key == "group" && kind == "queue" {
+                let g: LitStr = content.parse()?;
+                group = g.value();
+            } else if key == "tolerance_secs" && kind == "webhook" {
+                let t: syn::LitInt = content.parse()?;
+                let secs: u64 = t.base10_parse()?;
+                if secs == 0 {
+                    return Err(syn::Error::new(
+                        t.span(),
+                        "a replay window is at least 1 second",
+                    ));
+                }
+                tolerance = Some(secs);
+            } else {
                 return Err(syn::Error::new(
                     key.span(),
-                    "only `queue(\"<topic>\", group = \"<group>\")` takes a second argument",
+                    "only `queue(\"<topic>\", group = \"<group>\")` and \
+                     `webhook(\"<secret>\", tolerance_secs = <n>)` take a second argument",
                 ));
             }
-            content.parse::<Token![=]>()?;
-            let g: LitStr = content.parse()?;
-            group = g.value();
             if content.peek(Token![,]) {
                 content.parse::<Token![,]>()?;
             }
@@ -191,7 +204,13 @@ fn parse_trigger(input: ParseStream<'_>) -> syn::Result<serde_json::Value> {
                      admitted only on a single-tenant node",
                 ));
             }
-            serde_json::json!({"on": "webhook", "secret_env": value})
+            let mut o = serde_json::json!({"on": "webhook", "secret_env": value});
+            if let Some(t) = tolerance {
+                // The replay window the handler REQUIRES: the deploy must set
+                // `--webhook-timestamp-tolerance-secs` to at most this.
+                o["timestamp_tolerance_secs"] = t.into();
+            }
+            o
         }
         other => {
             return Err(syn::Error::new(

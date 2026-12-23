@@ -118,6 +118,9 @@ fn relay_body(src_project: &str, read: &serde_json::Value, excludes: &[&str]) ->
     })
 }
 
+/// The persisted query `query { ok }` under its SHA-256 (the safelist key shape).
+const HAPQ_KEY: &str = "hapq/acme/58fb3fac0e76acf3ea54c3dc2bf3ac803e4fe02a2fb792b10b70fba6f1fde8c8";
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "capability gate: run via ci.yml / capability.yml live-gate-kv-stratum-sync or with --ignored"]
 async fn kv_stratum_sync_gate() {
@@ -129,16 +132,23 @@ async fn kv_stratum_sync_gate() {
     src.kv
         .put(
             "project/acme/config/tenancy",
-            br#"{"schema":"acme-v1"}"#.to_vec(),
+            // A real tenancy schema record (what `PUT /api/tenancy` stores and an export carries) —
+            // the sync vets every record as this version's type.
+            br#"{"default_tenant_key":"acme_tenant","tables":{}}"#.to_vec(),
         )
         .await
         .unwrap();
     src.kv
-        .put("graphql/acme/web", b"type Query { ok: Boolean }".to_vec())
+        // Real record shapes (the sync vets each as this version's type): a subgraph's SDL under
+        // `graphql/<p>/subgraph/<name>`, and a persisted query keyed by its own SHA-256.
+        .put(
+            "graphql/acme/subgraph/web",
+            b"type Query { ok: Boolean }".to_vec(),
+        )
         .await
         .unwrap();
     src.kv
-        .put("hapq/acme/sha-abc", b"query { ok }".to_vec())
+        .put(HAPQ_KEY, b"query { ok }".to_vec())
         .await
         .unwrap();
     // acme history for two sites: `web` (will be coherent on the dest) + `ghost` (will NOT be).
@@ -156,7 +166,7 @@ async fn kv_stratum_sync_gate() {
     src.kv
         .put(
             "project/acme/history/web",
-            br#"[{"id":"deploy-web-1"}]"#.to_vec(),
+            br#"[{"id":"deploy-web-1","at":1}]"#.to_vec(),
         )
         .await
         .unwrap();
@@ -167,7 +177,7 @@ async fn kv_stratum_sync_gate() {
     src.kv
         .put(
             "project/acme/history/ghost",
-            br#"[{"id":"deploy-ghost-1"}]"#.to_vec(),
+            br#"[{"id":"deploy-ghost-1","at":1}]"#.to_vec(),
         )
         .await
         .unwrap();
@@ -175,13 +185,13 @@ async fn kv_stratum_sync_gate() {
     src.kv
         .put(
             "project/globex/config/tenancy",
-            br#"{"schema":"globex-SECRET"}"#.to_vec(),
+            br#"{"default_tenant_key":"globex_SECRET","tables":{}}"#.to_vec(),
         )
         .await
         .unwrap();
     src.kv
         .put(
-            "graphql/globex/web",
+            "graphql/globex/subgraph/web",
             b"type Query { secret: String }".to_vec(),
         )
         .await
@@ -202,7 +212,7 @@ async fn kv_stratum_sync_gate() {
     // ============================================================================================
     for (piece, keys) in [
         ("settings", vec!["project/acme/config/tenancy"]),
-        ("graphql", vec!["graphql/acme/web", "hapq/acme/sha-abc"]),
+        ("graphql", vec!["graphql/acme/subgraph/web", HAPQ_KEY]),
     ] {
         let (st, read) = read_stratum(&src.app, "acme", piece).await;
         assert_eq!(st, StatusCode::OK, "source read of {piece} is 200");

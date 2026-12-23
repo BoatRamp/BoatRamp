@@ -330,6 +330,57 @@ pub(crate) fn data_used_pct(_dir: &std::path::Path) -> Option<f64> {
     None
 }
 
+/// One firing condition per source that currently holds undecodable records (see
+/// [`boatramp_core::health_alert::held_records`]). The message names up to five keys — the
+/// operator's own control-plane keys, never a value.
+pub(crate) fn held_records_firing(
+    held: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> Vec<FiringCondition> {
+    held.iter()
+        .filter(|(_, keys)| !keys.is_empty())
+        .map(|(source, keys)| {
+            let shown: Vec<&str> = keys.iter().take(5).map(String::as_str).collect();
+            let more = if keys.len() > shown.len() {
+                ", …"
+            } else {
+                ""
+            };
+            // A compute workload whose binding env vars collide rides the same registry.
+            if let Some(workload) =
+                source.strip_prefix(boatramp_core::health_alert::COMPUTE_ENV_COLLISION_SOURCE)
+            {
+                return FiringCondition {
+                    signal: signal::COMPUTE_ENV_COLLISION,
+                    subject: workload.to_string(),
+                    severity: AlertSeverity::Warning,
+                    current_value: keys.len() as f64,
+                    threshold: 0.0,
+                    message: format!(
+                        "compute workload {workload}: {} binding env var(s) collide with another \
+                         binding or an `env` literal, so only the first value reaches the \
+                         workload: {}{more} — give each binding its own `url_env`",
+                        keys.len(),
+                        shown.join(", "),
+                    ),
+                };
+            }
+            FiringCondition {
+                signal: signal::UNDECODABLE_RECORDS,
+                subject: source.clone(),
+                severity: AlertSeverity::Warning,
+                current_value: keys.len() as f64,
+                threshold: 0.0,
+                message: format!(
+                    "{} stored record(s) this node cannot decode are held (kept, not acted on): \
+                     {}{more}",
+                    keys.len(),
+                    shown.join(", "),
+                ),
+            }
+        })
+        .collect()
+}
+
 /// The disk firing condition, if `/data` is over a threshold. Critical wins over warn.
 pub(crate) fn disk_firing(cfg: &AlertsConfig, used_pct: f64) -> Option<FiringCondition> {
     if !cfg.disk.enabled() {
@@ -581,6 +632,36 @@ async fn deliver_event(deps: &HealthAlertDeps, cfg: &AlertsConfig, event: &Alert
     any_ok || !any_channel
 }
 
+/// The DESIRED `(project, workload)` set the managed-SQL replica-health signal judges against. A
+/// HELD workload (its record cannot be decoded by this build, e.g. a newer version wrote it) is
+/// still desired — kept in the set so its replicas are never judged orphaned — and warned about so
+/// it gets repaired. One such record never empties the set for every other workload; only an
+/// unreadable STORE does (warned).
+async fn desired_workloads(deploy: &DeployStore) -> std::collections::BTreeSet<(String, String)> {
+    match deploy.list_compute_workloads_all().await {
+        Ok(ws) => {
+            for h in &ws.held {
+                tracing::warn!(
+                    project = %h.project,
+                    workload = %h.name,
+                    key = %h.key,
+                    "node-health alert: a compute workload record cannot be decoded (newer \
+                     version?) — treated as desired (held)"
+                );
+            }
+            ws.rows
+                .into_iter()
+                .map(|(p, w)| (p, w.name))
+                .chain(ws.held.into_iter().map(|h| (h.project, h.name)))
+                .collect()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "node-health alert: desired-workload read failed");
+            std::collections::BTreeSet::new()
+        }
+    }
+}
+
 /// Run ONE evaluation + delivery pass (factored out of the loop so it is directly
 /// testable with a fake clock). Reads the three signals, reconciles against the de-dup
 /// state, delivers the resulting alert/resolve events, rolls back any ALERT whose
@@ -612,14 +693,7 @@ async fn run_pass(
 
     // Signal 2: managed-SQL / desired-compute replica health.
     if cfg.managed_sql.enabled() && !replicas.is_empty() {
-        let desired: std::collections::BTreeSet<(String, String)> =
-            match deps.deploy.list_compute_workloads_all().await {
-                Ok(ws) => ws.into_iter().map(|(p, w)| (p, w.name)).collect(),
-                Err(e) => {
-                    tracing::warn!(error = %e, "node-health alert: desired-workload read failed");
-                    std::collections::BTreeSet::new()
-                }
-            };
+        let desired = desired_workloads(&deps.deploy).await;
         let projected: Vec<ReplicaHealth> = replicas
             .iter()
             .map(|o| ReplicaHealth {
@@ -659,6 +733,12 @@ async fn run_pass(
             Err(e) => tracing::warn!(error = %e, "node-health alert: orphan scan failed"),
         }
     }
+
+    // Signal 4: stored records this node is HOLDING because it cannot decode them (always on —
+    // a held record means part of the control plane is not being acted on).
+    firing.extend(held_records_firing(
+        &boatramp_core::health_alert::held_records::snapshot(),
+    ));
 
     let events = state.reconcile(&firing, now, &deps.node_label);
     let emitted = events.len();
@@ -744,6 +824,79 @@ pub fn spawn_health_alert_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_records_fire_per_source_and_clear_when_empty() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut held: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        held.insert(
+            "compute-reconcile".into(),
+            BTreeSet::from(["project/acme/compute/web".to_string()]),
+        );
+        held.insert("volume-reaper".into(), BTreeSet::new());
+        let f = held_records_firing(&held);
+        assert_eq!(f.len(), 1, "only a non-empty source fires");
+        assert_eq!(f[0].signal, signal::UNDECODABLE_RECORDS);
+        assert_eq!(f[0].subject, "compute-reconcile");
+        assert!(f[0].message.contains("project/acme/compute/web"));
+        assert!(held_records_firing(&BTreeMap::new()).is_empty());
+        // A compute workload's colliding binding env rides the same registry, under its own signal.
+        let mut collision: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        collision.insert(
+            format!(
+                "{}acme/uploads",
+                boatramp_core::health_alert::COMPUTE_ENV_COLLISION_SOURCE
+            ),
+            BTreeSet::from(["BOATRAMP_BLOB_URL_AUTH_TOKEN".to_string()]),
+        );
+        let f = held_records_firing(&collision);
+        assert_eq!(f[0].signal, signal::COMPUTE_ENV_COLLISION);
+        assert_eq!(f[0].subject, "acme/uploads");
+        assert!(f[0].message.contains("BOATRAMP_BLOB_URL_AUTH_TOKEN"));
+        assert!(f[0].message.contains("url_env"));
+    }
+
+    /// One workload record this build cannot decode keeps the desired set intact (it used to
+    /// empty it for EVERY workload) and stays in it as held, so its replicas are not orphans.
+    #[tokio::test]
+    async fn the_desired_set_keeps_every_workload_when_one_record_is_undecodable() {
+        use boatramp_core::kv::KvStore;
+        let kv = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let deploy = DeployStore::new(
+            Arc::new(crate::test_support::MemStorage::default()),
+            kv.clone(),
+        );
+        let hash = "0".repeat(64);
+        deploy
+            .set_compute_workload(
+                boatramp_core::project::ProjectRef::new("acme"),
+                &boatramp_core::compute::ComputeWorkload {
+                    version: 1,
+                    name: "good".into(),
+                    active: hash,
+                    replicas: 1,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        kv.put(
+            &boatramp_core::compute::workload_key("other", "held"),
+            b"{\"name\":\"held\",\"replicas\":\"many\"}".to_vec(),
+        )
+        .await
+        .unwrap();
+        let desired = desired_workloads(&deploy).await;
+        assert!(
+            desired.contains(&("acme".to_string(), "good".to_string())),
+            "{desired:?}"
+        );
+        assert!(
+            desired.contains(&("other".to_string(), "held".to_string())),
+            "{desired:?}"
+        );
+    }
     use boatramp_core::health_alert::{DiskAlertConfig, ManagedSqlAlertConfig};
 
     fn disk_cfg(warn: f64, crit: f64) -> AlertsConfig {

@@ -21,6 +21,20 @@ dump`](../explanation/config-model.md#inspecting-the-resolved-config) to print t
 config (secrets redacted). A malformed value (bad number/enum/address, or a `[cluster]` with
 no `listen`) fails loudly at startup rather than defaulting silently.
 
+**Unknown keys are refused (v0.78+).** A key the schema does not know, in any section and at
+any depth, fails the load and names its section, with a did-you-mean for a likely typo (for
+example `unknown key "control_lisen" in [serve] (did you mean "control_listen"?)`). Before 0.78
+most sections silently ignored such a key, so a misspelled setting simply never took effect.
+Check a file offline, listing every unknown key at once, with
+[`boatramp config check`](./cli.md#boatramp-config):
+
+```sh
+boatramp config check --config boatramp.cfg
+```
+
+An unknown `BOATRAMP_*` environment variable is not a config key: the resolver reads only the
+variables it maps, and ignores any other.
+
 Top-level sections, all optional:
 
 | Section | Purpose |
@@ -797,6 +811,7 @@ Override knobs (byte caps: `0` = unlimited):
 | `allow_implicit_routing` | Resolve an unmatched host to a site without a registered domain (first-label `<site>.host` / sole site). Off under `multi-tenant`; a loopback bind enables it regardless. See [addressing](../explanation/addressing.md). |
 | `require_pop` | Require **every** control-plane token to be holder-bound (`cnf`) and present a valid per-request proof-of-possession. Off by default (a `cnf` token always requires a proof regardless; this knob additionally bans plain bearer tokens fleet-wide). Needs `pop_origin` set. See [PoP-bind a token](../how-to/pop-tokens.md). |
 | `require_channel_bound_tokens` | Require **every** control-plane token to be **channel-bound**: presented over a mutual-RPK TLS channel whose client key equals the token's holder (`cnf`), so a captured token is inert off-channel. Off by default (bearer semantics preserved). When on, a plain (non-`cnf`) token and a token presented without a matching channel key are both refused — no downgrade to an unbound bearer. Needs `--tls rpk` (the listener then requires RPK-capable clients) and an Ed25519 `cnf` key. Additive to `require_pop`. See [bootstrap TLS](../how-to/bootstrap-tls.md). |
+| `honour_unbound_tokens` | Keep honouring a role token minted **before 0.78** — one without project incarnation bindings — on a project created before 0.78. **On in every profile for 0.78** (a later release defaults it off). Such a token cannot tell a project from one re-created under the same name by a 0.77 node, so turn it **off** once every pre-0.78 project-scoped token has been re-minted: watch `boatramp_unbound_token_uses_total{outcome="honoured"}` (and the `boatramp::audit` log line naming each token's id) stay at zero. Off ⇒ such a token's project-scoped grants are void everywhere; its global and `default`-project grants are kept. Tokens minted by 0.78 are unaffected. See [the upgrade notes](../how-to/upgrade-boatramp.md#a-deleted-projects-name-no-longer-carries-anything-to-the-next-owner). |
 | `require_domain_verification` | Refuse to serve a **non-local** `Host` that isn't a verified, attached virtualhost — the request gets the "verification pending" holding page instead of any `default_site`/implicit fallback. **On under `multi-tenant`/`single-tenant`, off under `dev`** (which serves arbitrary local test hosts). Local hosts (`localhost`/`*.localhost`/`*.local`/IP literals) always serve. Disable it fleet-wide here, or exclude one host with `domain add <host> --unverified`. |
 | `allow_compute_exec` | Permit `boatramp compute exec` — running a command inside a running workload (docker-exec style), i.e. arbitrary code execution in the workload. **Off in every profile but `dev`**; opt in for migrations/backups/debug. Container + docker backends only. |
 | `allow_dev_blob_bind` | Permit `boatramp compute bind-blob` — minting a blob-shim `BOATRAMP_BLOB_URL` + token for a **non-managed** local process (a dev/CI test-harness affordance). Hands a site-scoped credential to a process outside the sandboxed-workload model, so **off in every profile but `dev`**. |
@@ -901,7 +916,7 @@ than the bring-your-own `databases:` map:
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `migrate_trusted_extensions` | list of strings | `[]` (none) | The **trusted-extension allowlist** — the only Postgres extensions the owner-gated schema-migration `Extension` step (and a managed-DB [project import](../how-to/clone-project.md)'s shadow-restore) may enable; a name not on it is refused fail-closed. A raw `sql` migration step may never `CREATE EXTENSION` at all. Env: `BOATRAMP_HANDLERS_SQL_MIGRATE_TRUSTED_EXTENSIONS` (comma-separated). See [Enable an extension](../how-to/in-app-migrations.md#enable-an-extension). |
-| `deprovision_grace_secs` | integer | `604800` (7 days) | Soft-delete grace window for a per-tenant managed database: when a project/site is deleted, a **Shared + Postgres** tenant is soft-deleted (renamed aside, role disabled) and stays recoverable for this long before a reaper hard-drops it. `0` disables the soft path (immediate hard drop). MySQL and all `Single` tenants always hard-drop immediately. Env: `BOATRAMP_HANDLERS_SQL_DEPROVISION_GRACE_SECS`. |
+| `deprovision_grace_secs` | integer | `604800` (7 days) | Soft-delete grace window for a per-tenant managed database: when a project/site is deleted, a **Shared + Postgres** tenant is soft-deleted (renamed aside, role disabled) and stays recoverable for this long before a reaper hard-drops it. It is recoverable only by the same project incarnation (`boatramp db leftovers recover`), and the project's name cannot be re-created until it is reaped. `0` disables the soft path (immediate hard drop). MySQL and all `Single` tenants always hard-drop immediately. Env: `BOATRAMP_HANDLERS_SQL_DEPROVISION_GRACE_SECS`. |
 | `max_declared_databases` | integer | `16` | Per-project ceiling on the number of `databases:` entries a project may declare (a disk-exhaustion guard — each declared DB eagerly provisions a 10–200 GiB volume); a declare past it is refused (422-class). `0` disables declaring any managed database on this node. Env: `BOATRAMP_HANDLERS_SQL_MAX_DECLARED_DATABASES`. |
 | `max_declared_volume_mib` | integer | `524288` (512 GiB) | Per-project ceiling on the aggregate declared-volume size (MiB) across all a project's declared databases; a declare that would exceed it is refused. `0` disables managed declarations on this node. Env: `BOATRAMP_HANDLERS_SQL_MAX_DECLARED_VOLUME_MIB`. |
 

@@ -172,7 +172,8 @@ enum ComputeCommand {
         /// Allowed region (repeatable; empty = any).
         #[arg(long = "region")]
         regions: Vec<String>,
-        /// Managed binding the workload depends on, `<kind>[:<name>][@<site>]` (repeatable):
+        /// Managed binding the workload depends on, `<kind>[:<name>][@<site>][=<ENV_VAR>]`
+        /// (repeatable):
         /// `sql` binds the site database, `sql:analytics` a named external DB; `kv` binds
         /// the site key/value store, `kv:cache` one named bucket; `blob` binds the workload's
         /// private blob store, `blob:assets` one named container; `messaging` binds the project
@@ -191,7 +192,12 @@ enum ComputeCommand {
         /// append `@<site>`: `blob@blog` (whole site tape) or `blob:assets@blog` (one container),
         /// which resolves to `hblob/{project}/blog/…` — the EXACT objects a `wasi:blobstore`
         /// handler for that site sees. The site must exist in THIS workload's project and you must
-        /// hold its blob-write right; `@<site>` is valid only on a `blob` binding.
+        /// hold its blob-write right; `@<site>` is valid only on a `blob` binding. ENV NAMES: each
+        /// binding injects its endpoint as its kind's default (`BOATRAMP_<KIND>_URL`) unless a
+        /// trailing `=<ENV_VAR>` names another (the token arrives as `<ENV_VAR>_AUTH_TOKEN`); two
+        /// bindings injecting the same name are REFUSED (only one value could reach the workload),
+        /// so give each of several `blob:<container>` binds its own `=<ENV_VAR>`, or bind `blob`
+        /// once, namespace-wide.
         #[arg(long = "bind")]
         bind: Vec<String>,
         /// Name of a **sealed registry pull credential** in THIS project's secret store
@@ -325,7 +331,8 @@ enum ComputeCommand {
         /// Allowed region (repeatable).
         #[arg(long = "region")]
         regions: Vec<String>,
-        /// Managed binding, `<kind>[:<name>][@<site>]` (repeatable) — see `compute set --bind`.
+        /// Managed binding, `<kind>[:<name>][@<site>][=<ENV_VAR>]` (repeatable) — see
+        /// `compute set --bind`.
         #[arg(long = "bind")]
         bind: Vec<String>,
     },
@@ -497,6 +504,21 @@ enum ComputeCommand {
         /// target (the no-desired-workload + container-gone checks are the real guarantee).
         #[arg(long)]
         grace_secs: Option<u64>,
+    },
+    /// ACKNOWLEDGE a stored record this version cannot decode (named by a held-record alert, a
+    /// refused prune or a refused `project rm --force`), so the blob prune, the volume /
+    /// orphan-replica reaper and a project force-delete stop holding it — after you have dealt
+    /// with what it stands for (e.g. a record planted by a restore). Node-global System·Admin,
+    /// audited. With no key, list the acknowledgements; `--withdraw` takes one back.
+    AckUndecodable {
+        /// The record's key. Omit to list every acknowledgement.
+        key: Option<String>,
+        /// Why (kept with the acknowledgement).
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Withdraw the acknowledgement instead.
+        #[arg(long)]
+        withdraw: bool,
     },
 }
 
@@ -804,6 +826,10 @@ pub enum ComputeOutput {
     },
     /// `compute policy rm` — the project's backend policy was cleared.
     PolicyCleared { project: String },
+    /// `compute ack-undecodable` (no key) — every acknowledgement.
+    Acks { acks: Vec<serde_json::Value> },
+    /// `compute ack-undecodable <key> [--withdraw]` — done.
+    Acked { key: String, withdrawn: bool },
     /// `compute reap` — the orphan-reaper report (dry-run or executed).
     Reap {
         /// Whether this was a dry-run (report-only).
@@ -952,6 +978,34 @@ impl crate::output::Rendered for ComputeOutput {
                 writeln!(w, "cleared backend policy for project {project}")
             }
             Self::Reap { dry_run, entries } => write_reap(*dry_run, entries, w),
+            Self::Acks { acks } => {
+                if acks.is_empty() {
+                    return writeln!(w, "no acknowledged undecodable records");
+                }
+                for a in acks {
+                    writeln!(
+                        w,
+                        "{}  (at {}){}",
+                        a["key"].as_str().unwrap_or("?"),
+                        a["at"].as_u64().unwrap_or_default(),
+                        a["note"]
+                            .as_str()
+                            .map(|n| format!(" — {n}"))
+                            .unwrap_or_default()
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Acked { key, withdrawn } => {
+                if *withdrawn {
+                    writeln!(w, "acknowledgement withdrawn: {key}")
+                } else {
+                    writeln!(
+                        w,
+                        "acknowledged: {key} (prune / reaper / force-delete no longer hold it)"
+                    )
+                }
+            }
         }
     }
 }
@@ -1903,6 +1957,43 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
                 entries: report["entries"].as_array().cloned().unwrap_or_default(),
             }
         }
+        ComputeCommand::AckUndecodable {
+            key,
+            note,
+            withdraw,
+        } => {
+            let base = format!("{server}/api/compute/maintenance/undecodable-acks");
+            let Some(key) = key else {
+                let resp = http.get(&base).send().await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let text = resp.text().await.unwrap_or_default();
+                    return Err(Error::Server(format!("{status}: {}", text.trim())));
+                }
+                return Ok(ComputeOutput::Acks {
+                    acks: resp.json().await?,
+                });
+            };
+            let url = if withdraw {
+                format!("{base}/withdraw")
+            } else {
+                base
+            };
+            let resp = http
+                .post(url)
+                .json(&serde_json::json!({ "key": key, "note": note }))
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(Error::Server(format!("{status}: {}", text.trim())));
+            }
+            ComputeOutput::Acked {
+                key,
+                withdrawn: withdraw,
+            }
+        }
     };
     Ok(out)
 }
@@ -2208,6 +2299,8 @@ fn build_spec(
     // Fail-fast on a bad ephemeral mount set (bad size/path/duplicate) BEFORE the request
     // leaves the host — the same pure rule the server enforces authoritatively.
     spec.validate_ephemeral_mounts().map_err(Error::Args)?;
+    // …and on bindings that would inject the same env var (one would be unreachable).
+    spec.validate_binding_env().map_err(Error::Args)?;
     Ok(spec)
 }
 
@@ -2248,19 +2341,31 @@ fn parse_ephemeral_mounts(flags: &[String]) -> Result<Vec<EphemeralMount>> {
         .collect()
 }
 
-/// Parse `--bind <kind>[:<name>]` flags into [`ComputeBinding`]s. `sql` binds the
-/// site default database; `sql:analytics` binds the named external DB.
+/// Parse `--bind <kind>[:<name>][@<site>][=<ENV_VAR>]` flags into [`ComputeBinding`]s. `sql`
+/// binds the site default database; `sql:analytics` binds the named external DB; a trailing
+/// `=<ENV_VAR>` sets the binding's `url_env` (its token arrives as `<ENV_VAR>_AUTH_TOKEN`), so
+/// several bindings of one kind each reach the workload under their own names.
 fn parse_bindings(flags: &[String]) -> Result<Vec<ComputeBinding>> {
     flags
         .iter()
         .map(|raw| {
+            // `=<ENV_VAR>` (a trailing url_env override): `=` is not a slug character.
+            let (raw, url_env) = match raw.split_once('=') {
+                Some((_, "")) => {
+                    return Err(Error::Args(format!(
+                        "`--bind {raw}`: an env var name is needed after `=`"
+                    )));
+                }
+                Some((head, env)) => (head, Some(env.to_string())),
+                None => (raw.as_str(), None),
+            };
             // Grammar: `<kind>[:<name>][@<site>]`. The optional `@<site>` targets a `blob` binding
             // at that SITE's blob tape (a site in this workload's OWN project) — the deliberate
             // opt-in that replaced the dropped name-match convention. `@` is not a slug character,
             // so splitting on the first `@` is unambiguous.
             let (head, site) = match raw.split_once('@') {
                 Some((h, s)) => (h, Some(s)),
-                None => (raw.as_str(), None),
+                None => (raw, None),
             };
             let (kind, name) = head.split_once(':').unwrap_or((head, ""));
             let kind = match kind {
@@ -2286,9 +2391,14 @@ fn parse_bindings(flags: &[String]) -> Result<Vec<ComputeBinding>> {
                         "a `blob:<container>@<site>` binding needs a site name after `@`".into(),
                     ));
                 }
-                return Ok(ComputeBinding::new(kind).with_name(name).with_site(site));
+                return Ok(ComputeBinding::new(kind)
+                    .with_name(name)
+                    .with_site(site)
+                    .with_url_env(url_env));
             }
-            Ok(ComputeBinding::new(kind).with_name(name))
+            Ok(ComputeBinding::new(kind)
+                .with_name(name)
+                .with_url_env(url_env))
         })
         .collect()
 }
@@ -2950,6 +3060,41 @@ mod tests {
         assert!(parse_bindings(&["sql@blog".into()]).is_err());
         // An empty site after `@` fails closed.
         assert!(parse_bindings(&["blob:assets@".into()]).is_err());
+    }
+
+    /// A trailing `=<ENV_VAR>` sets a binding's `url_env`, so several named binds of one kind each
+    /// reach the workload under their own names (they would otherwise collide and be refused).
+    #[test]
+    fn compute_set_bind_env_var_override_parses() {
+        let parsed = parse_bindings(&[
+            "blob:a=BLOB_A_URL".into(),
+            "blob:b@blog=BLOB_B_URL".into(),
+            "sql".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed[0].url_env(), "BLOB_A_URL");
+        assert_eq!(parsed[1].url_env(), "BLOB_B_URL");
+        assert_eq!(parsed[1].site.as_deref(), Some("blog"));
+        assert_eq!(parsed[2].url_env(), "BOATRAMP_SQL_URL");
+        assert!(parse_bindings(&["blob:a=".into()]).is_err());
+        let spec = |binds: &[&str]| {
+            boatramp_core::compute::ComputeSpec::builder(
+                boatramp_core::compute::RootSource::Image("app:1".into()),
+                1,
+                128,
+                8080,
+            )
+            .bindings(
+                parse_bindings(&binds.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap(),
+            )
+            .build()
+        };
+        assert!(spec(&["blob:a", "blob:b"]).validate_binding_env().is_err());
+        assert!(
+            spec(&["blob:a=A_URL", "blob:b=B_URL"])
+                .validate_binding_env()
+                .is_ok()
+        );
     }
 
     #[test]

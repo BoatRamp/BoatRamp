@@ -39,6 +39,22 @@ The hostnames a site answers to (virtualhost routing). See
 | `canonical_redirect` | bool | `false` | 301 exact-alias hosts to `primary` (apex↔www). Wildcard hosts serve as-is. |
 | `contexts` | map\<string, string\> | `{}` | Per-host **tenant-context tag**: host-or-wildcard → an opaque in-site tenant id, the `domain` [tenant source](../how-to/tenant-isolation.md#dimension-1-the-tenant-source). Lets one deployment serve many customer storefronts, each domain its own tenant. An exact host with no entry inherits `primary`'s tag; a subdomain inherits its wildcard's. Bound as a parameter, never formatted into SQL. |
 
+`contexts` live in their own store, beside the config. An ordinary site-config write merges the
+hosts it names into that store and never removes one; use `boatramp domain rm` to drop a single
+binding.
+
+A stored contexts record the server cannot decode (for example one written by a newer version
+before a rollback) has a **repair** path. While such a record exists, the site is not served and
+every ordinary write to its config is refused, because its tenant bindings are unknown. Send the
+complete map with `PUT /api/sites/<site>/config?replace_contexts=true`: it never reads the old
+record, and it replaces it wholesale — hosts you leave out have no binding afterwards. This needs
+the same right as any site-config write.
+
+`replace_contexts=true` is only for that repair. While the stored record is readable it is
+refused with `409 Conflict`, because a wholesale replace would silently drop the bindings the body
+does not mention; change a readable map with an ordinary write, and `boatramp domain rm` to drop
+a binding.
+
 ## `security`
 
 Site-tier transport security. Off by default; opt in once TLS is in front

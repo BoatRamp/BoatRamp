@@ -122,6 +122,13 @@ enum TokenCommand {
         /// the `cnf` so it can be narrowed with `token attenuate`.
         #[arg(long)]
         holder_pub: Option<String>,
+        /// The incarnation of a project a scoped role targets (repeatable,
+        /// `<project>=<incarnation>`; `boatramp project show <project>` prints it). Required for
+        /// every project but `default` a role targets: a project-scoped grant holds only for the
+        /// project incarnation it was minted for, never for a later project created under the
+        /// same name.
+        #[arg(long = "incarnation", value_name = "PROJECT=ID")]
+        incarnations: Vec<String>,
         /// `boatramp.cfg` supplying the signer (`[serve.signer]` /
         /// `auth_root_private_key`). Ignored when `BOATRAMP_AUTH_ROOT_PRIVATE_KEY`
         /// is set in the environment.
@@ -295,10 +302,18 @@ pub async fn run(args: TokenArgs, config: &ProjectConfig) -> Result<TokenOutput>
         roles,
         ttl_secs,
         holder_pub,
+        incarnations,
         config: signer_config,
     } = &args.command
     {
-        return mint_offline(roles, *ttl_secs, holder_pub.as_deref(), signer_config).await;
+        return mint_offline(
+            roles,
+            *ttl_secs,
+            holder_pub.as_deref(),
+            incarnations,
+            signer_config,
+        )
+        .await;
     }
 
     let server = client::resolve_server(args.server, config)?;
@@ -408,6 +423,7 @@ async fn mint_offline(
     roles: &[String],
     ttl_secs: Option<u64>,
     holder_pub: Option<&str>,
+    incarnations: &[String],
     signer_config: &std::path::Path,
 ) -> Result<TokenOutput> {
     use boatramp_core::cose::{self, Claims};
@@ -425,12 +441,14 @@ async fn mint_offline(
                 .map_err(|err| Error::InvalidRoleTarget(err.to_string()))?;
         }
     }
+    let project_incarnations = offline_incarnation_bindings(&parsed, incarnations)?;
     let signer = resolve_signer(signer_config).await?;
     let claims = Claims {
         roles: parsed,
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs,
         now_unix: now_unix(),
+        project_incarnations,
     };
     let token = match holder_pub {
         Some(hex) => {
@@ -443,6 +461,48 @@ async fn mint_offline(
     .map_err(|e| Error::Delegation(e.to_string()))?;
     tracing::info!("minted offline — unlisted (no server record) but revocable by id");
     Ok(TokenOutput::Minted { token })
+}
+
+/// The project incarnation bindings of an offline mint, from `--incarnation <project>=<id>`: exactly
+/// one for every project (but `default`) a scoped role targets — a missing one is refused (the grant
+/// would bind to nothing), and so is one for a project no role targets (a typo).
+fn offline_incarnation_bindings(
+    roles: &[boatramp_core::authz::GrantedRole],
+    specs: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut bindings = std::collections::BTreeMap::new();
+    for spec in specs {
+        let Some((project, id)) = spec
+            .split_once('=')
+            .map(|(p, i)| (p.trim(), i.trim()))
+            .filter(|(p, i)| !p.is_empty() && !i.is_empty())
+        else {
+            return Err(Error::InvalidRoleTarget(format!(
+                "--incarnation {spec:?}: expected <project>=<incarnation>"
+            )));
+        };
+        bindings.insert(project.to_string(), id.to_string());
+    }
+    // The projects the server's authorizer will see the grants target: normalized (a legacy bare
+    // site target `publisher:blog` is the `default` project's `default/blog`, which needs no
+    // binding). Offline there is no stored policy to read, so the built-in one decides.
+    let normalized = boatramp_core::authz::AuthzPolicy::default_policy().normalize_grants(roles);
+    let targeted = boatramp_core::authz::bound_grant_projects(&normalized);
+    for project in &targeted {
+        if !bindings.contains_key(project) {
+            return Err(Error::InvalidRoleTarget(format!(
+                "a role targets project `{project}`, which needs `--incarnation \
+                 {project}=<incarnation>` (`boatramp project show {project}` prints it): a \
+                 project-scoped grant holds only for the project incarnation it was minted for"
+            )));
+        }
+    }
+    if let Some(extra) = bindings.keys().find(|p| !targeted.contains(*p)) {
+        return Err(Error::InvalidRoleTarget(format!(
+            "--incarnation names project `{extra}`, which no role targets"
+        )));
+    }
+    Ok(bindings)
 }
 
 /// Resolve the offline-mint signer: `BOATRAMP_AUTH_ROOT_PRIVATE_KEY` (local) first,
@@ -564,7 +624,7 @@ mod tests {
     async fn offline_mint_refuses_nonconforming_role_target() {
         let nowhere = std::path::Path::new("/nonexistent/boatramp.cfg");
         for bad in ["publisher:${PROJECT}", "publisher:acme/../evil"] {
-            let err = mint_offline(&[bad.to_string()], None, None, nowhere)
+            let err = mint_offline(&[bad.to_string()], None, None, &[], nowhere)
                 .await
                 .expect_err("a non-conforming role target must be refused");
             assert!(
@@ -576,10 +636,66 @@ mod tests {
         // past validation. Whatever the outcome (Ok if a signer happens to be resolvable
         // in the env, else a signer error), it must NOT be an `InvalidRoleTarget`. This
         // proves the screen is target-scoped, not a blanket deny.
-        let outcome = mint_offline(&["admin".to_string()], None, None, nowhere).await;
+        let outcome = mint_offline(&["admin".to_string()], None, None, &[], nowhere).await;
         assert!(
             !matches!(outcome, Err(Error::InvalidRoleTarget(_))),
             "a global role must not be rejected by the target screen, got {outcome:?}"
         );
+    }
+
+    /// MEDIUM-1 (round 5): an offline mint binds every project-scoped role to the incarnation the
+    /// operator names (`--incarnation <project>=<id>`) — refused when one is missing (the grant
+    /// would bind to nothing), malformed, or names a project no role targets; `default` and global
+    /// roles need none.
+    #[tokio::test]
+    async fn offline_mint_binds_project_roles_to_their_incarnation() {
+        use boatramp_core::authz::GrantedRole;
+        let roles = [
+            GrantedRole::global("admin"),
+            GrantedRole::scoped("publisher", "default/blog"),
+            GrantedRole::scoped("publisher", "acme/web"),
+        ];
+        let ok = offline_incarnation_bindings(&roles, &["acme=0123".into()]).unwrap();
+        let want: std::collections::BTreeMap<String, String> =
+            [("acme".to_string(), "0123".to_string())].into();
+        assert_eq!(ok, want);
+        for bad in [
+            vec![],
+            vec!["acme".to_string()],
+            vec!["acme=".to_string()],
+            vec!["acme=0123".to_string(), "globex=9".to_string()],
+        ] {
+            assert!(
+                matches!(
+                    offline_incarnation_bindings(&roles, &bad),
+                    Err(Error::InvalidRoleTarget(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(
+            offline_incarnation_bindings(&roles[..2], &[])
+                .unwrap()
+                .is_empty()
+        );
+        // Round 6 LOW-2: a legacy bare site target is the `default` project's — no binding needed.
+        assert!(
+            offline_incarnation_bindings(&[GrantedRole::scoped("publisher", "blog")], &[])
+                .unwrap()
+                .is_empty()
+        );
+        // Refused before the signer is ever resolved.
+        let nowhere = std::path::Path::new("/nonexistent/boatramp.cfg");
+        assert!(matches!(
+            mint_offline(
+                &["publisher:acme/web".to_string()],
+                None,
+                None,
+                &[],
+                nowhere
+            )
+            .await,
+            Err(Error::InvalidRoleTarget(_))
+        ));
     }
 }

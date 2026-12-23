@@ -165,6 +165,22 @@ async fn wire(
         .unwrap();
 }
 
+/// Create project `name`'s record on `deploy` — managed databases are only provisioned for a
+/// CREATED project.
+async fn create_project(deploy: &DeployStore, name: &str) {
+    deploy
+        .put_project(&boatramp_core::project::Project {
+            version: 1,
+            name: name.to_string(),
+            created_at: 1,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        })
+        .await
+        .expect("create project record");
+}
+
 /// A managed-pg Shared driver + its own kv/deploy/blobs/work (held alive by the caller).
 struct Node {
     drv: NodeProjectExport,
@@ -263,6 +279,7 @@ async fn setup_prior_failed_dest(
     project: &str,
     seed_sql: &str,
 ) -> String {
+    create_project(&node.deploy, project).await;
     provision_tenant(
         &node.deploy,
         &node.kv,
@@ -354,6 +371,7 @@ async fn construens_existing_dest_heal_lands_live() {
 
     // SOURCE: a Shared tenant seeded with NEW data to land.
     let src = build_node(&backend, &envelope, &user, &password, &host, port).await;
+    create_project(&src.deploy, &src_proj).await;
     provision_tenant(
         &src.deploy,
         &src.kv,
@@ -500,6 +518,7 @@ async fn construens_restore_failure_leaves_live_serving() {
     // SOURCE seeded with a NON-TRUSTED extension (`bloom`) the dest's non-superuser apply role cannot
     // create — a deterministic, cause-AGNOSTIC stand-in for "a restore failure, for any reason".
     let src = build_node(&backend, &envelope, &user, &password, &host, port).await;
+    create_project(&src.deploy, &src_proj).await;
     provision_tenant(
         &src.deploy,
         &src.kv,

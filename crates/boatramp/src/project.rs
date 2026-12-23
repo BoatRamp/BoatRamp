@@ -75,9 +75,10 @@ enum ProjectCommand {
         name: String,
     },
     /// Scan for resource identifiers that the v0.7.0 strict slug allowlist no longer
-    /// accepts (`Project·Read`, read-only). Lists each non-conforming name, why it
-    /// fails, what it AFFECTS, and a copy-pasteable SUGGESTED FIX. Exits non-zero if any
-    /// are found — a CI preflight for the breaking cutover.
+    /// accepts (`Project·Read`, read-only), and — with `System·Admin` — for managed-database
+    /// leftovers (soft-deleted databases, failed teardowns) that block re-creating a project
+    /// name. Lists each finding, why, what it AFFECTS, and a copy-pasteable SUGGESTED FIX.
+    /// Exits non-zero if any are found — a CI preflight.
     Doctor,
     /// Delete a project. Refused while it owns resources (unless `--force`) or if it
     /// is the reserved `default`.
@@ -479,6 +480,25 @@ fn summarize_plan(name: &str, plan: &serde_json::Value) -> String {
             subgraphs.join(", ")
         ));
     }
+    let databases = arr("databases");
+    if !databases.is_empty() {
+        parts.push(format!(
+            "{} managed database{} ({})",
+            databases.len(),
+            if databases.len() == 1 { "" } else { "s" },
+            databases.join(", ")
+        ));
+    }
+    let undecodable = arr("undecodable_records");
+    if !undecodable.is_empty() {
+        parts.push(format!(
+            "{} record{} this version cannot decode — a force-delete is REFUSED until they are \
+             readable ({})",
+            undecodable.len(),
+            if undecodable.len() == 1 { "" } else { "s" },
+            undecodable.join(", ")
+        ));
+    }
     if let Some(other) = plan.get("other_families").and_then(|v| v.as_object()) {
         for (family, count) in other {
             let c = count.as_u64().unwrap_or(0);
@@ -535,6 +555,8 @@ fn plan_is_inert(plan: &serde_json::Value) -> bool {
         .and_then(|v| v.as_object())
         .is_none_or(|m| m.values().all(|v| v.as_u64().unwrap_or(0) == 0));
     empty_arr("sites")
+        && empty_arr("databases")
+        && empty_arr("undecodable_records")
         && empty_arr("functions")
         && compute_empty
         && empty_arr("secrets")
@@ -641,6 +663,51 @@ async fn doctor(
         }
     }
 
+    // Managed-database LEFTOVERS (node-global, System·Admin): soft-deleted databases, failed
+    // teardowns and undecodable records, each bound to the project incarnation that left it. A
+    // project cannot be created under a name that still has one, so each is a finding with the
+    // verb that clears it. Without System·Admin (or on a node with no managed databases) the
+    // listing is refused and the check is skipped.
+    match cp.db_leftovers().await {
+        Ok(leftovers) => {
+            for l in leftovers {
+                let suggested_fix = if l.recoverable {
+                    format!(
+                        "boatramp db leftovers recover {} (or reap it: boatramp db leftovers \
+                         reap {} -y)",
+                        l.key, l.key
+                    )
+                } else if l.kind == "undecodable" {
+                    format!(
+                        "inspect the record, clear what it stands for by hand, then \
+                         boatramp db leftovers forget {} -y",
+                        l.key
+                    )
+                } else {
+                    format!("boatramp db leftovers reap {} -y", l.key)
+                };
+                findings.push(Finding {
+                    name: l.key.clone(),
+                    kind: "managed-db leftover".to_string(),
+                    project: l.project.clone(),
+                    reason: if l.error.is_empty() {
+                        format!("{} database `{}`", l.kind, l.database)
+                    } else {
+                        format!("{} database `{}`: {}", l.kind, l.database, l.error)
+                    },
+                    affected: format!(
+                        "a project named `{}` cannot be created while this exists",
+                        l.project
+                    ),
+                    suggested_fix,
+                });
+            }
+        }
+        Err(e) => {
+            tracing::info!(error = %e, "project doctor: managed-database leftovers not checked");
+        }
+    }
+
     // `doctor` keeps its own output contract: a bespoke findings serialization (JSON under the
     // global `--output-format json`) and a non-zero exit when any finding is present (a CI
     // preflight). Those are incompatible with the emit-once model (`emit` renders only the `Ok`
@@ -652,7 +719,7 @@ async fn doctor(
         return Ok(ProjectOutput::DoctorClean);
     } else {
         println!(
-            "{} non-conforming identifier{} (v0.7.0 slug allowlist):\n",
+            "{} finding{} (non-conforming v0.7.0 slugs / managed-database leftovers):\n",
             findings.len(),
             if findings.len() == 1 { "" } else { "s" }
         );
@@ -671,7 +738,7 @@ async fn doctor(
     } else {
         // Non-zero exit for CI preflight (mirrors the migration-gate refusal style).
         Err(Error::Aborted(format!(
-            "{} non-conforming identifier(s) found — {}",
+            "{} finding(s) — each lists its fix (non-conforming names: {})",
             findings.len(),
             boatramp_core::project::INVALID_NAME_CURE
         )))

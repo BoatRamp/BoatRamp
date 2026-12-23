@@ -107,6 +107,390 @@ crossing.
   form. The same applies to the `BOATRAMP_ON_DEMAND_TLS_CHALLENGE` environment
   variable.
 
+## Upgrading 0.77.x → 0.78.x
+
+0.78 needs no store migration. It does tighten several checks, so some configs,
+requests and data that 0.77 accepted now behave differently. Check each item below
+before you roll.
+
+### Step 1: check your `boatramp.cfg` with the 0.78 binary
+
+**0.78 refuses unknown config keys.** 0.77 silently ignored a key it did not know
+in most sections, so a misspelled or stale key in your `boatramp.cfg` (say
+`control_lisen`, or a key from an old release) never took effect. On 0.78 that same
+file fails to load, and `serve` does not start.
+
+Run the **0.78** binary's offline check against your config **before** you upgrade:
+
+```sh
+boatramp config check --config /etc/boatramp/boatramp.cfg
+```
+
+It lists every unknown key with its section and a did-you-mean, then exits non-zero.
+For example:
+
+```text
+/etc/boatramp/boatramp.cfg: REFUSED
+  - unknown key "control_lisen" in [serve] (did you mean "control_listen"?)
+  - unknown key "serve_concurrensy" in [handlers] (did you mean "serve_concurrency"?)
+```
+
+Fix or delete each key it lists. A deleted key changes nothing in how the node runs,
+because 0.77 was already ignoring it. Repeat until the check prints `OK`.
+
+### Config that `boatramp apply` now refuses
+
+- **`token_persona_claim` under multi-issuer trust needs `persona_issuer`.** If a
+  `token_claims` block trusts several issuers (an `issuer_trust` allow-list of more
+  than one, or a `suffix` family) and sets `token_persona_claim`, `apply` now
+  refuses it. Name the one issuer that personas may come from. It must be an exact
+  `allow` entry, never a suffix match:
+
+  ```json
+  "token_claims": {
+    "issuer_trust": { "allow": ["https://idp.example.com", "https://partner.example.org"] },
+    "jwks": { "discover": "oidc" },
+    "token_persona_claim": "role",
+    "persona_issuer": "https://idp.example.com"
+  }
+  ```
+
+  A config already active from 0.77 keeps serving, but until you add
+  `persona_issuer` the host seals **no** persona for it. Tokens still seal their
+  tenant. Under single-issuer trust nothing changes; `persona_issuer` is optional
+  there and must equal that issuer. See
+  [issuer-bound personas](./visitor-access.md#the-caller-on-the-other-lanes).
+- **A cron `route` must be a canonical path.** `sync` refuses a cron route with a
+  `.` or `..` segment (including `%2e`) or a backslash, and the scheduler never
+  fires one.
+
+### Requests and deploys that are now refused
+
+- **Tenancy blocks refuse unknown keys.** A handler route's or site's `tenancy` (including each
+  `sources` entry) and the project tenancy schema (`boatramp tenancy` / `PUT /api/tenancy`) now
+  reject a key they do not know. A deploy, site config or schema with a stale or misspelled tenancy
+  key fails with `422` naming the key, and nothing changes. Before 0.78 such a key was silently
+  dropped, so the tenancy you deployed could be weaker than the one you wrote. Run
+  `boatramp validate` on each `project.cfg` with the 0.78 binary, and fix the keys it names.
+
+- **Non-canonical handler paths get `400`.** A request to a handler route whose
+  path has a `.` or `..` segment (including `%2e`) or a backslash is refused
+  before any guest runs. Static files, redirects and rewrites still see the
+  normalized path. A client that sent such paths to a handler must send the
+  canonical path.
+- **`requires` is checked on every path that makes a component reachable.**
+  `PUT /api/functions/{name}`, function rollback and alias, and site alias now
+  refuse with `422` and change nothing when the component's manifest `requires` a
+  capability this host lacks. Before, only a site route's activation checked it.
+  Run `boatramp capabilities --check <component.wasm>` in CI to catch this before
+  deploy.
+- **Tenant IDs with leading or trailing whitespace no longer resolve.** A token,
+  header or session that carries `" acme"` or `"acme "` as its tenant (own or
+  target) is refused instead of resolving a principal.
+- **Reserved `x-boatramp-*` headers are stripped.** A client, another guest, or
+  an `invoke` caller can no longer set any host-authority header
+  (`x-boatramp-verified-claims`, `x-boatramp-verified-issuer-trust`,
+  `x-boatramp-stream-principal`, `x-boatramp-trigger`, `x-boatramp-egress-depth`).
+  The host removes them before any guest runs and before any proxied upstream sees
+  the request. An integration that set one of these headers on purpose, for
+  example to test a guest, must go through the real host path instead.
+- **A function webhook's host-env secret is refused under the multi-tenant posture.** A webhook's
+  `secret_env` is now a secret reference with the same rules as a function's `secrets`: a host env
+  var (bare / `env:VAR`) reads the operator's environment and is honoured only when
+  `allow_env_secret_refs` allows it. Under the multi-tenant posture the deploy gets `400` (and a
+  stored one is refused at delivery). Before upgrading such a node, move each webhook secret into
+  the project: `printf '%s' "$SECRET" | boatramp secrets set <name> --stdin`, then redeploy the
+  function with `--webhook-secret-env boatramp:<name>`. A webhook whose secret is unset now
+  answers `401` (it was `503`).
+
+### MySQL tenancy is byte-exact
+
+Every host-injected tenant comparison on MySQL now compares bytes
+(`tenant = CAST(? AS BINARY)`) instead of using the column's collation.
+
+- **Rows can disappear.** Tenants that differ only by case, accent or trailing
+  space (`acme`, `ACME`, `acmé`, `acme `) are now distinct. If your data relied
+  on collation folding, so that a token saying `ACME` read rows stored as
+  `acme`, those rows stop matching after the upgrade. Before you roll, normalize
+  the stored tenant values to exactly what your tokens carry. Use a `VARCHAR` or
+  `VARBINARY` tenant column, not `CHAR(n)`.
+- **Tenant-scoped upserts have conditions.** A scoped ORM upsert on MySQL is
+  admitted only when one of these holds:
+  - every unique key includes the tenant column (an omitted `AUTO_INCREMENT`
+    key is fine);
+  - the account holds `TRIGGER` on the table and the table has no `UPDATE`
+    trigger. A global `TRIGGER` grant counts only while `partial_revokes` is off.
+
+  Upserts through a view are refused. Otherwise the ORM refuses with
+  `OrmError::UnsafeMysqlUpsert`, which names both fixes. ORM upserts and
+  `RETURNING` on MySQL failed outright in 0.77, so this does not take away a
+  working path. It does define what now works.
+
+### Managed databases: ownership is bound to the project, not its name
+
+**Security fix.** In 0.77 and earlier, a project that was deleted and then created again with the
+same name could take over the earlier project's managed database. The database and role names are
+derived from the project name, and the only ownership check was whether a sealed credential
+existed for the name. That check could be bypassed:
+
+- **Soft delete (the default).** A deleted Shared-Postgres tenant is renamed aside for a 7-day
+  grace window. Its credential was kept, so a re-created project re-enabled the old roles, which
+  still reach the renamed data.
+- **A teardown that failed** left the database, the roles and the credential behind.
+- **A container `{{sql.dsn}}`** minted a credential without provisioning, and a later provision
+  then skipped the check.
+- **`project import --force`** could plant a credential.
+
+0.78 gives every project an **incarnation**: a random id minted when the project is created,
+never reused, and deleted with the project.
+
+- Every managed-database credential has a sealed **ownership marker** naming the incarnation that
+  minted it. A credential with no marker, or one naming a different incarnation, is never used.
+- Only provisioning mints a credential. Serving and `{{sql.dsn}}` only read one, and they
+  provision first through the guarded path.
+- A soft-deleted database and a teardown that failed are **leftover records**, bound to the
+  deleted incarnation. The tenant's credentials move into the record.
+- A project **cannot be created** under a name that still has leftovers.
+- Only the incarnation that deleted a soft-deleted database can recover it.
+- `project import` never writes a credential. The target provisions its own.
+- A Single (dedicated) tenant of a project created on 0.78 names its data volume after the
+  incarnation, so it can never mount a volume an earlier project left behind.
+
+**What happens on upgrade.** Existing projects are *pre-incarnation*: their incarnation is derived
+from their creation time (`legacy-<created_at>`). On first use, 0.78 writes a marker for each
+existing credential. This keeps every existing tenant working without operator action. The one
+exception is a credential that a soft-delete tombstone kept for an earlier tenant of the same
+name: it is moved into that tombstone's leftover record instead, and it is never adopted.
+Tombstones written by 0.77 are migrated into leftover records automatically.
+
+**What this cannot detect.** 0.77 recorded nothing about who minted a credential. Suppose a
+0.77 teardown failed without leaving a tombstone, and the project was then re-created on 0.77.
+That leftover looks exactly like a live tenant, so 0.78 adopts it like any other pre-incarnation
+credential. Check for this case with the audit below.
+
+**Rolling upgrade and rollback: do not create or delete projects through a 0.77 node.** The
+credential format is unchanged, so 0.77 nodes keep serving every tenant during the rollout. But a
+0.77 node knows nothing about incarnations:
+
+- A credential it mints for a project **created on 0.78** has no ownership marker, so the 0.78 nodes
+  refuse it (that project has no pre-incarnation fallback).
+- A project it **updates** keeps its incarnation: the incarnation is bound to the project record's
+  name and `created_at`, which an update keeps.
+- A project it **deletes** keeps its incarnation record, and a project it then **creates** under the
+  same name runs no leftover check. The 0.78 nodes detect this: the stored incarnation was bound to a
+  different `created_at`, so the name's incarnation reads **stale**. Every managed database of the
+  name, and every credential bound to the name's incarnation (role grants, S3 sessions, target
+  capabilities, shim tokens), is then refused, and an `undecodable_records` alert
+  (`stale-incarnation/<name>`) fires. (A delete and re-create by a 0.77 node within the same second
+  keeps `created_at` and is not detected.)
+- It also does not purge the name's data plane (below).
+
+So, until every node runs 0.78 (and after any rollback to 0.77), route every project create and
+delete through a 0.78 node, or make none. A stale name shows in `boatramp db leftovers ls` as
+`projectinc/<name>`. Resolve it with `boatramp db leftovers reap projectinc/<name> -y`. This MOVES
+every live managed-database credential under the name, with its ownership marker, into a `detached`
+leftover record bound to the stale incarnation (none of it can be attributed to the project that
+holds the name now, but nothing is deleted), and binds a fresh incarnation to the current record.
+Then decide what the detached record stands for:
+
+- **The current project is the same owner** (for example, the name was only re-created by
+  mistake): `boatramp db leftovers recover <key>` puts the credentials back under the current
+  incarnation with fresh markers.
+- **It is not:** `boatramp db leftovers reap <key>` (or `forget`) drops the record. The databases
+  and roles are untouched either way. The next provision probes for them and refuses to adopt
+  them; clear them with `boatramp db drop database <binding> -y --orphan`, or keep them, before the
+  project provisions afresh.
+
+Tokens and other credentials minted for the project after the resolution are bound to the fresh
+incarnation; mint them again.
+
+**The ownership-marker master is never re-minted silently.** Markers are MACs under a key derived
+from one master secret (`managed-sql-mac/master`, sealed with the `[secrets]` envelope). If that
+record is lost while markers exist — a store restored without it, an operator delete — every managed
+database is refused and an `undecodable_records` alert (`managed-sql-mac-master`) fires, rather
+than a new master quietly turning every credential "foreign". `boatramp db leftovers ls` lists it
+as `managed-sql-mac/master`. Once you have checked that every live credential belongs to the
+project that holds its name, `boatramp db leftovers reap managed-sql-mac/master -y`
+(System·Admin, audited) mints a new master and re-marks each credential under its project's
+current incarnation. A name with no live incarnation is skipped and stays refused.
+
+A project's first credential is minted with a put-if-absent. Two nodes provisioning the same new
+tenant at once therefore converge on one password: the loser waits for the winner and uses its
+credential, never a second one.
+
+#### Audit an existing deployment for orphaned databases (do this once, after upgrading)
+
+1. **List the leftovers** (System·Admin):
+
+   ```sh
+   boatramp db leftovers ls
+   ```
+
+   This shows every soft-deleted database (with the aside name and when the reaper drops it), every
+   failed teardown (with its last error), and every record from 0.77 not yet migrated. The listing
+   is node-global. `boatramp project doctor` reports the same items as findings.
+
+2. **Reap or recover each one.**
+   - `boatramp db leftovers recover <key>` restores a soft-deleted database. This works only for
+     the project incarnation that deleted it.
+   - `boatramp db leftovers reap <key> -y` drops a leftover now. This is irreversible.
+   - `boatramp db leftovers forget <key> -y` removes only the record. Use it for a record you have
+     dealt with by hand.
+
+   A project of the same name can be created once its leftovers are gone.
+
+3. **Compare each shared server's databases against the live projects.**
+   - Per-tenant databases are named `<database>_<tenant>…`.
+   - An aside left by a soft delete or an import is named `<database>_<tenant>…__deleted_<unix-time>`
+     or `…__old_<unix-time>`.
+   - List them on the shared server, connected as its superuser:
+
+     ```sh
+     psql "$SHARED_SERVER_SUPERUSER_URL" \
+       -c "SELECT datname, pg_get_userbyid(datdba) FROM pg_database ORDER BY 1"
+     ```
+
+   A per-tenant database whose project no longer exists, or an aside with no leftover record, is
+   an orphan. If the project still exists, clear it from inside that project with
+   `boatramp db drop database <binding> -y --orphan`. Otherwise drop it by hand as the superuser,
+   once you have kept any data you need.
+4. **Check that each live project really owns its database.** This is the case 0.78 cannot detect
+   on its own: a project deleted and re-created on 0.77. For any project you know was re-created
+   on 0.77, confirm that the data in its database is that project's own. If it is not, drop the
+   database (and its roles) and let the project provision a fresh one.
+
+### A deleted project's name no longer carries anything to the next owner
+
+**Security fix.** A project's data and credentials were keyed by its NAME, and a project delete
+left most of them behind. So a project later created under the same name by a different owner
+inherited a lot from the earlier one:
+
+- **Role tokens:** every role token scoped to it (`project_admin@acme`, site grants).
+- **Handler data:** its handler KV (`hkv/`), blob objects (`hblob/`) and per-site SQL databases.
+- **Messaging:** its pending messages, dead letters and consumer-group offsets.
+- **Sessions and runs:** its persisted sessions and run streams.
+- **GraphQL:** its GraphQL subgraphs and persisted-query safelist (after a plain delete).
+- **Compute shim tokens:** these were re-issued byte-for-byte to a same-named workload.
+
+0.78 changes this in four ways:
+
+- **Everything under the name goes with the delete.** A project delete, plain or `--force`, now
+  purges all of it, including the messaging payload objects in the blob store.
+- **Every project-bound credential is bound to the project's incarnation.** A credential minted for
+  one incarnation never works for another, so a project created again under the name honours none
+  of the earlier one's. No clock is involved.
+  - **Role tokens** carry, for every project their scoped grants target, the incarnation they were
+    minted for (the `br_pinc` claim). A grant holds only while its project still has that
+    incarnation; delegated, PoP/DPoP-bound and MCP tokens inherit it from their root, and an OIDC
+    exchange binds to the incarnation current at the exchange.
+  - **S3-ingress sessions and target capabilities** carry the incarnation they were minted under.
+  - **Compute shims** admit a token only while its project still has the incarnation the token was
+    minted under, so a replica of the deleted project that is still running reaches nothing of a
+    project re-created meanwhile.
+- **Writes are decided on a fresh read.** A control-plane WRITE reads the project's incarnation
+  linearizably, so a node whose view still lags a delete + re-create never lets the earlier
+  owner's token mutate the new project.
+- **Re-creating the name is refused while leftovers remain.** This covers data written by an
+  in-flight request after the delete, or data a 0.77 node did not purge. The refusal names what
+  remains; purge it with `boatramp project rm --force <name>`, which also works on a name with no
+  project record. The data goes first and the project record last, so a delete whose data purge
+  fails keeps the project (an error, never a silent success) and can simply be retried.
+
+#### Retire pre-0.78 tokens (after the upgrade)
+
+A project-scoped credential minted by 0.77 or earlier — a role token, an S3-ingress session, a
+target capability — carries no incarnation. With `[security] honour_unbound_tokens = true` (the
+0.78 default) it keeps working on a project created before 0.78, and on no project created (or
+re-created) by 0.78. It cannot tell a pre-0.78 project from one a 0.77 node re-created under the
+same name during the rollout, so retire them:
+
+1. **Re-mint** every project-scoped token that is still in use with the 0.78 CLI or API
+   (`boatramp token create`, or the OIDC exchange). A role on a project that does not exist is
+   refused (`409`): create the project first. For an offline `boatramp token mint`, pass
+   `--incarnation <project>=<id>` for each project a scoped role targets; `boatramp project show
+   <project>` prints the id.
+2. **Watch** `boatramp_unbound_token_uses_total{outcome="honoured"}` on `/api/metrics` (every node).
+   Each use of a pre-0.78 token is also logged under `boatramp::audit` with the token id, so you can
+   find who still presents one.
+3. **When it stays at zero**, set `honour_unbound_tokens = false` in the `[security]` overrides of
+   every node's `boatramp.cfg` (or `BOATRAMP_SECURITY_HONOUR_UNBOUND_TOKENS=false`) and restart.
+   From then on a pre-0.78 credential's project-scoped grants are void everywhere; its global and
+   `default`-project grants are kept. A later release defaults the switch off.
+
+#### Known limits
+
+- **Remote sqld per-site databases** (the cluster `sqld` libsql mode) are not dropped
+  automatically. Each site's namespace is derived from its name, and a project's namespaces cannot
+  be listed from the name alone, so drop them per site.
+- **Credential expiry:** cloud-native blob-upload credentials (AWS, GCS, Azure) are enforced by the
+  cloud provider on the `hblob/<project>/…` prefix, so they stay valid until their own short,
+  clamped expiry. Run attach tokens name one server-minted run whose state is purged with the
+  project, so they reach nothing of a re-created one.
+- **OIDC mappings name projects:** an OIDC exchange binds a role to the incarnation the project has
+  AT the exchange. An identity provider whose claim mapping still grants `…:<name>` after the
+  project was deleted and the name re-created by someone else hands that role to the new project —
+  update the mapping when you delete a project.
+- **Coherence window:** a READ authorization may see a project's previous incarnation for the same
+  short window (a Raft follower's apply lag, the shared-mode cache fence) that already applies to
+  the RBAC policy itself; writes never do (above).
+- **First-mint race:** two nodes provisioning the same new tenant at once converge on one
+  credential — the loser waits (up to 15 s) for the winner's. A 0.77 node in the mix writes no
+  ownership marker, so a credential it minted for a project created on 0.78 is refused (see the
+  rolling-upgrade caveat above) rather than shared.
+- **A same-second re-create by a 0.77 node** keeps `created_at`, so it is not detected as stale.
+
+### Finish the default-scope migration before naming a project like a default-project site
+
+Until the default-scope migration is finished — the store is un-migrated, or migration 2 is in its
+dual soak — the default project's guest data (KV, messaging, blobs, per-site SQL files) lives at
+the bare `<family>/<site>/…` spelling. That is exactly the name-keyed scope of a project named like
+the site. So, while the migration is unfinished:
+
+- a project named like a `default`-project site or compute workload is not created, deleted, purged
+  or counted for leftovers (`409`, naming the site), since anything under the name may be the
+  default project's data. The same holds for the reserved scopes — `fn` (where the default
+  project's functions live), `bus`, `_compute` — and for any name whose stored KV, messaging, blob
+  or per-site SQL data has an item the project of that name does not own (its sites and compute
+  workloads): the check reads the data itself, not only the configuration. So, for instance, a
+  project whose sites were deleted but left data behind cannot be deleted until the migration is
+  finished;
+- the `default` project gets no new site or compute workload named like an existing project;
+- a project that may be deleted is purged NARROWLY: only the second-level segments it owned when the
+  delete was checked (its sites, compute workloads, `fn`/`bus`/`_compute`), never the whole
+  `<family>/<name>/` prefix — so data written under any other segment in the meantime (it may be the
+  default project's) is never wiped.
+
+Finish the migration first — `boatramp migrate`, `boatramp blob rehome --finalize`, then
+`boatramp migrate --finalize` — or rename the default-project resource. A fresh store, or one
+already finalized, is unaffected.
+
+### New config keys and rolling upgrades
+
+0.78 adds four optional keys. Each defaults to the 0.77 behaviour:
+
+| Key | Where | Default |
+| --- | --- | --- |
+| `control_listen` | `[serve]` | unset: `/api`, the console and `/mcp` stay on `serve.addr` |
+| `s3_ingress_containers` | `[serve]` | empty: no per-container CORS or caps |
+| `serve_compile_concurrency` | `[handlers]` | the built-in node-wide cap |
+| `persona_issuer` | `token_claims` | unset (required only as above) |
+
+A 0.78 node refuses any key it does not know. An older node does **not** refuse every
+new key. Its behaviour differs by key:
+
+- **`persona_issuer`:** a 0.77 node and the 0.77 `apply` refuse it as an unknown
+  field.
+- **`control_listen`, `s3_ingress_containers`, `serve_compile_concurrency`:** a
+  0.77 `serve` **silently ignores** these keys. A 0.77 node given a
+  `control_listen` config still serves `/api`, the console and `/mcp` on its
+  public `serve.addr`.
+
+So, on a cluster, finish rolling every node to 0.78 first
+([below](#3-roll-a-cluster-node-by-node)), then add the keys. If you
+[roll back](#rollback) to 0.77 after adding `control_listen`, keep the public
+listener firewalled the way your control surface needs, because 0.77 merges the
+control surface back onto it.
+
 ## 3. Roll a cluster node by node
 
 A cluster is the same binary and the same commands as a single node. Upgrade it

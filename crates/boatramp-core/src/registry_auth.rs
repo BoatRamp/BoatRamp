@@ -286,7 +286,9 @@ fn repo_path_is_well_formed(repo: &str) -> bool {
 ///
 /// Prefix match is byte-prefix (not regex), **case-sensitive** (registries are).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+// `deny_unknown_fields` (on the struct variant): the untagged decode buffers the value, so a lenient
+// `Scoped` would silently drop a typo'd `repo:` and fall back to a HOST-WIDE credential.
+#[serde(untagged, deny_unknown_fields)]
 pub enum OperatorRegistryAuth {
     /// Host-wide: the sealed-secret ref, applied to every image at the host (back-compat shorthand).
     HostWide(String),

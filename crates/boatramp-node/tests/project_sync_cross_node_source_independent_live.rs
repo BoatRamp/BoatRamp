@@ -40,12 +40,13 @@
 //!     the provisioned dest. On the UNFIXED base `data_clone_request` returns `data_only=true` ⇒ the
 //!     old source emits an Overlay ⇒ the import REFUSES ⇒ the "rows land" assertion FAILS (RED).
 //!   - **ZERO SOURCE-DOMAIN CARRY (construens bar D):** the source's control-plane DOMAIN layer
-//!     (`domainverify`/`alias`/a settings key) is seeded, so the FULL bundle carries it. After the
+//!     (`domainverify`/`alias`/a tenant-context map) is seeded, so the FULL bundle carries it. After the
 //!     clamped absent-dest import the fresh target holds NONE of it (the data-plane-only clamp skips
 //!     the control-plane KV slice; `carry_kv_stratum` carries the control plane selectively instead).
-//!     A CONTROL arm imports the SAME full bundle WITHOUT the clamp and asserts the domain layer DOES
-//!     land — so the zero-carry is the clamp's doing, not a source that carried nothing (F1 can never
-//!     silently regress).
+//!     A CONTROL arm imports the SAME full bundle WITHOUT the clamp and asserts the control-plane
+//!     records DO land — so the zero-carry is the clamp's doing, not a source that carried nothing (F1
+//!     can never silently regress) — while the domain-ownership proof never does (since 0.78 every
+//!     import drops it; the target re-earns it).
 //!   - **VERSION-SKEW (permanent RED-refusing):** the EXISTING-dest shape (`data_only=true`, no
 //!     `managed_restore`, simulating an old source) is REFUSED on import — proving the real wire
 //!     signal-drop reaches the managed-overlay guard. After the error-hardening the refusal names the
@@ -346,7 +347,7 @@ struct ManagedNode {
 }
 
 /// Seed the SOURCE node's control-plane KV with a DOMAIN layer: a `domainverify` proof, an `alias`,
-/// and a non-domain settings key. A FULL bundle stages all of these in its control-plane KV member.
+/// and a per-host tenant-context map. A FULL bundle stages all of these in its control-plane KV member.
 /// The data-plane-only clamp must land the managed DATA but carry NONE of these to a fresh target
 /// (construens bar D: zero source-domain carry under `--identity fresh`).
 async fn seed_domain_layer(kv: &Arc<dyn KvStore>) {
@@ -356,15 +357,15 @@ async fn seed_domain_layer(kv: &Arc<dyn KvStore>) {
     )
     .await
     .unwrap();
+    // Real record shapes (a site alias is `alias/<site>/<name>` → a deployment id; a per-host
+    // tenant-context map is a JSON string map): 0.78's import vets every control-plane record and
+    // refuses a bundle carrying one this version does not store.
+    kv.put("project/default/alias/web/www", b"dep-src-1".to_vec())
+        .await
+        .unwrap();
     kv.put(
-        "project/default/alias/www.example.com",
-        b"example.com".to_vec(),
-    )
-    .await
-    .unwrap();
-    kv.put(
-        "project/default/config/settings",
-        br#"{"k":"src"}"#.to_vec(),
+        "project/default/sitecontexts/web",
+        br#"{"www.example.com":"tenant-a"}"#.to_vec(),
     )
     .await
     .unwrap();
@@ -374,8 +375,8 @@ async fn seed_domain_layer(kv: &Arc<dyn KvStore>) {
 /// must leave ALL of them ABSENT on the target.
 const DOMAIN_LAYER_KEYS: [&str; 3] = [
     "project/default/domainverify/example.com",
-    "project/default/alias/www.example.com",
-    "project/default/config/settings",
+    "project/default/alias/web/www",
+    "project/default/sitecontexts/web",
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -601,15 +602,29 @@ async fn project_sync_cross_node_pg_source_independent_live() {
         StatusCode::OK,
         "control (unclamped) full-bundle import must succeed: {ctrl_body}"
     );
-    let carried = ctrl_node
-        .kv
-        .get("project/default/domainverify/example.com")
-        .await
-        .unwrap();
+    // The unclamped import carries the source's control-plane DATA records (the alias, the
+    // tenant-context map) — proving the clamp is load-bearing …
+    for key in [
+        "project/default/alias/web/www",
+        "project/default/sitecontexts/web",
+    ] {
+        let carried = ctrl_node.kv.get(key).await.unwrap();
+        assert!(
+            carried.is_some(),
+            "control: an UNCLAMPED full-bundle import MUST carry the source's control-plane record \
+             {key} (proving the clamp is load-bearing); got absent"
+        );
+    }
+    // … but never a domain-ownership PROOF: since 0.78 every import drops it (the target re-earns
+    // ownership of its domains), clamped or not.
     assert!(
-        carried.is_some(),
-        "control: an UNCLAMPED full-bundle import MUST carry the source domain layer (proving the \
-         clamp is load-bearing); got absent"
+        ctrl_node
+            .kv
+            .get("project/default/domainverify/example.com")
+            .await
+            .unwrap()
+            .is_none(),
+        "an import must never carry a source domain-ownership proof (0.78 drops it on import)"
     );
 
     // --- rows LAND + are queryable on the provisioned dest db ---

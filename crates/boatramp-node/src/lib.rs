@@ -55,6 +55,7 @@ pub mod compute;
 /// replica's snapshot artifact to/from the project's own blob backend under a project-scoped key.
 pub mod compute_snapshot_store;
 pub mod config;
+mod config_strict;
 /// Serve-time guards for the dedicated control-surface listener (`[serve.control_listen]`): the
 /// unauthenticated-bind guard applied where the control surface actually lives (H1) and the
 /// wildcard-aware listener-collision check against the resolved addresses (L5).
@@ -119,6 +120,9 @@ pub mod pg_client;
 /// SHA-256). Dependency-light + testable in every build; the driver that fills it is
 /// feature-gated.
 pub mod project_bundle;
+/// The node's purge of a deleted project's blob objects and per-site SQL databases.
+#[cfg(feature = "handlers")]
+pub mod project_data;
 /// The project export/import DRIVER (env-clone orchestration) — `boatramp-node`'s impl
 /// of `boatramp_core::project_export::ProjectExport`, behind the `project-export` feature.
 #[cfg(feature = "project-export")]

@@ -92,12 +92,24 @@ The selectable pieces:
 | managed-DB contents | `pg` | carried (delta) |
 | content-addressed blobs | `blobs` | carried (integrity/delta) |
 | site configs | `sites` | carried; the `domains` field is **rewritten** (see below) |
-| domain layer (domains field + verification/alias records) | `domains` | carried if included, else the target's are preserved |
+| domain layer (domains field + alias records) | `domains` | carried if included, else the target's are preserved. Domain-ownership **proofs** are never carried: the target re-verifies each domain |
 | imperative project settings | `settings` | carried |
 | declarative managed-database bindings | `databases` | carried |
 | GraphQL registry + APQ safelist | `graphql` | carried |
 | runtime deploy history / current pointers | `history` | carried |
 | KEK-sealed secrets | `secrets` | dropped under `--identity fresh`; the target re-provisions its own |
+
+**What is never carried.** Some records are not data but proof or node state, so no
+`sync`, `import` or bundle ever writes them on the target:
+
+- managed-database credentials, their ownership markers and leftover records (the target
+  provisions its own databases and credentials);
+- the system-principal activation marker;
+- domain-ownership proofs (re-earned on the target);
+- observed replica, placement, metering and managed-DNS records (re-derived).
+
+Every other carried record must decode as the target's types, or the whole slice is refused
+(`400`) and nothing is written.
 
 **Excluded pieces are preserved verbatim.** `sync` never reads, writes, or prunes an excluded
 piece on the target. This is what makes the staging pattern safe: `--exclude-domains` carries

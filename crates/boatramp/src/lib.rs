@@ -615,6 +615,23 @@ async fn async_main() -> Result<(), CliError> {
         return Ok(());
     }
 
+    // `config check` checks the DAEMON config file (`boatramp.cfg`, or the global `--config`)
+    // offline against this binary's schema — before any project config is loaded.
+    if let Command::Config(args) = &cli.command
+        && let Some(format) = args.check_format()
+    {
+        let path = cli
+            .config
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("boatramp.cfg"));
+        let out = config_cmd::check(&path, format)?;
+        output::emit(cli.output_format, &out)?;
+        if out.check_failed() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // `migrate` operates on the same control-plane store `serve` opens, so it reads
     // the server daemon config (`boatramp.cfg`) — not the project config.
     if matches!(cli.command, Command::Migrate(_)) {

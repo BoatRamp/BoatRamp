@@ -52,11 +52,19 @@ pub enum DeclaredTrigger {
         /// The prefix (relative to the function's blob namespace).
         source: String,
     },
-    /// A signed inbound webhook (`POST /_webhooks/<function>`), verified with the secret in the
-    /// named host env var.
+    /// A signed inbound webhook (`POST /_webhooks/<function>`), verified with the secret its
+    /// reference names (`boatramp:<name>`, or a host env var on a single-tenant node).
     Webhook {
-        /// The host env var holding the verifying secret (never the secret).
+        /// The verifying secret's reference (never the secret) — the function's
+        /// `webhook.secret_env` must be exactly this.
         secret_env: String,
+        /// Replay protection the handler REQUIRES: when set, the function's
+        /// `webhook.timestamp_tolerance_secs` must be set to at most this many seconds (the deploy
+        /// may be stricter, never looser or off), so a captured request cannot be replayed outside
+        /// the window. The timestamp header name is the deploy's (`x-boatramp-timestamp` by
+        /// default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_tolerance_secs: Option<u64>,
     },
 }
 
@@ -79,7 +87,7 @@ impl DeclaredTrigger {
             Self::Cron { schedule } => schedule,
             Self::Queue { channel, .. } => channel,
             Self::Blob { source } => source,
-            Self::Webhook { secret_env } => secret_env,
+            Self::Webhook { secret_env, .. } => secret_env,
         }
     }
 
@@ -133,7 +141,15 @@ impl DeclaredTrigger {
             }
         };
         match self {
-            Self::Webhook { secret_env } => format!("--webhook-secret-env {secret_env}"),
+            Self::Webhook {
+                secret_env,
+                timestamp_tolerance_secs,
+            } => match timestamp_tolerance_secs {
+                Some(t) => format!(
+                    "--webhook-secret-env {secret_env} --webhook-timestamp-tolerance-secs {t}"
+                ),
+                None => format!("--webhook-secret-env {secret_env}"),
+            },
             other => format!(
                 "--grant-trigger {}",
                 quote(format!("{}:{}", other.kind(), other.target()))
@@ -183,65 +199,23 @@ impl DeclaredTrigger {
             Self::Blob { source } if bad_path(source) => Some(format!(
                 "blob prefix {source:?} is not a plain relative prefix"
             )),
-            Self::Webhook { secret_env } => webhook_secret_ref_error(secret_env),
+            Self::Webhook {
+                timestamp_tolerance_secs: Some(0),
+                ..
+            } => Some("a webhook's replay tolerance must be at least 1 second".into()),
+            Self::Webhook { secret_env, .. } => webhook_secret_ref_error(secret_env),
             _ => None,
         }
     }
 }
 
-/// The verifying-secret reference of a webhook, as the host resolves it: `boatramp:<name>` — the
-/// PROJECT secret store (the form for a multi-tenant node: it can never reach the operator's
-/// environment or another tenant) — or a host env var (`env:<VAR>` / bare `<VAR>`, admitted only
-/// under the single-tenant posture: the deploy admission applies the host's secret-ref posture).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretRef<'a> {
-    /// `boatramp:<name>` — the project secret store.
-    Project(&'a str),
-    /// `env:<VAR>` or a bare `<VAR>` — a host environment variable.
-    HostEnv(&'a str),
-}
-
-/// Parse a webhook secret reference (`None`: an unsupported scheme).
-#[must_use]
-pub fn parse_secret_ref(r: &str) -> Option<SecretRef<'_>> {
-    match r.split_once(':') {
-        Some(("boatramp", name)) => Some(SecretRef::Project(name)),
-        Some(("env", var)) => Some(SecretRef::HostEnv(var)),
-        Some(_) => None,
-        None => Some(SecretRef::HostEnv(r)),
-    }
-}
-
-/// Why a webhook secret reference is malformed (`None`: well-formed). A project secret name is
-/// `[A-Za-z0-9._-]{1,128}` (not `.`/`..`, the store's key grammar); a host env var is
-/// `[A-Za-z_][A-Za-z0-9_]*`.
+/// Why a webhook's verifying-secret reference is malformed (`None`: well-formed) — the shared
+/// grammar of [`crate::secret_ref::malformed`]: `boatramp:<name>` (the project secret store, the
+/// form a multi-tenant node admits) or a host env var (`env:<VAR>` / bare `<VAR>`, which the host's
+/// secret-ref posture admits only on a single-tenant node).
 #[must_use]
 pub fn webhook_secret_ref_error(r: &str) -> Option<String> {
-    match parse_secret_ref(r) {
-        Some(SecretRef::Project(name)) => {
-            let ok = !name.is_empty()
-                && name.len() <= 128
-                && name != "."
-                && name != ".."
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-            (!ok).then(|| {
-                format!("webhook secret {r:?}: a project secret name is [A-Za-z0-9._-]{{1,128}}")
-            })
-        }
-        Some(SecretRef::HostEnv(var)) => {
-            let mut cs = var.chars();
-            let ok = cs
-                .next()
-                .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-                && cs.all(|c| c == '_' || c.is_ascii_alphanumeric());
-            (!ok).then(|| format!("webhook secret env var {r:?} is not a valid name"))
-        }
-        None => Some(format!(
-            "webhook secret {r:?}: use `boatramp:<name>` (the project secret store) or a host env var"
-        )),
-    }
+    crate::secret_ref::malformed(r).map(|why| format!("webhook {why}"))
 }
 
 /// The whitespace-normalised form of a cron schedule (fields joined by one space) — what a cron
@@ -341,9 +315,15 @@ impl TriggerGrants {
             }
             DeclaredTrigger::Queue { channel, .. } => any(&self.queue, channel),
             DeclaredTrigger::Blob { source } => any(&self.blob, source),
-            DeclaredTrigger::Webhook { secret_env } => {
-                webhook.is_some_and(|w| &w.secret_env == secret_env)
-            }
+            DeclaredTrigger::Webhook {
+                secret_env,
+                timestamp_tolerance_secs,
+            } => webhook.is_some_and(|w| {
+                &w.secret_env == secret_env
+                    && timestamp_tolerance_secs.is_none_or(|want| {
+                        w.timestamp_tolerance_secs.is_some_and(|got| got <= want)
+                    })
+            }),
         }
     }
 }
@@ -520,6 +500,7 @@ mod tests {
         };
         let hook = DeclaredTrigger::Webhook {
             secret_env: "S".into(),
+            timestamp_tolerance_secs: None,
         };
         assert!(!g.grants(&cron, None) && !g.grants(&q, None) && !g.grants(&blob, None));
         g.add("cron").unwrap();
@@ -544,6 +525,8 @@ mod tests {
             signature_header: None,
             max_body_bytes: None,
             publish: None,
+            timestamp_tolerance_secs: None,
+            timestamp_header: None,
         };
         assert!(g.grants(&hook, Some(&w)));
         let other = WebhookConfig {
@@ -584,6 +567,8 @@ mod tests {
             signature_header: None,
             max_body_bytes: None,
             publish: None,
+            timestamp_tolerance_secs: None,
+            timestamp_header: None,
         };
         assert!(check_declared(&declared, &g, Some(&w), true).is_err());
         assert!(check_declared(&declared, &g, Some(&w), false).is_ok());
@@ -622,33 +607,71 @@ mod tests {
         assert!(any.grants(&c("*/1,*/5 * * * *"), None));
     }
 
-    /// Webhook secret refs: the project store (`boatramp:<name>`) or a host env var.
+    /// Webhook secret refs share the host's grammar (`boatramp:<name>` or a host env var).
     #[test]
     fn webhook_secret_refs() {
-        for ok in [
-            "boatramp:stripe-secret",
-            "boatramp:a.b_c",
-            "STRIPE_SECRET",
-            "env:STRIPE",
-        ] {
+        for ok in ["boatramp:stripe-secret", "STRIPE_SECRET", "env:STRIPE"] {
             assert!(webhook_secret_ref_error(ok).is_none(), "{ok}");
         }
-        for bad in [
-            "boatramp:",
-            "boatramp:..",
-            "boatramp:a/b",
-            "9X",
-            "env:",
-            "vault:x",
-            "env:a-b",
-        ] {
+        for bad in ["boatramp:", "boatramp:a/b", "9X", "vault:x"] {
             assert!(webhook_secret_ref_error(bad).is_some(), "{bad}");
         }
-        assert_eq!(
-            parse_secret_ref("boatramp:s"),
-            Some(SecretRef::Project("s"))
+    }
+
+    /// A declared replay window is a floor the deploy must meet: the function's webhook must have
+    /// `timestamp_tolerance_secs` set to at most the declared window (stricter is fine, looser or
+    /// off is not); a declaration without one accepts any.
+    #[test]
+    fn a_declared_replay_window_must_be_granted() {
+        let declared = |t: Option<u64>| DeclaredTrigger::Webhook {
+            secret_env: "boatramp:s".into(),
+            timestamp_tolerance_secs: t,
+        };
+        let config = |t: Option<u64>| WebhookConfig {
+            secret_env: "boatramp:s".into(),
+            algorithm: Default::default(),
+            signature_header: None,
+            max_body_bytes: None,
+            publish: None,
+            timestamp_tolerance_secs: t,
+            timestamp_header: None,
+        };
+        let g = TriggerGrants::default();
+        assert!(g.grants(&declared(Some(300)), Some(&config(Some(300)))));
+        assert!(
+            g.grants(&declared(Some(300)), Some(&config(Some(60)))),
+            "stricter"
         );
-        assert_eq!(parse_secret_ref("S"), Some(SecretRef::HostEnv("S")));
+        assert!(
+            !g.grants(&declared(Some(300)), Some(&config(Some(600)))),
+            "looser"
+        );
+        assert!(!g.grants(&declared(Some(300)), Some(&config(None))), "off");
+        assert!(g.grants(&declared(None), Some(&config(None))));
+        assert!(g.grants(&declared(None), Some(&config(Some(30)))));
+        assert_eq!(
+            declared(Some(300)).grant_hint(),
+            "--webhook-secret-env boatramp:s --webhook-timestamp-tolerance-secs 300"
+        );
+        assert!(declared(Some(0)).malformed().is_some());
+        // The wire form round-trips (and stays the old shape without a window).
+        let line = serde_json::json!({"triggers": [
+            {"on": "webhook", "secret_env": "boatramp:s", "timestamp_tolerance_secs": 300},
+            {"on": "webhook", "secret_env": "boatramp:t"}
+        ]});
+        let mut b = line.to_string().into_bytes();
+        b.push(b'\n');
+        let (d, _) = parse_declared(&[b]).unwrap();
+        assert_eq!(
+            d,
+            [
+                declared(Some(300)),
+                DeclaredTrigger::Webhook {
+                    secret_env: "boatramp:t".into(),
+                    timestamp_tolerance_secs: None,
+                }
+            ]
+        );
     }
 
     #[test]
@@ -668,7 +691,8 @@ mod tests {
         );
         assert!(
             DeclaredTrigger::Webhook {
-                secret_env: "S".into()
+                secret_env: "S".into(),
+                timestamp_tolerance_secs: None
             }
             .to_kind()
             .is_none()
@@ -714,12 +738,14 @@ mod tests {
             (
                 DeclaredTrigger::Webhook {
                     secret_env: "9X".into(),
+                    timestamp_tolerance_secs: None,
                 },
                 true,
             ),
             (
                 DeclaredTrigger::Webhook {
                     secret_env: "STRIPE_SECRET".into(),
+                    timestamp_tolerance_secs: None,
                 },
                 false,
             ),

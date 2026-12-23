@@ -388,6 +388,12 @@ pub(crate) struct TargetInputs {
     pub target_handle: Option<String>,
     /// The fleet anchor that verifies a `capability` source (the session signer's public half).
     pub capability_anchor: Option<boatramp_core::cose::TokenPublicKey>,
+    /// The serving project's current incarnation (host-read at the edge): a `capability` source is
+    /// admitted only when that incarnation minted it.
+    pub project_incarnation: String,
+    /// Whether a capability minted before incarnations existed is still honoured on a pre-0.78
+    /// project (the `honour_unbound_tokens` posture knob).
+    pub honour_unbound: bool,
 }
 
 impl BackendRouter {
@@ -589,6 +595,8 @@ impl SubgraphFetcher for BackendRouter {
                     inputs.capability_anchor.as_ref(),
                     inputs.target_handle.as_deref(),
                     &self.project,
+                    &inputs.project_incarnation,
+                    inputs.honour_unbound,
                     boatramp_core::time::now_unix(),
                 ) else {
                     return json!({ "errors": [{ "message":
@@ -1572,6 +1580,8 @@ mod tests {
             domain_context: Some("tenant_b".into()),
             target_handle: None,
             capability_anchor: None,
+            project_incarnation: boatramp_core::project::DEFAULT_INCARNATION.into(),
+            honour_unbound: true,
         }));
         let target_class = boatramp_core::tenancy::TenancyClass::Target {
             via: vec![boatramp_core::tenancy::TargetSource::Domain],

@@ -50,6 +50,28 @@ fn validate_role_targets(
     Ok(())
 }
 
+/// The project incarnation bindings for a token minting `roles` (see
+/// [`DeployStore::role_incarnation_bindings`]); a grant on a project with no live incarnation is
+/// refused (`409`) — it would bind to nothing.
+async fn incarnation_bindings(
+    deploy: &DeployStore,
+    roles: &[GrantedRole],
+) -> Result<std::collections::BTreeMap<String, String>, Response> {
+    match deploy.role_incarnation_bindings(roles).await {
+        Ok((bindings, missing)) if missing.is_empty() => Ok(bindings),
+        Ok((_, missing)) => Err((
+            StatusCode::CONFLICT,
+            format!(
+                "no such project: {} — a project-scoped role is bound to the project it is minted \
+                 for; create the project first\n",
+                missing.join(", ")
+            ),
+        )
+            .into_response()),
+        Err(err) => Err(deploy_error_response(err)),
+    }
+}
+
 /// Mint a token carrying the requested roles and record its metadata. Needs the
 /// token signer (the issuer); a verify-only node returns `501`. The token is
 /// returned once and never stored — only its metadata is.
@@ -78,12 +100,20 @@ pub(super) async fn create_token(
     if let Err(err) = validate_role_targets(&roles) {
         return (StatusCode::BAD_REQUEST, format!("{err}\n")).into_response();
     }
+    // Every project-scoped grant is bound to the project's CURRENT incarnation (a later project
+    // created under the same name is never reached by it); a grant on a project that does not
+    // exist (or whose incarnation is stale) has nothing to bind to, so it is refused.
+    let project_incarnations = match incarnation_bindings(&deploy, &roles).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let now = now_unix();
     let claims = Claims {
         roles: roles.clone(),
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: request.ttl_secs,
         now_unix: now,
+        project_incarnations,
     };
     // A `holder_pubkey` makes the token delegatable (embeds the holder `cnf`).
     let holder = match &request.holder_pubkey {
@@ -204,6 +234,10 @@ pub(super) async fn bootstrap_token(
     if let Err(err) = validate_role_targets(&roles) {
         return (StatusCode::BAD_REQUEST, format!("{err}\n")).into_response();
     }
+    let project_incarnations = match incarnation_bindings(&deploy, &roles).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let now = now_unix();
     let ttl = request.ttl_secs.or(Some(3600));
     let claims = Claims {
@@ -211,6 +245,7 @@ pub(super) async fn bootstrap_token(
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: ttl,
         now_unix: now,
+        project_incarnations,
     };
     let token = match cose::mint(&claims, &*signer).await {
         Ok(t) => t,

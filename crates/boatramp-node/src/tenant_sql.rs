@@ -95,13 +95,13 @@ use boatramp_storage::sql_compute::{
 use boatramp_storage::sql_sqlx::PerTenantSqlResolver;
 use boatramp_storage::tenant_provision::{
     RLS_ENABLE_NOT_FORCE_COUNT_SQL, RUNTIME_ROLE_RLS_PRIVILEGED_PROBE_SQL,
-    force_rls_event_trigger_ddl, force_rls_sweep_ddl, grant_app_role_ddl, provision_ddl,
-    rls_app_role_name, sanitize_ident, soft_deprovision_ddl, tenant_db_name,
-    tenant_owner_role_name, tenant_role_name,
+    existing_tenant_objects_sql, force_rls_event_trigger_ddl, force_rls_sweep_ddl,
+    grant_app_role_ddl, provision_ddl, rls_app_role_name, sanitize_ident, soft_deprovision_ddl,
+    tenant_db_name, tenant_owner_role_name, tenant_role_name,
 };
 
 use crate::config::{ExternalDatabaseConfig, ServeAs, TenantIsolation, TenantScope};
-use crate::managed_sql::{DeployEndpointResolver, ManagedSqlCredentials};
+use crate::managed_sql::{CredState, DeployEndpointResolver, ManagedSqlCredentials};
 use crate::tenant_tombstone::{self, Tombstone};
 
 /// 10 GiB — the default managed data-volume size when a `Single`-mode per-tenant
@@ -255,6 +255,37 @@ pub(crate) fn credential_workload_key(compute: &str, tenant_ident: &str) -> Stri
     format!("{compute}/{tenant_ident}")
 }
 
+/// The `(credential project, credential workload)` of a managed binding's tenant PRIMARY
+/// credential — the one whose ownership marker proves the tenant's database is this project
+/// incarnation's (Shared: the login role's; Single: the dedicated server's). `None` for a binding
+/// that is not a managed credential, or the reserved default tenant (the install itself).
+pub(crate) fn primary_credential(
+    binding: &ExternalDatabaseConfig,
+    project: &str,
+    site: &str,
+) -> Option<(String, String)> {
+    if !binding.is_managed_credential() {
+        return None;
+    }
+    let compute = binding.compute.as_deref().filter(|c| !c.is_empty())?;
+    ExternalSqlKind::parse(&binding.kind)?;
+    let (tenant_ident_raw, is_default) = tenant_key(binding.tenant_scope, project, site);
+    if is_default {
+        return None;
+    }
+    let database = binding.database.as_deref().unwrap_or_default();
+    Some(match binding.tenant {
+        TenantIsolation::Shared => (
+            project.to_string(),
+            credential_workload_key(compute, &sanitize_ident(&tenant_ident_raw)),
+        ),
+        TenantIsolation::Single => (
+            project.to_string(),
+            tenant_names(binding.tenant, compute, database, &tenant_ident_raw, false).workload,
+        ),
+    })
+}
+
 /// The KV workload segment for a tenant's **owner/DDL-role** sealed credential (Shared Postgres
 /// only) — the [`credential_workload_key`] scheme with a trailing `/owner`, so the owner-role
 /// password is sealed under a key distinct from both the runtime-role password
@@ -306,12 +337,47 @@ pub(crate) fn single_credential_project(project: &str, is_default: bool) -> Stri
 /// already-sanitized single path component), giving each tenant an isolated volume. The
 /// **default** single-tenant install keeps the historical `"data"`, so an existing
 /// deployment's volume — and its data — is untouched on upgrade.
-fn managed_volume_name(workload: &str, is_default: bool) -> String {
+///
+/// A tenant of a project created by this version additionally carries a prefix of the project's
+/// INCARNATION (`<workload>-<12 hex>`): the workload name derives from the project NAME, which can
+/// be deleted and created again, and a volume an earlier project of the same name left behind (a
+/// teardown whose volume reclaim failed) must never be mounted — with its data — by the new one.
+/// A project that predates incarnations keeps the bare workload name its existing volume has.
+fn managed_volume_name(workload: &str, is_default: bool, incarnation: &str) -> String {
     if is_default {
         "data".to_string()
-    } else {
+    } else if boatramp_core::project::is_legacy_class_incarnation(incarnation) {
         workload.to_string()
+    } else {
+        let tag: String = incarnation.chars().take(12).collect();
+        format!("{workload}-{tag}")
     }
+}
+
+/// The data-volume names of a Single tenant's workload: those of its ACTIVE spec when the workload
+/// is still registered (whatever version named them), else the derived name.
+async fn single_volume_names(
+    deploy: &DeployStore,
+    project: &str,
+    workload: &str,
+    incarnation: &str,
+) -> Vec<String> {
+    if let Some(vol) = active_volume_name(deploy, project, workload).await {
+        return vec![vol];
+    }
+    vec![managed_volume_name(workload, false, incarnation)]
+}
+
+/// The first data-volume name of `workload`'s active spec, if the workload and its spec are
+/// readable — so a re-mint keeps exactly the volume the running database uses.
+async fn active_volume_name(deploy: &DeployStore, project: &str, workload: &str) -> Option<String> {
+    let wl = deploy
+        .get_compute_workload(ProjectRef::new(project), workload)
+        .await
+        .ok()
+        .flatten()?;
+    let spec = deploy.get_compute_spec(&wl.active).await.ok().flatten()?;
+    spec.volumes.first().map(|v| v.name.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -394,8 +460,7 @@ fn restart_scope_message(binding: &ExternalDatabaseConfig, name: &str) -> String
 fn remint_managed_db_spec(
     binding: &ExternalDatabaseConfig,
     kind: ExternalSqlKind,
-    workload: &str,
-    is_default: bool,
+    volume_name: &str,
 ) -> boatramp_core::compute::ComputeSpec {
     let mut spec = managed_db_spec(
         engine_of(kind),
@@ -407,9 +472,27 @@ fn remint_managed_db_spec(
         spec.startup_grace_secs = grace;
     }
     if let Some(vol) = spec.volumes.first_mut() {
-        vol.name = managed_volume_name(workload, is_default);
+        vol.name = volume_name.to_string();
     }
     spec
+}
+
+/// The volume name a re-mint of `workload`'s spec must keep: the one its active spec uses, else the
+/// one a fresh provision would derive.
+async fn remint_volume_name(
+    deploy: &DeployStore,
+    project: &str,
+    workload: &str,
+    is_default: bool,
+) -> Result<String, DeclareError> {
+    if let Some(vol) = active_volume_name(deploy, project, workload).await {
+        return Ok(vol);
+    }
+    let incarnation = deploy
+        .project_incarnation(project)
+        .await
+        .map_err(|e| DeclareError::Other(e.to_string()))?;
+    Ok(managed_volume_name(workload, is_default, &incarnation))
 }
 
 /// Whether `binding` (declared as `name` in `project`) has a restart-requiring config
@@ -433,7 +516,8 @@ pub(crate) async fn restart_pending(
     else {
         return Ok(false); // not yet provisioned — nothing pending.
     };
-    let fresh = remint_managed_db_spec(binding, kind, &workload, is_default);
+    let vol = remint_volume_name(deploy, project, &workload, is_default).await?;
+    let fresh = remint_managed_db_spec(binding, kind, &vol);
     Ok(fresh.id() != wl.active)
 }
 
@@ -464,7 +548,8 @@ pub(crate) async fn restart_managed_db(
         return Err(DeclareError::NotProvisioned(name.to_string()));
     };
 
-    let fresh = remint_managed_db_spec(binding, kind, &workload, is_default);
+    let vol = remint_volume_name(deploy, project, &workload, is_default).await?;
+    let fresh = remint_managed_db_spec(binding, kind, &vol);
     let new_id = deploy
         .put_compute_spec(&fresh)
         .await
@@ -624,9 +709,39 @@ pub async fn provision_tenant(
     }
 }
 
+/// Provision the tenant `(project, site)` of `binding` unless this project incarnation already
+/// provisioned it to completion (its primary credential's ownership marker is valid and marked
+/// provisioned) — the guarded provisioning a path that only needs the tenant to EXIST runs before
+/// it reads a credential (the DSN composition, the per-replica dynamic-role mint). A tenant that
+/// is absent, half-provisioned or adoptable goes through [`provision_tenant`] (and its adoption
+/// guard); a foreign one is refused there.
+pub(crate) async fn ensure_tenant_provisioned(
+    deploy: &DeployStore,
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    binding: &ExternalDatabaseConfig,
+    project: &str,
+    site: &str,
+) -> Result<(), String> {
+    if let Some((cred_project, cred_workload)) = primary_credential(binding, project, site) {
+        let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+        if creds.state(&cred_project, &cred_workload).await?
+            == (CredState::Owned { provisioned: true })
+        {
+            return Ok(());
+        }
+    }
+    provision_tenant(deploy, kv, envelope, binding, project, site).await
+}
+
 /// `Single`: register (if absent) the tenant's dedicated compute workload with its
 /// own sealed credential. Non-clobbering + idempotent — an operator-declared or
 /// already-registered workload wins, so a re-run is a no-op.
+///
+/// OWNERSHIP: a non-default tenant's credential must be this project incarnation's own (or an
+/// adoptable pre-incarnation one); a credential minted by an earlier project of the same name is
+/// refused. Its data volume carries the incarnation (see [`managed_volume_name`]), so a volume an
+/// earlier project left behind is never mounted.
 #[allow(clippy::too_many_arguments)]
 async fn provision_single(
     deploy: &DeployStore,
@@ -645,53 +760,82 @@ async fn provision_single(
     // env injector resolves for that workload (see `ManagedDbEnv`). No `_role` suffix:
     // a Single tenant's isolation is its container, not a per-database role.
     let cred_project = single_credential_project(project, is_default);
+    let _first_provision = crate::managed_sql::provision_lock(&ManagedSqlCredentials::key(
+        &cred_project,
+        &names.workload,
+    ))
+    .await;
+    if let CredState::Foreign(why) = creds
+        .state(&cred_project, &names.workload)
+        .await
+        .map_err(|e| format!("per-tenant credential ({}): {e}", names.workload))?
+    {
+        return Err(foreign_refusal(&names.workload, &why));
+    }
     creds
-        .password(&cred_project, &names.workload)
+        .mint(&cred_project, &names.workload, false)
         .await
         .map_err(|e| format!("per-tenant credential ({}): {e}", names.workload))?;
 
     // The workload lives under the tenant's project scope so a project tenant's server
     // is addressed within its own project's replica namespace.
     let proj = ProjectRef::new(project);
-    match deploy.get_compute_workload(proj, &names.workload).await {
-        Ok(Some(_)) => return Ok(()), // already registered — idempotent.
-        Ok(None) => {}
+    let registered = match deploy.get_compute_workload(proj, &names.workload).await {
+        Ok(found) => found.is_some(),
         Err(e) => return Err(format!("check workload {}: {e}", names.workload)),
-    }
-    let mut spec = managed_db_spec(
-        engine_of(kind),
-        binding.image.as_deref(),
-        binding.volume_size_mib.unwrap_or(DEFAULT_VOLUME_MIB),
-        binding.delta_capture,
-    );
-    // An operator-set startup grace overrides the engine default the synthesizer picked.
-    // Applied identically here and in the shared `auto_register` path so the two
-    // managed-registration paths build the byte-identical (content-addressed) spec.
-    if let Some(grace) = binding.startup_grace_secs {
-        spec.startup_grace_secs = grace;
-    }
-    // Isolate a per-tenant (non-default) Single container's data volume (see
-    // [`managed_volume_name`]).
-    if let Some(vol) = spec.volumes.first_mut() {
-        vol.name = managed_volume_name(&names.workload, is_default);
-    }
-    let spec_id = deploy
-        .put_compute_spec(&spec)
-        .await
-        .map_err(|e| format!("store spec for {}: {e}", names.workload))?;
-    let wl = ComputeWorkload {
-        version: 1,
-        name: names.workload.clone(),
-        active: spec_id,
-        replicas: 1,
-        placement: PlacementConstraints::default(),
-        priority: Default::default(),
     };
-    deploy
-        .set_compute_workload(proj, &wl)
+    if !registered {
+        let incarnation = deploy
+            .project_incarnation(project)
+            .await
+            .map_err(|e| format!("project {project:?} incarnation: {e}"))?;
+        let mut spec = managed_db_spec(
+            engine_of(kind),
+            binding.image.as_deref(),
+            binding.volume_size_mib.unwrap_or(DEFAULT_VOLUME_MIB),
+            binding.delta_capture,
+        );
+        // An operator-set startup grace overrides the engine default the synthesizer picked.
+        // Applied identically here and in the shared `auto_register` path so the two
+        // managed-registration paths build the byte-identical (content-addressed) spec.
+        if let Some(grace) = binding.startup_grace_secs {
+            spec.startup_grace_secs = grace;
+        }
+        // Isolate a per-tenant (non-default) Single container's data volume (see
+        // [`managed_volume_name`]).
+        if let Some(vol) = spec.volumes.first_mut() {
+            vol.name = managed_volume_name(&names.workload, is_default, &incarnation);
+        }
+        let spec_id = deploy
+            .put_compute_spec(&spec)
+            .await
+            .map_err(|e| format!("store spec for {}: {e}", names.workload))?;
+        let wl = ComputeWorkload {
+            version: 1,
+            name: names.workload.clone(),
+            active: spec_id,
+            replicas: 1,
+            placement: PlacementConstraints::default(),
+            priority: Default::default(),
+        };
+        deploy
+            .set_compute_workload(proj, &wl)
+            .await
+            .map_err(|e| format!("register workload {}: {e}", names.workload))?;
+    }
+    creds
+        .mark_provisioned(&cred_project, &names.workload)
         .await
-        .map_err(|e| format!("register workload {}: {e}", names.workload))?;
-    Ok(())
+        .map_err(|e| format!("per-tenant credential ({}): {e}", names.workload))
+}
+
+/// The refusal for a tenant whose credential this project incarnation did not mint.
+fn foreign_refusal(what: &str, why: &str) -> String {
+    format!(
+        "refusing to provision {what:?}: {why}. Its database, roles and data belong to an earlier \
+         project of the same name and are never handed to this one — an operator must reap (or \
+         recover) them first: `boatramp db leftovers ls`"
+    )
 }
 
 /// `Shared`: connect as the superuser to the maintenance database and run the
@@ -713,26 +857,41 @@ async fn provision_shared(
     // reserved default project + the bare workload (exactly as the server was
     // initialized and as the endpoint-injector resolves it). NEVER a tenant key.
     let superuser_pw = creds
-        .password(DEFAULT_PROJECT, compute)
+        .superuser_password(compute)
         .await
         .map_err(|e| format!("superuser credential ({compute}): {e}"))?;
 
-    // The per-tenant login password, under the per-tenant credential key.
+    // OWNERSHIP (adoption guard). The proof that THIS tenant's database + roles are ours is the
+    // ownership marker of its login credential, naming this project's CURRENT incarnation — never
+    // the bare presence of a credential (one can outlive its project, be minted by a path that
+    // never provisioned, or be planted). Decided under a per-tenant lock:
+    //   - owned (or an adoptable pre-incarnation credential) → re-run the idempotent DDL;
+    //   - foreign (an earlier project of the same name minted it) → refused;
+    //   - absent → a FIRST provision: any database / role already carrying the derived names
+    //     belongs to someone else (an earlier project of the same name whose teardown did not
+    //     complete), and the DDL below would re-password those roles to this tenant's new
+    //     credentials and hand it their data — so it is refused BEFORE any DDL runs or any
+    //     credential is minted.
     let cred_workload = credential_workload_key(compute, tenant_ident);
-    let tenant_pw = creds
-        .password(project, &cred_workload)
+    let owner_cred_workload = owner_credential_workload_key(compute, tenant_ident);
+    let _first_provision =
+        crate::managed_sql::provision_lock(&ManagedSqlCredentials::key(project, &cred_workload))
+            .await;
+    let state = creds
+        .state(project, &cred_workload)
         .await
         .map_err(|e| format!("per-tenant credential ({}): {e}", names.role))?;
-
-    // The per-tenant OWNER/DDL-role password, sealed under a distinct key. This is the identity a
-    // schema migration connects as (a non-superuser role that owns this tenant's schema) — minted
-    // here at provision so it is present before the first migration; the migrate path resolves the
-    // same key. Never handed to the handler runtime.
-    let owner_cred_workload = owner_credential_workload_key(compute, tenant_ident);
-    let owner_pw = creds
-        .password(project, &owner_cred_workload)
+    if let CredState::Foreign(why) = &state {
+        return Err(foreign_refusal(&names.database, why));
+    }
+    // The owner credential is part of the same tenant: it must not be foreign either.
+    if let CredState::Foreign(why) = creds
+        .state(project, &owner_cred_workload)
         .await
-        .map_err(|e| format!("per-tenant owner credential ({}): {e}", names.owner_role))?;
+        .map_err(|e| format!("per-tenant owner credential ({}): {e}", names.owner_role))?
+    {
+        return Err(foreign_refusal(&names.database, &why));
+    }
 
     // Connect to the MAINTENANCE database as the superuser (CREATE DATABASE cannot run
     // inside the database being created). Reuses the same endpoint-resolving backend
@@ -752,6 +911,61 @@ async fn provision_shared(
         false,
         Some(Duration::from_secs(10)),
     );
+
+    if state == CredState::Absent {
+        let rows = admin
+            .run_query(&existing_tenant_objects_sql(
+                kind,
+                &names.database,
+                &names.role,
+                &names.owner_role,
+            ))
+            .await
+            .map_err(|e| format!("adoption probe for {}: {e}", names.database))?;
+        let existing: Vec<String> = rows
+            .rows
+            .into_iter()
+            .flatten()
+            .filter_map(|v| match v {
+                SqlValue::Text(t) => Some(t),
+                SqlValue::Blob(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+                // Any other non-null cell is still an existing object (fail closed).
+                SqlValue::Null => None,
+                other => Some(format!("{other:?}")),
+            })
+            .collect();
+        if !existing.is_empty()
+            && !reclaim_own_soft_deleted_roles(
+                &admin,
+                creds,
+                kind,
+                compute,
+                project,
+                &cred_workload,
+                names,
+                &existing,
+            )
+            .await?
+        {
+            adoption_guard(&names.database, &existing)?;
+        }
+    }
+
+    // The per-tenant login password, under the per-tenant credential key. A first provision mints
+    // it with an ownership marker whose completion bit is set once the DDL below has applied.
+    let tenant_pw = creds
+        .mint(project, &cred_workload, false)
+        .await
+        .map_err(|e| format!("per-tenant credential ({}): {e}", names.role))?;
+
+    // The per-tenant OWNER/DDL-role password, sealed under a distinct key. This is the identity a
+    // schema migration connects as (a non-superuser role that owns this tenant's schema) — minted
+    // here at provision so it is present before the first migration; the migrate path resolves the
+    // same key. Never handed to the handler runtime.
+    let owner_pw = creds
+        .mint(project, &owner_cred_workload, false)
+        .await
+        .map_err(|e| format!("per-tenant owner credential ({}): {e}", names.owner_role))?;
 
     // Run each statement in order. The "database already exists" tolerance is
     // scoped to ONLY the bare `CREATE DATABASE` statement (idempotency contract);
@@ -870,7 +1084,146 @@ async fn provision_shared(
             }
         }
     }
+    // The tenant is fully provisioned: set the completion bit on both ownership markers.
+    for w in [&cred_workload, &owner_cred_workload] {
+        creds
+            .mark_provisioned(project, w)
+            .await
+            .map_err(|e| format!("per-tenant credential ({w}): {e}"))?;
+    }
     Ok(())
+}
+
+/// The adoption decision for a FIRST provision (this project incarnation holds no credential for
+/// the tenant): any of the tenant's derived objects that already exists on the server was not
+/// created for this tenant (an earlier project of the same name), so provisioning is refused rather
+/// than adopting it. (A concurrent first provision of this same tenant cannot be mistaken for one:
+/// the decision runs under a per-tenant lock, and a retry after a failed DDL finds its own
+/// ownership marker and skips the probe.)
+pub(crate) fn adoption_guard(database: &str, existing: &[String]) -> Result<(), String> {
+    if existing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to provision {database:?}: {existing:?} already exist(s) on the shared server \
+         but this project holds no credential for this tenant, so they were not created for it \
+         (left by an earlier project of the same name whose teardown did not complete?). \
+         Adopting them would hand this tenant another tenant's data. An operator must inspect \
+         and drop (or restore to their owner) these objects first: `boatramp db leftovers ls`, \
+         or `boatramp db drop database --orphan`."
+    ))
+}
+
+/// The one first provision that MAY meet existing objects: a SOFT delete by THIS project
+/// incarnation (a dropped declaration, a removed binding, or another binding of the same tenant on
+/// this server — roles are per tenant and server) renamed a database aside and moved the tenant's
+/// credentials into its leftover record, leaving the derived roles in place (`NOLOGIN`) for the
+/// recovery. Those roles are provably this incarnation's: the record is bound to it and holds the
+/// credentials it minted for them. So the credentials come back from the record (re-marked for the
+/// current incarnation) and the provision continues as the tenant's own — instead of refusing its own
+/// roles as a stranger's.
+///
+/// Every existing object must be accounted for: the record names exactly these roles, and a database
+/// already at the derived name must be owned by the tenant's owner role (one owned by anyone else
+/// is refused by the guard as before). The roles now belong to the live tenant, so the record keeps
+/// only the aside database (superuser-reaped, recoverable by rename) — the reaper never drops a role
+/// the live tenant uses. Returns whether the objects were reclaimed. Postgres only (the soft-delete
+/// cell).
+#[allow(clippy::too_many_arguments)]
+async fn reclaim_own_soft_deleted_roles(
+    admin: &ComputeResolvedSqlBackend,
+    creds: &ManagedSqlCredentials,
+    kind: ExternalSqlKind,
+    compute: &str,
+    project: &str,
+    cred_workload: &str,
+    names: &TenantNames,
+    existing: &[String],
+) -> Result<bool, String> {
+    if kind != ExternalSqlKind::Postgres {
+        return Ok(false);
+    }
+    let incarnation = creds.incarnation(project).await?;
+    let records: Vec<Tombstone> = tenant_tombstone::list(creds.kv())
+        .await?
+        .into_iter()
+        .filter(|t| {
+            t.project == project
+                && t.incarnation == incarnation
+                && t.kind == tenant_tombstone::LeftoverKind::SoftDeleted
+                && t.compute == compute
+                && t.cred_workload == cred_workload
+                && t.role == names.role
+                && t.owner_role == names.owner_role
+                && !t.sealed_creds.is_empty()
+        })
+        .collect();
+    // Only an AUTHENTICATED record proves the roles are this incarnation's: one without a valid
+    // MAC (planted, or written before records were MAC'd) is not evidence, so its roles stay
+    // refused by the guard.
+    let mut verified = Vec::with_capacity(records.len());
+    for t in records {
+        if tenant_tombstone::verify(creds.kv(), creds.envelope(), &t).await? {
+            verified.push(t);
+        } else {
+            tracing::warn!(key = %t.key(), "{}", tenant_tombstone::unverifiable(&t));
+        }
+    }
+    let mut records = verified;
+    if records.is_empty() {
+        return Ok(false);
+    }
+    for object in existing {
+        if *object == names.role || *object == names.owner_role {
+            continue;
+        }
+        if *object != names.database {
+            return Ok(false);
+        }
+        let owner = pg_database_owner(admin, &names.database).await?;
+        if owner.as_deref() != Some(names.owner_role.as_str()) {
+            return Ok(false);
+        }
+    }
+    // The newest soft delete holds the credentials the roles carry now. Restore first, then strip
+    // the records: a crash in between leaves the credentials in both places (still this
+    // incarnation's), never in neither.
+    records.sort_by_key(|t| t.deleted_at);
+    let newest = records.last().expect("non-empty").sealed_blobs();
+    creds.restore_unit(project, &newest).await?;
+    for mut ts in records {
+        ts.role.clear();
+        ts.owner_role.clear();
+        ts.cred_workload.clear();
+        ts.sealed_creds.clear();
+        tenant_tombstone::put(creds.kv(), creds.envelope(), &ts).await?;
+    }
+    tracing::info!(
+        target: "boatramp::audit",
+        project,
+        database = %names.database,
+        "managed database: re-provisioning a tenant this project soft-deleted earlier; its roles and \
+         credentials return to the live tenant (the soft-deleted data stays recoverable aside)"
+    );
+    Ok(true)
+}
+
+/// The owner role of Postgres database `database` (`None` when it does not exist).
+async fn pg_database_owner(
+    admin: &ComputeResolvedSqlBackend,
+    database: &str,
+) -> Result<Option<String>, String> {
+    let rows = admin
+        .run_query(&format!(
+            "SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = '{}'",
+            database.replace('\'', "''")
+        ))
+        .await
+        .map_err(|e| format!("owner of {database}: {e}"))?;
+    Ok(rows.rows.into_iter().flatten().find_map(|v| match v {
+        SqlValue::Text(t) => Some(t),
+        _ => None,
+    }))
 }
 
 /// Whether a SQL error is a benign "database already exists" (Postgres SQLSTATE
@@ -947,7 +1300,7 @@ pub(crate) async fn shared_admin_backend_for_db(
     database: &str,
 ) -> Result<ComputeResolvedSqlBackend, String> {
     let superuser_pw = creds
-        .password(DEFAULT_PROJECT, compute)
+        .superuser_password(compute)
         .await
         .map_err(|e| format!("superuser credential ({compute}): {e}"))?;
     let resolver = Arc::new(DeployEndpointResolver::new_ungated(
@@ -992,6 +1345,38 @@ pub async fn deprovision_tenant(
     deploy: &DeployStore,
     kv: &Arc<dyn KvStore>,
     envelope: &Arc<dyn KeyEnvelope>,
+    backends: Option<&BackendRegistry>,
+    binding: &ExternalDatabaseConfig,
+    project: &str,
+    site: &str,
+    grace_secs: u64,
+) -> Result<(), String> {
+    let incarnation = deploy
+        .project_incarnation(project)
+        .await
+        .map_err(|e| format!("project {project:?} incarnation: {e}"))?;
+    deprovision_tenant_bound(
+        deploy,
+        kv,
+        envelope,
+        backends,
+        binding,
+        project,
+        site,
+        grace_secs,
+        &incarnation,
+    )
+    .await
+}
+
+/// [`deprovision_tenant`] for an explicit project `incarnation` — the one a project delete read
+/// BEFORE removing the project record. A soft-deleted database's recovery record (with the
+/// tenant's credentials moved into it) is bound to it.
+#[allow(clippy::too_many_arguments)]
+pub async fn deprovision_tenant_bound(
+    deploy: &DeployStore,
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
     // The node's compute backends, when the caller can reach them — needed to STOP a
     // `Single` tenant's dedicated container and RECLAIM its data volume as part of the
     // drop (see the `SingleDrop` arm). `None` keeps the pre-volume-reclaim behavior
@@ -1004,6 +1389,7 @@ pub async fn deprovision_tenant(
     project: &str,
     site: &str,
     grace_secs: u64,
+    incarnation: &str,
 ) -> Result<(), String> {
     let Some(plan) = plan_deprovision(binding, project, site, grace_secs, now_unix_secs()) else {
         return Ok(()); // not ours / bring-your-own / the reserved default tenant.
@@ -1022,6 +1408,11 @@ pub async fn deprovision_tenant(
             // reclaiming the volume here can never wipe one a transient teardown expects
             // to persist.
             let proj = ProjectRef::new(project);
+            // The data volumes to reclaim, read from the workload's ACTIVE spec before the
+            // workload record goes (a project created by this version names its volume after its
+            // incarnation — see `managed_volume_name`); the derived name is the fallback when the
+            // workload is already gone.
+            let volumes = single_volume_names(deploy, project, &workload, incarnation).await;
             // 1. Remove the DESIRED workload state FIRST, so the reconcile loop can
             //    never relaunch a replica between the stop and the volume removal below
             //    (a relaunch would re-attach the volume and race the removal).
@@ -1076,26 +1467,27 @@ pub async fn deprovision_tenant(
                          the data volume (continuing; the volume reclaim may fail-soft)"
                     ),
                 }
-                let vol = managed_volume_name(&workload, false);
                 let scope = boatramp_core::compute::compute_volume_scope(project, &workload);
                 for backend in backends.values() {
-                    // FLAT layout (remote-docker). `Unsupported` ⇒ not this backend's
-                    // layout (e.g. cloudflare); the scoped call below owns container/k8s.
-                    match backend.remove_volume(&vol).await {
-                        Ok(_) => {}
-                        Err(boatramp_core::compute::BackendError::Unsupported) => {}
-                        // The DB + credential drop already succeeded; a volume that could
-                        // not be reclaimed is an operator-recoverable orphan
-                        // (`compute volume rm`), never a reason to fail the drop — but log
-                        // it loudly so the stale volume is visible.
-                        Err(e) => tracing::warn!(
-                            workload = %workload,
-                            volume = %vol,
-                            error = %e,
-                            "managed-DB drop: could not reclaim the (flat) data volume (the \
-                             drop itself succeeded); reclaim it with `compute volume rm` so \
-                             a same-name re-provision initializes fresh"
-                        ),
+                    for vol in &volumes {
+                        // FLAT layout (remote-docker). `Unsupported` ⇒ not this backend's
+                        // layout (e.g. cloudflare); the scoped call below owns container/k8s.
+                        match backend.remove_volume(vol).await {
+                            Ok(_) => {}
+                            Err(boatramp_core::compute::BackendError::Unsupported) => {}
+                            // The DB + credential drop already succeeded; a volume that could
+                            // not be reclaimed is an operator-recoverable orphan
+                            // (`compute volume rm`), never a reason to fail the drop — but log
+                            // it loudly so the stale volume is visible.
+                            Err(e) => tracing::warn!(
+                                workload = %workload,
+                                volume = %vol,
+                                error = %e,
+                                "managed-DB drop: could not reclaim the (flat) data volume (the \
+                                 drop itself succeeded); reclaim it with `compute volume rm` so \
+                                 a same-name re-provision initializes fresh"
+                            ),
+                        }
                     }
                     // SCOPED layout (native `container` PGDATA + k8s PVC). Default
                     // `Ok(false)` for a backend without scoped staging (docker/cloudflare).
@@ -1114,20 +1506,21 @@ pub async fn deprovision_tenant(
                     }
                 }
             }
-            // 3. The Single credential is keyed by the workload's own `(project,
+            // 3. The Single credentials are keyed by the workload's own `(project,
             //    workload)` (matching provision + the server-init env injector) — the bare
-            //    derived workload name under the tenant's project, no
-            //    `credential_workload_key`.
+            //    derived workload name under the tenant's project, plus the credentials derived
+            //    from it (`<workload>/rlsapp`) — each with its ownership marker.
             creds
-                .delete(project, &workload)
+                .delete_unit(project, &workload)
                 .await
-                .map_err(|e| format!("delete credential {workload}: {e}"))?;
+                .map_err(|e| format!("delete credentials {workload}: {e}"))?;
         }
         DeprovisionPlan::SharedImmediate {
             kind,
             compute,
             superuser,
             ddl,
+            roles,
             cred_workload,
             database,
         } => {
@@ -1140,12 +1533,42 @@ pub async fn deprovision_tenant(
                     .await
                     .map_err(|e| format!("deprovision {database}: {e}"))?;
             }
+            // BOTH derived roles go with the database. The credentials are deleted only once they
+            // are gone: a credential is this incarnation's proof that the tenant's roles are its
+            // own, so deleting it while a role survives would turn the project's next provision of
+            // this tenant into a first provision that meets its own role as a stranger's (and
+            // refuses). A role something else still depends on — the tenant's other database on
+            // this server (roles are per tenant and server), or a soft-deleted aside — is left,
+            // with the credentials, for the tenant that still uses it.
+            let mut retained = Vec::new();
+            for role in &roles {
+                let role_id = boatramp_storage::tenant_provision::quote_ident(kind, role);
+                match admin
+                    .run_script(&format!("DROP ROLE IF EXISTS {role_id};"))
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) if is_role_has_dependents_error(&e) => retained.push(role.clone()),
+                    Err(e) => return Err(format!("deprovision {database}: DROP ROLE {role}: {e}")),
+                }
+            }
+            if !retained.is_empty() {
+                tracing::info!(
+                    database = %database,
+                    roles = ?retained,
+                    "managed-database hard drop: derived roles still in use elsewhere are kept, \
+                     with the tenant's credentials"
+                );
+                return Ok(());
+            }
+            // The tenant's login credential AND everything derived from it (owner, per-replica
+            // dynamic), each with its ownership marker.
             creds
-                .delete(project, &cred_workload)
+                .delete_unit(project, &cred_workload)
                 .await
-                .map_err(|e| format!("delete credential {cred_workload}: {e}"))?;
+                .map_err(|e| format!("delete credentials {cred_workload}: {e}"))?;
         }
-        DeprovisionPlan::SharedSoftPostgres { ddl, tombstone } => {
+        DeprovisionPlan::SharedSoftPostgres { ddl, mut tombstone } => {
             // The ONE recoverable cell. terminate → RENAME (frees the original name) →
             // NOLOGIN via the superuser maintenance connection. Any statement failing
             // is fatal (returned Err); the caller logs it best-effort and the delete is
@@ -1166,7 +1589,15 @@ pub async fn deprovision_tenant(
                     .await
                     .map_err(|e| format!("soft-deprovision {}: {e}", tombstone.original_db))?;
             }
-            tenant_tombstone::put(kv, &tombstone).await?;
+            // The recovery record is bound to the incarnation that deleted the tenant, and the
+            // tenant's credentials MOVE into it (still sealed) — out of the live keyspace, where a
+            // later project of the same name would otherwise find them. Record first, then take
+            // the live copies: a crash in between leaves them in both places (the live ones still
+            // bound by their markers to this incarnation, and purged with the project), never lost.
+            tombstone.incarnation = incarnation.to_string();
+            tombstone.set_sealed_blobs(creds.unit_blobs(project, &tombstone.cred_workload).await?);
+            tenant_tombstone::put(kv, envelope, &tombstone).await?;
+            creds.delete_unit(project, &tombstone.cred_workload).await?;
         }
     }
     Ok(())
@@ -1187,9 +1618,10 @@ pub async fn deprovision_tenant(
 /// reserved default tenant is refused (its database IS the single-tenant install). Idempotent: every
 /// DROP is `IF EXISTS`, so clearing an already-absent orphan is a clean no-op.
 ///
-/// Unlike [`deprovision_tenant`]'s immediate Shared cell (which drops only the DB + login role and
-/// LEAKS the `_owner` role), this FULLY clears the per-tenant derived OWNER (`…_owner`) + login roles
-/// — even when they still OWN OBJECTS the single-name `DROP DATABASE` cannot reach (a `__deleted_` /
+/// Like [`deprovision_tenant`]'s immediate Shared cell (which drops the DB and both derived roles,
+/// leaving a role another object still depends on), this clears the per-tenant derived OWNER
+/// (`…_owner`) + login roles — and goes further: even when they still OWN OBJECTS the single-name
+/// `DROP DATABASE` cannot reach (a `__deleted_` /
 /// `__old_` aside a prior failed sync left behind, owner-owned: the construens v0.59.4 sixth-layer
 /// wall, where a plain `DROP ROLE` errors "cannot be dropped because some objects depend on it —
 /// owner of database <aside>", leaking the roles + the aside). It does so DATA-LOSS-SAFELY: a role is
@@ -1310,12 +1742,30 @@ pub async fn hard_drop_orphan_tenant(
     //    only leave dead KV entries; a failure here never blocks the drop. (We keep the sealed creds
     //    for any role we deliberately RETAINED — a live sibling still resolves them.)
     if retained_roles.is_empty() {
+        // The login credential's whole unit (owner + per-replica credentials too), with markers.
         let login_cred = credential_workload_key(compute, &ident);
-        let owner_cred = owner_credential_workload_key(compute, &ident);
-        for cred in [&login_cred, &owner_cred] {
-            if let Err(e) = creds.delete(project, cred).await {
-                tracing::info!(cred = %cred, error = %e, "orphan drop: sealed credential delete skipped");
-            }
+        if let Err(e) = creds.delete_unit(project, &login_cred).await {
+            tracing::info!(cred = %login_cred, error = %e, "orphan drop: sealed credential delete skipped");
+        }
+        // The leftover records this project's CURRENT incarnation holds for this database stand
+        // for asides the drop just cleared: they go too (a record of an EARLIER incarnation is
+        // that project's, and stays for its own reap).
+        match deploy.project_incarnation(project).await {
+            Ok(incarnation) => match tenant_tombstone::list(kv).await {
+                Ok(records) => {
+                    for ts in records.into_iter().filter(|t| {
+                        t.project == project
+                            && t.incarnation == incarnation
+                            && t.original_db == names.database
+                    }) {
+                        if let Err(e) = tenant_tombstone::delete(kv, &ts).await {
+                            tracing::info!(key = %ts.key(), error = %e, "orphan drop: leftover record delete skipped");
+                        }
+                    }
+                }
+                Err(e) => tracing::info!(error = %e, "orphan drop: leftover records not listed"),
+            },
+            Err(e) => tracing::info!(error = %e, "orphan drop: project incarnation not read"),
         }
     }
 
@@ -1636,6 +2086,95 @@ async fn rename_db_aside(
     Ok(())
 }
 
+/// Move a POPULATED database occupying a Shared-Postgres tenant's derived name aside — the
+/// fresh-dest import reconcile (`project sync` landing a full restore on a name that is not free) —
+/// ONLY when the tenant is provably THIS project incarnation's own: its login credential's ownership
+/// marker names the current incarnation (or it is an adoptable pre-incarnation credential).
+///
+/// The occupant is then the project's own data: it is renamed to a recoverable `__deleted_<ts>`
+/// grace tombstone exactly like the one the atomic shadow swap leaves for the live database it
+/// replaces (a superuser-reaped record bound to the current incarnation), and the tenant's roles and
+/// credentials stay with the live tenant the restore re-provisions. Nothing is renamed, NOLOGIN'd or
+/// recorded for an occupant this incarnation does not own — no credential (an earlier project's
+/// leftover, or anything else at the name) or a foreign one — that is refused, so an import can
+/// neither destroy nor take over another tenant's database. Returns the tombstone name (`None` if the
+/// name turned out free or the occupant empty, which is dropped).
+#[cfg_attr(not(feature = "project-export"), allow(dead_code))]
+pub(crate) async fn preserve_own_occupant_aside(
+    deploy: &DeployStore,
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    binding: &ExternalDatabaseConfig,
+    project: &str,
+    grace_secs: u64,
+) -> Result<Option<String>, String> {
+    let Some(compute) = binding.compute.as_deref().filter(|c| !c.is_empty()) else {
+        return Err("not a managed (compute-backed) database".to_string());
+    };
+    let kind = ExternalSqlKind::parse(&binding.kind)
+        .ok_or_else(|| format!("unparsable engine {:?}", binding.kind))?;
+    if kind != ExternalSqlKind::Postgres || !matches!(binding.tenant, TenantIsolation::Shared) {
+        return Err("only a Shared Postgres tenant's database is moved aside".to_string());
+    }
+    let (tenant_ident_raw, is_default) = tenant_key(binding.tenant_scope, project, "");
+    if is_default {
+        return Err("the reserved default tenant's database is never moved aside".to_string());
+    }
+    let database = binding.database.as_deref().unwrap_or_default();
+    let superuser = binding.user.as_deref().unwrap_or_default();
+    let names = tenant_names(binding.tenant, compute, database, &tenant_ident_raw, false);
+    let cred_workload = credential_workload_key(compute, &sanitize_ident(&tenant_ident_raw));
+    let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+    match creds.state(project, &cred_workload).await? {
+        CredState::Owned { .. } | CredState::LegacyUnbound => {}
+        CredState::Foreign(why) => return Err(foreign_refusal(&names.database, &why)),
+        CredState::Absent => {
+            return Err(format!(
+                "refusing to move {:?} aside: a populated database occupies this project's derived \
+                 name, but the project holds no credential for this tenant, so it was not created \
+                 for it (left by an earlier project of the same name?) and is never replaced or \
+                 taken over by an import. An operator must inspect it first: `boatramp db \
+                 leftovers ls`, or `boatramp db drop database --orphan`.",
+                names.database
+            ));
+        }
+    }
+    let admin = shared_admin_backend(deploy, &creds, kind, compute, superuser).await?;
+    // The credential proves the TENANT is this incarnation's; the database at the name must also
+    // be the tenant's own — owned by its owner role, as provisioning creates it. One owned by
+    // anyone else (created at the name by another hand) is not moved, recorded or replaced.
+    match pg_database_owner(&admin, &names.database).await? {
+        None => return Ok(None),
+        Some(owner) if owner == names.owner_role => {}
+        Some(owner) => {
+            return Err(format!(
+                "refusing to move {:?} aside: it is owned by {owner:?}, not by this tenant's owner \
+                 role, so it is not this project's database (an operator must inspect it first: \
+                 `boatramp db leftovers ls`, or `boatramp db drop database --orphan`)",
+                names.database
+            ));
+        }
+    }
+    match clear_db_dataloss_safe(
+        &admin,
+        deploy,
+        kv,
+        &creds,
+        kind,
+        compute,
+        superuser,
+        project,
+        grace_secs,
+        &names.database,
+        &names.database,
+    )
+    .await?
+    {
+        DbClear::Preserved(tombstone) => Ok(Some(tombstone)),
+        DbClear::Absent | DbClear::Dropped => Ok(None),
+    }
+}
+
 /// The disposition [`clear_db_dataloss_safe`] took on a database it was asked to clear.
 enum DbClear {
     /// The database did not exist — a clean no-op (the derived name is already free).
@@ -1711,6 +2250,7 @@ async fn clear_db_dataloss_safe(
     rename_db_aside(admin, kind, db, &tombstone).await?;
     register_crash_tombstone(
         kv,
+        creds.envelope(),
         project,
         compute,
         superuser,
@@ -1749,6 +2289,7 @@ async fn clear_db_dataloss_safe(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn register_crash_tombstone(
     kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
     project: &str,
     compute: &str,
     superuser: &str,
@@ -1758,6 +2299,11 @@ pub(crate) async fn register_crash_tombstone(
     grace_secs: u64,
 ) -> Result<(), String> {
     let retention = grace_secs.max(DEFAULT_DEPROVISION_GRACE_SECS);
+    // The aside holds THIS project's own data (its live database, moved aside by an import into
+    // it), so the record is bound to the project's current incarnation.
+    let incarnation = boatramp_core::deploy::load_project_incarnation(kv.as_ref(), project)
+        .await
+        .map_err(|e| format!("project {project:?} incarnation: {e}"))?;
     let record = tenant_tombstone::Tombstone {
         version: 1,
         project: project.to_string(),
@@ -1770,8 +2316,10 @@ pub(crate) async fn register_crash_tombstone(
         cred_workload: String::new(),
         deleted_at: ts,
         delete_after: ts.saturating_add(retention),
+        incarnation,
+        ..Default::default()
     };
-    tenant_tombstone::put(kv, &record).await
+    tenant_tombstone::put(kv, envelope, &record).await
 }
 
 /// Fully clear an EXCLUSIVELY-owned per-tenant derived `role` DATA-LOSS-SAFELY, returning `true` if it
@@ -2319,12 +2867,24 @@ pub async fn untangle_colliding_orphan_roles(
         }
     }
 
-    // (F) Delete the sealed per-tenant credentials so the reprovision mints FRESH ones.
+    // (F) REISSUE the sealed per-tenant credentials — fresh passwords, still marked as THIS
+    //     incarnation's own (provisioning bit cleared) — so the reprovision re-creates the roles with
+    //     them and treats the live db as the tenant's own. (Deleting them, as before, made the
+    //     reprovision a FIRST provision, whose adoption probe rightly refuses an existing database a
+    //     project holds no credential for.) A credential this incarnation does not own is never
+    //     reissued: the heal refuses rather than adopt another tenant's database. An ABSENT one (a
+    //     crash between a delete and a mint) is left to the reprovision's own guard.
     let login_cred = credential_workload_key(compute, &ident);
     let owner_cred = owner_credential_workload_key(compute, &ident);
     for cred in [&login_cred, &owner_cred] {
-        if let Err(e) = creds.delete(project, cred).await {
-            tracing::info!(cred = %cred, error = %e, "self-heal: sealed credential delete skipped");
+        match creds.state(project, cred).await? {
+            CredState::Absent => {}
+            _ => {
+                creds
+                    .reissue(project, cred)
+                    .await
+                    .map_err(|e| format!("self-heal: credential {cred}: {e}"))?;
+            }
         }
     }
     // (G) REPROVISION fresh — new roles + fresh credentials — and RE-GRANT the login role on the live
@@ -2403,22 +2963,47 @@ fn plan_deprovision(
                 cred_workload: credential_workload_key(compute, &ident),
                 deleted_at: now,
                 delete_after: now.saturating_add(grace_secs),
+                owner_role: names.owner_role.clone(),
+                // Bound (and the credentials moved in) by `deprovision_tenant_bound`.
+                ..Default::default()
             };
-            DeprovisionPlan::SharedSoftPostgres { ddl, tombstone }
+            DeprovisionPlan::SharedSoftPostgres {
+                ddl,
+                tombstone: Box::new(tombstone),
+            }
         }
         // Shared + MySQL (no database rename) OR Shared-Postgres with grace = 0.
-        TenantIsolation::Shared => DeprovisionPlan::SharedImmediate {
-            kind,
-            compute: compute.to_string(),
-            superuser: superuser.to_string(),
-            ddl: boatramp_storage::tenant_provision::deprovision_ddl(
+        TenantIsolation::Shared => {
+            // Postgres drops the database here and BOTH derived roles (login + owner) after it,
+            // each through a dependency-aware `DROP ROLE` (see the `SharedImmediate` arm); MySQL
+            // has one derived user, dropped by its DDL.
+            let (ddl, roles) = match kind {
+                ExternalSqlKind::Postgres => (
+                    vec![format!(
+                        "DROP DATABASE IF EXISTS {};",
+                        boatramp_storage::tenant_provision::quote_ident(kind, &names.database)
+                    )],
+                    vec![names.role.clone(), names.owner_role.clone()],
+                ),
+                ExternalSqlKind::Mysql => (
+                    boatramp_storage::tenant_provision::deprovision_ddl(
+                        kind,
+                        &names.database,
+                        &names.role,
+                    ),
+                    Vec::new(),
+                ),
+            };
+            DeprovisionPlan::SharedImmediate {
                 kind,
-                &names.database,
-                &names.role,
-            ),
-            cred_workload: credential_workload_key(compute, &ident),
-            database: names.database,
-        },
+                compute: compute.to_string(),
+                superuser: superuser.to_string(),
+                ddl,
+                roles,
+                cred_workload: credential_workload_key(compute, &ident),
+                database: names.database,
+            }
+        }
     })
 }
 
@@ -2434,6 +3019,9 @@ enum DeprovisionPlan {
         compute: String,
         superuser: String,
         ddl: Vec<String>,
+        /// The derived roles dropped after `ddl` (Postgres: login + owner), each only when nothing
+        /// else depends on it.
+        roles: Vec<String>,
         cred_workload: String,
         database: String,
     },
@@ -2441,16 +3029,19 @@ enum DeprovisionPlan {
     /// tombstone. Recoverable within the grace window; keeps the credential.
     SharedSoftPostgres {
         ddl: Vec<String>,
-        tombstone: Tombstone,
+        tombstone: Box<Tombstone>,
     },
 }
 
 /// Reverse a soft delete (see [`deprovision_tenant`]) for the tombstone identified by
 /// `(project, renamed_db)`, within its grace window: rename the aside database back to
-/// its original name, `ALTER ROLE … LOGIN`, and delete the tombstone. The sealed
-/// credential was never removed, so the recovered tenant connects exactly as before.
-/// The superuser + server are taken from the tombstone, so recovery needs no binding
-/// config.
+/// its original name, `ALTER ROLE … LOGIN`, put the tenant's credentials (moved into the
+/// tombstone at the soft delete) back with fresh ownership markers, and delete the tombstone.
+/// The superuser + server are taken from the tombstone, so recovery needs no binding config.
+///
+/// Recovery is bound to the INCARNATION: only the tombstone the project's CURRENT incarnation
+/// left is found. A project deleted and created again is a different incarnation, so it can never
+/// recover — and thereby take over — the earlier project's database.
 ///
 /// Returns `Ok(false)` (a no-op) if no such tombstone exists — recovering an
 /// already-reaped or never-soft-deleted tenant is harmless.
@@ -2461,9 +3052,24 @@ pub async fn recover_tenant(
     project: &str,
     renamed_db: &str,
 ) -> Result<bool, String> {
-    let Some(ts) = tenant_tombstone::get(kv, project, renamed_db).await? else {
+    // Bind any tombstone an older version wrote for this project first, so it is found below
+    // only if it belongs to this incarnation.
+    tenant_tombstone::migrate_legacy(kv, envelope, Some(project)).await?;
+    let incarnation = deploy
+        .project_incarnation(project)
+        .await
+        .map_err(|e| format!("project {project:?} incarnation: {e}"))?;
+    let Some(ts) = tenant_tombstone::get(kv, project, &incarnation, renamed_db).await? else {
         return Ok(false);
     };
+    if ts.kind != tenant_tombstone::LeftoverKind::SoftDeleted {
+        return Err(format!(
+            "{renamed_db:?} is a failed teardown, not a soft-deleted database; nothing to recover"
+        ));
+    }
+    if !tenant_tombstone::verify(kv, envelope, &ts).await? {
+        return Err(tenant_tombstone::unverifiable(&ts));
+    }
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
     let admin = shared_admin_backend(
         deploy,
@@ -2513,6 +3119,8 @@ pub async fn recover_tenant(
             .await
             .map_err(|e| format!("recover role {}: {e}", ts.role))?;
     }
+    // The credentials go back into the live keyspace, each re-marked for this incarnation.
+    creds.restore_unit(project, &ts.sealed_blobs()).await?;
     tenant_tombstone::delete(kv, &ts).await?;
     Ok(true)
 }
@@ -2585,7 +3193,13 @@ impl NodeTenantDeprovisioner {
     /// invisible to the delete and left orphaned (the construens `project rm` "owns nothing" shape).
     /// A declared name that ALSO appears in the static map is skipped here (the static walk owns it;
     /// the daemon-wins invariant forbids the two from denoting different databases anyway).
-    async fn deprovision_scope(&self, scope: TenantScope, project: &str, site: &str) {
+    async fn deprovision_scope(
+        &self,
+        scope: TenantScope,
+        project: &str,
+        site: &str,
+        incarnation: &str,
+    ) {
         if project == DEFAULT_PROJECT {
             // The reserved default project is the single-tenant install; its managed
             // database IS the install. A stray delete must never drop it.
@@ -2599,7 +3213,7 @@ impl NodeTenantDeprovisioner {
             if !binding.is_managed_credential() || binding.tenant_scope != scope {
                 continue;
             }
-            self.deprovision_one(name, binding, scope, project, site)
+            self.deprovision_one(name, binding, scope, project, site, incarnation)
                 .await;
         }
         // 2. The deleted project's OWN declared managed databases (the declarative front door). Each
@@ -2624,15 +3238,18 @@ impl NodeTenantDeprovisioner {
                     if !binding.is_managed_credential() || binding.tenant_scope != scope {
                         continue;
                     }
-                    self.deprovision_one(&db.name, &binding, scope, project, site)
+                    self.deprovision_one(&db.name, &binding, scope, project, site, incarnation)
                         .await;
                 }
             }
-            Err(e) => tracing::warn!(
+            // The force-delete cascade refuses BEFORE reaching here when a declaration cannot be
+            // decoded (its plan is incomplete), so this is only a store read fault mid-cascade.
+            Err(e) => tracing::error!(
                 project,
                 error = %e,
-                "could not enumerate the project's declared managed databases for deprovision \
-                 (best-effort; delete not blocked)"
+                "could not enumerate the project's declared managed databases for deprovision — \
+                 their databases may be left behind (the adoption guard refuses to hand them to \
+                 a re-created project of the same name)"
             ),
         }
     }
@@ -2648,8 +3265,9 @@ impl NodeTenantDeprovisioner {
         scope: TenantScope,
         project: &str,
         site: &str,
+        incarnation: &str,
     ) {
-        match deprovision_tenant(
+        match deprovision_tenant_bound(
             &self.deploy,
             &self.kv,
             &self.envelope,
@@ -2660,6 +3278,7 @@ impl NodeTenantDeprovisioner {
             project,
             site,
             self.grace_secs,
+            incarnation,
         )
         .await
         {
@@ -2687,27 +3306,92 @@ impl NodeTenantDeprovisioner {
                     );
                 }
             }
-            Err(e) => tracing::warn!(
-                binding = name,
-                project,
-                site,
-                error = %e,
-                "managed-database deprovision failed (best-effort; delete not blocked)"
-            ),
+            Err(e) => {
+                tracing::warn!(
+                    binding = name,
+                    project,
+                    site,
+                    error = %e,
+                    "managed-database deprovision failed (best-effort; delete not blocked) — \
+                     recorded as a leftover bound to the deleted project's incarnation"
+                );
+                // The database / roles / volume may all still exist. Record them against THIS
+                // incarnation (moving the credentials out of the live keyspace), so the purge that
+                // follows cannot strand them and a later project of the same name can neither adopt
+                // them nor be created over them; the reaper retries the teardown.
+                if let Err(re) = record_failed_teardown(
+                    &self.kv,
+                    &self.envelope,
+                    binding,
+                    project,
+                    site,
+                    self.grace_secs,
+                    incarnation,
+                    &e,
+                )
+                .await
+                {
+                    tracing::error!(
+                        binding = name,
+                        project,
+                        site,
+                        error = %re,
+                        "could not record the failed managed-database teardown; its credentials \
+                         stay in the live keyspace bound to the deleted incarnation"
+                    );
+                }
+                boatramp_core::sql::sql_binding_epochs().bump(project, name);
+            }
         }
     }
 }
 
 #[async_trait]
 impl boatramp_core::sql::TenantDeprovisioner for NodeTenantDeprovisioner {
-    async fn deprovision_project(&self, project: &str) {
+    async fn deprovision_project(&self, project: &str, incarnation: &str) {
+        // Bind any tombstone an older version wrote for this project BEFORE the purge that follows
+        // deletes the legacy keyspace (its credentials move into the bound record).
+        if let Err(e) =
+            tenant_tombstone::migrate_legacy(&self.kv, &self.envelope, Some(project)).await
+        {
+            tracing::error!(project, error = %e, "could not migrate the project's legacy tombstones");
+        }
         // A project tenant carries no site; the empty site is inert for Project scope.
-        self.deprovision_scope(TenantScope::Project, project, "")
+        self.deprovision_scope(TenantScope::Project, project, "", incarnation)
             .await;
+        // The project's SITE tenants go with it: a cascade delete removes the sites after this
+        // runs (a plain delete only runs on an empty project, which has none), and their derived
+        // databases would otherwise outlive the project unrecorded.
+        match self.deploy.list_sites(ProjectRef::new(project)).await {
+            Ok(sites) => {
+                for site in sites {
+                    self.deprovision_scope(TenantScope::Site, project, &site, incarnation)
+                        .await;
+                }
+            }
+            Err(e) => tracing::error!(
+                project,
+                error = %e,
+                "could not list the project's sites to deprovision their managed databases"
+            ),
+        }
     }
 
     async fn deprovision_site(&self, project: &str, site: &str) {
-        self.deprovision_scope(TenantScope::Site, project, site)
+        // A site delete runs while the project is alive: its current incarnation.
+        let incarnation = match self.deploy.project_incarnation(project).await {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::error!(
+                    project,
+                    site,
+                    error = %e,
+                    "site deprovision skipped: the project's incarnation could not be read"
+                );
+                return;
+            }
+        };
+        self.deprovision_scope(TenantScope::Site, project, site, &incarnation)
             .await;
     }
 }
@@ -2760,13 +3444,28 @@ async fn hard_drop_tombstone(
             .await
             .map_err(|e| format!("reap role {}: {e}", ts.role))?;
     }
-    // Now the credential can go (recovery is no longer possible), then the tombstone.
-    if !ts.cred_workload.is_empty() {
-        creds
-            .delete(&ts.project, &ts.cred_workload)
+    // The owner role, best-effort: it can still own objects elsewhere (a sibling binding of the
+    // same tenant on this server), and then it stays — a later first provision of the name meets it
+    // and refuses (the operator clears it with `db drop database --orphan`).
+    if !ts.owner_role.is_empty() {
+        let role_id = boatramp_storage::tenant_provision::quote_ident(
+            ExternalSqlKind::Postgres,
+            &ts.owner_role,
+        );
+        if let Err(e) = admin
+            .run_script(&format!("DROP ROLE IF EXISTS {role_id};"))
             .await
-            .map_err(|e| format!("reap credential {}: {e}", ts.cred_workload))?;
+        {
+            tracing::warn!(
+                role = %ts.owner_role,
+                error = %e,
+                "tombstone reap: the owner role could not be dropped (still owns objects?); left"
+            );
+        }
     }
+    // The credentials the soft delete moved into the record go with it (recovery is no longer
+    // possible). A legacy record still pointing at a live credential is migrated before any reap,
+    // so nothing under `managed-sql-cred/` is touched here.
     tenant_tombstone::delete(kv, ts).await
 }
 
@@ -2781,12 +3480,41 @@ fn due_tombstones(all: Vec<Tombstone>, now: u64) -> Vec<Tombstone> {
 /// (log-and-continue). Returns the number reaped. Split from the spawn loop with an
 /// explicit `now` so due-selection is unit-testable (and live-gate-drivable) without a
 /// live clock — pass a far-future `now` to reap every tombstone regardless of its grace.
+///
+/// Also retries every recorded FAILED teardown that is due (see [`reap_due_with`]; without a
+/// backend registry a failed `Single` teardown's container + volume are left for a sweep that has
+/// one).
 pub async fn reap_due(
     deploy: &DeployStore,
     kv: &Arc<dyn KvStore>,
     envelope: &Arc<dyn KeyEnvelope>,
     now: u64,
 ) -> usize {
+    reap_due_with(deploy, kv, envelope, None, now).await
+}
+
+/// How long a failed teardown waits before its next retry.
+const FAILED_TEARDOWN_RETRY_SECS: u64 = 3600;
+
+/// [`reap_due`] with the node's compute backends, so a failed `Single` teardown's container is
+/// stopped and its data volume reclaimed on retry.
+///
+/// Each sweep first binds any tombstone an older version wrote ([`tenant_tombstone::migrate_legacy`]).
+/// Then, for every leftover record that is due:
+/// - a soft-deleted database past its grace → hard-dropped ([`hard_drop_tombstone`]);
+/// - a failed teardown → the teardown is re-run from the binding it recorded, bound to the
+///   incarnation that left it; on success the record goes (a soft path's fresh tombstone takes
+///   over the moved credentials), on failure its error and next retry time are updated.
+pub async fn reap_due_with(
+    deploy: &DeployStore,
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    backends: Option<&BackendRegistry>,
+    now: u64,
+) -> usize {
+    if let Err(e) = tenant_tombstone::migrate_legacy(kv, envelope, None).await {
+        tracing::warn!(error = %e, "tenant tombstone reaper: could not migrate legacy tombstones");
+    }
     let tombstones = match tenant_tombstone::list(kv).await {
         Ok(t) => t,
         Err(e) => {
@@ -2795,44 +3523,198 @@ pub async fn reap_due(
         }
     };
     let mut reaped = 0;
+    let mut unverified = Vec::new();
     for ts in due_tombstones(tombstones, now) {
-        match hard_drop_tombstone(deploy, kv, envelope, &ts).await {
+        // The reaper drops what a record NAMES, as the superuser: it acts only on records it can
+        // authenticate. An unverifiable one is held (alerted) for an operator to reap or forget.
+        match tenant_tombstone::verify(kv, envelope, &ts).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::error!(key = %ts.key(), "{}", tenant_tombstone::unverifiable(&ts));
+                unverified.push(ts.key());
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(key = %ts.key(), error = %e, "tenant tombstone reaper: record not verified");
+                continue;
+            }
+        }
+        let outcome = match ts.kind {
+            tenant_tombstone::LeftoverKind::SoftDeleted => {
+                hard_drop_tombstone(deploy, kv, envelope, &ts).await
+            }
+            tenant_tombstone::LeftoverKind::FailedTeardown => {
+                retry_failed_teardown(deploy, kv, envelope, backends, &ts, now).await
+            }
+            // Never acted on automatically (and never due): the operator's to recover or drop.
+            tenant_tombstone::LeftoverKind::Detached => continue,
+        };
+        match outcome {
             Ok(()) => {
                 reaped += 1;
                 tracing::info!(
                     project = %ts.project,
                     renamed_db = %ts.renamed_db,
-                    "tenant tombstone reaper: hard-dropped a soft-deleted tenant past its grace window"
+                    kind = ?ts.kind,
+                    "tenant tombstone reaper: completed a managed-database teardown"
                 );
             }
             Err(e) => tracing::warn!(
                 project = %ts.project,
                 renamed_db = %ts.renamed_db,
                 error = %e,
-                "tenant tombstone reaper: hard-drop failed (best-effort; retried next sweep)"
+                "tenant tombstone reaper: teardown failed (best-effort; retried next sweep)"
             ),
         }
     }
+    boatramp_core::health_alert::held_records::report(
+        "managed-sql-leftover-unverified",
+        unverified,
+    );
     reaped
+}
+
+/// Re-run a recorded failed teardown (see [`reap_due_with`]).
+async fn retry_failed_teardown(
+    deploy: &DeployStore,
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    backends: Option<&BackendRegistry>,
+    ts: &Tombstone,
+    now: u64,
+) -> Result<(), String> {
+    let Some(binding) = ts
+        .binding
+        .clone()
+        .and_then(|v| serde_json::from_value::<ExternalDatabaseConfig>(v).ok())
+    else {
+        return Err(format!(
+            "failed-teardown record {} carries no usable binding; reap it by hand",
+            ts.key()
+        ));
+    };
+    if binding.tenant == TenantIsolation::Single && backends.is_none() {
+        return Err(format!(
+            "failed Single teardown {} needs the node's compute backends to stop its container and \
+             reclaim its volume; left for the node's own sweep",
+            ts.key()
+        ));
+    }
+    match deprovision_tenant_bound(
+        deploy,
+        kv,
+        envelope,
+        backends,
+        &binding,
+        &ts.project,
+        &ts.site,
+        ts.grace_secs,
+        &ts.incarnation,
+    )
+    .await
+    {
+        Ok(()) => {
+            // A retried SOFT delete wrote its own tombstone; the credentials this record holds move
+            // into it so recovery (by the same incarnation) still works.
+            if !ts.sealed_creds.is_empty()
+                && let Some(mut fresh) = tenant_tombstone::list(kv).await?.into_iter().find(|t| {
+                    t.project == ts.project
+                        && t.incarnation == ts.incarnation
+                        && t.kind == tenant_tombstone::LeftoverKind::SoftDeleted
+                        && t.original_db == ts.original_db
+                        && t.deleted_at >= ts.deleted_at
+                })
+            {
+                fresh.set_sealed_blobs(ts.sealed_blobs());
+                tenant_tombstone::put(kv, envelope, &fresh).await?;
+            }
+            tenant_tombstone::delete(kv, ts).await
+        }
+        Err(e) => {
+            let mut next = ts.clone();
+            next.error = e.clone();
+            next.delete_after = now.saturating_add(FAILED_TEARDOWN_RETRY_SECS);
+            tenant_tombstone::put(kv, envelope, &next).await?;
+            Err(e)
+        }
+    }
+}
+
+/// Record a teardown that FAILED, bound to the incarnation of the project being deleted: the
+/// tenant's credentials MOVE out of the live keyspace into the record (still sealed), so neither
+/// the project purge that follows nor a later project of the same name can turn the leftover
+/// database / roles / volume into something adoptable. The reaper retries the teardown
+/// ([`reap_due_with`]); the record is listed by `boatramp db leftovers ls` meanwhile, and a project
+/// of the same name cannot be created until it is gone.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_failed_teardown(
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+    binding: &ExternalDatabaseConfig,
+    project: &str,
+    site: &str,
+    grace_secs: u64,
+    incarnation: &str,
+    error: &str,
+) -> Result<(), String> {
+    let Some(compute) = binding.compute.as_deref().filter(|c| !c.is_empty()) else {
+        return Ok(());
+    };
+    let (tenant_ident_raw, is_default) = tenant_key(binding.tenant_scope, project, site);
+    if is_default {
+        return Ok(());
+    }
+    let database = binding.database.as_deref().unwrap_or_default();
+    let names = tenant_names(binding.tenant, compute, database, &tenant_ident_raw, false);
+    let unit = match binding.tenant {
+        TenantIsolation::Shared => {
+            credential_workload_key(compute, &sanitize_ident(&tenant_ident_raw))
+        }
+        TenantIsolation::Single => names.workload.clone(),
+    };
+    let now = now_unix_secs();
+    let mut record = Tombstone {
+        version: 1,
+        project: project.to_string(),
+        renamed_db: format!("failed-{now}-{}", names.workload.replace('/', "_")),
+        original_db: names.database.clone(),
+        role: names.role.clone(),
+        engine: binding.kind.clone(),
+        compute: compute.to_string(),
+        superuser: binding.user.clone().unwrap_or_default(),
+        cred_workload: unit.clone(),
+        deleted_at: now,
+        delete_after: now.saturating_add(FAILED_TEARDOWN_RETRY_SECS),
+        incarnation: incarnation.to_string(),
+        kind: tenant_tombstone::LeftoverKind::FailedTeardown,
+        owner_role: names.owner_role.clone(),
+        binding: serde_json::to_value(binding).ok(),
+        site: site.to_string(),
+        grace_secs,
+        error: error.to_string(),
+        ..Default::default()
+    };
+    let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+    record.set_sealed_blobs(creds.unit_blobs(project, &unit).await?);
+    tenant_tombstone::put(kv, envelope, &record).await?;
+    creds.delete_unit(project, &unit).await
 }
 
 /// Spawn the leader-gated **tombstone reaper**: every [`TOMBSTONE_REAPER_TICK`], on
 /// the leader, hard-drop any soft-deleted Shared-Postgres tenant whose grace window
-/// has elapsed (see [`deprovision_tenant`]). Mirrors
+/// has elapsed and retry any failed teardown (see [`reap_due_with`]). Mirrors
 /// [`boatramp_server::spawn_compute_reconcile`] / the domain-verify reconcile — the
 /// leader gate makes it a single-writer in a cluster. A no-op while not leader or
-/// with no due tombstones. Detached for the process lifetime; the returned handle is
+/// with nothing due. Detached for the process lifetime; the returned handle is
 /// collected into [`RunningNode::reconcile`](crate::RunningNode).
 ///
-/// Each tombstone records its own server + superuser, so the reaper needs no binding
-/// config. A tenant is only ever soft-deleted (⇒ a tombstone written) when its
-/// configured `grace_secs > 0`; if grace is `0` everywhere, no tombstones exist and
-/// the sweep is inert — but the loop still runs so a config that later raises the
-/// grace still gets swept.
+/// Each record carries its own server + superuser (and a failed teardown its binding),
+/// so the reaper needs no binding config.
 pub fn spawn_tenant_tombstone_reaper(
     deploy: DeployStore,
     kv: Arc<dyn KvStore>,
     envelope: Arc<dyn KeyEnvelope>,
+    backends: Option<BackendRegistry>,
     is_leader: boatramp_server::CronLeaderGate,
     tick: std::time::Duration,
 ) -> tokio::task::JoinHandle<()> {
@@ -2846,12 +3728,363 @@ pub fn spawn_tenant_tombstone_reaper(
             if !is_leader() {
                 continue;
             }
-            let n = reap_due(&deploy, &kv, &envelope, now_unix_secs()).await;
+            let n =
+                reap_due_with(&deploy, &kv, &envelope, backends.as_ref(), now_unix_secs()).await;
             if n > 0 {
                 tracing::info!(reaped = n, "tenant tombstone reaper sweep");
             }
         }
     })
+}
+
+/// The node's [`ManagedDbLeftovers`](boatramp_core::sql::ManagedDbLeftovers): the operator verbs
+/// over the leftover records (`boatramp db leftovers …`).
+pub struct NodeManagedDbLeftovers {
+    deploy: DeployStore,
+    kv: Arc<dyn KvStore>,
+    envelope: Arc<dyn KeyEnvelope>,
+    backends: Option<BackendRegistry>,
+}
+
+impl NodeManagedDbLeftovers {
+    /// Build over the managed-DB state (the same handles the deprovisioner + reaper use).
+    pub fn new(
+        deploy: DeployStore,
+        kv: Arc<dyn KvStore>,
+        envelope: Arc<dyn KeyEnvelope>,
+        backends: Option<BackendRegistry>,
+    ) -> Self {
+        Self {
+            deploy,
+            kv,
+            envelope,
+            backends,
+        }
+    }
+
+    /// Recover a [`Detached`](tenant_tombstone::LeftoverKind::Detached) record: its credentials go
+    /// back into the live keyspace under the project that holds the name NOW, with fresh ownership
+    /// markers bound to its current incarnation — the operator vouches that it is the same owner.
+    /// Refused when the name has no live incarnation, or a credential already exists at any of
+    /// those keys (nothing is overwritten).
+    async fn recover_detached(&self, ts: &Tombstone) -> Result<(), String> {
+        if !tenant_tombstone::verify(&self.kv, &self.envelope, ts).await? {
+            return Err(tenant_tombstone::unverifiable(ts));
+        }
+        let creds = ManagedSqlCredentials::new(self.kv.clone(), self.envelope.clone());
+        let blobs = ts.sealed_blobs();
+        for w in blobs.keys() {
+            if self
+                .kv
+                .get(&ManagedSqlCredentials::key(&ts.project, w))
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err(format!(
+                    "project {:?} already has a live credential {w:?}; nothing was recovered",
+                    ts.project
+                ));
+            }
+        }
+        tracing::warn!(
+            target: "boatramp::audit",
+            key = %ts.key(),
+            project = %ts.project,
+            credentials = blobs.len(),
+            "operator recovered the credentials of a stale incarnation into the current project"
+        );
+        creds.restore_unit(&ts.project, &blobs).await?;
+        tenant_tombstone::delete(&self.kv, ts).await
+    }
+
+    /// Load the record `key` — bound, or a legacy one (migrated first, so it is acted on bound).
+    async fn load(&self, key: &str) -> Result<Tombstone, String> {
+        use boatramp_core::managed_sql_state::{LEGACY_TOMBSTONE_PREFIX, ORPHAN_PREFIX};
+        if let Some(rest) = key.strip_prefix(LEGACY_TOMBSTONE_PREFIX) {
+            let (project, renamed) = rest
+                .split_once('/')
+                .ok_or_else(|| format!("{key:?} is not a leftover key"))?;
+            tenant_tombstone::migrate_legacy(&self.kv, &self.envelope, Some(project)).await?;
+            return tenant_tombstone::list(&self.kv)
+                .await?
+                .into_iter()
+                .find(|t| t.project == project && t.renamed_db == renamed)
+                .ok_or_else(|| format!("no leftover {key:?} (already gone, or undecodable)"));
+        }
+        if !key.starts_with(ORPHAN_PREFIX) {
+            return Err(format!("{key:?} is not a leftover key"));
+        }
+        let bytes = self
+            .kv
+            .get(key)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no leftover {key:?}"))?;
+        let ts: Tombstone = serde_json::from_slice(&bytes).map_err(|e| {
+            format!("leftover {key:?} does not decode ({e}); inspect it, then `forget` it")
+        })?;
+        if ts.key() != key {
+            return Err(format!(
+                "leftover {key:?} does not match its own content; inspect it, then `forget` it"
+            ));
+        }
+        Ok(ts)
+    }
+}
+
+#[async_trait]
+impl boatramp_core::sql::ManagedDbLeftovers for NodeManagedDbLeftovers {
+    async fn list(&self) -> Result<Vec<boatramp_core::sql::LeftoverInfo>, String> {
+        use boatramp_core::sql::LeftoverInfo;
+        let mut out = Vec::new();
+        // The ownership-marker master was lost while markers exist: every marker is unverifiable,
+        // so every managed database is refused until the operator re-marks them.
+        if ManagedSqlCredentials::new(self.kv.clone(), self.envelope.clone())
+            .marker_master_lost()
+            .await?
+        {
+            let mut info = LeftoverInfo::new(
+                crate::managed_sql::MARKER_MASTER_KEY.to_string(),
+                "marker-master-missing",
+            );
+            info.error = "the ownership-marker master secret is missing while ownership markers \
+                          exist; managed databases are refused. Reaping this re-marks every live \
+                          credential under its project's CURRENT incarnation with a new master — \
+                          only if you vouch they all belong to the projects holding those names now"
+                .to_string();
+            out.push(info);
+        }
+        // Names whose incarnation is STALE (deleted, maybe re-created, by a node that does not
+        // track incarnations): every managed database of the name is refused until resolved.
+        for name in self
+            .deploy
+            .stale_incarnations()
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let mut info = LeftoverInfo::new(
+                boatramp_core::project::incarnation_key(&name),
+                "stale-incarnation",
+            );
+            info.project = name;
+            info.error = "the project name was deleted (and maybe created again) by a node that \
+                          does not track incarnations; its managed databases are refused until \
+                          this is reaped (which drops the name's live credentials and binds a \
+                          fresh incarnation to the current project record)"
+                .to_string();
+            out.push(info);
+        }
+        for item in tenant_tombstone::list_all(&self.kv).await? {
+            match item {
+                tenant_tombstone::Listed::Undecodable(key) => {
+                    out.push(LeftoverInfo::new(key, "undecodable"));
+                }
+                tenant_tombstone::Listed::Record(ts) => {
+                    let kind = if ts.incarnation.is_empty() {
+                        "legacy"
+                    } else {
+                        match ts.kind {
+                            tenant_tombstone::LeftoverKind::SoftDeleted => "soft-deleted",
+                            tenant_tombstone::LeftoverKind::FailedTeardown => "failed-teardown",
+                            tenant_tombstone::LeftoverKind::Detached => "detached",
+                        }
+                    };
+                    let current = self
+                        .deploy
+                        .project_incarnation(&ts.project)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut info = LeftoverInfo::new(ts.key(), kind);
+                    info.recoverable = match ts.kind {
+                        tenant_tombstone::LeftoverKind::SoftDeleted => {
+                            !ts.incarnation.is_empty() && ts.incarnation == current
+                        }
+                        // Into whatever project holds the name now — the operator vouches for it.
+                        tenant_tombstone::LeftoverKind::Detached => {
+                            boatramp_core::project::incarnation_admits_managed_db(&current)
+                        }
+                        tenant_tombstone::LeftoverKind::FailedTeardown => false,
+                    };
+                    if ts.kind == tenant_tombstone::LeftoverKind::Detached {
+                        info.error = format!(
+                            "{} credential(s) of a stale incarnation, moved aside; recover them into \
+                             the current project only if it is the same owner, or reap/forget the \
+                             record (the databases are untouched either way)",
+                            ts.sealed_creds.len()
+                        );
+                    }
+                    info.project = ts.project.clone();
+                    info.incarnation = ts.incarnation.clone();
+                    info.database = ts.original_db.clone();
+                    if ts.kind == tenant_tombstone::LeftoverKind::SoftDeleted {
+                        info.aside = ts.renamed_db.clone();
+                    }
+                    info.engine = ts.engine.clone();
+                    info.compute = ts.compute.clone();
+                    info.deleted_at = ts.deleted_at;
+                    info.due_at = ts.delete_after;
+                    info.error = ts.error.clone();
+                    if !tenant_tombstone::verify(&self.kv, &self.envelope, &ts).await? {
+                        info.recoverable = false;
+                        info.error = tenant_tombstone::unverifiable(&ts);
+                    }
+                    out.push(info);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn reap(&self, key: &str) -> Result<(), String> {
+        if key == crate::managed_sql::MARKER_MASTER_KEY {
+            let (remarked, skipped) =
+                ManagedSqlCredentials::new(self.kv.clone(), self.envelope.clone())
+                    .remark_after_master_loss()
+                    .await?;
+            if !skipped.is_empty() {
+                tracing::warn!(
+                    target: "boatramp::audit",
+                    remarked,
+                    skipped = ?skipped,
+                    "re-mark skipped markers whose name has no live incarnation (still refused)"
+                );
+            }
+            return Ok(());
+        }
+        if let Some(name) = key.strip_prefix(boatramp_core::project::INCARNATION_PREFIX) {
+            if self
+                .deploy
+                .project_incarnation(name)
+                .await
+                .map_err(|e| e.to_string())?
+                != boatramp_core::project::STALE_INCARNATION
+            {
+                return Err(format!(
+                    "project `{name}`'s incarnation is not stale; nothing to resolve"
+                ));
+            }
+            let stale = self
+                .deploy
+                .stored_project_incarnation(name)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("project `{name}` has no incarnation record"))?;
+            // MOVE (never delete) the name's live credentials + markers into a recoverable record
+            // bound to the stale incarnation, then bind a fresh one.
+            tenant_tombstone::detach_stale_state(
+                &self.kv,
+                &self.envelope,
+                name,
+                &stale.id,
+                now_unix_secs(),
+            )
+            .await?;
+            tracing::warn!(
+                target: "boatramp::audit",
+                project = name,
+                stale_incarnation = %stale.id,
+                "operator resolved a stale project incarnation (live credentials moved into a \
+                 detached leftover record, fresh incarnation bound)"
+            );
+            return self
+                .deploy
+                .reset_stale_incarnation(name)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let ts = self.load(key).await?;
+        // An operator may reap an UNVERIFIABLE record (that is how one is cleared); it is audited
+        // as such.
+        let verified = tenant_tombstone::verify(&self.kv, &self.envelope, &ts).await?;
+        tracing::warn!(
+            target: "boatramp::audit",
+            key = %ts.key(),
+            project = %ts.project,
+            database = %ts.original_db,
+            verified,
+            "operator reap of a managed-database leftover (irreversible)"
+        );
+        match ts.kind {
+            // The credentials it holds are discarded with it; the databases they open are untouched.
+            tenant_tombstone::LeftoverKind::Detached => {
+                tenant_tombstone::delete(&self.kv, &ts).await
+            }
+            tenant_tombstone::LeftoverKind::SoftDeleted => {
+                hard_drop_tombstone(&self.deploy, &self.kv, &self.envelope, &ts).await
+            }
+            tenant_tombstone::LeftoverKind::FailedTeardown => {
+                // Reap = destroy now: re-run the teardown as an immediate hard drop.
+                let hard = Tombstone {
+                    grace_secs: 0,
+                    ..ts.clone()
+                };
+                retry_failed_teardown(
+                    &self.deploy,
+                    &self.kv,
+                    &self.envelope,
+                    self.backends.as_ref(),
+                    &hard,
+                    now_unix_secs(),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn recover(&self, key: &str) -> Result<(), String> {
+        let ts = self.load(key).await?;
+        if ts.kind == tenant_tombstone::LeftoverKind::Detached {
+            return self.recover_detached(&ts).await;
+        }
+        let current = self
+            .deploy
+            .project_incarnation(&ts.project)
+            .await
+            .map_err(|e| e.to_string())?;
+        if ts.incarnation != current {
+            return Err(format!(
+                "{key:?} was left by an earlier project named {:?} (incarnation {}); the current \
+                 project (incarnation {current}) can never take it over — reap it instead",
+                ts.project, ts.incarnation
+            ));
+        }
+        tracing::warn!(
+            target: "boatramp::audit",
+            key = %ts.key(),
+            project = %ts.project,
+            database = %ts.original_db,
+            "operator recovery of a soft-deleted managed database"
+        );
+        match recover_tenant(
+            &self.deploy,
+            &self.kv,
+            &self.envelope,
+            &ts.project,
+            &ts.renamed_db,
+        )
+        .await?
+        {
+            true => Ok(()),
+            false => Err(format!(
+                "{key:?} is not a recoverable soft-deleted database"
+            )),
+        }
+    }
+
+    async fn forget(&self, key: &str) -> Result<(), String> {
+        use boatramp_core::managed_sql_state::{LEGACY_TOMBSTONE_PREFIX, ORPHAN_PREFIX};
+        if !(key.starts_with(ORPHAN_PREFIX) || key.starts_with(LEGACY_TOMBSTONE_PREFIX)) {
+            return Err(format!("{key:?} is not a leftover key"));
+        }
+        tracing::warn!(
+            target: "boatramp::audit",
+            key,
+            "operator forgot a managed-database leftover record (whatever it stands for is left \
+             untouched)"
+        );
+        self.kv.delete(key).await.map_err(|e| e.to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3231,7 +4464,7 @@ impl NodeTenantSqlResolver {
         // (the superuser identity is `rls_cell_serving_identity`'s else-arm: the credential under
         // the bare workload). Needed to run the role DDL as the schema-owning superuser.
         let su_pw = creds
-            .password(&cred_project, &names.workload)
+            .read(&cred_project, &names.workload)
             .await
             .map_err(SqlError::other)?;
         // A superuser admin connection to the TENANT database, routed through the SAME gated
@@ -3287,7 +4520,7 @@ impl NodeTenantSqlResolver {
         // with (get-or-mint, regardless of which side touches the key first).
         let app_cred_workload = rls_app_credential_workload_key(&names.workload);
         let app_pw = creds
-            .password(&cred_project, &app_cred_workload)
+            .mint(&cred_project, &app_cred_workload, true)
             .await
             .map_err(SqlError::other)?;
         run_rls_app_role_provision_ddl(
@@ -3401,7 +4634,7 @@ impl NodeTenantSqlResolver {
         }
 
         let password = ManagedSqlCredentials::new(self.kv.clone(), self.envelope.clone())
-            .password(&cred_project, &cred_workload)
+            .read(&cred_project, &cred_workload)
             .await
             .map_err(SqlError::other)?;
 
@@ -3653,8 +4886,10 @@ impl NodeTenantSqlResolver {
             return Err(rls_cell_runtime_is_superuser_error(&user));
         }
 
+        // READ-ONLY: the DSN path never mints — a credential this incarnation did not provision is
+        // refused (the caller provisions, through the guarded path, before composing a DSN).
         let password = creds
-            .password(&cred_project, &cred_workload)
+            .read(&cred_project, &cred_workload)
             .await
             .map_err(SqlError::other)?;
 
@@ -3778,28 +5013,45 @@ mod tests {
         assert_eq!(s.workload, "pg");
     }
 
+    /// A FIRST provision (no credential held for the tenant) refuses to adopt any pre-existing
+    /// object carrying the tenant's derived names; an empty server proceeds.
+    #[test]
+    fn adoption_guard_refuses_foreign_objects_on_a_first_provision() {
+        let err = adoption_guard("appdb_acme", &["appdb_acme".into(), "pg_acme_role".into()])
+            .expect_err("foreign objects refused");
+        assert!(
+            err.contains("refusing to provision") && err.contains("appdb_acme"),
+            "{err}"
+        );
+        adoption_guard("appdb_acme", &[]).expect("nothing pre-exists");
+    }
+
     /// The v0.3.11 fix: a non-default Single container's data volume is keyed to its own
     /// workload (isolated), while the default install keeps the shared `"data"` (so an
-    /// existing deployment isn't re-initdb'd on upgrade). Two tenants never collide.
+    /// existing deployment isn't re-initdb'd on upgrade). Two tenants never collide. A project
+    /// created by this version also carries its incarnation, so a re-created project of the same
+    /// name never mounts the earlier one's volume; a pre-incarnation project keeps its name.
     #[test]
-    fn managed_volume_name_isolates_non_default_tenants() {
+    fn managed_volume_name_isolates_tenants_and_incarnations() {
         // Default single-tenant install: unchanged historical volume name.
-        assert_eq!(managed_volume_name("pg", true), "data");
-        // Two distinct non-default Single tenants → distinct workloads → distinct volume
-        // dirs, and neither is the shared "data" (the bug was all of them sharing it).
+        assert_eq!(managed_volume_name("pg", true, "default"), "data");
         let a = tenant_names(TenantIsolation::Single, "pg", "appdb", "acme", false).workload;
         let b = tenant_names(TenantIsolation::Single, "pg", "appdb", "globex", false).workload;
-        assert_eq!(
-            managed_volume_name(&a, false),
-            a,
-            "keyed to its own workload"
-        );
-        assert_ne!(managed_volume_name(&a, false), "data");
+        // Pre-incarnation projects keep the bare workload name their volume already has.
+        for legacy in ["legacy-100", "implicit"] {
+            assert_eq!(managed_volume_name(&a, false, legacy), a, "{legacy}");
+        }
+        assert_ne!(managed_volume_name(&a, false, "legacy-1"), "data");
         assert_ne!(
-            managed_volume_name(&a, false),
-            managed_volume_name(&b, false),
+            managed_volume_name(&a, false, "legacy-1"),
+            managed_volume_name(&b, false, "legacy-1"),
             "distinct tenants must not share a volume"
         );
+        // Two incarnations of the SAME project name never share one.
+        let one = managed_volume_name(&a, false, "0123456789abcdef0123456789abcdef");
+        let two = managed_volume_name(&a, false, "fedcba9876543210fedcba9876543210");
+        assert_ne!(one, two, "a re-created project gets a fresh volume");
+        assert!(one.starts_with(&a) && one != a, "{one}");
     }
 
     // ---- tenant_names: Shared derivation + isolation ---------------------
@@ -4227,6 +5479,7 @@ mod tests {
         binding: &ExternalDatabaseConfig,
     ) -> (Arc<dyn KvStore>, NodeTenantSqlResolver) {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects_blocking(&kv, crate::managed_sql::TEST_PROJECTS);
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let resolver = NodeTenantSqlResolver::new(deploy, kv.clone(), envelope, binding)
@@ -4234,45 +5487,89 @@ mod tests {
         (kv, resolver)
     }
 
-    /// Resolving a **Shared** binding for two distinct tenants seals two DISTINCT
-    /// per-tenant credentials — and NEITHER is the shared superuser credential. This
-    /// is the credential half of "tenant A can never reach tenant B": each tenant's
-    /// data-plane backend is built with its own sealed password under its own key.
+    /// Mint (as provisioning would) every credential the serving path may read for `binding`'s
+    /// tenant `(project, site)`: Shared non-default → login + owner; a superuser-owned cell (Shared
+    /// default, any Single) → the server credential + its `/rlsapp` app-role credential.
+    async fn seed_tenant(
+        kv: &Arc<dyn KvStore>,
+        binding: &ExternalDatabaseConfig,
+        project: &str,
+        site: &str,
+    ) {
+        let creds = ManagedSqlCredentials::new(kv.clone(), Arc::new(RevEnvelope));
+        let compute = binding.compute.as_deref().unwrap();
+        let (raw, is_default) = tenant_key(binding.tenant_scope, project, site);
+        let names = tenant_names(
+            binding.tenant,
+            compute,
+            binding.database.as_deref().unwrap_or_default(),
+            &raw,
+            is_default,
+        );
+        let keys: Vec<(String, String)> = match binding.tenant {
+            TenantIsolation::Shared if !is_default => {
+                let ident = sanitize_ident(&raw);
+                vec![
+                    (
+                        project.to_string(),
+                        credential_workload_key(compute, &ident),
+                    ),
+                    (
+                        project.to_string(),
+                        owner_credential_workload_key(compute, &ident),
+                    ),
+                ]
+            }
+            _ => {
+                let cp = single_credential_project(project, is_default);
+                vec![
+                    (cp.clone(), names.workload.clone()),
+                    (cp, rls_app_credential_workload_key(&names.workload)),
+                ]
+            }
+        };
+        for (p, w) in keys {
+            creds.mint(&p, &w, true).await.unwrap();
+        }
+    }
+
+    /// The SERVING path never mints: a Shared tenant whose credential provisioning has not minted
+    /// is refused ("not provisioned"), even when another tenant's credential (or the shared
+    /// superuser's) exists; once ITS OWN is minted, serving reads exactly that key. Two tenants'
+    /// provisioned credentials are independent. (The credential half of "tenant A can never reach
+    /// tenant B".)
     #[tokio::test]
-    async fn shared_resolve_seals_isolated_per_tenant_credentials() {
+    async fn shared_serving_reads_only_the_tenants_own_provisioned_credential() {
         let binding = shared_binding();
         let (kv, resolver) = build_resolver(&binding);
 
-        // No live DB: resolve builds the backend lazily but DOES seal the credential.
-        let _ = resolver.build_backend("acme", "blog").await.unwrap();
-        let _ = resolver.build_backend("globex", "shop").await.unwrap();
-
+        seed_tenant(&kv, &binding, "globex", "shop").await;
+        seed_tenant(&kv, &binding, "default", "shop").await;
+        let err = match resolver.build_backend("acme", "blog").await {
+            Ok(_) => panic!("acme was never provisioned; serving must not mint its credential"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("not provisioned"), "{err}");
         let acme_ident = sanitize_ident("acme");
-        let globex_ident = sanitize_ident("globex");
         let acme_key = format!(
             "managed-sql-cred/acme/{}",
             credential_workload_key("pg", &acme_ident)
         );
+        assert!(
+            kv.get(&acme_key).await.unwrap().is_none(),
+            "a refused serve wrote nothing"
+        );
+
+        seed_tenant(&kv, &binding, "acme", "blog").await;
+        let _ = resolver.build_backend("acme", "blog").await.unwrap();
         let globex_key = format!(
             "managed-sql-cred/globex/{}",
-            credential_workload_key("pg", &globex_ident)
+            credential_workload_key("pg", &sanitize_ident("globex"))
         );
-        let acme = kv.get(&acme_key).await.unwrap().expect("acme cred sealed");
-        let globex = kv
-            .get(&globex_key)
-            .await
-            .unwrap()
-            .expect("globex cred sealed");
-        // Two tenants ⇒ two independently-generated sealed credentials.
-        assert_ne!(acme, globex, "cross-tenant credential reuse!");
-        // The shared superuser credential key (bare workload, default project) is a
-        // SEPARATE key that a tenant resolve never mints for a derived tenant.
-        assert!(
-            kv.get("managed-sql-cred/default/pg")
-                .await
-                .unwrap()
-                .is_none(),
-            "a derived tenant must not touch the superuser credential"
+        assert_ne!(
+            kv.get(&acme_key).await.unwrap(),
+            kv.get(&globex_key).await.unwrap(),
+            "cross-tenant credential reuse!"
         );
     }
 
@@ -4282,6 +5579,8 @@ mod tests {
     async fn shared_default_tenant_uses_plain_superuser_credential() {
         let binding = shared_binding();
         let (kv, resolver) = build_resolver(&binding);
+        let creds = ManagedSqlCredentials::new(kv.clone(), Arc::new(RevEnvelope));
+        creds.superuser_password("pg").await.unwrap();
         let _ = resolver.build_backend("default", "blog").await.unwrap();
         // Sealed under the plain `<default>/<compute>` key (matches server-init env),
         // NOT a per-tenant `pg/<ident>` key.
@@ -4315,6 +5614,7 @@ mod tests {
     async fn connection_parts_single_pg_default_tenant() {
         let binding = single_pg_binding();
         let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "default", "simertec").await;
         let parts = resolver
             .connection_parts("default", "simertec", ConnRole::Runtime)
             .await
@@ -4354,7 +5654,9 @@ mod tests {
     #[tokio::test]
     async fn connection_parts_single_pg_is_tenant_isolated() {
         let binding = single_pg_binding();
-        let (_kv, resolver) = build_resolver(&binding);
+        let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "acme", "simertec").await;
+        seed_tenant(&kv, &binding, "globex", "simertec").await;
         let acme = resolver
             .connection_parts("acme", "simertec", ConnRole::Runtime)
             .await
@@ -4399,7 +5701,8 @@ mod tests {
             compute: Some(compute.clone()),
             ..single_pg_binding()
         };
-        let (_kv, resolver) = build_resolver(&binding);
+        let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "acme", "simertec").await;
         // Reconstruct the RAW workload name the DB launches under (= container identity) to prove
         // it really exceeds the DNS-label cap — the precondition for the bug.
         let raw_workload =
@@ -4437,7 +5740,8 @@ mod tests {
             kind: "mysql".into(),
             ..single_pg_binding()
         };
-        let (_kv, resolver) = build_resolver(&binding);
+        let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "acme", "simertec").await;
         let parts = resolver
             .connection_parts("acme", "simertec", ConnRole::Runtime)
             .await
@@ -4447,6 +5751,248 @@ mod tests {
         assert!(parts.host.starts_with("pg-acme"), "{}", parts.host);
         assert!(parts.dsn().starts_with("mysql://app:"));
         assert!(parts.dsn().ends_with(":3306/appdb"));
+    }
+
+    /// Create project `name` through the store (fresh random incarnation) and return it.
+    /// MEDIUM-2 (round 5): resolving a STALE incarnation MOVES the name's live credentials and
+    /// markers into a recoverable `detached` leftover record bound to the stale id — never deletes
+    /// them — and binds a fresh incarnation; the record is never reaped automatically, and a
+    /// recovery puts the credentials back under the CURRENT incarnation (fresh markers).
+    #[tokio::test]
+    async fn resolving_a_stale_incarnation_moves_its_credentials_aside() {
+        use boatramp_core::sql::ManagedDbLeftovers as _;
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
+        let project = |at: u64| boatramp_core::project::Project {
+            version: 1,
+            name: "x".into(),
+            created_at: at,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        };
+        deploy.put_project(&project(10)).await.unwrap();
+        let first = deploy.project_incarnation("x").await.unwrap();
+        let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+        let password = creds.mint("x", "pg/t", true).await.unwrap();
+
+        // A node that does not track incarnations deletes the name and re-creates it.
+        kv.delete(&boatramp_core::project::pointer_key("x"))
+            .await
+            .unwrap();
+        let other = project(20);
+        let hash = other.id();
+        kv.put(
+            &boatramp_core::project::spec_key(&hash),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .await
+        .unwrap();
+        kv.put(&boatramp_core::project::pointer_key("x"), hash.into_bytes())
+            .await
+            .unwrap();
+        assert_eq!(deploy.project_incarnation("x").await.unwrap(), "stale");
+
+        let leftovers =
+            NodeManagedDbLeftovers::new(deploy.clone(), kv.clone(), envelope.clone(), None);
+        assert!(
+            leftovers
+                .list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|l| l.key == "projectinc/x" && l.kind == "stale-incarnation")
+        );
+        leftovers.reap("projectinc/x").await.unwrap();
+        let fresh = deploy.project_incarnation("x").await.unwrap();
+        assert!(fresh != first && fresh != "stale", "{fresh}");
+        for prefix in ["managed-sql-cred/x/", "managed-sql-owned/x/"] {
+            assert!(kv.list_prefix(prefix).await.unwrap().is_empty(), "{prefix}");
+        }
+        // The credential and its marker were MOVED, not deleted.
+        let listed = leftovers.list().await.unwrap();
+        let detached = listed
+            .iter()
+            .find(|l| l.kind == "detached")
+            .expect("a detached leftover record");
+        assert!(
+            detached
+                .key
+                .starts_with(&format!("managed-sql-orphan/x/{first}/detached-")),
+            "{}",
+            detached.key
+        );
+        assert!(detached.recoverable, "into the live current project");
+        let ts: Tombstone =
+            serde_json::from_slice(&kv.get(&detached.key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(ts.sealed_creds.len(), 1);
+        assert_eq!(ts.markers.len(), 1);
+        assert_eq!(ts.delete_after, u64::MAX, "never due");
+        // The reaper leaves it alone (even at the end of time).
+        assert_eq!(reap_due(&deploy, &kv, &envelope, u64::MAX).await, 0);
+        assert!(kv.get(&detached.key).await.unwrap().is_some());
+        assert_eq!(
+            creds.state("x", "pg/t").await.unwrap(),
+            CredState::Absent,
+            "nothing live under the name"
+        );
+
+        // The operator vouches the current project is the same owner: recover.
+        leftovers.recover(&detached.key).await.unwrap();
+        assert!(kv.get(&detached.key).await.unwrap().is_none());
+        assert_eq!(
+            creds.state("x", "pg/t").await.unwrap(),
+            CredState::Owned { provisioned: true },
+            "re-marked for the current incarnation"
+        );
+        assert_eq!(creds.read("x", "pg/t").await.unwrap(), password);
+    }
+
+    async fn create_project(deploy: &DeployStore, name: &str) -> String {
+        deploy
+            .put_project(&boatramp_core::project::Project {
+                version: 1,
+                name: name.into(),
+                created_at: 1,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .unwrap();
+        deploy.project_incarnation(name).await.unwrap()
+    }
+
+    /// HIGH-1 (round 3), Single: a project created by this version provisions its dedicated
+    /// server with a data volume named after its INCARNATION, and a re-created project of the same
+    /// name that meets the earlier one's surviving credential is REFUSED (never adopts it).
+    #[tokio::test]
+    async fn single_provision_is_bound_to_the_incarnation() {
+        let binding = ExternalDatabaseConfig {
+            tenant: TenantIsolation::Single,
+            tenant_scope: TenantScope::Project,
+            ..shared_binding()
+        };
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
+        let inc = create_project(&deploy, "acme").await;
+
+        provision_tenant(&deploy, &kv, &envelope, &binding, "acme", "")
+            .await
+            .unwrap();
+        let wl_name = format!("pg-{}", sanitize_ident("acme"));
+        let wl = deploy
+            .get_compute_workload(ProjectRef::new("acme"), &wl_name)
+            .await
+            .unwrap()
+            .expect("registered");
+        let spec = deploy.get_compute_spec(&wl.active).await.unwrap().unwrap();
+        let vol = &spec.volumes[0].name;
+        assert_eq!(
+            vol,
+            &format!("{wl_name}-{}", &inc[..12]),
+            "volume carries the incarnation"
+        );
+        let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+        assert_eq!(
+            creds.state("acme", &wl_name).await.unwrap(),
+            CredState::Owned { provisioned: true }
+        );
+        // Idempotent re-provision.
+        provision_tenant(&deploy, &kv, &envelope, &binding, "acme", "")
+            .await
+            .unwrap();
+
+        // The name now belongs to ANOTHER incarnation while the credential survived.
+        crate::managed_sql::rebind_test_incarnation(
+            &kv,
+            "acme",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .await;
+        let err = provision_tenant(&deploy, &kv, &envelope, &binding, "acme", "")
+            .await
+            .unwrap_err();
+        assert!(err.contains("refusing to provision"), "{err}");
+    }
+
+    /// HIGH-1 (round 3): a project teardown that FAILS is recorded against the deleted
+    /// project's incarnation with the tenant's credentials MOVED into the record, the purge that
+    /// follows keeps the record, and a project of the same name cannot be created while it exists.
+    #[tokio::test]
+    async fn a_failed_teardown_is_recorded_against_the_incarnation_and_blocks_recreation() {
+        use boatramp_core::sql::TenantDeprovisioner as _;
+        let binding = shared_binding(); // Shared Postgres: no server here, so the teardown fails.
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
+        let inc = create_project(&deploy, "acme").await;
+        seed_tenant(&kv, &binding, "acme", "").await;
+        let unit = credential_workload_key("pg", &sanitize_ident("acme"));
+
+        let deprovisioner = NodeTenantDeprovisioner::new(
+            deploy.clone(),
+            kv.clone(),
+            envelope.clone(),
+            std::iter::once(("app".to_string(), binding.clone())).collect(),
+            DEFAULT_DEPROVISION_GRACE_SECS,
+            BackendRegistry::default(),
+        );
+        deprovisioner.deprovision_project("acme", &inc).await;
+
+        let records = kv
+            .list_prefix(&format!("managed-sql-orphan/acme/{inc}/"))
+            .await
+            .unwrap();
+        assert_eq!(
+            records.len(),
+            1,
+            "the failed teardown is recorded: {records:?}"
+        );
+        let ts: Tombstone =
+            serde_json::from_slice(&kv.get(&records[0]).await.unwrap().unwrap()).unwrap();
+        assert_eq!(ts.kind, tenant_tombstone::LeftoverKind::FailedTeardown);
+        assert!(!ts.error.is_empty());
+        let moved = ts.sealed_blobs();
+        assert!(moved.contains_key(&unit) && moved.contains_key(&format!("{unit}/owner")));
+        assert!(
+            kv.list_prefix("managed-sql-cred/acme/")
+                .await
+                .unwrap()
+                .is_empty()
+                && kv
+                    .list_prefix("managed-sql-owned/acme/")
+                    .await
+                    .unwrap()
+                    .is_empty(),
+            "the credentials left the live keyspace"
+        );
+
+        // The project goes; the record (a database that may still exist) stays.
+        deploy.purge_project("acme").await.unwrap();
+        assert_eq!(
+            kv.list_prefix("managed-sql-orphan/acme/").await.unwrap(),
+            records
+        );
+        let err = deploy
+            .put_project(&boatramp_core::project::Project {
+                version: 1,
+                name: "acme".into(),
+                created_at: 2,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("managed-sql-orphan/acme/"),
+            "re-creating the name is refused while the leftover exists: {err}"
+        );
     }
 
     /// `deprovision_project("acme")` tears down EXACTLY acme's derived tenant (its
@@ -4465,6 +6011,7 @@ mod tests {
             ..shared_binding()
         };
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
 
@@ -4511,7 +6058,9 @@ mod tests {
 
         // Deleting the `default` project is a no-op (the default-project guard) — the
         // single-tenant install must survive a stray delete.
-        deprovisioner.deprovision_project("default").await;
+        deprovisioner
+            .deprovision_project("default", "default")
+            .await;
         assert!(
             kv.get(default_cred).await.unwrap().is_some(),
             "default-project guard: the single-tenant install must never be dropped"
@@ -4522,7 +6071,8 @@ mod tests {
         );
 
         // Deleting `acme` tears down EXACTLY acme's workload + credential.
-        deprovisioner.deprovision_project("acme").await;
+        let acme_inc = deploy.project_incarnation("acme").await.unwrap();
+        deprovisioner.deprovision_project("acme", &acme_inc).await;
         assert!(
             deploy
                 .get_compute_workload(ProjectRef::new("acme"), &acme_wl)
@@ -4547,10 +6097,12 @@ mod tests {
         // ANY backend. MUTATION: drop either reclaim call in `deprovision_tenant`'s
         // `SingleDrop` arm and the corresponding assertion is empty → fail.
         let scope = boatramp_core::compute::compute_volume_scope("acme", &acme_wl);
+        // acme was created on this version: its data volume carries its incarnation.
+        let acme_vol = managed_volume_name(&acme_wl, false, &acme_inc);
         assert_eq!(
             &*log.flat.lock().unwrap(),
-            std::slice::from_ref(&acme_wl),
-            "the Single drop must reclaim exactly acme's own FLAT data volume ({acme_wl})"
+            std::slice::from_ref(&acme_vol),
+            "the Single drop must reclaim exactly acme's own FLAT data volume ({acme_vol})"
         );
         assert_eq!(
             &*log.scoped.lock().unwrap(),
@@ -4579,6 +6131,7 @@ mod tests {
         }))
         .expect("minimal ApplyDatabase");
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
 
@@ -4620,7 +6173,8 @@ mod tests {
         );
         // Precondition for the Finding-2 epoch gate: the binding starts at epoch 0.
         let epoch_before = boatramp_core::sql::sql_binding_epochs().epoch("acme", "orphanapp");
-        deprovisioner.deprovision_project("acme").await;
+        let acme_inc = deploy.project_incarnation("acme").await.unwrap();
+        deprovisioner.deprovision_project("acme", &acme_inc).await;
 
         assert!(
             deploy
@@ -4638,9 +6192,10 @@ mod tests {
         // (FLAT docker name + SCOPED native-container/k8s), the same stale-volume class
         // covered for the static path (Finding 1).
         let scope = boatramp_core::compute::compute_volume_scope("acme", &wl);
+        let vol = managed_volume_name(&wl, false, &acme_inc);
         assert_eq!(
             &*log.flat.lock().unwrap(),
-            std::slice::from_ref(&wl),
+            std::slice::from_ref(&vol),
             "the declared Single tenant's FLAT data volume must be reclaimed on project delete"
         );
         assert_eq!(
@@ -4672,6 +6227,7 @@ mod tests {
             ..shared_binding()
         };
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
 
@@ -4708,9 +6264,9 @@ mod tests {
         );
     }
 
-    /// A **Single** binding's default tenant seals its credential under the bare
-    /// workload key (the server-init key), and a derived tenant seals under its own
-    /// per-tenant workload key — never the same key.
+    /// A **Single** binding's default tenant serves the credential under the bare workload key
+    /// (the server-init key), and a derived tenant serves its own per-tenant workload key — never
+    /// the same key, and never minted by serving.
     #[tokio::test]
     async fn single_resolve_keys_default_and_derived_distinctly() {
         let binding = ExternalDatabaseConfig {
@@ -4718,24 +6274,19 @@ mod tests {
             ..shared_binding()
         };
         let (kv, resolver) = build_resolver(&binding);
-        let _ = resolver.build_backend("default", "blog").await.unwrap();
-        let _ = resolver.build_backend("acme", "blog").await.unwrap();
-
+        let creds = ManagedSqlCredentials::new(kv.clone(), Arc::new(RevEnvelope));
         // Default: bare `<default>/pg` (the server-init key of a single-tenant install).
-        assert!(
-            kv.get("managed-sql-cred/default/pg")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        // Derived: `<project>/<compute>-<ident>` (the per-tenant container's own key).
+        creds.mint("default", "pg", true).await.unwrap();
+        let _ = resolver.build_backend("default", "blog").await.unwrap();
+        // Derived: `<project>/<compute>-<ident>` (the per-tenant container's own key) — the
+        // default install's credential does not serve it.
+        assert!(resolver.build_backend("acme", "blog").await.is_err());
         let ident = sanitize_ident("acme");
-        assert!(
-            kv.get(&format!("managed-sql-cred/acme/pg-{ident}"))
-                .await
-                .unwrap()
-                .is_some()
-        );
+        creds
+            .mint("acme", &format!("pg-{ident}"), true)
+            .await
+            .unwrap();
+        let _ = resolver.build_backend("acme", "blog").await.unwrap();
     }
 
     // ---- safe (soft) deprovision: the engine/cell split ------------------
@@ -4873,7 +6424,10 @@ mod tests {
     fn plan_grace_zero_takes_the_immediate_path_for_shared_postgres() {
         let binding = shared_binding();
         let plan = plan_deprovision(&binding, "acme", "", 0, 1_700_000_000).expect("a plan");
-        let DeprovisionPlan::SharedImmediate { ddl, kind, .. } = plan else {
+        let DeprovisionPlan::SharedImmediate {
+            ddl, kind, roles, ..
+        } = plan
+        else {
             panic!("grace=0 must be an immediate drop, got {plan:?}");
         };
         assert_eq!(kind, ExternalSqlKind::Postgres);
@@ -4886,6 +6440,10 @@ mod tests {
             !joined.contains("RENAME TO"),
             "grace=0 must NOT soft-rename"
         );
+        // BOTH derived roles go with the database (a surviving owner role with no credential would
+        // make the project's next provision of this tenant refuse its own role as a stranger's).
+        let names = tenant_names(TenantIsolation::Shared, "pg", "appdb", "acme", false);
+        assert_eq!(roles, vec![names.role, names.owner_role]);
     }
 
     /// The reserved default tenant and a bring-your-own binding yield no plan (the
@@ -4920,6 +6478,8 @@ mod tests {
             cred_workload: "pg/x".into(),
             deleted_at: 0,
             delete_after,
+            incarnation: "inc".into(),
+            ..Default::default()
         };
         let now = 1_000;
         let past = mk("db__deleted_1", now - 1); // due (before now)
@@ -4943,6 +6503,7 @@ mod tests {
     #[tokio::test]
     async fn recover_absent_tombstone_is_a_noop() {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let recovered = recover_tenant(&deploy, &kv, &envelope, "acme", "nope__deleted_1")
@@ -4955,6 +6516,75 @@ mod tests {
         let ddl = recover_soft_deprovision_ddl("appdb__deleted_1", "appdb", "appdb_role");
         assert!(ddl[0].contains("RENAME TO \"appdb\""), "renames back");
         assert!(ddl[1].contains("LOGIN") && !ddl[1].contains("NOLOGIN"));
+    }
+
+    /// A leftover record without a valid MAC (planted in the KV, or written before records were
+    /// authenticated) is never acted on automatically: `recover` refuses it, the reaper holds it
+    /// (alerted) instead of dropping what it names, and the listing marks it unrecoverable. The
+    /// SAME record once MAC'd by boatramp passes the check (it then fails later, at the database
+    /// this test does not have).
+    #[tokio::test]
+    async fn unverifiable_leftover_records_are_never_recovered_or_auto_reaped() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
+        let incarnation = deploy.project_incarnation("acme").await.unwrap();
+        let ts = Tombstone {
+            version: 1,
+            project: "acme".into(),
+            renamed_db: "victim__deleted_1".into(),
+            original_db: "victim".into(),
+            role: "victim_role".into(),
+            engine: "postgres".into(),
+            compute: "pg".into(),
+            superuser: "super".into(),
+            deleted_at: 1,
+            delete_after: 1,
+            incarnation,
+            ..Default::default()
+        };
+        // Planted raw: no MAC.
+        kv.put(&ts.key(), serde_json::to_vec(&ts).unwrap())
+            .await
+            .unwrap();
+        let err = recover_tenant(&deploy, &kv, &envelope, "acme", &ts.renamed_db)
+            .await
+            .unwrap_err();
+        assert!(err.contains("unverifiable"), "{err}");
+        assert_eq!(reap_due(&deploy, &kv, &envelope, u64::MAX).await, 0);
+        let held = boatramp_core::health_alert::held_records::snapshot();
+        assert!(
+            held.get("managed-sql-leftover-unverified")
+                .is_some_and(|keys| keys.contains(&ts.key())),
+            "the reaper holds (alerts) the unverifiable record: {held:?}"
+        );
+        assert!(kv.get(&ts.key()).await.unwrap().is_some(), "and leaves it");
+        let leftovers =
+            NodeManagedDbLeftovers::new(deploy.clone(), kv.clone(), envelope.clone(), None);
+        let listed = boatramp_core::sql::ManagedDbLeftovers::list(&leftovers)
+            .await
+            .unwrap();
+        let info = listed.iter().find(|l| l.key == ts.key()).unwrap();
+        assert!(
+            !info.recoverable && info.error.contains("unverifiable"),
+            "{info:?}"
+        );
+
+        // MAC'd by boatramp: the check passes (the attempt then fails at the absent database).
+        tenant_tombstone::put(&kv, &envelope, &ts).await.unwrap();
+        let err = recover_tenant(&deploy, &kv, &envelope, "acme", &ts.renamed_db)
+            .await
+            .unwrap_err();
+        assert!(!err.contains("unverifiable"), "{err}");
+        reap_due(&deploy, &kv, &envelope, u64::MAX).await;
+        let held = boatramp_core::health_alert::held_records::snapshot();
+        assert!(
+            !held
+                .get("managed-sql-leftover-unverified")
+                .is_some_and(|keys| keys.contains(&ts.key())),
+            "a verified record is not held: {held:?}"
+        );
     }
 
     // ---- serve_as posture: serving-role selection + the owner-serving ⟺ FORCE guard --------
@@ -5080,7 +6710,8 @@ mod tests {
     #[tokio::test]
     async fn serve_as_non_owner_serves_the_runtime_role() {
         let binding = shared_rls_binding(ServeAs::NonOwner);
-        let (_kv, resolver) = build_resolver(&binding);
+        let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "acme", "web").await;
         let ident = sanitize_ident("acme");
         let parts = resolver
             .connection_parts("acme", "web", ConnRole::Runtime)
@@ -5114,6 +6745,7 @@ mod tests {
     async fn serve_as_owner_serves_the_owner_role_and_is_permitted() {
         let binding = shared_rls_binding(ServeAs::Owner);
         let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "acme", "web").await;
         let ident = sanitize_ident("acme");
         let parts = resolver
             .connection_parts("acme", "web", ConnRole::Runtime)
@@ -5165,7 +6797,8 @@ mod tests {
     #[tokio::test]
     async fn single_unopted_serves_superuser_unchanged() {
         let binding = single_pg_binding(); // rls_session = false (default)
-        let (_kv, resolver) = build_resolver(&binding);
+        let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "acme", "web").await;
         let parts = resolver
             .connection_parts("acme", "web", ConnRole::Runtime)
             .await
@@ -5187,6 +6820,7 @@ mod tests {
     async fn single_opted_in_serves_app_role_and_splits_migration() {
         let binding = single_rls_binding();
         let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "acme", "web").await;
         let runtime = resolver
             .connection_parts("acme", "web", ConnRole::Runtime)
             .await
@@ -5327,6 +6961,7 @@ mod tests {
     async fn shared_default_unopted_serves_superuser_unchanged() {
         let binding = shared_binding(); // rls_session = false (default), tenant = Shared
         let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "default", "web").await;
         let parts = resolver
             .connection_parts("default", "web", ConnRole::Runtime)
             .await
@@ -5359,6 +6994,7 @@ mod tests {
     async fn shared_default_opted_in_serves_app_role_and_splits_migration() {
         let binding = shared_default_rls_binding();
         let (kv, resolver) = build_resolver(&binding);
+        seed_tenant(&kv, &binding, "default", "web").await;
         let runtime = resolver
             .connection_parts("default", "web", ConnRole::Runtime)
             .await

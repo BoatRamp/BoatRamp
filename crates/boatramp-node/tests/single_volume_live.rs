@@ -96,6 +96,9 @@ use boatramp_storage::sql_sqlx::PerTenantSqlResolver;
 use bytes::Bytes;
 use futures::StreamExt;
 
+#[path = "support/offline_images.rs"]
+mod offline_images;
+
 /// The binding's configured compute-workload base. A `Single` tenant's dedicated
 /// workload is `<COMPUTE>-<ident>` (e.g. `pg-acme`), so its volume name is that same
 /// derived, unique workload — the v0.3.11 fix.
@@ -221,6 +224,9 @@ async fn single_mode_isolates_volumes_and_each_authenticates() {
         )
         .expect("backend"),
     );
+    // The hermetic CI VM has no registry: pre-stage the images it unpacked offline (a no-op
+    // with network, where the gate pulls as before).
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     // Run the assertions inside a closure so BOTH launched containers + the temp dir are
     // torn down on either outcome (a leaked rootless container would hold the single test
@@ -328,6 +334,18 @@ async fn provision_and_launch_tenant(
     // workload (with the per-tenant volume name — the fix) AND mints + seals the per-tenant
     // credential under `(tenant, workload)`. `site` is unused under Project scope; pass a
     // stable placeholder. Idempotent + fails closed.
+    // Managed databases are only provisioned for a CREATED project: record the tenant first.
+    deploy
+        .put_project(&boatramp_core::project::Project {
+            version: 1,
+            name: tenant.to_string(),
+            created_at: 1,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        })
+        .await
+        .map_err(|e| format!("create project {tenant}: {e}"))?;
     provision_tenant(deploy, kv, envelope, binding, tenant, "-")
         .await
         .map_err(|e| format!("provision: {e}"))?;
@@ -348,15 +366,26 @@ async fn provision_and_launch_tenant(
         .ok_or_else(|| "workload's active spec is missing".to_string())?;
 
     // === Assertion 1 (ISOLATED VOLUME): the registered spec's data volume is keyed to the
-    // per-tenant workload, NOT the shared `"data"` the pre-v0.3.11 bug used. ===
+    // per-tenant workload — and, for a project created by this version, to the project's
+    // INCARNATION (`<workload>-<12 hex>`) — NOT the shared `"data"` the pre-v0.3.11 bug used. ===
     let vol = spec
         .volumes
         .first()
         .ok_or_else(|| "managed Single spec must carry a data volume".to_string())?;
-    if vol.name != workload.name {
+    let incarnation = deploy
+        .project_incarnation(tenant)
+        .await
+        .map_err(|e| format!("read {tenant}'s incarnation: {e}"))?;
+    let expected_vol = format!(
+        "{}-{}",
+        workload.name,
+        incarnation.chars().take(12).collect::<String>()
+    );
+    if vol.name != expected_vol {
         return Err(format!(
-            "volume name {:?} is not keyed to the per-tenant workload {:?} (the v0.3.11 fix)",
-            vol.name, workload.name
+            "volume name {:?} is not keyed to the per-tenant workload + incarnation {:?} (the \
+             v0.3.11 fix)",
+            vol.name, expected_vol
         ));
     }
     if vol.name == SHARED_VOLUME_BUG_NAME {
@@ -386,7 +415,7 @@ async fn provision_and_launch_tenant(
     // `managed_db_server_env(Postgres, DATABASE, APP_USER, tenant_pw)` does — so the
     // container `initdb`s the APP user with EXACTLY the credential the resolver will present.
     let tenant_pw = creds
-        .password(tenant, &workload.name)
+        .mint(tenant, &workload.name, true)
         .await
         .map_err(|e| format!("resolve per-tenant credential: {e}"))?;
     PrivilegeDirective::Rootless { uid: 999, gid: 999 }.apply(&mut spec);

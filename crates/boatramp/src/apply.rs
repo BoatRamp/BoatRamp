@@ -450,9 +450,10 @@ impl ApplyManifest {
     /// final step after a migration.
     fn parse_strict(text: &str, fmt: crate::config::ConfigFormat) -> Result<Self> {
         match fmt {
-            crate::config::ConfigFormat::Ron => crate::config::ron_options()
-                .from_str(text)
-                .map_err(|source| Error::StrictParse { source }),
+            crate::config::ConfigFormat::Ron => {
+                boatramp_core::tenancy::ron_from_str(&crate::config::ron_options(), text)
+                    .map_err(|source| Error::StrictParse { source })
+            }
             crate::config::ConfigFormat::Json => {
                 serde_json::from_str(text).map_err(|source| Error::JsonStrictParse { source })
             }
@@ -872,6 +873,31 @@ mod tests {
     /// byte-identical to the JSON the control plane stores, and parse via the `de_opt_tenancy`
     /// `ron::Value` bridge (a direct RON parse of the internally-tagged enum is impossible — see
     /// `de_opt_tenancy`). Maps straight onto the internal `FunctionConfig` shape.
+    /// LOW-1 (round 3): the apply manifest is a RON entry point, so a bare identifier in a
+    /// function's tenancy (`namespace: idpa`) is REFUSED — not silently read as no namespace (which
+    /// would let tenants of different identity providers share keys). The quoted form parses.
+    #[test]
+    fn manifest_tenancy_bare_identifier_is_refused() {
+        let doc = |ns: &str| {
+            format!(
+                r#"(
+                    project: "acme",
+                    functions: [(
+                        name: "identity",
+                        component: "identity.wasm",
+                        imports: ["sql"],
+                        tenancy: (mode: "scoped", column: "tenant_id",
+                                  sources: [(kind: "token", claim: "tid", namespace: {ns})],
+                                  read: "own", write: "own"),
+                    )],
+                )"#
+            )
+        };
+        let err = ApplyManifest::parse(&doc("idpa")).expect_err("bare identifier refused");
+        assert!(format!("{err:?}").contains("namespace"), "{err:?}");
+        ApplyManifest::parse(&doc("\"idpa\"")).expect("quoted namespace parses");
+    }
+
     #[test]
     fn manifest_parses_per_function_tenancy() {
         use boatramp_core::tenancy::{AccessMode, Tenancy, TenantSource};

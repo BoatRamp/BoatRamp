@@ -275,14 +275,17 @@ host delivers every trigger as `POST /`:
 
 ```rust
 #[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [
-    cron("*/5 * * * *"), queue("jobs"), blob("uploads/"), webhook("boatramp:stripe-secret"),
+    cron("*/5 * * * *"), queue("jobs"), blob("uploads/"),
+    webhook("boatramp:stripe-secret", tolerance_secs = 300),
 ])]
 fn on_event(ctx: Ctx, req: Request) -> Result<Response> { … }
 ```
 
 ```ts
 handler({ route: "POST /", authorize: "trigger",
-          triggers: [trigger.cron("*/5 * * * *"), trigger.queue("jobs")] }, (ctx, req) => …);
+          triggers: [trigger.cron("*/5 * * * *"), trigger.queue("jobs"),
+                     trigger.webhook("boatramp:stripe-secret", { toleranceSecs: 300 })] },
+        (ctx, req) => …);
 ```
 
 The component registers nothing itself. `boatramp function build` lists what it
@@ -293,18 +296,27 @@ grant — per kind and per target — and refuses the deploy otherwise:
 $ boatramp secrets set stripe-secret --stdin < stripe-secret.txt
 $ boatramp function deploy events --component ./events.wasm \
     --grant-trigger 'cron:*/5 * * * *' --grant-trigger queue:jobs \
-    --grant-trigger 'blob:uploads/*' --webhook-secret-env boatramp:stripe-secret
+    --grant-trigger 'blob:uploads/*' \
+    --webhook-secret-env boatramp:stripe-secret --webhook-timestamp-tolerance-secs 300
 ```
 
 A cron grant is an **exact** schedule (`*` is cron syntax, so it is never a
 wildcard); `--grant-trigger cron` alone grants any schedule. Queue and blob
-targets take `*` wildcards. A webhook is granted by `--webhook-secret-env`, and for
-an SDK component a configured webhook must be declared too. Name its verifying
-secret with `boatramp:<name>` — the project secret store, set with `boatramp
-secrets set` — which is what a multi-tenant node admits; a host environment
-variable (`webhook("STRIPE_SECRET")`) reads the operator's environment, so the
-deploy refuses it unless the node runs the single-tenant posture
-(`allow_env_secret_refs`). The deploy keeps the function's registered triggers equal to the
+targets take `*` wildcards.
+
+A declared **webhook** is the function's [signed webhook](#signed-webhooks) — that
+section is the reference for the secret reference, the signature and replay
+protection; a declaration adds two rules. The function's `--webhook-secret-env` must
+name exactly the declared reference (and an SDK component must declare a webhook it
+is deployed with). And a declared `tolerance_secs` (TypeScript `toleranceSecs`) is the
+replay window the handler **requires**: the deploy must turn replay protection on
+with `--webhook-timestamp-tolerance-secs` at most that many seconds — stricter is
+fine, looser or off refuses the deploy. Declare the secret as `boatramp:<name>` (set
+with `boatramp secrets set`): a host environment variable reads the operator's
+environment, so a multi-tenant node refuses it at deploy — for every function, SDK or
+not, through the one admission check described there.
+
+The deploy keeps the function's registered triggers equal to the
 active version's declarations: a version that drops one unregisters it, a
 **rollback** re-applies the target version's set (refused when the current config
 does not grant it), and `function rm` unregisters everything. These deploy-managed
@@ -349,7 +361,7 @@ cloud credentials live server-side, not in the CLI):
 ```ron
 serve: (
     // dry-run | provision | verify-only | refuse (default)
-    blob_notify_tier: "provision",
+    blob_notify_tier: provision,
     // S3: the AWS account id (scopes the SQS queue policy).
     // GCS: the GCP project id (for the topic + notificationConfig).
     // Azure: unused (the queue shares the account's shared-key auth).
@@ -370,18 +382,49 @@ serve: (
 ## Signed webhooks
 
 To let an external system trigger a function over a *public, signature-verified*
-endpoint, deploy it with a webhook secret reference:
+endpoint, deploy it with a webhook secret **reference** — a project secret is the safe default:
 
 ```console
-$ BOATRAMP_HOOK_SECRET=… boatramp function deploy ingest \
-    --component ./ingest.wasm --webhook-secret-env BOATRAMP_HOOK_SECRET
+$ printf '%s' "$HOOK_SECRET" | boatramp secrets set hook-key --stdin   # sealed in the project
+$ boatramp function deploy ingest \
+    --component ./ingest.wasm --webhook-secret-env boatramp:hook-key
 ```
+
+The reference takes the same forms as a function's `secrets`:
+
+- **`boatramp:NAME`** — the project's sealed secret store. Works under every security posture.
+- **A host env var** (bare `VAR` or `env:VAR`) — the serve process's environment, i.e. the
+  OPERATOR's. Honoured only when the posture allows host-env refs (`allow_env_secret_refs`,
+  single-tenant / dev); under the multi-tenant posture the deploy is refused (`400`), and a stored
+  one is refused at delivery too.
 
 Callers then `POST /_webhooks/ingest` with an `X-Boatramp-Signature` header holding
 the `HMAC-SHA256(body, secret)` hex (a leading `sha256=` is accepted). boatramp
-verifies the signature **constant-time, before the function runs** — a missing or
-wrong signature is `401`, and the secret lives only in the host env var you named,
-never in the stored config.
+verifies the signature **constant-time, before the function runs**. A missing or wrong
+signature, AND a secret that is unset or not permitted, all answer the same
+`401 invalid webhook signature` — the response never tells a caller whether a secret exists.
+The secret never lands in the stored config.
+
+**Replay protection (opt-in).** Add `--webhook-timestamp-tolerance-secs <N>` (the webhook's
+`timestamp_tolerance_secs`). The sender then adds an `X-Boatramp-Timestamp` header (Unix
+seconds; rename it with `timestamp_header`) and signs `"<timestamp>.<body>"` — the timestamp, a
+literal `.`, then the raw body — instead of the body alone:
+
+```text
+X-Boatramp-Timestamp: 1767225600
+X-Boatramp-Signature: sha256=<hex HMAC-SHA256("1767225600." + body, secret)>
+```
+
+A request whose timestamp is more than `N` seconds from the server's clock, or that carries no
+timestamp, is refused (`401`), so a captured request cannot be replayed outside the window.
+Without the option, the body-only signature existing senders use keeps working.
+
+The timestamp is Unix seconds in **canonical decimal** — digits only, no sign, no leading zeros —
+and the signed string uses exactly that form (`1767225600.` + body); a header such as `+1767225600`
+or `01767225600` does not verify. The window bounds replay, it does not prevent it: a delivery
+captured in transit can be re-sent until its timestamp leaves the window. Make the receiving
+function **idempotent** — for example, key the work on an event id from the body and ignore a
+repeat — and keep the tolerance as small as your senders' clock skew allows.
 
 Add `--webhook-publish <topic>` to make the webhook an **ingress** instead: a
 verified request publishes its body onto the project bus at that topic (and returns

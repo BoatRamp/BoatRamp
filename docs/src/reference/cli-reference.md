@@ -486,7 +486,8 @@ Deploy a version of a top-level function from a component `.wasm`
 | `<NAME>` | — | — | — | Function name |
 | `--component <COMPONENT>` | — | — | — | Path to the component `.wasm` (uploaded as a content-addressed blob) |
 | `--runtime <RUNTIME>` | — | — | — | Execution substrate: `wasm` (default), `microvm`, or `container` |
-| `--webhook-secret-env <WEBHOOK_SECRET_ENV>` | — | — | — | Enable a signed webhook: the host env var holding the HMAC-SHA256 verifying secret (never the secret itself) |
+| `--webhook-secret-env <WEBHOOK_SECRET_ENV>` | — | — | — | Enable a signed webhook: a REFERENCE to the HMAC-SHA256 verifying secret (never the secret itself) — `boatramp:NAME` (a project secret, `boatramp secret set`; the multi-tenant-safe form), or a host env var (bare / `env:VAR`), which is refused under the multi-tenant posture because it reads the operator's environment |
+| `--webhook-timestamp-tolerance-secs <WEBHOOK_TIMESTAMP_TOLERANCE_SECS>` | — | — | — | Opt-in replay protection: require an `x-boatramp-timestamp` header (Unix seconds) within this many seconds of the server's clock, and verify the signature over `"<timestamp>.<body>"` instead of the body alone. Needs `--webhook-secret-env` |
 | `--webhook-publish <WEBHOOK_PUBLISH>` | — | — | — | Make the webhook an **ingress**: a verified request publishes its body onto the project bus at this topic (a consumer subscribes with `bus:<topic>`) and returns 202 — no component runs. Needs `--webhook-secret-env` |
 | `--grant-trigger <KIND[:TARGET]>` | — | — | — | Grant a trigger the component DECLARES (`triggers = […]` on an SDK handler), so the deploy registers it: `<kind>` for any target, or `<kind>:<target>` — a cron target is an EXACT schedule (`'cron:*/5 * * * *'`; `*` is cron syntax, never a wildcard), a queue / blob target takes `*` wildcards (`queue:bus:*`, `blob:uploads/*`). Repeatable. A declared trigger the deploy does not grant refuses the deploy (`function build` lists the grants needed); a webhook is granted by `--webhook-secret-env` |
 | `--server <SERVER>` | — | — | — | Server base URL |
@@ -1443,6 +1444,7 @@ Mint a token **offline** — sign locally via the configured signer (local key o
 | `--role <ROLES>` | — | — | — | Role (repeatable): `<role>` (global) or `<role>:<site>` (scoped) |
 | `--ttl-secs <TTL_SECS>` | — | — | — | Optional time-to-live in seconds (omit for no expiry) |
 | `--holder-pub <HOLDER_PUB>` | — | — | — | Make it delegatable: embed this holder public key (`"<alg>:<hex>"`) as the `cnf` so it can be narrowed with `token attenuate` |
+| `--incarnation <PROJECT=ID>` | — | — | — | The incarnation of a project a scoped role targets (repeatable, `<project>=<incarnation>`; `boatramp project show <project>` prints it). Required for every project but `default` a role targets: a project-scoped grant holds only for the project incarnation it was minted for, never for a later project created under the same name |
 | `--config <CONFIG>` | — | `boatramp.cfg` | — | `boatramp.cfg` supplying the signer (`[serve.signer]` / `auth_root_private_key`). Ignored when `BOATRAMP_AUTH_ROOT_PRIVATE_KEY` is set in the environment |
 
 ### `boatramp token attenuate`
@@ -1966,7 +1968,7 @@ Create or update a workload from a rootfs + kernel (blob hash, file, or URL)
 | `--mount <MOUNT>` | — | — | — | Declare an **ephemeral writable mount** (repeatable): `<path>[:<size_mib>]`, e.g. `--mount /cache` or `--mount /cache:256`. A per-workload, size-capped `tmpfs` at `<path>`, set up fresh per replica and reclaimed on stop (never persisted — the cheap scratch/cache counterpart to a persistent volume). This is the multi-tenant-SAFE way to get a writable path on the hardened read-only root (unlike `--writable-root`, which is honored only single-tenant). Size defaults to 64 MiB and is capped at 8 GiB; the path must be absolute, distinct, and not a reserved mount (`/`, `/proc`, `/sys`, `/dev`, `/tmp`, `/run`). Container backends honor any path; on a micro-VM the mount point must already exist in the image (best-effort) |
 | `--isolation <ISOLATION>` | — | `trusted` | trusted \| untrusted | Isolation the workload requires (`trusted` allows containers; `untrusted` forces a microVM / managed platform) |
 | `--region <REGIONS>` | — | — | — | Allowed region (repeatable; empty = any) |
-| `--bind <BIND>` | — | — | — | Managed binding the workload depends on, `<kind>[:<name>][@<site>]` (repeatable): `sql` binds the site database, `sql:analytics` a named external DB; `kv` binds the site key/value store, `kv:cache` one named bucket; `blob` binds the workload's private blob store, `blob:assets` one named container; `messaging` binds the project bus — BOTH halves, publish AND consume (claim/ack/nack) — `messaging:deliver` one topic. The endpoint URL + token are injected into the guest env (`BOATRAMP_SQL_URL` / `BOATRAMP_KV_URL` / `BOATRAMP_BLOB_URL` / `BOATRAMP_MESSAGING_URL`). NOTE: a bare `kv`/`blob` (no `:<name>`) is NAMESPACE-WIDE — the workload can read/write EVERY bucket/container in that namespace; use `kv:<name>` / `blob:<name>` to confine it. Likewise a bare `messaging` is PROJECT-BUS-WIDE (any topic under `{project}/bus/`, for both publish and claim); use `messaging:<topic>` to confine it to one topic. `invoke` (compute→function) is declared only — no shim resolver yet, so it parses but injects no env (Phase 3). BLOB NAMESPACE: by default a `blob` binding resolves to the workload's OWN PRIVATE namespace `hblob/{project}/_compute/{workload}/…`, disjoint from every site's blob tape (a workload named like a site NO LONGER shares that site's blobs — the pre-v0.73.0 name-match convention is dropped). To deliberately SHARE a site's blob tape, append `@<site>`: `blob@blog` (whole site tape) or `blob:assets@blog` (one container), which resolves to `hblob/{project}/blog/…` — the EXACT objects a `wasi:blobstore` handler for that site sees. The site must exist in THIS workload's project and you must hold its blob-write right; `@<site>` is valid only on a `blob` binding |
+| `--bind <BIND>` | — | — | — | Managed binding the workload depends on, `<kind>[:<name>][@<site>][=<ENV_VAR>]` (repeatable): `sql` binds the site database, `sql:analytics` a named external DB; `kv` binds the site key/value store, `kv:cache` one named bucket; `blob` binds the workload's private blob store, `blob:assets` one named container; `messaging` binds the project bus — BOTH halves, publish AND consume (claim/ack/nack) — `messaging:deliver` one topic. The endpoint URL + token are injected into the guest env (`BOATRAMP_SQL_URL` / `BOATRAMP_KV_URL` / `BOATRAMP_BLOB_URL` / `BOATRAMP_MESSAGING_URL`). NOTE: a bare `kv`/`blob` (no `:<name>`) is NAMESPACE-WIDE — the workload can read/write EVERY bucket/container in that namespace; use `kv:<name>` / `blob:<name>` to confine it. Likewise a bare `messaging` is PROJECT-BUS-WIDE (any topic under `{project}/bus/`, for both publish and claim); use `messaging:<topic>` to confine it to one topic. `invoke` (compute→function) is declared only — no shim resolver yet, so it parses but injects no env (Phase 3). BLOB NAMESPACE: by default a `blob` binding resolves to the workload's OWN PRIVATE namespace `hblob/{project}/_compute/{workload}/…`, disjoint from every site's blob tape (a workload named like a site NO LONGER shares that site's blobs — the pre-v0.73.0 name-match convention is dropped). To deliberately SHARE a site's blob tape, append `@<site>`: `blob@blog` (whole site tape) or `blob:assets@blog` (one container), which resolves to `hblob/{project}/blog/…` — the EXACT objects a `wasi:blobstore` handler for that site sees. The site must exist in THIS workload's project and you must hold its blob-write right; `@<site>` is valid only on a `blob` binding. ENV NAMES: each binding injects its endpoint as its kind's default (`BOATRAMP_<KIND>_URL`) unless a trailing `=<ENV_VAR>` names another (the token arrives as `<ENV_VAR>_AUTH_TOKEN`); two bindings injecting the same name are REFUSED (only one value could reach the workload), so give each of several `blob:<container>` binds its own `=<ENV_VAR>`, or bind `blob` once, namespace-wide |
 | `--pull-secret <PULL_SECRET>` | — | — | — | Name of a **sealed registry pull credential** in THIS project's secret store for a private `--image` pull (set it first with `boatramp compute registry-auth set <name> --username … --password-stdin`). The host unseals it and authenticates the image pull at launch; a missing/unauthorized credential fails the pull CLOSED (never an anonymous fallback). Only meaningful with `--image`. Omit for a public image (or when an operator node-wide credential covers the registry host) |
 | `--pull-policy <PULL_POLICY>` | — | `always` | always \| if-not-present \| never | How the backend obtains the `--image` before launch (the opaque-compute analogue of Kubernetes' `imagePullPolicy`). `always` (the default) RE-PULLS from the registry every launch — the safe posture, since a node's local image store is SHARED across tenants, so a mutable `name:tag` there is ambient, poisonable state. `if-not-present` reuses a locally-present image (a `docker load`'d / `k3d image import`'d image, or a cached pull) and pulls only when it is absent; `never` requires it present already (a fully air-gapped node) and fails if absent. Reuse is SOUND only for a digest-pinned reference (`repo@sha256:…`, an immutable manifest); with a mutable `name:tag`, `if-not-present`/`never` are accepted but WARN, because the shared store could hold another tenant's (or a stale) image under that tag — pin by digest. Ignored for a `--tar`/`--rootfs` source (staged from the blob store, never pulled) |
 | `--prefer-backend <PREFER_BACKEND>` | — | — | — | SOFT backend preference (`vmm`/`container`/`docker`/`cloudflare`/`kubernetes`): among the operator-permitted + isolation-sufficient backends, prefer this one; if it is not eligible, placement falls back to the next preference tier. Never widens the operator bounds. Mutually exclusive with `--require-backend` |
@@ -2002,7 +2004,7 @@ Build an ext4 rootfs from an OCI image, upload it, and set the workload. Needs t
 | `--user <USER>` | — | — | — | Run the entrypoint as this user (`uid` or `uid:gid`, numeric) instead of the backend default. Lets a stock image run rootless against a pre-owned volume |
 | `--isolation <ISOLATION>` | — | `trusted` | trusted \| untrusted | Isolation the workload requires (`trusted` allows containers; `untrusted` forces a microVM / managed platform) |
 | `--region <REGIONS>` | — | — | — | Allowed region (repeatable) |
-| `--bind <BIND>` | — | — | — | Managed binding, `<kind>[:<name>][@<site>]` (repeatable) — see `compute set --bind` |
+| `--bind <BIND>` | — | — | — | Managed binding, `<kind>[:<name>][@<site>][=<ENV_VAR>]` (repeatable) — see `compute set --bind` |
 
 ### `boatramp compute rm`
 
@@ -2262,6 +2264,18 @@ Reap stuck ORPHANED compute replicas — a replica with NO desired workload AND 
 | `--reclaim-volumes` | — | — | — | Also delete the orphan's persistent volume staging (e.g. a stranded managed-PG PGDATA). Off by default — the record + container are reaped but data preserved |
 | `--grace-secs <GRACE_SECS>` | — | — | — | Minimum orphan age (seconds) required before acting. Default 0 for an explicit target (the no-desired-workload + container-gone checks are the real guarantee) |
 
+### `boatramp compute ack-undecodable`
+
+ACKNOWLEDGE a stored record this version cannot decode (named by a held-record alert, a refused prune or a refused `project rm --force`), so the blob prune, the volume / orphan-replica reaper and a project force-delete stop holding it — after you have dealt with what it stands for (e.g. a record planted by a restore). Node-global System·Admin, audited. With no key, list the acknowledgements; `--withdraw` takes one back
+
+**Usage:** `boatramp compute ack-undecodable [OPTIONS] [KEY]`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `[KEY]` | — | — | — | The record's key. Omit to list every acknowledgement |
+| `--note <NOTE>` | — | `` | — | Why (kept with the acknowledgement) |
+| `--withdraw` | — | — | — | Withdraw the acknowledgement instead |
+
 ## `boatramp sql`
 
 Operator SQL to a managed database: run a single ad-hoc script (the escape hatch — use `project migrate` for an ordered migration set) or one query
@@ -2436,6 +2450,50 @@ Restart a managed database (`Project·Admin`): stop it so the reconcile loop rel
 | Argument | Env | Default | Values | Description |
 | --- | --- | --- | --- | --- |
 | `--db <DB>` | — | `default` | — | The database binding name (defaults to the project's `default` database) |
+
+### `boatramp db leftovers`
+
+Managed-database LEFTOVERS on this node (`System·Admin`, node-global): databases a project delete soft-deleted (recoverable during the grace window), teardowns that failed, and records this version cannot decode — each bound to the project incarnation that left it. A project cannot be created under a name that still has one
+
+**Usage:** `boatramp db leftovers <COMMAND>`
+
+#### `boatramp db leftovers ls`
+
+List every leftover (key, project, incarnation, kind, database, when it is due)
+
+**Usage:** `boatramp db leftovers ls`
+
+#### `boatramp db leftovers reap`
+
+Destroy a leftover NOW: drop its database, roles (or a Single tenant's volume) and the credentials it holds. IRREVERSIBLE; requires `-y/--yes`
+
+**Usage:** `boatramp db leftovers reap [OPTIONS] <KEY>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<KEY>` | — | — | — | The leftover key, as `db leftovers ls` prints it |
+| `-y, --yes` | — | — | — | Confirm the irreversible drop |
+
+#### `boatramp db leftovers recover`
+
+Restore a soft-deleted database into its project — only into the SAME project incarnation that deleted it (a later project of the same name can never take it over)
+
+**Usage:** `boatramp db leftovers recover <KEY>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<KEY>` | — | — | — | The leftover key, as `db leftovers ls` prints it |
+
+#### `boatramp db leftovers forget`
+
+Delete the leftover RECORD only, leaving whatever it stands for untouched (for a record dealt with by hand, or one this version cannot decode). Requires `-y/--yes`
+
+**Usage:** `boatramp db leftovers forget [OPTIONS] <KEY>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<KEY>` | — | — | — | The leftover key, as `db leftovers ls` prints it |
+| `-y, --yes` | — | — | — | Confirm |
 
 ## `boatramp kv`
 
@@ -2784,6 +2842,16 @@ Upgrade an `apply` manifest to the current schema (v0.6.0). Runs the manifest mi
 | `<FILE>` | — | — | — | The manifest file to upgrade |
 | `--write` | — | — | — | Rewrite the file in place instead of printing to stdout |
 
+### `boatramp config check`
+
+Check a daemon config file (`boatramp.cfg`, or the file named by the global `--config`) OFFLINE against THIS binary's schema: every unknown key (with its section and a did-you-mean), plus any other parse or validation error. Run the NEW binary's check against your config before upgrading — v0.78+ refuses a config with an unknown key. Exits non-zero when the file would be refused. Purely client-side; env is not applied
+
+**Usage:** `boatramp config check [OPTIONS]`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `--format <FORMAT>` | — | — | ron \| json | Force the file format instead of detecting it from the extension (`.json` ⇒ JSON) |
+
 ### `boatramp config dump`
 
 Resolve the STATIC daemon config (`boatramp.cfg` + `BOATRAMP_*` env, via the layered config pipeline) and print it as JSON with secret-bearing fields REDACTED. Purely client-side — no server is contacted; this is the resolved config `serve` would load. (Distinct from `get`/`set`, which read/write the live DYNAMIC config.)
@@ -2880,7 +2948,7 @@ Show one project's full record
 
 ### `boatramp project doctor`
 
-Scan for resource identifiers that the v0.7.0 strict slug allowlist no longer accepts (`Project·Read`, read-only). Lists each non-conforming name, why it fails, what it AFFECTS, and a copy-pasteable SUGGESTED FIX. Exits non-zero if any are found — a CI preflight for the breaking cutover
+Scan for resource identifiers that the v0.7.0 strict slug allowlist no longer accepts (`Project·Read`, read-only), and — with `System·Admin` — for managed-database leftovers (soft-deleted databases, failed teardowns) that block re-creating a project name. Lists each finding, why, what it AFFECTS, and a copy-pasteable SUGGESTED FIX. Exits non-zero if any are found — a CI preflight
 
 **Usage:** `boatramp project doctor`
 

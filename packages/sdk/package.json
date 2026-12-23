@@ -1,6 +1,6 @@
 {
   "name": "@boatramp/sdk",
-  "version": "0.77.3",
+  "version": "0.78.1",
   "description": "The boatramp handler-authoring SDK for JavaScript/TypeScript: ergonomic bindings for every native boatramp:handlers capability.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://boatramp.dev",

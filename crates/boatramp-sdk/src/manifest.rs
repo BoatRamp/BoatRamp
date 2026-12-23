@@ -116,7 +116,13 @@ pub enum Trigger {
     Blob { source: String },
     /// A signed inbound webhook verified with the secret in the named host env var (a declared
     /// trigger: granted by the function's `--webhook-secret-env`).
-    Webhook { secret_env: String },
+    Webhook {
+        secret_env: String,
+        /// The replay window (seconds) the handler requires; the deploy's
+        /// `--webhook-timestamp-tolerance-secs` must be at most this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_tolerance_secs: Option<u64>,
+    },
 }
 
 impl Trigger {
@@ -313,7 +319,8 @@ mod tests {
                 source: "uploads/".into(),
             })
             .with_trigger(Trigger::Webhook {
-                secret_env: "STRIPE_SECRET".into(),
+                secret_env: "boatramp:stripe".into(),
+                timestamp_tolerance_secs: Some(300),
             });
         let v: serde_json::Value = serde_json::from_str(&line.to_line()).unwrap();
         assert_eq!(
@@ -324,7 +331,7 @@ mod tests {
                 {"on": "queue", "channel": "bus:events", "group": "billing"},
                 {"on": "invoke", "name": "resize"},
                 {"on": "blob", "source": "uploads/"},
-                {"on": "webhook", "secret_env": "STRIPE_SECRET"},
+                {"on": "webhook", "secret_env": "boatramp:stripe", "timestamp_tolerance_secs": 300},
             ])
         );
     }

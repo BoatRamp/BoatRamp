@@ -107,7 +107,7 @@ pub enum Entry {
 /// ```
 /// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger", triggers = [
 ///     cron("*/5 * * * *"), queue("jobs"), queue("bus:events", group = "billing"),
-///     blob("uploads/"), webhook("boatramp:stripe-secret"),
+///     blob("uploads/"), webhook("boatramp:stripe-secret", tolerance_secs = 300),
 /// ])]
 /// fn on_event(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
 ///     boatramp_sdk::Response::text("ok")

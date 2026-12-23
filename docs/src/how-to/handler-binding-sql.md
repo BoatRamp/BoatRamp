@@ -201,25 +201,25 @@ a request**, and — mechanically — whether boatramp installs the `FORCE ROW L
     compute: "pg",
     database: "app",
     user: "postgres",            // the shared server's superuser (runs provisioning DDL)
-    tenant: "shared", tenant_scope: "project",
+    tenant: shared, tenant_scope: project,
     rls_session: true, tenant_guc: "app.tenant_id",
-    serve_as: "non-owner",       // the default — may be omitted
+    serve_as: r#non-owner,       // the default — may be omitted (`owner` for operate-as-owner)
 ),
 ```
 
-- **`serve_as: "non-owner"` (the default, the safe posture)** — the serving DSN authenticates as the
+- **`serve_as: r#non-owner` (the default, the safe posture)** — the serving DSN authenticates as the
   per-tenant **non-owner** runtime role. PostgreSQL enforces a plain `ENABLE ROW LEVEL SECURITY`
   table against a non-owner, so your RLS holds **with no `FORCE`**. No FORCE trigger is installed.
   This is the right choice for an RLS-aware app — serving as your own table owner would silently
   **bypass** your `ENABLE`-only policies.
-- **`serve_as: "owner"`** — the serving DSN authenticates **as the per-tenant owner role**
+- **`serve_as: owner`** — the serving DSN authenticates **as the per-tenant owner role**
   (operate-as-owner, so one DSN can auto-migrate its own schema). Because `ENABLE` does *not* bind a
   table's owner, boatramp installs the **FORCE-on-ENABLE** event trigger for this binding, so RLS
   binds the owner too. Choose it only for a self-migrating app that must own its schema on its
   serving DSN.
 
 The invariant **owner-serving ⟺ `FORCE` present** is enforced **fail-closed** in two coupled places:
-the serving-path guard refuses an owner serving role unless this binding declared `serve_as: "owner"`
+the serving-path guard refuses an owner serving role unless this binding declared `serve_as: owner`
 (the posture that installs `FORCE`); and, because the FORCE-on-ENABLE trigger only upgrades tables
 created/altered *after* it is installed, the owner-posture **provision** additionally FORCE-sweeps
 every pre-existing `ENABLE`-only table and refuses if any table is still `ENABLE`-but-not-`FORCE` —
@@ -246,7 +246,7 @@ non-superuser app role** and serves the runtime as it instead.
     compute: "pg",
     database: "app",
     user: "postgres",            // the dedicated container's bootstrap superuser
-    tenant: "single", tenant_scope: "project",
+    tenant: single, tenant_scope: project,
     rls_session: true, tenant_guc: "app.tenant_id",   // ← opt in: serve as a non-superuser app role
 ),
 ```

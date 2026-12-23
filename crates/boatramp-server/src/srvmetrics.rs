@@ -31,6 +31,8 @@ pub struct ServerMetrics {
     deployments: AtomicU64,
     activations: AtomicU64,
     cert_renewals: AtomicU64,
+    unbound_token_honoured: AtomicU64,
+    unbound_token_refused: AtomicU64,
 }
 
 impl ServerMetrics {
@@ -58,6 +60,24 @@ impl ServerMetrics {
         self.cert_renewals.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a pre-0.78 role token (no project incarnation bindings) presented with
+    /// project-scoped grants: `honoured` when any of them was kept.
+    pub fn record_unbound_token_use(&self, honoured: bool) {
+        if honoured {
+            self.unbound_token_honoured.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.unbound_token_refused.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The `(honoured, refused)` unbound-token use counts.
+    pub fn unbound_token_uses(&self) -> (u64, u64) {
+        (
+            self.unbound_token_honoured.load(Ordering::Relaxed),
+            self.unbound_token_refused.load(Ordering::Relaxed),
+        )
+    }
+
     /// Render the counters in Prometheus text exposition format.
     pub fn render_prometheus(&self) -> String {
         let mut out = String::new();
@@ -70,6 +90,17 @@ impl ServerMetrics {
                 "boatramp_http_requests_total{{status_class=\"{class}\",cache_result=\"{cache}\"}} {value}\n"
             ));
         }
+        out.push_str(
+            "# HELP boatramp_unbound_token_uses_total Pre-0.78 role tokens (no project incarnation \
+             bindings) presented with project-scoped grants, by whether a grant was honoured. Zero \
+             `honoured` for a while means `[security] honour_unbound_tokens` can be turned off.\n\
+             # TYPE boatramp_unbound_token_uses_total counter\n",
+        );
+        let (honoured, refused) = self.unbound_token_uses();
+        out.push_str(&format!(
+            "boatramp_unbound_token_uses_total{{outcome=\"honoured\"}} {honoured}\n\
+             boatramp_unbound_token_uses_total{{outcome=\"refused\"}} {refused}\n"
+        ));
         for (name, help, value) in [
             (
                 "boatramp_http_response_bytes_total",

@@ -45,11 +45,30 @@ const TRIGGERS_SDK: &[u8] =
 /// version the lifecycle gate deploys over the triggers version.
 const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
 
+/// The webhook's verifying secret: the project secret store (`boatramp:<name>`) — what the guests
+/// declare, and the form a multi-tenant node admits.
+const SECRET_REF: &str = "boatramp:triggers-webhook";
+const SECRET_NAME: &str = "triggers-webhook";
+/// The replay window the guests declare (`tolerance_secs = 300`).
+const TOLERANCE: u64 = 300;
+/// A host env var holding a value — what a raw component's host-env webhook would read.
 const SECRET_ENV: &str = "BR_TRIGGERS_WEBHOOK_SECRET";
 const SECRET: &[u8] = b"declared-trigger-gate-secret";
 const NAME: &str = "trig";
 /// Generous on purpose (a cold component compile + the scheduler's tick + an FS watcher warm-up).
 const WAIT: Duration = Duration::from_secs(120);
+
+/// A pass-through key envelope (the secret store's at-rest sealing is not under test here).
+struct Clear;
+#[async_trait::async_trait]
+impl boatramp_core::envelope::KeyEnvelope for Clear {
+    async fn wrap(&self, p: &[u8]) -> Result<Vec<u8>, boatramp_core::envelope::EnvelopeError> {
+        Ok(p.to_vec())
+    }
+    async fn unwrap(&self, c: &[u8]) -> Result<Vec<u8>, boatramp_core::envelope::EnvelopeError> {
+        Ok(c.to_vec())
+    }
+}
 
 struct Harness {
     app: axum::Router,
@@ -72,9 +91,9 @@ async fn harness(tag: &str) -> Harness {
     harness_with(tag, true).await
 }
 
-/// `allow_env_secret_refs`: the single-tenant posture (a host-env webhook secret ref admitted).
-/// The fixtures declare a host-env webhook secret, so the gates run single-tenant; the lifecycle
-/// gate also proves the multi-tenant posture refuses it.
+/// `allow_env_secret_refs`: the single-tenant posture (a host-env webhook secret ref admitted);
+/// `false` is the multi-tenant posture. Either way the guests' webhook secret lives in the
+/// project's secret store (`boatramp:triggers-webhook`, set here).
 async fn harness_with(tag: &str, allow_env_secret_refs: bool) -> Harness {
     // A filesystem store so blob `watch` is supported (MemStorage is not watchable).
     let root = std::env::temp_dir().join(format!("boatramp-decltrig-{tag}-{}", std::process::id()));
@@ -92,9 +111,16 @@ async fn harness_with(tag: &str, allow_env_secret_refs: bool) -> Harness {
         Some(messaging.clone()),
     );
     runtime.set_allow_env_secret_refs(allow_env_secret_refs);
+    // The operator's environment holds a value too: a multi-tenant node must never read it.
     runtime.set_env_source(Arc::new(
-        boatramp_core::env::MapEnv::new().with(SECRET_ENV, std::str::from_utf8(SECRET).unwrap()),
+        boatramp_core::env::MapEnv::new().with(SECRET_ENV, "operator-secret"),
     ));
+    let secrets = boatramp_core::secret_store::SecretStore::new(kv.clone(), Arc::new(Clear));
+    secrets
+        .set(ProjectRef::DEFAULT, SECRET_NAME, SECRET)
+        .await
+        .unwrap();
+    runtime.set_secret_store(Arc::new(secrets));
     let scheduler = runtime.spawn_scheduler(deploy.clone());
     let app = router(deploy.clone(), Auth::disabled(), runtime);
     Harness {
@@ -113,7 +139,7 @@ fn full_config() -> serde_json::Value {
     serde_json::json!({
         "imports": ["wasi:keyvalue"],
         "trigger_grants": { "cron": ["* * * * *"], "queue": ["jobs"], "blob": ["uploads/*"] },
-        "webhook": { "secret_env": SECRET_ENV },
+        "webhook": { "secret_env": SECRET_REF, "timestamp_tolerance_secs": TOLERANCE },
     })
 }
 
@@ -209,11 +235,79 @@ async fn deploy_granted(h: &Harness, component: &[u8]) {
     assert_eq!(decl(&trigger_ids(h).await), ["blob", "cron", "queue"]);
 }
 
-fn hmac_hex(body: &[u8]) -> String {
+fn hmac_hex(key: &[u8], msg: &[u8]) -> String {
     use hmac::{Hmac, Mac};
-    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(SECRET).unwrap();
-    mac.update(body);
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).unwrap();
+    mac.update(msg);
     hex::encode(mac.finalize().into_bytes())
+}
+
+/// The signature of a replay-protected webhook: HMAC over `"<ts>.<body>"`.
+fn signed_at(ts: u64, body: &[u8]) -> String {
+    let mut msg = format!("{ts}.").into_bytes();
+    msg.extend_from_slice(body);
+    hmac_hex(SECRET, &msg)
+}
+
+/// `POST /_webhooks/<NAME>` with an optional signature and timestamp header.
+fn webhook_post(body: &[u8], sig: Option<&str>, ts: Option<u64>) -> Request<Body> {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri(format!("/_webhooks/{NAME}"));
+    if let Some(s) = sig {
+        b = b.header("x-boatramp-signature", s);
+    }
+    if let Some(ts) = ts {
+        b = b.header("x-boatramp-timestamp", ts.to_string());
+    }
+    let mut req = b.body(Body::from(body.to_vec())).unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40300))));
+    req
+}
+
+/// The webhook leg shared by the single- and multi-tenant gates: the guests' declared webhook
+/// verifies with the PROJECT secret, signed-timestamp mode (`"<ts>.<body>"`, `x-boatramp-timestamp`
+/// within the window) delivers exactly once, and a forged, body-only, stale or untimestamped
+/// request is a `401` that never reaches the guest.
+async fn webhook_deliveries(h: &Harness) {
+    let body = br#"{"event":"paid"}"#;
+    let now = boatramp_core::time::now_unix();
+    for (what, sig, ts) in [
+        ("a forged signature", "00dead".to_string(), Some(now)),
+        ("a body-only signature", hmac_hex(SECRET, body), Some(now)),
+        (
+            "a stale timestamp",
+            signed_at(now - 3600, body),
+            Some(now - 3600),
+        ),
+        ("no timestamp", signed_at(now, body), None),
+        (
+            "the operator's env value",
+            {
+                let mut m = format!("{now}.").into_bytes();
+                m.extend_from_slice(body);
+                hmac_hex(b"operator-secret", &m)
+            },
+            Some(now),
+        ),
+    ] {
+        let (status, text) = send(&h.app, webhook_post(body, Some(&sig), ts)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {text}");
+    }
+    assert_eq!(
+        hits(h, "webhook").await,
+        0,
+        "no refused request reached the guest"
+    );
+    let (status, text) = send(
+        &h.app,
+        webhook_post(body, Some(&signed_at(now, body)), Some(now)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.starts_with("webhook "), "{text}");
+    assert_eq!(hits(h, "webhook").await, 1);
 }
 
 async fn cron_gate(component: &[u8], label: &str) {
@@ -267,29 +361,63 @@ async fn blob_gate(component: &[u8], label: &str) {
 async fn webhook_gate(component: &[u8], label: &str) {
     let h = harness(&format!("webhook-{label}")).await;
     deploy_granted(&h, component).await;
-    let body = br#"{"event":"paid"}"#;
-    let post = |sig: Option<String>| {
-        let mut b = Request::builder()
-            .method("POST")
-            .uri(format!("/_webhooks/{NAME}"));
-        if let Some(s) = sig {
-            b = b.header("x-boatramp-signature", s);
-        }
-        let mut req = b.body(Body::from(body.to_vec())).unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40300))));
-        req
-    };
-    // A forged signature never reaches the guest.
-    assert_eq!(
-        send(&h.app, post(Some("00dead".into()))).await.0,
-        StatusCode::UNAUTHORIZED
-    );
-    let (status, text) = send(&h.app, post(Some(hmac_hex(body)))).await;
-    assert_eq!(status, StatusCode::OK, "{text}");
-    assert!(text.starts_with("webhook "), "{text}");
-    assert_eq!(hits(&h, "webhook").await, 1);
+    webhook_deliveries(&h).await;
     println!("DECLARED TRIGGER LIVE OK [webhook][{label}]");
+}
+
+/// The multi-tenant posture (`allow_env_secret_refs = false`):
+/// - the guests' `boatramp:`-backed declared webhook deploys, and delivers in signed-timestamp mode;
+/// - the declared replay window is enforced at deploy: a looser or absent
+///   `timestamp_tolerance_secs` refuses the deploy (422);
+/// - a RAW component (no declarations) whose webhook names a host env var is refused at deploy
+///   (400) by the same one admission — the operator's environment is never reachable.
+async fn multi_tenant_webhook_gate(component: &[u8], label: &str) {
+    let h = harness_with(&format!("mt-webhook-{label}"), false).await;
+    let hash = upload(&h, component).await;
+    for (what, tolerance) in [
+        ("a looser window", serde_json::json!(600)),
+        ("no window", serde_json::Value::Null),
+    ] {
+        let mut cfg = full_config();
+        cfg["webhook"]["timestamp_tolerance_secs"] = tolerance;
+        let (status, body) = deploy_fn(&h, &hash, cfg).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {body}");
+        assert!(
+            body.contains("--webhook-timestamp-tolerance-secs 300"),
+            "{what}: {body}"
+        );
+    }
+    let (status, body) = deploy_fn(&h, &hash, full_config()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    webhook_deliveries(&h).await;
+    // A raw component with a host-env webhook: refused at deploy, nothing stored.
+    let raw = upload(&h, HTTP_200).await;
+    for host_env in [SECRET_ENV.to_string(), format!("env:{SECRET_ENV}")] {
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/api/functions/rawhook")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "component": raw, "lifecycle": "independent",
+                    "config": { "webhook": { "secret_env": host_env } },
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let (status, body) = send(&h.app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{host_env}: {body}");
+        assert!(body.contains("multi-tenant posture"), "{body}");
+    }
+    assert!(
+        h.deploy
+            .get_function(ProjectRef::DEFAULT, "rawhook")
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused deploy stores nothing"
+    );
+    println!("DECLARED TRIGGER LIVE OK [webhook-multi-tenant][{label}]");
 }
 
 async fn lifecycle_gate(component: &[u8], label: &str) {
@@ -304,7 +432,7 @@ async fn lifecycle_gate(component: &[u8], label: &str) {
         "--grant-trigger 'cron:* * * * *'",
         "--grant-trigger queue:jobs",
         "--grant-trigger blob:uploads/",
-        "--webhook-secret-env BR_TRIGGERS_WEBHOOK_SECRET",
+        "--webhook-secret-env boatramp:triggers-webhook --webhook-timestamp-tolerance-secs 300",
     ] {
         assert!(body.contains(hint), "{hint} missing from: {body}");
     }
@@ -331,17 +459,6 @@ async fn lifecycle_gate(component: &[u8], label: &str) {
             "{body}"
         );
     }
-    // The multi-tenant posture refuses a host-env webhook secret (the host's secret-ref posture).
-    {
-        let mt = harness_with(&format!("life-mt-{label}"), false).await;
-        let hash = upload(&mt, component).await;
-        let (status, body) = deploy_fn(&mt, &hash, full_config()).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        assert!(body.contains("multi-tenant posture"), "{body}");
-        assert!(body.contains("boatramp:<name>"), "{body}");
-        assert!(trigger_ids(&mt).await.is_empty());
-    }
-
     // 2) Everything granted: registered.
     let (status, body) = deploy_fn(&h, &hash, full_config()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -495,5 +612,6 @@ gates! {
     queue_gate => declared_queue_trigger_fires_rust_sdk, declared_queue_trigger_fires_js_sdk;
     blob_gate => declared_blob_trigger_fires_rust_sdk, declared_blob_trigger_fires_js_sdk;
     webhook_gate => declared_webhook_trigger_fires_rust_sdk, declared_webhook_trigger_fires_js_sdk;
+    multi_tenant_webhook_gate => declared_webhook_multi_tenant_rust_sdk, declared_webhook_multi_tenant_js_sdk;
     lifecycle_gate => declared_triggers_are_deploy_granted_rust_sdk, declared_triggers_are_deploy_granted_js_sdk;
 }

@@ -302,9 +302,28 @@ async fn token_auth(roles: &[GrantedRole]) -> (Auth, String) {
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: None,
         now_unix: 0,
+        project_incarnations: Default::default(),
     };
     let token = cose::mint(&claims, &signer).await.expect("mint token");
     let auth = Auth::with_key(signer.public_key(), Arc::new(MemoryKv::new()));
+    (auth, token)
+}
+
+/// [`token_auth`] over `deploy`'s store, with the token's project-scoped grants bound to the
+/// projects' current incarnations (as `token create` mints them) — so a grant on an existing project
+/// authorizes, and one on a project that does not exist binds to nothing.
+async fn token_auth_bound(deploy: &DeployStore, roles: &[GrantedRole]) -> (Auth, String) {
+    let signer = LocalSigner::generate(TokenAlg::Es256);
+    let (project_incarnations, _) = deploy.role_incarnation_bindings(roles).await.unwrap();
+    let claims = Claims {
+        roles: roles.to_vec(),
+        kind: cose::KIND_ROLE.to_string(),
+        ttl_secs: None,
+        now_unix: 0,
+        project_incarnations,
+    };
+    let token = cose::mint(&claims, &signer).await.expect("mint token");
+    let auth = Auth::with_key(signer.public_key(), deploy.kv().clone());
     (auth, token)
 }
 
@@ -1558,6 +1577,7 @@ async fn delegated_credential_is_narrowed_at_the_http_layer() {
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: None,
         now_unix: 0,
+        project_incarnations: Default::default(),
     };
     let root_token = cose::mint_delegatable(&claims, &holder.public_key(), &root)
         .await
@@ -1657,6 +1677,7 @@ async fn whoami_rejects_expired_token() {
             kind: cose::KIND_ROLE.to_string(),
             ttl_secs: Some(1),
             now_unix: 0,
+            project_incarnations: Default::default(),
         },
         &signer,
     )
@@ -1823,6 +1844,66 @@ async fn put_compute_kernel_only_required_for_microvm() {
         StatusCode::BAD_REQUEST,
         "micro-VM workload without a kernel or default must be refused"
     );
+}
+
+/// Bindings that would inject the same env var are refused (`400`, naming them): four named
+/// `blob:<container>` binds without their own `url_env` all wrote `BOATRAMP_BLOB_URL` +
+/// `…_AUTH_TOKEN`, and only the first reached the container (the rest 403'd). Distinct `url_env`s
+/// are accepted; a bare `blob` beside a named one collides too.
+#[tokio::test]
+async fn put_compute_refuses_bindings_that_inject_the_same_env_var() {
+    let deploy = seed().await;
+    let (auth, admin) = token_auth(&[GrantedRole::global("admin")]).await;
+    let spec = |bindings: serde_json::Value| {
+        serde_json::json!({
+            "spec": {
+                "root": { "image": "alpine:3.20" }, "vcpus": 1, "mem_mib": 64, "port": 0,
+                "bindings": bindings
+            },
+            "replicas": 1
+        })
+    };
+    let put = |name: &str, body: serde_json::Value| {
+        with_bearer(
+            json_request("PUT", &format!("/api/compute/{name}"), &body),
+            &admin,
+        )
+    };
+    let four = spec(serde_json::json!([
+        {"kind": "blob", "name": "a"}, {"kind": "blob", "name": "b"},
+        {"kind": "blob", "name": "c"}, {"kind": "blob", "name": "d"}
+    ]));
+    let (status, _, body) = send_as(&deploy, auth.clone(), put("four", four), [127, 0, 0, 1]).await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("blob:a") && body.contains("BOATRAMP_BLOB_URL"),
+        "{body}"
+    );
+
+    let distinct = spec(serde_json::json!([
+        {"kind": "blob", "name": "a", "url_env": "BLOB_A_URL"},
+        {"kind": "blob", "name": "b", "url_env": "BLOB_B_URL"},
+        {"kind": "blob", "name": "c", "url_env": "BLOB_C_URL"},
+        {"kind": "blob", "name": "d", "url_env": "BLOB_D_URL"}
+    ]));
+    let (status, _, body) = send_as(
+        &deploy,
+        auth.clone(),
+        put("distinct", distinct),
+        [127, 0, 0, 1],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let mixed = spec(serde_json::json!([{"kind": "blob"}, {"kind": "blob", "name": "a"}]));
+    let (status, _, _) = send_as(&deploy, auth, put("mixed", mixed), [127, 0, 0, 1]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -3463,6 +3544,8 @@ async fn deploy_webhook_function(
             signature_header: None,
             max_body_bytes: None,
             publish: publish.map(str::to_string),
+            timestamp_tolerance_secs: None,
+            timestamp_header: None,
         }),
         ..Default::default()
     };
@@ -3523,7 +3606,9 @@ async fn function_webhook_verifies_signature_before_dispatch() {
 
     let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
     let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, None);
-    // The webhook secret is injected via a MapEnv rather than the process environment.
+    // The webhook secret is injected via a MapEnv rather than the process environment, under the
+    // single-tenant posture (a host-env secret ref is honoured only when the posture allows it).
+    runtime.set_allow_env_secret_refs(true);
     runtime.set_env_source(Arc::new(
         boatramp_core::env::MapEnv::new().with(secret_env, "s3cr3t-key"),
     ));
@@ -3586,6 +3671,196 @@ async fn function_webhook_verifies_signature_before_dispatch() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
+/// A webhook's secret reference is a tenant-authored ref like any other: under the multi-tenant
+/// posture a host-env ref (bare / `env:`) is refused — at deploy (`400`) and at delivery — and an
+/// unset, refused or unreadable secret answers the SAME `401` as a bad signature (no existence
+/// oracle over the operator's environment). The project-scoped `boatramp:` store is the
+/// multi-tenant-safe way. With `timestamp_tolerance_secs` the signature covers
+/// `"<timestamp>.<body>"` and a stale or missing timestamp is refused.
+#[cfg(feature = "handlers")]
+#[tokio::test]
+async fn webhook_secret_refs_follow_the_posture_and_never_leak_existence() {
+    use boatramp_core::envelope::{EnvelopeError, KeyEnvelope};
+    use boatramp_core::function::{Function, FunctionConfig, Lifecycle, Owner, WebhookConfig};
+    use boatramp_core::secret_store::SecretStore;
+    use boatramp_handlers::{HandlerEngine, Limits};
+    struct Clear;
+    #[async_trait::async_trait]
+    impl KeyEnvelope for Clear {
+        async fn wrap(&self, p: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+            Ok(p.to_vec())
+        }
+        async fn unwrap(&self, c: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+            Ok(c.to_vec())
+        }
+    }
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    deploy_webhook_function(&deploy, "envhook", HTTP_200, "AWS_SECRET_ACCESS_KEY", None).await;
+    deploy_webhook_function(&deploy, "unset", HTTP_200, "boatramp:missing", None).await;
+    deploy_webhook_function(&deploy, "stored", HTTP_200, "boatramp:hook-key", None).await;
+    // A replay-protected webhook (5-minute window) on the stored secret.
+    let hash = sha256_hex(HTTP_200);
+    let replay = Function::new(
+        "replay",
+        Owner::Project("default".into()),
+        &hash,
+        FunctionConfig {
+            webhook: Some(WebhookConfig {
+                secret_env: "boatramp:hook-key".into(),
+                algorithm: Default::default(),
+                signature_header: None,
+                max_body_bytes: None,
+                publish: None,
+                timestamp_tolerance_secs: Some(300),
+                timestamp_header: None,
+            }),
+            ..Default::default()
+        },
+        Lifecycle::Independent,
+        0,
+    );
+    deploy
+        .put_function(ProjectRef::DEFAULT, &replay)
+        .await
+        .unwrap();
+    let secrets = SecretStore::new(kv.clone(), Arc::new(Clear));
+    secrets
+        .set(ProjectRef::DEFAULT, "hook-key", b"tenant-key")
+        .await
+        .unwrap();
+
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, None);
+    // Multi-tenant posture: host-env refs NOT allowed. The operator's env holds a real value.
+    runtime.set_allow_env_secret_refs(false);
+    runtime.set_env_source(Arc::new(
+        boatramp_core::env::MapEnv::new().with("AWS_SECRET_ACCESS_KEY", "operator-secret"),
+    ));
+    runtime.set_secret_store(Arc::new(secrets));
+    let app = router(deploy.clone(), Auth::disabled(), runtime);
+    let body = br#"{"event":"push"}"#;
+
+    // The operator's env var is never used: even the RIGHT signature over it is refused, and the
+    // answer is the same 401 a wrong signature or an unset secret gets.
+    for (name, sig) in [
+        ("envhook", hmac_sha256_hex(b"operator-secret", body)),
+        ("envhook", "00".to_string()),
+        ("unset", hmac_sha256_hex(b"anything", body)),
+        ("stored", "00".to_string()),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(webhook_request(name, body, Some(&sig)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{name}");
+        let text = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            &text[..],
+            b"invalid webhook signature\n",
+            "{name}: one body for all"
+        );
+    }
+    // The project's own `boatramp:` secret works.
+    let resp = app
+        .clone()
+        .oneshot(webhook_request(
+            "stored",
+            body,
+            Some(&hmac_sha256_hex(b"tenant-key", body)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Replay protection: `"<ts>.<body>"` inside the window passes; a body-only signature, a stale
+    // timestamp, or none at all is refused.
+    let now = boatramp_core::time::now_unix();
+    let signed = |ts: u64| {
+        let mut msg = format!("{ts}.").into_bytes();
+        msg.extend_from_slice(body);
+        hmac_sha256_hex(b"tenant-key", &msg)
+    };
+    let replay_req = |ts: Option<u64>, sig: String| {
+        let mut req = webhook_request("replay", body, Some(&sig));
+        if let Some(ts) = ts {
+            req.headers_mut()
+                .insert("x-boatramp-timestamp", ts.to_string().parse().unwrap());
+        }
+        req
+    };
+    let cases = [
+        (Some(now), signed(now), StatusCode::OK),
+        (
+            Some(now - 3600),
+            signed(now - 3600),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Some(now),
+            hmac_sha256_hex(b"tenant-key", body),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (None, signed(now), StatusCode::UNAUTHORIZED),
+    ];
+    for (ts, sig, want) in cases {
+        let resp = app.clone().oneshot(replay_req(ts, sig)).await.unwrap();
+        assert_eq!(resp.status(), want, "ts {ts:?}");
+    }
+}
+
+/// Deploy-time: a function webhook whose secret is a host-env ref is refused (`400`) under the
+/// multi-tenant posture; a `boatramp:` ref is admitted.
+#[cfg(feature = "handlers")]
+#[tokio::test]
+async fn webhook_host_env_secret_ref_is_refused_at_deploy_under_multi_tenant() {
+    use boatramp_handlers::{HandlerEngine, Limits};
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    let hash = sha256_hex(HTTP_200);
+    let bytes = HTTP_200.to_vec();
+    let stream: ByteStream =
+        futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed();
+    deploy.put_blob(&hash, stream).await.unwrap();
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, None);
+    runtime.set_allow_env_secret_refs(false);
+    let (auth, admin) = token_auth(&[GrantedRole::global("admin")]).await;
+    let app = router(deploy, auth, runtime);
+    for (secret_env, want) in [
+        ("AWS_SECRET_ACCESS_KEY", StatusCode::BAD_REQUEST),
+        ("env:AWS_SECRET_ACCESS_KEY", StatusCode::BAD_REQUEST),
+        ("boatramp:hook-key", StatusCode::OK),
+    ] {
+        let body = serde_json::json!({
+            "component": hash,
+            "config": { "webhook": { "secret_env": secret_env } },
+            "lifecycle": "independent",
+        });
+        let mut req = with_bearer(json_request("PUT", "/api/functions/hook", &body), &admin);
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40201))));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let text = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let ok_class = if want == StatusCode::OK {
+            status.is_success()
+        } else {
+            status == want
+        };
+        assert!(
+            ok_class,
+            "{secret_env}: {status} {}",
+            String::from_utf8_lossy(&text)
+        );
+    }
+}
+
 /// The fabric ingress: a webhook with a `publish` topic drops the **verified**
 /// body onto the project bus (a consumer subscribes with `bus:<topic>`) and
 /// returns 202 — no component runs. A spoofed post never reaches the bus.
@@ -3614,7 +3889,9 @@ async fn webhook_ingress_publishes_verified_event_to_the_bus() {
     let messaging: Arc<dyn Messaging> = Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
     let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
     let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, Some(messaging.clone()));
-    // The webhook secret is injected via a MapEnv rather than the process environment.
+    // The webhook secret is injected via a MapEnv rather than the process environment, under the
+    // single-tenant posture (a host-env secret ref is honoured only when the posture allows it).
+    runtime.set_allow_env_secret_refs(true);
     runtime.set_env_source(Arc::new(
         boatramp_core::env::MapEnv::new().with(secret_env, "ingress-key"),
     ));
@@ -4602,7 +4879,7 @@ async fn a_failed_prune_refuses_the_activation() {
     let config = serde_json::json!({
         "imports": ["wasi:keyvalue"],
         "trigger_grants": { "cron": ["* * * * *"], "queue": ["jobs"], "blob": ["uploads/*"] },
-        "webhook": { "secret_env": "BR_TRIGGERS_WEBHOOK_SECRET" },
+        "webhook": { "secret_env": "boatramp:triggers-webhook", "timestamp_tolerance_secs": 300 },
     });
     let put_fn = |hash: String| {
         let app = app.clone();
@@ -13355,7 +13632,8 @@ async fn project_admin_token_cannot_cross_projects() {
     // `acme` must exist for the authorized write to reach the handler (the missing-
     // project guard runs after authz).
     deploy.put_project(&test_project("acme")).await.unwrap();
-    let (auth, token) = token_auth(&[GrantedRole::scoped("project_admin", "acme")]).await;
+    let (auth, token) =
+        token_auth_bound(&deploy, &[GrantedRole::scoped("project_admin", "acme")]).await;
     let cfg = serde_json::to_value(SiteConfig::default()).unwrap();
 
     // Its own project: allowed (a 2xx, not a 401/403).
@@ -13385,13 +13663,28 @@ async fn project_admin_token_cannot_cross_projects() {
 
 /// An **authorized** write to a project that was never created is rejected with 404
 /// (not silently written as a ghost tenant invisible to `project ls`). The guard runs
-/// after authz, so a caller authorized for the target still gets the honest 404.
+/// after authz, so a caller authorized for the target (a global admin) still gets the honest 404.
+/// A token SCOPED to the uncreated name is not authorized for it at all (its grant binds to no
+/// incarnation): 403, and nothing written either.
 #[tokio::test]
 async fn writing_to_a_nonexistent_project_is_rejected_not_ghosted() {
     let deploy = DeployStore::new(Arc::new(MemStorage::default()), Arc::new(MemoryKv::new()));
-    // `project_admin:ghost` is authorized for `ghost`, but `ghost` is never created.
-    let (auth, token) = token_auth(&[GrantedRole::scoped("project_admin", "ghost")]).await;
     let cfg = serde_json::to_value(SiteConfig::default()).unwrap();
+    // `project_admin:ghost` names `ghost`, but `ghost` is never created: no incarnation to bind.
+    let (auth, token) =
+        token_auth_bound(&deploy, &[GrantedRole::scoped("project_admin", "ghost")]).await;
+    let req = with_bearer(
+        json_request("PUT", "/api/projects/ghost/sites/blog/config", &cfg),
+        &token,
+    );
+    let (status, _, _) = send_as(&deploy, auth, req, [127, 0, 0, 1]).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a grant on an uncreated project authorizes nothing"
+    );
+    // A global admin IS authorized for `ghost`: the existence guard answers.
+    let (auth, token) = token_auth_bound(&deploy, &[GrantedRole::global("admin")]).await;
     let req = with_bearer(
         json_request("PUT", "/api/projects/ghost/sites/blog/config", &cfg),
         &token,
@@ -13848,6 +14141,7 @@ async fn blob_upload_tenant_template_scoped() {
     let signer = Arc::new(LocalSigner::generate(TokenAlg::Es256));
     let public = signer.public_key();
     let minter = Arc::new(ServerBlobUploadMinter {
+        incarnations: None,
         signer: signer.clone(),
         secret: Arc::new(S3IngressSecret::from_bytes(&[0x5a; 32]).expect("32-byte ingress root")),
         config: BlobUploadFaceConfig {

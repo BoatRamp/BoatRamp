@@ -204,6 +204,8 @@ a token from any other trusted issuer still seals its tenant, but no persona:
 }
 ```
 
+Under single-issuer trust, `persona_issuer` is optional and must equal that issuer.
+
 The seal also carries the verified issuer and the host's verdict on it
 (`tenancy.current-principal-issuer()`: `single` under single-issuer trust or for
 the bound `persona_issuer`, else `multi`). The SDKs read it, so the async caller

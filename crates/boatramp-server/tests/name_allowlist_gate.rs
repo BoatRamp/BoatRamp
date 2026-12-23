@@ -89,10 +89,25 @@ async fn app_with_issuer() -> (axum::Router, String) {
         kind: cose::KIND_ROLE.to_string(),
         ttl_secs: None,
         now_unix: boatramp_core::time::now_unix(),
+        project_incarnations: Default::default(),
     };
     let admin = cose::mint(&claims, &signer).await.expect("mint admin");
+    // The projects the feeders mint scoped roles for exist (a project-scoped role is bound to the
+    // project's incarnation; one on a project that does not exist is refused, 409).
+    let store = deploy();
+    store
+        .put_project(&boatramp_core::project::Project {
+            version: 1,
+            name: "acme".into(),
+            created_at: 1,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        })
+        .await
+        .expect("create acme");
     let app = router_with(
-        deploy(),
+        store,
         Auth::with_key(public, Arc::new(MemoryKv::new())),
         HandlerRuntime::disabled(),
         ServerOptions {

@@ -12,6 +12,10 @@
 //! - **The `orders` example end to end**: multi-route dispatch, `verify_caller` + `caller =
 //!   required` + `authorize = "role(staff)"` (401/403 before the handler body), the typed table
 //!   (insert / select with a roll-up / update), and a streamed (SSE) route — on SQLite.
+//!
+//! The host-generic halves of the `requires` admission (rollback / alias re-checks, site alias,
+//! the bounded manifest read) live in `tests/requires_admission.rs` — ONE suite; this file keeps
+//! what the SDK adds: requires DERIVED by `function build`, served through the real lanes.
 
 #![cfg(feature = "handlers")]
 
@@ -40,6 +44,8 @@ const SQL_COUNTER: &[u8] =
 struct Host {
     app: axum::Router,
     deploy: DeployStore,
+    // Read only by the `orders` end-to-end gate (orm-subquery + oidc builds).
+    #[cfg_attr(not(all(feature = "orm-subquery", feature = "oidc")), allow(dead_code))]
     sql: Arc<dyn boatramp_core::sql::SqlBackends>,
     dir: std::path::PathBuf,
 }
@@ -297,233 +303,6 @@ async fn a_site_route_refuses_a_component_that_declares_triggers() {
         "a refused deployment never activates"
     );
     println!("SDK DECLARED TRIGGERS (site lane refused) OK");
-}
-
-/// A minimal wasm binary (a core module) whose `boatramp:function-manifest` is `manifest` — all
-/// the `requires` admission reads (it runs before any compile).
-fn stamped(manifest: &[u8]) -> &'static [u8] {
-    fn leb(mut v: usize, out: &mut Vec<u8>) {
-        loop {
-            let b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                out.push(b);
-                return;
-            }
-            out.push(b | 0x80);
-        }
-    }
-    const NAME: &[u8] = b"boatramp:function-manifest";
-    let mut body = Vec::new();
-    leb(NAME.len(), &mut body);
-    body.extend_from_slice(NAME);
-    body.extend_from_slice(manifest);
-    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-    wasm.push(0);
-    leb(body.len(), &mut wasm);
-    wasm.extend(body);
-    Box::leak(wasm.into_boxed_slice())
-}
-
-/// A capability token no host build implements.
-const UNMET: &str = "no-such-capability-for-this-test";
-
-/// Rollback and alias re-run the deploy's `requires` admission on the version they make reachable:
-/// a version admitted by a host build that HAD a capability (simulated by storing it directly) is
-/// refused here by one that lacks it — and nothing changes.
-#[tokio::test]
-async fn function_rollback_and_alias_recheck_requires() {
-    use boatramp_core::function::{Function, FunctionConfig, Lifecycle, Owner};
-    let h = host("fn-rollback", None);
-    let ok = put_blob(&h.deploy, SQL_COUNTER).await;
-    let needs = put_blob(
-        &h.deploy,
-        stamped(format!("{{\"name\":\"x\",\"requires\":[\"{UNMET}\"]}}\n").as_bytes()),
-    )
-    .await;
-    // Deployed by some other host build: `needs` first, then `ok` (active).
-    let mut f = Function::new(
-        "svc",
-        Owner::Project("default".to_string()),
-        needs.clone(),
-        FunctionConfig::default(),
-        Lifecycle::Independent,
-        1,
-    );
-    f.upsert_version(ok.clone(), Lifecycle::Independent, 2);
-    h.deploy
-        .put_function(ProjectRef::DEFAULT, &f)
-        .await
-        .unwrap();
-
-    let (status, text) = send(
-        &h.app,
-        request(
-            "POST",
-            "/api/functions/svc/rollback",
-            Body::from(serde_json::json!({ "to": needs }).to_string()),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "rollback: {text}");
-    assert!(text.contains(UNMET), "rollback names the token: {text}");
-    let (status, text) = send(
-        &h.app,
-        request(
-            "PUT",
-            "/api/functions/svc/aliases/canary",
-            Body::from(serde_json::json!({ "version": needs }).to_string()),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "alias: {text}");
-    assert!(text.contains(UNMET), "alias names the token: {text}");
-    let stored = h
-        .deploy
-        .get_function(ProjectRef::DEFAULT, "svc")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        stored.active, ok,
-        "a refused rollback leaves the active version"
-    );
-    assert!(stored.aliases.is_empty(), "a refused alias is never set");
-
-    // A version this host can run is still rolled back to / aliased.
-    let (status, text) = send(
-        &h.app,
-        request(
-            "PUT",
-            "/api/functions/svc/aliases/stable",
-            Body::from(serde_json::json!({ "version": ok }).to_string()),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{text}");
-    let (status, text) = send(
-        &h.app,
-        request(
-            "POST",
-            "/api/functions/svc/rollback",
-            Body::from(serde_json::json!({ "to": ok }).to_string()),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{text}");
-    println!("SDK REQUIRES ADMISSION (rollback + alias) OK");
-}
-
-/// A site alias serves its deploy's handlers, so it gets activation's `requires` admission.
-#[tokio::test]
-async fn site_alias_rechecks_requires() {
-    let h = host("site-alias", None);
-    let route = || {
-        vec![handler(serde_json::json!({
-            "route": "/**",
-            "component": "app.wasm",
-            "imports": ["sql"],
-        }))]
-    };
-    let needs = stamped(format!("{{\"requires\":[\"{UNMET}\"]}}\n").as_bytes());
-    let id = stage_site(
-        &h.deploy,
-        "s",
-        needs,
-        route(),
-        boatramp_core::tenancy::Tenancy::Disabled,
-    )
-    .await;
-    let (status, text) = send(
-        &h.app,
-        request(
-            "PUT",
-            "/api/sites/s/aliases/preview",
-            Body::from(serde_json::json!({ "id": id }).to_string()),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
-    assert!(text.contains(UNMET), "{text}");
-    // A deploy this site never ran may be another project's (manifests are global): the refusal
-    // names the unmet tokens but none of its routes.
-    assert!(!text.contains("route"), "no route labels leak: {text}");
-    assert_eq!(
-        h.deploy
-            .get_alias(ProjectRef::DEFAULT, "s", "preview")
-            .await
-            .unwrap(),
-        None
-    );
-    // Once the site has run that deploy (its history), the refusal is the detailed one.
-    h.deploy
-        .activate(ProjectRef::DEFAULT, "s", &id)
-        .await
-        .unwrap();
-    let (status, text) = send(
-        &h.app,
-        request(
-            "PUT",
-            "/api/sites/s/aliases/preview",
-            Body::from(serde_json::json!({ "id": id }).to_string()),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
-    assert!(
-        text.contains("route \"/**\"") && text.contains(UNMET),
-        "{text}"
-    );
-    let ok = stage_site(
-        &h.deploy,
-        "s",
-        SQL_COUNTER,
-        route(),
-        boatramp_core::tenancy::Tenancy::Disabled,
-    )
-    .await;
-    let (status, text) = send(
-        &h.app,
-        request(
-            "PUT",
-            "/api/sites/s/aliases/preview",
-            Body::from(serde_json::json!({ "id": ok }).to_string()),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
-    println!("SDK REQUIRES ADMISSION (site alias) OK");
-}
-
-/// The deploy admission never buffers a component to read its `requires`: it streams the blob
-/// and keeps only the manifest, capped — a component whose manifest exceeds the cap is refused
-/// with a clear error instead of being read into memory.
-#[tokio::test]
-async fn an_oversized_manifest_is_refused_not_buffered() {
-    let h = host("fn-big", None);
-    let big = put_blob(&h.deploy, stamped(&vec![b' '; (1 << 20) + 1])).await;
-    let (status, text) = send(
-        &h.app,
-        request(
-            "PUT",
-            "/api/functions/big",
-            Body::from(
-                serde_json::json!({ "component": big, "config": {}, "lifecycle": "independent" })
-                    .to_string(),
-            ),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
-    assert!(text.contains("boatramp:function-manifest"), "{text}");
-    assert!(
-        h.deploy
-            .get_function(ProjectRef::DEFAULT, "big")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    println!("SDK REQUIRES ADMISSION (bounded manifest read) OK");
 }
 
 /// The `orders` SDK example served end to end.

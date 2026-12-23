@@ -13,7 +13,7 @@ export type Trigger =
   | { on: "queue"; channel: string; group?: string }
   | { on: "invoke"; name: string }
   | { on: "blob"; source: string }
-  | { on: "webhook"; secret_env: string };
+  | { on: "webhook"; secret_env: string; timestamp_tolerance_secs?: number };
 
 /**
  * The SDK's record of a handler a manifest line declares (`handler(...)` / `http(...)` in JS,
@@ -121,7 +121,9 @@ function canonicalTrigger(t: Trigger): Trigger {
     case "blob":
       return { on: "blob", source: t.source };
     case "webhook":
-      return { on: "webhook", secret_env: t.secret_env };
+      return t.timestamp_tolerance_secs === undefined
+        ? { on: "webhook", secret_env: t.secret_env }
+        : { on: "webhook", secret_env: t.secret_env, timestamp_tolerance_secs: t.timestamp_tolerance_secs };
   }
 }
 

@@ -17,13 +17,12 @@ description = "Pluggable streaming blob backends and KV stores for boatramp"
 default = ["fs"]
 # Local filesystem backend. `memmap2` lets it serve a large blob by memory-mapping
 # the (immutable) file — one borrowed body, no `tokio::fs` double-buffer copy.
-fs = ["dep:bytes", "dep:memmap2"]
+fs = ["dep:memmap2"]
 s3 = [
   "dep:aws-config",
   "dep:aws-sdk-s3",
   "dep:aws-sdk-sqs",
   "dep:serde_json",
-  "dep:bytes",
   # `tokio::sync::OnceCell` caches ONE process-wide base `SdkConfig`, so every S3 backend (global +
   # each per-project) shares ONE HTTP connector + connection pool instead of building N independent
   # ones — a cold `/img` burst spread across backends reuses warm connections, not N× cold connects.
@@ -35,7 +34,6 @@ gcs = [
   "dep:google-cloud-storage",
   "dep:google-cloud-pubsub",
   "dep:serde_json",
-  "dep:bytes",
   # A timeout-bounded `reqwest` client is injected as the GCS SDK's HTTP client (its `ClientConfig.http`
   # takes a `reqwest_middleware::ClientWithMiddleware`); the SDK otherwise uses an unbounded default.
   "dep:reqwest",
@@ -54,13 +52,12 @@ azure = [
   "dep:subtle",
   "dep:serde_json",
   "dep:base64",
-  "dep:bytes",
 ]
 cloudflare-kv = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:base64"]
 # Durable embedded KV: transactional LSM over an object_store backend. The
 # `object_store` dep (same version slatedb uses, so the `ObjectStore` trait
 # unifies) with its `aws` feature lets the store run on S3/R2, not just local disk.
-slatedb = ["dep:slatedb", "dep:bytes", "dep:object_store"]
+slatedb = ["dep:slatedb", "dep:object_store"]
 # The SQL backend for the handler `sql` binding (impl `boatramp_core::sql`):
 # libsql (SQLite-compatible) — an embedded file per site (single-node) or a
 # namespace per site on a shared sqld primary (cluster, read-replicable). One
@@ -84,11 +81,11 @@ sql-mysql = ["dep:sqlx", "dep:sqlparser", "dep:log", "sqlx/mysql"]
 sql-delta-libsql = ["sql", "dep:libsql-ffi", "dep:sha2", "dep:hex"]
 # A bounded local read-through cache over any `Storage`:
 # clustered/CF nodes front the shared object store with a hot-blob cache.
-cache = ["dep:lru", "dep:bytes"]
+cache = ["dep:lru"]
 # A process-wide, positive-only cache of VERIFIED container markers: skips the per-serve
 # `.boatramp-container` HEAD round-trip without touching confinement. Needs `bytes` (the `Storage`
 # zero-copy accessor it delegates). No `lru` — a small capped map suffices for tiny marker metas.
-marker-cache = ["dep:bytes"]
+marker-cache = []
 # The hedged-read blob wrapper (`HedgedStorage`): races a second read against a slow first one to cut
 # the serve-path fetch tail. Backend-agnostic (decorates any `Storage`); needs tokio time/sync/macros
 # for the delayed race + the concurrent-hedge cap. Rides the serve path alongside `marker-cache`.
@@ -99,7 +96,7 @@ hedged = ["tokio/time", "tokio/sync", "tokio/macros"]
 # `boatramp blob migrate` drains the secondary. `tokio/time` bounds each secondary read
 # (a wedged secondary degrades a miss to NotFound, never a hang); `bytes` for the
 # `Storage::mapped` return type.
-fallback = ["dep:bytes", "tokio/time", "tokio/rt"]
+fallback = ["tokio/time", "tokio/rt"]
 # CI gate lane for Part 1 of the blob-backend migration (`BLOB MIGRATE COMPLETE OK`). When ON, the
 # `blob_migrate::gate` battery compiles + each `BOATRAMP_BLOBMIG_MUTATE_*` env var neuters exactly
 # ONE invariant (via a `#[cfg(feature = "blob-migrate-gate-mutation")]` seam), so CI can prove the
@@ -182,7 +179,8 @@ thiserror.workspace = true
 # Periodic progress logging in the `blob_migrate` copy engine (the `maybe_log` cadence).
 tracing.workspace = true
 
-bytes = { workspace = true, optional = true }
+# Always linked: the always-compiled `blob_reconcile` / `timing` modules use `bytes::Bytes`.
+bytes.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
 aws-sdk-sqs = { workspace = true, optional = true }

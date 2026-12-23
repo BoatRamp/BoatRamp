@@ -79,7 +79,7 @@ export type DeclaredTrigger =
   | { readonly on: "cron"; readonly schedule: string }
   | { readonly on: "queue"; readonly channel: string; readonly group?: string }
   | { readonly on: "blob"; readonly source: string }
-  | { readonly on: "webhook"; readonly secret_env: string };
+  | { readonly on: "webhook"; readonly secret_env: string; readonly timestamp_tolerance_secs?: number };
 
 /** Constructors for `HandlerOptions.triggers` (validated when the handler registers). */
 export const trigger = Object.freeze({
@@ -94,7 +94,10 @@ export const trigger = Object.freeze({
    * A signed inbound webhook, verified with the secret this ref names: `"boatramp:<name>"` (the
    * project secret store — use this on a multi-tenant node) or a host env var (single-tenant only).
    */
-  webhook: (secretRef: string): DeclaredTrigger => ({ on: "webhook", secret_env: secretRef }),
+  webhook: (secretRef: string, opts: { toleranceSecs?: number } = {}): DeclaredTrigger =>
+    opts.toleranceSecs === undefined
+      ? { on: "webhook", secret_env: secretRef }
+      : { on: "webhook", secret_env: secretRef, timestamp_tolerance_secs: opts.toleranceSecs },
 });
 
 /**
@@ -125,6 +128,12 @@ function triggerError(t: DeclaredTrigger): string | undefined {
     case "blob":
       return typeof t.source === "string" ? undefined : "a blob trigger names a prefix";
     case "webhook":
+      if (
+        t.timestamp_tolerance_secs !== undefined &&
+        !(Number.isInteger(t.timestamp_tolerance_secs) && t.timestamp_tolerance_secs >= 1)
+      ) {
+        return "a webhook's replay window (toleranceSecs) is a whole number of seconds, at least 1";
+      }
       return typeof t.secret_env === "string" && webhookSecretRefOk(t.secret_env)
         ? undefined
         : 'webhook("boatramp:<name>") names the verifying secret in the project secret store ([A-Za-z0-9._-]); a host env var is admitted only on a single-tenant node';

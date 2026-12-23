@@ -66,6 +66,9 @@ pub mod kv_dump;
 /// Backward-read-compat decorator so a current binary serves an un-migrated (pre-default-scope-re-home)
 /// store's old data-plane layout — rolling the binary is a no-op, the re-home stays explicit.
 pub mod kv_translate;
+/// The managed-database security-state keyspace (credentials, ownership markers, leftovers) and
+/// how it is tied to a project's incarnation.
+pub mod managed_sql_state;
 pub mod messaging;
 /// Online, resumable migration of a pre-0.2.0 store to the project-scoped layout.
 pub mod migrate;
@@ -126,7 +129,7 @@ pub use boatramp_types::{SCHEMA_VERSION, schema_version};
 pub use boatramp_types::{
     access, authz, blob_notify, config, cron, daemon_config, declared_trigger, dns_managed,
     domain_verify, function, gateway, geo, host, logs, matcher, predicate, record_verify, route,
-    security, site, tenancy, waf, workflow,
+    secret_ref, security, site, tenancy, waf, workflow,
 };
 
 pub use error::{ConfigError, DeployError, KvError, StorageError};

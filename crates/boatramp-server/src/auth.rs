@@ -118,6 +118,10 @@ struct AuthInner {
     /// a `cnf` token already requires). Set from the `require_channel_bound_tokens`
     /// posture knob via [`with_channel_binding`](Auth::with_channel_binding).
     require_channel_bound: bool,
+    /// Whether a role token minted before project incarnations existed (no bindings) keeps its
+    /// grants on a project of that era (the `honour_unbound_tokens` posture knob; on by default
+    /// in 0.78). Off ⇒ such a token's project-scoped grants are void everywhere.
+    honour_unbound_tokens: bool,
     /// Node-local replay guard for PoP proof `jti`s (window-bounded).
     replay: PopReplayCache,
     /// **Shared-mode (multi-writer) authz guard** (MF-3 stale-authz fence + MF-4 fail-closed).
@@ -227,6 +231,7 @@ impl Auth {
                 pop_origin: None,
                 require_pop: false,
                 require_channel_bound: false,
+                honour_unbound_tokens: true,
                 replay: PopReplayCache::new(),
                 shared: None,
                 policy_cache: Mutex::new(None),
@@ -249,6 +254,7 @@ impl Auth {
                     pop_origin: inner.pop_origin.clone(),
                     require_pop: inner.require_pop,
                     require_channel_bound: inner.require_channel_bound,
+                    honour_unbound_tokens: inner.honour_unbound_tokens,
                     replay: inner.replay.clone(),
                     shared: Some(SharedAuthz { backing, fence }),
                     policy_cache: Mutex::new(None),
@@ -272,6 +278,7 @@ impl Auth {
                     pop_origin,
                     require_pop,
                     require_channel_bound: inner.require_channel_bound,
+                    honour_unbound_tokens: inner.honour_unbound_tokens,
                     replay: PopReplayCache::new(),
                     shared: inner.shared.clone(),
                     policy_cache: Mutex::new(None),
@@ -297,6 +304,30 @@ impl Auth {
                     pop_origin: inner.pop_origin.clone(),
                     require_pop: inner.require_pop,
                     require_channel_bound: require,
+                    honour_unbound_tokens: inner.honour_unbound_tokens,
+                    replay: inner.replay.clone(),
+                    shared: inner.shared.clone(),
+                    policy_cache: Mutex::new(None),
+                })),
+            },
+            None => Self { inner: None },
+        }
+    }
+
+    /// Configure whether a role token minted before project incarnations existed (no
+    /// incarnation bindings) keeps its project-scoped grants on a project created before 0.78
+    /// (the `honour_unbound_tokens` posture knob). A no-op when auth is disabled; carries every
+    /// other field forward.
+    pub fn with_unbound_tokens(self, honour: bool) -> Self {
+        match self.inner {
+            Some(inner) => Self {
+                inner: Some(Arc::new(AuthInner {
+                    public: inner.public.clone(),
+                    kv: inner.kv.clone(),
+                    pop_origin: inner.pop_origin.clone(),
+                    require_pop: inner.require_pop,
+                    require_channel_bound: inner.require_channel_bound,
+                    honour_unbound_tokens: honour,
                     replay: inner.replay.clone(),
                     shared: inner.shared.clone(),
                     policy_cache: Mutex::new(None),
@@ -645,6 +676,49 @@ impl Auth {
         // project) so a site name minted before the project re-keying still authorizes
         // its now project-qualified route.
         let roles = policy.normalize_grants(&verified.roles);
+        // (h) Project incarnation binding: a grant on a project holds only for the INCARNATION the
+        // token was minted for — a project deleted and created again under the same name is a
+        // different project, and the earlier owner's token grants nothing on it. The current
+        // incarnation is read through the SAME fenced store as the policy; one that cannot be read
+        // drops the grant (fail closed — never treated as current).
+        let mut current = std::collections::BTreeMap::new();
+        for project in authz::bound_grant_projects(&roles) {
+            match inner.project_incarnation(is_write, &project).await {
+                Ok(inc) => {
+                    current.insert(project, inc);
+                }
+                Err(err) => tracing::warn!(
+                    project = %project,
+                    %err,
+                    "could not read the project's incarnation; its grants are not honoured"
+                ),
+            }
+        }
+        let roles = authz::retain_current_incarnation_grants(
+            &roles,
+            verified.project_incarnations.as_ref(),
+            &current,
+            inner.honour_unbound_tokens,
+        );
+        // A token minted before incarnations existed, presented with project-scoped grants:
+        // counted (and audited by id), so an operator can see when every such token has been
+        // re-minted and `honour_unbound_tokens` can be turned off.
+        if verified.project_incarnations.is_none() && !current.is_empty() {
+            let honoured = roles.iter().any(|r| {
+                r.target
+                    .as_deref()
+                    .is_some_and(|t| current.contains_key(authz::target_project(t)))
+            });
+            crate::srvmetrics::server_metrics().record_unbound_token_use(honoured);
+            tracing::info!(
+                target: "boatramp::audit",
+                cti = %verified.cti,
+                projects = ?current.keys().collect::<Vec<_>>(),
+                honoured,
+                "a pre-0.78 role token (no project incarnation bindings) was presented with \
+                 project-scoped grants; re-mint it"
+            );
+        }
         if !compiled.authorize(&roles, &required) {
             return Err(Reject::forbidden(
                 overlay_deny_body(path).unwrap_or("token not authorized for this resource\n"),
@@ -891,6 +965,27 @@ impl AuthInner {
     /// unchanged; only the compile is cached. A policy write changes the stored bytes,
     /// misses the cache, and recompiles — so a stale authz decision is never served
     /// after a policy update.
+    /// The current incarnation of `project` (see
+    /// [`cached_project_incarnation`](boatramp_core::deploy::cached_project_incarnation)), through
+    /// the same fenced store as the policy (a fence-forced read-through in shared mode).
+    async fn project_incarnation(
+        &self,
+        is_write: bool,
+        project: &str,
+    ) -> Result<String, boatramp_core::error::DeployError> {
+        let (store, _) = self.authz_read_store(is_write);
+        // A WRITE is decided on a FRESH (linearizable) read: a token of a project deleted and
+        // re-created a moment ago must never mutate the new one from a node whose view still lags
+        // (a Raft follower's applied state, a shared-mode cache). A read uses the store's ordinary
+        // invalidated read — it can lag a re-create by the same coherence window as the policy
+        // itself (documented), never longer.
+        if is_write {
+            boatramp_core::deploy::load_project_incarnation(store.as_ref(), project).await
+        } else {
+            boatramp_core::deploy::cached_project_incarnation(store.as_ref(), project).await
+        }
+    }
+
     async fn policy(
         &self,
         is_write: bool,
@@ -1407,6 +1502,7 @@ mod tests {
             kind: "role".into(),
             ttl_secs: Some(3600),
             now_unix: now,
+            project_incarnations: Default::default(),
         }
     }
 
@@ -1440,6 +1536,305 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// (h) / MEDIUM-1 (round 5): a project-scoped grant holds only for the project INCARNATION the
+    /// token was minted for. After `acme` is deleted and created again (a new incarnation), the
+    /// earlier owner's token grants nothing on it — while its global grant, its grant on another
+    /// project, and the new owner's token (bound to the new incarnation) all work. A token minted
+    /// before incarnations existed (no bindings) is honoured only on a project of that era.
+    #[tokio::test]
+    async fn a_deleted_projects_grants_die_with_it() {
+        let root = holder();
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let auth = Auth::with_key(root.public_key(), kv.clone());
+        let deploy = boatramp_core::deploy::DeployStore::new(
+            Arc::new(crate::test_support::MemStorage::default()),
+            kv.clone(),
+        );
+        let project = |name: &str, at: u64| boatramp_core::project::Project {
+            version: 1,
+            name: name.into(),
+            created_at: at,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        };
+        deploy.put_project(&project("acme", 1)).await.unwrap();
+        deploy.put_project(&project("globex", 1)).await.unwrap();
+        let bindings = |names: &[&str]| {
+            let deploy = deploy.clone();
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            async move {
+                let mut out = std::collections::BTreeMap::new();
+                for n in names {
+                    let inc = deploy.project_incarnation(&n).await.unwrap();
+                    out.insert(n, inc);
+                }
+                out
+            }
+        };
+        let claims =
+            |roles: Vec<GrantedRole>,
+             project_incarnations: std::collections::BTreeMap<String, String>| Claims {
+                roles,
+                kind: "role".into(),
+                ttl_secs: Some(100_000),
+                now_unix: now_unix(),
+                project_incarnations,
+            };
+        let acme_admin = GrantedRole::scoped("project_admin", "acme");
+        let globex_admin = GrantedRole::scoped("project_admin", "globex");
+        let old = cose::mint(
+            &claims(
+                vec![
+                    GrantedRole::global("viewer"),
+                    acme_admin.clone(),
+                    globex_admin.clone(),
+                ],
+                bindings(&["acme", "globex"]).await,
+            ),
+            &root,
+        )
+        .await
+        .unwrap();
+        let ok = |t: String, path: &'static str| {
+            let auth = auth.clone();
+            async move {
+                auth.authorize_with_query(&t, "GET", path, None, None, None, None)
+                    .await
+                    .is_ok()
+            }
+        };
+        assert!(
+            ok(old.clone(), "/api/projects/acme/compute/status").await,
+            "before the delete"
+        );
+        let only_globex = cose::mint(
+            &claims(vec![globex_admin.clone()], bindings(&["globex"]).await),
+            &root,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !ok(only_globex, "/api/projects/acme/compute/status").await,
+            "precondition: a grant on another project does not reach acme"
+        );
+        // A bound token missing the binding for a project it targets grants nothing there.
+        let unbound_acme = cose::mint(
+            &claims(vec![acme_admin.clone()], bindings(&["globex"]).await),
+            &root,
+        )
+        .await
+        .unwrap();
+        assert!(!ok(unbound_acme, "/api/projects/acme/compute/status").await);
+
+        // Deleted: void. Re-created by someone else: still void (a new incarnation).
+        assert!(deploy.delete_project("acme").await.unwrap());
+        assert!(
+            !ok(old.clone(), "/api/projects/acme/compute/status").await,
+            "no project, no grant"
+        );
+        deploy.put_project(&project("acme", 2)).await.unwrap();
+        assert!(
+            !ok(old.clone(), "/api/projects/acme/compute/status").await,
+            "the earlier owner's grant never reaches the re-created project"
+        );
+        assert!(
+            ok(old.clone(), "/api/projects/globex/compute/status").await,
+            "another project's grant is unaffected"
+        );
+        // The new owner's token (bound to the new incarnation) works.
+        let later = cose::mint(
+            &claims(vec![acme_admin.clone()], bindings(&["acme"]).await),
+            &root,
+        )
+        .await
+        .unwrap();
+        assert!(ok(later, "/api/projects/acme/compute/status").await);
+
+        // A token minted before incarnations existed (no `br_pinc` claim): honoured on a project of
+        // that era only — never on a project this version created.
+        let legacy = mint_without_incarnations(&root, vec![acme_admin.clone(), globex_admin]).await;
+        assert!(
+            !ok(legacy.clone(), "/api/projects/acme/compute/status").await,
+            "a 0.78-created project never honours an unbound token"
+        );
+        kv.delete(&boatramp_core::project::incarnation_key("globex"))
+            .await
+            .unwrap();
+        assert!(
+            deploy
+                .project_incarnation("globex")
+                .await
+                .unwrap()
+                .starts_with("legacy-"),
+            "globex now reads as a pre-0.78 project"
+        );
+        let metrics = crate::srvmetrics::server_metrics();
+        let (honoured_before, _) = metrics.unbound_token_uses();
+        assert!(
+            ok(legacy.clone(), "/api/projects/globex/compute/status").await,
+            "a pre-0.78 project keeps honouring its pre-0.78 tokens"
+        );
+        assert!(
+            metrics.unbound_token_uses().0 > honoured_before,
+            "an honoured unbound-token use is counted"
+        );
+        // Round 6 LOW-3: with `honour_unbound_tokens` off, the unbound token grants nothing there
+        // — while a bound token is unaffected.
+        let strict = auth.clone().with_unbound_tokens(false);
+        let (_, refused_before) = metrics.unbound_token_uses();
+        assert!(
+            strict
+                .authorize_with_query(
+                    &legacy,
+                    "GET",
+                    "/api/projects/globex/compute/status",
+                    None,
+                    None,
+                    None,
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            metrics.unbound_token_uses().1 > refused_before,
+            "counted as refused"
+        );
+        let bound = cose::mint(
+            &claims(
+                vec![GrantedRole::scoped("project_admin", "globex")],
+                bindings(&["globex"]).await,
+            ),
+            &root,
+        )
+        .await
+        .unwrap();
+        assert!(
+            strict
+                .authorize_with_query(
+                    &bound,
+                    "GET",
+                    "/api/projects/globex/compute/status",
+                    None,
+                    None,
+                    None,
+                    None
+                )
+                .await
+                .is_ok()
+        );
+    }
+
+    /// Round 6 LOW-4: authorization of a WRITE reads the project incarnation FRESH — a node whose
+    /// ordinary reads still show the pre-delete incarnation (a lagging follower, a stale cache) never
+    /// lets the earlier owner's token mutate the re-created project; a read may lag by the same
+    /// window as the policy (documented).
+    #[tokio::test]
+    async fn a_write_decides_on_a_fresh_incarnation_read() {
+        /// `get` answers from a lagging snapshot, `get_fresh` from the live store.
+        struct Lagging {
+            live: Arc<dyn KvStore>,
+            snapshot: Arc<dyn KvStore>,
+        }
+        #[async_trait::async_trait]
+        impl KvStore for Lagging {
+            async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+                self.snapshot.get(key).await
+            }
+            async fn get_fresh(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+                self.live.get(key).await
+            }
+            async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), KvError> {
+                self.live.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), KvError> {
+                self.live.delete(key).await
+            }
+            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, KvError> {
+                self.live.list_prefix(prefix).await
+            }
+        }
+        let root = holder();
+        let live: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let old = crate::test_support::create_projects(&live, &["acme"]).await;
+        // The lagging view: what the node saw before the delete + re-create.
+        let snapshot: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        for key in live.list_prefix("").await.unwrap() {
+            let v = live.get(&key).await.unwrap().unwrap();
+            snapshot.put(&key, v).await.unwrap();
+        }
+        let deploy = boatramp_core::deploy::DeployStore::new(
+            Arc::new(crate::test_support::MemStorage::default()),
+            live.clone(),
+        );
+        deploy.purge_project("acme").await.unwrap();
+        deploy
+            .put_project(&boatramp_core::project::Project {
+                version: 1,
+                name: "acme".into(),
+                created_at: 2,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .unwrap();
+        let kv: Arc<dyn KvStore> = Arc::new(Lagging { live, snapshot });
+        let auth = Auth::with_key(root.public_key(), kv);
+        let token = cose::mint(
+            &Claims {
+                roles: vec![GrantedRole::scoped("project_admin", "acme")],
+                kind: "role".into(),
+                ttl_secs: Some(3600),
+                now_unix: now_unix(),
+                project_incarnations: old,
+            },
+            &root,
+        )
+        .await
+        .unwrap();
+        assert!(
+            auth.authorize_with_query(
+                &token,
+                "PUT",
+                "/api/projects/acme/sites/blog/config",
+                None,
+                None,
+                None,
+                None
+            )
+            .await
+            .is_err(),
+            "a write by the earlier incarnation's token is refused on the fresh read"
+        );
+    }
+
+    /// A role token as 0.77 minted it: no project incarnation bindings claim.
+    async fn mint_without_incarnations(root: &LocalSigner, roles: Vec<GrantedRole>) -> String {
+        let claims = coset::cwt::ClaimsSetBuilder::new()
+            .issued_at(coset::cwt::Timestamp::WholeSeconds(now_unix() as i64))
+            .cwt_id(vec![7; 16])
+            .text_claim(
+                "br_roles".to_string(),
+                cose::CborValue::Array(
+                    roles
+                        .iter()
+                        .map(|r| {
+                            let mut parts = vec![cose::CborValue::Text(r.name.clone())];
+                            if let Some(t) = &r.target {
+                                parts.push(cose::CborValue::Text(t.clone()));
+                            }
+                            cose::CborValue::Array(parts)
+                        })
+                        .collect(),
+                ),
+            )
+            .text_claim("br_kind".to_string(), cose::CborValue::Text("role".into()))
+            .build();
+        boatramp_cwt::sign_claims(claims, root).await.unwrap()
     }
 
     // ---- Stage 5: mutual-RPK / channel-bound tokens ---------------------------------
@@ -1824,6 +2219,7 @@ mod tests {
                 kind: "role".into(),
                 ttl_secs: Some(3600),
                 now_unix: now,
+                project_incarnations: Default::default(),
             },
             &root,
         )
@@ -1852,7 +2248,10 @@ mod tests {
     #[tokio::test]
     async fn project_export_import_authz_binds_to_the_query_target() {
         let root = holder();
-        let auth = auth_with(&root, false);
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let project_incarnations =
+            crate::test_support::create_projects(&kv, &["acme", "globex"]).await;
+        let auth = Auth::with_key(root.public_key(), kv).with_pop(Some(ORIGIN.to_string()), false);
         let now = now_unix();
         let acme_admin = cose::mint(
             &Claims {
@@ -1860,6 +2259,7 @@ mod tests {
                 kind: "role".into(),
                 ttl_secs: Some(3600),
                 now_unix: now,
+                project_incarnations,
             },
             &root,
         )
@@ -2195,6 +2595,7 @@ mod tests {
                 kind: cose::KIND_CLUSTER_WRITE.to_string(),
                 ttl_secs: None,
                 now_unix: now,
+                project_incarnations: Default::default(),
             },
             &root,
         )
@@ -2688,6 +3089,7 @@ mod pg_shared_authz_gates {
             kind: "role".into(),
             ttl_secs: Some(3600),
             now_unix: now,
+            project_incarnations: Default::default(),
         };
         cose::mint(&claims, root).await.unwrap()
     }

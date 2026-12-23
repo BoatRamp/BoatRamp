@@ -611,9 +611,10 @@ async fn apply_gateway(
     let fmt = crate::config::resolve_format(&file, format);
     let text = std::fs::read_to_string(&file)?;
     let doc: GatewayDoc = match fmt {
-        crate::config::ConfigFormat::Ron => crate::config::ron_options()
-            .from_str(&text)
-            .map_err(|e| Error::Parse(e.to_string()))?,
+        crate::config::ConfigFormat::Ron => {
+            boatramp_core::tenancy::ron_from_str(&crate::config::ron_options(), &text)
+                .map_err(|e| Error::Parse(e.to_string()))?
+        }
         crate::config::ConfigFormat::Json => {
             serde_json::from_str(&text).map_err(|e| Error::Parse(e.to_string()))?
         }

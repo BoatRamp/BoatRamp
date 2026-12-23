@@ -58,9 +58,9 @@ boatramp-cluster = { workspace = true, optional = true }
 # in the cluster run-entry. OPTIONAL + pulled only by `cluster` (the binary forwards `dep:axum`
 # the same way). A dev-dependency `axum` also exists for the in-process router test.
 axum = { workspace = true, optional = true }
-# Join-ticket codec (magic-prefixed base64url of JSON) in the lifted `cluster::join` module.
-# OPTIONAL + pulled only by `cluster`.
-base64 = { workspace = true, optional = true }
+# Join-ticket codec (magic-prefixed base64url of JSON) in the lifted `cluster::join` module, and
+# the tenant-tombstone migration's sealed-credential encoding (every build).
+base64 = { workspace = true }
 # The joiner-side HTTP client in `cluster::join`: redeeming the join ticket over the seed's pinned
 # (RPK-TLS) control plane. OPTIONAL + pulled only by `cluster` (it rides the workspace reqwest
 # feature set the binary already uses). A dev-dependency `reqwest` also exists for the blob-robustness
@@ -78,6 +78,12 @@ serde = { workspace = true, features = ["derive"] }
 # (JSON, matching DeployStore's KV value encoding). Only used under the sql features,
 # but a tiny dep so it stays unconditional (as with getrandom below).
 serde_json.workspace = true
+# Strict boatramp.cfg loading (`config::strict`): every unknown key is refused with its path
+# (serde_ignored catches keys a lenient struct anywhere in the tree would drop; serde_path_to_error
+# locates a `deny_unknown_fields` refusal), with a did-you-mean from strsim.
+serde_ignored.workspace = true
+serde_path_to_error.workspace = true
+strsim.workspace = true
 thiserror.workspace = true
 # Naming the detached reconcile `JoinHandle`s that `assemble` returns; `sync` adds the
 # bounded mpsc/oneshot channels the project-export streaming bridge uses to talk between
@@ -105,6 +111,9 @@ async-trait.workspace = true
 tar.workspace = true
 sha2.workspace = true
 hex.workspace = true
+# The managed-DB ownership marker is an HMAC (a dedicated, domain-separated key).
+hmac.workspace = true
+subtle.workspace = true
 # `Bytes` for the streaming `ByteStream` chunks the compute-snapshot store (U14 cross-node
 # scale-to-zero) pushes to / pulls from tenant-scoped Storage. Tiny, always-present dep.
 bytes.workspace = true
@@ -134,7 +143,8 @@ cloudflare-kv = ["dep:boatramp-storage", "boatramp-storage/cloudflare-kv"]
 # (`cluster::join`), the mesh write-gate + control bridge, and the `cluster::bootstrap`
 # run-entry (identity → startup decision → `build_node` → peer-mesh serve → bootstrap → key
 # rotation) — which genuinely needs the `boatramp-cluster` Raft bootstrap, the `axum` mesh
-# router layering, and the `base64` join-ticket codec. `cluster` still forwards `tls`. Both
+# router layering, and the join-ticket codec (`base64`, always linked: the
+# tenant-tombstone migration needs it in every build). `cluster` still forwards `tls`. Both
 # mesh transports (`http` + `overlay`) compile in so the transport choice stays pure config,
 # mirroring the binary's own `cluster` feature.
 cluster = [
@@ -143,7 +153,6 @@ cluster = [
   "boatramp-cluster/http",
   "boatramp-cluster/overlay",
   "dep:axum",
-  "dep:base64",
   "dep:reqwest",
 ]
 console = ["boatramp-server/console"]

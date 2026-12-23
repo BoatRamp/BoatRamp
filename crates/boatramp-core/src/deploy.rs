@@ -147,6 +147,53 @@ pub fn is_blob_key(key: &str) -> bool {
     }
 }
 
+/// A compute workload whose stored record this build cannot decode (e.g. written by a newer
+/// version). Its desired state is unknown, so it is HELD: its replicas are left running (never
+/// stopped, never reaped), its IPs and volumes kept, and it is never (re)scheduled — while every
+/// other workload reconciles normally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldWorkload {
+    /// The owning project.
+    pub project: String,
+    /// The workload name (from the record's key).
+    pub name: String,
+    /// The stored record's KV key.
+    pub key: String,
+    /// The active spec id, when it could still be read from the raw record.
+    pub active: Option<String>,
+    /// Every reference the raw record could hold ([`possible_references`]) — `None` when it is
+    /// not even JSON, so nothing it references can be named.
+    pub references: Option<BTreeSet<String>>,
+    /// An operator acknowledged this record ([`ACK_UNDECODABLE_PREFIX`]): the volume reaper and a
+    /// project force-delete no longer hold anything for it.
+    pub acknowledged: bool,
+}
+
+/// [`DeployStore::list_compute_workloads_all`]: every decodable workload with its project, plus
+/// every [`HeldWorkload`].
+#[derive(Debug, Clone, Default)]
+pub struct ComputeWorkloadsAll {
+    /// `(project, workload)` for every decodable record.
+    pub rows: Vec<(String, crate::compute::ComputeWorkload)>,
+    /// Every record this build cannot decode.
+    pub held: Vec<HeldWorkload>,
+}
+
+impl ComputeWorkloadsAll {
+    /// No workload at all (decodable or held).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.held.is_empty()
+    }
+    /// Whether `(project, name)` is a held workload.
+    #[must_use]
+    pub fn is_held(&self, project: &str, name: &str) -> bool {
+        self.held
+            .iter()
+            .any(|h| h.project == project && h.name == name)
+    }
+}
+
 /// Ties a blob [`Storage`] to a metadata [`KvStore`] to provide
 /// content-addressed deployments and atomic activation.
 /// A cheaply-cloneable handle to the deploy store. Held per Axum request as
@@ -225,6 +272,10 @@ pub struct DeployStoreInner {
     ///
     /// [`with_kv_degraded`]: DeployStore::with_kv_degraded
     kv_degraded: Option<crate::kv::DegradedMarker>,
+    /// The node's purge of a project's data held outside the control-plane KV (blob objects,
+    /// per-site SQL files) — set once the node has built its handler backends
+    /// ([`DeployStore::set_project_data_purger`]); shared by every clone of the store.
+    data_purger: Arc<std::sync::RwLock<Option<Arc<dyn ProjectDataPurger>>>>,
 }
 
 /// Backing store for [`DeployStore::domain_cache`]: the generation the map was built
@@ -804,6 +855,17 @@ pub struct ProjectTeardownPlan {
     /// dedicated field above, counted per family — a forward-compatible catch-all so a
     /// newly-added resource family is still previewed and swept.
     pub other_families: std::collections::BTreeMap<String, usize>,
+    /// The project's declared managed databases (each is deprovisioned — database, roles and
+    /// sealed credentials dropped — before its declaration is purged).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<String>,
+    /// Records this build cannot decode (e.g. written by a newer version): a compute workload
+    /// (its volumes are unknown) or a managed-database declaration (its database could not be
+    /// deprovisioned). The plan is INCOMPLETE while any exist, so the cascade REFUSES — it never
+    /// purges a declaration whose database was not torn down (that would orphan the database, its
+    /// roles and its data).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecodable_records: Vec<String>,
 }
 
 impl ProjectTeardownPlan {
@@ -817,6 +879,8 @@ impl ProjectTeardownPlan {
             && self.safelist == 0
             && self.subgraphs.is_empty()
             && self.other_families.is_empty()
+            && self.databases.is_empty()
+            && self.undecodable_records.is_empty()
     }
 
     /// Every persistent-volume name referenced across the plan's compute workloads
@@ -915,6 +979,7 @@ impl DeployStore {
             domain_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // Healthy by default; the node boot sets the real breadcrumb via `with_kv_degraded`.
             kv_degraded: None,
+            data_purger: Arc::new(std::sync::RwLock::new(None)),
         }))
     }
 
@@ -935,7 +1000,25 @@ impl DeployStore {
             domain_cache: inner.domain_cache.clone(),
             domain_epoch: inner.domain_epoch.clone(),
             kv_degraded: marker,
+            data_purger: inner.data_purger.clone(),
         }))
+    }
+
+    /// Install the node's [`ProjectDataPurger`] (every clone of this store sees it): a project
+    /// delete then also purges the project's blob objects and per-site SQL databases, and a project
+    /// cannot be created over what an earlier project of the name left there.
+    pub fn set_project_data_purger(&self, purger: Arc<dyn ProjectDataPurger>) {
+        *self
+            .data_purger
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(purger);
+    }
+
+    fn data_purger(&self) -> Option<Arc<dyn ProjectDataPurger>> {
+        self.data_purger
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The underlying metadata store, for control-plane features that keep their own
@@ -1246,24 +1329,35 @@ impl DeployStore {
         project: ProjectRef<'_>,
         site: &str,
     ) -> Result<Option<SiteConfig>, DeployError> {
+        let Some(mut cfg) = self.get_site_config_body(project, site).await? else {
+            return Ok(None);
+        };
+        // Overlay the authoritative context store (v0.4.23): contexts live outside the blob,
+        // so a fresh read reflects the store, and this is the round-trip seam (a guest that
+        // writes contexts via `site-config-put` reads them back here). A pre-v0.4.23 blob
+        // with no store yet keeps its own embedded contexts (migrated to the store on the
+        // next write). Only the non-cached read overlays — `get_site_config_cached` is the
+        // hot path, keyed by blob hash, and no consumer reads `.domains.contexts` off it.
+        // An undecodable store is an error (never an empty overlay): see `get_site_contexts`.
+        if let Some(ctx) = self.get_site_contexts(project, site).await? {
+            cfg.domains.contexts = ctx;
+        }
+        Ok(Some(cfg))
+    }
+
+    /// The site's stored config body WITHOUT the context-store overlay (the GC's pass 1, which
+    /// judges a corrupt context store separately and keeps that site's records).
+    async fn get_site_config_body(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+    ) -> Result<Option<SiteConfig>, DeployError> {
         let Some(hash) = self.kv.get(&keys::site_pointer(project, site)).await? else {
             return Ok(None);
         };
         let hash = String::from_utf8_lossy(&hash).into_owned();
         match self.kv.get(&keys::site_config_blob(&hash)).await? {
-            Some(bytes) => {
-                let mut cfg = SiteConfig::from_json(&bytes)?;
-                // Overlay the authoritative context store (v0.4.23): contexts live outside the blob,
-                // so a fresh read reflects the store, and this is the round-trip seam (a guest that
-                // writes contexts via `site-config-put` reads them back here). A pre-v0.4.23 blob
-                // with no store yet keeps its own embedded contexts (migrated to the store on the
-                // next write). Only the non-cached read overlays — `get_site_config_cached` is the
-                // hot path, keyed by blob hash, and no consumer reads `.domains.contexts` off it.
-                if let Some(ctx) = self.get_site_contexts(project, site).await? {
-                    cfg.domains.contexts = ctx;
-                }
-                Ok(Some(cfg))
-            }
+            Some(bytes) => Ok(Some(SiteConfig::from_json(&bytes)?)),
             // A dangling pointer (body GC'd out from under it) reads as unset.
             None => Ok(None),
         }
@@ -1277,7 +1371,15 @@ impl DeployStore {
         site: &str,
     ) -> Result<Option<BTreeMap<String, String>>, DeployError> {
         match self.kv.get(&keys::site_contexts(project, site)).await? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes).unwrap_or_default())),
+            // A present-but-undecodable map is an ERROR, never an empty map: the per-host tenant
+            // contexts feed the `domain` tenant source (an authz decision), so every consumer must
+            // fail closed rather than see the bindings silently vanish.
+            Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+                DeployError::UndecodableRecords {
+                    what: format!("site {site:?} tenant contexts"),
+                    keys: vec![keys::site_contexts(project, site)],
+                }
+            }),
             None => Ok(None),
         }
     }
@@ -1341,18 +1443,23 @@ impl DeployStore {
     /// `[compute.policy]` at placement (v0.67.0). `None` ⇒ the project declared none (the
     /// back-compat shape; placement uses the node bound alone). Stored as a small JSON
     /// singleton at `project/<proj>/config/backend_policy`, exactly like
-    /// [`get_project_tenancy`](Self::get_project_tenancy). A record that fails to
-    /// deserialize degrades to `None` (never fatal to a placement pass).
+    /// [`get_project_tenancy`](Self::get_project_tenancy). A record that fails to deserialize
+    /// (e.g. written by a newer version) is an ERROR, never `None`: the policy NARROWS the node
+    /// bound (forbidden backends, the priority ceiling), so reading it as absent would widen what
+    /// the project may use. Every caller already fails safe on `Err` (placement held, preemption
+    /// skipped, the ceiling falls back to the node default).
     pub async fn get_project_backend_policy(
         &self,
         project: ProjectRef<'_>,
     ) -> Result<Option<crate::compute::ProjectBackendPolicy>, DeployError> {
-        match self
-            .kv
-            .get(&keys::project_config(project, "backend_policy"))
-            .await?
-        {
-            Some(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        let key = keys::project_config(project, "backend_policy");
+        match self.kv.get(&key).await? {
+            Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+                DeployError::UndecodableRecords {
+                    what: format!("project {project:?} backend policy"),
+                    keys: vec![key],
+                }
+            }),
             None => Ok(None),
         }
     }
@@ -1517,20 +1624,30 @@ impl DeployStore {
     }
 
     /// List a project's declared managed databases (for `boatramp db ls`). Each is the
-    /// stored typed [`ApplyDatabase`](crate::compute::ApplyDatabase). A record that
-    /// fails to deserialize is skipped (forward-compat), never fatal to the listing.
+    /// stored typed [`ApplyDatabase`](crate::compute::ApplyDatabase). A record that fails to
+    /// deserialize (e.g. written by a newer version) is an ERROR naming its key, never skipped:
+    /// the list feeds the declaration quota, the drain-dependents decision and the project-delete
+    /// deprovision, each of which would decide wrongly on a partial set.
     pub async fn list_project_databases(
         &self,
         project: ProjectRef<'_>,
     ) -> Result<Vec<crate::compute::ApplyDatabase>, DeployError> {
         let prefix = keys::project_database_prefix(project);
         let mut out = Vec::new();
+        let mut undecodable = Vec::new();
         for key in self.kv.list_prefix(&prefix).await? {
-            if let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(db) = serde_json::from_slice::<crate::compute::ApplyDatabase>(&bytes)
-            {
-                out.push(db);
+            if let Some(bytes) = self.kv.get(&key).await? {
+                match serde_json::from_slice::<crate::compute::ApplyDatabase>(&bytes) {
+                    Ok(db) => out.push(db),
+                    Err(_) => undecodable.push(key),
+                }
             }
+        }
+        if !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: format!("project {project:?} managed databases"),
+                keys: undecodable,
+            });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
@@ -1597,7 +1714,7 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, false, None)
+        self.set_site_config_locked(project, site, config, false, None, false)
             .await
     }
 
@@ -1617,7 +1734,7 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, true, None)
+        self.set_site_config_locked(project, site, config, true, None, false)
             .await
     }
 
@@ -1638,8 +1755,48 @@ impl DeployStore {
         expected: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, true, Some(expected))
+        self.set_site_config_locked(project, site, config, true, Some(expected), false)
             .await
+    }
+
+    /// The REPAIR path for a stored per-host tenant-context record this build cannot decode — every
+    /// other site-config write refuses on it (its tenant bindings are unknown): the incoming
+    /// `domains.contexts` REPLACES the whole map without the old one ever being decoded.
+    ///
+    /// Only for that case: when the stored record is absent or decodes, it is REFUSED with
+    /// [`DeployError::Conflict`] — a normal (merging) write is the way to change a readable map, and
+    /// a wholesale replace would silently drop host bindings the caller did not mention. Checked
+    /// under the same lock as the write.
+    pub async fn set_site_config_replacing_contexts(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+        config: &SiteConfig,
+        expected: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), DeployError> {
+        let _claim = self.domain_claim_lock.lock().await;
+        match self.get_site_contexts(project, site).await {
+            Err(DeployError::UndecodableRecords { .. }) => {}
+            Ok(_) => {
+                return Err(DeployError::Conflict(format!(
+                    "site {site:?}: its tenant-context record is readable — use a normal config \
+                     write (`replace_contexts` only repairs a record this server cannot decode)"
+                )));
+            }
+            Err(e) => return Err(e),
+        }
+        self.set_site_config_locked(project, site, config, true, Some(expected), true)
+            .await
+    }
+
+    /// The site's stored config body WITHOUT the per-host context overlay (`None` when unset) — for
+    /// the context-replacing write path, which must not fail on an undecodable contexts record.
+    pub async fn get_site_config_without_contexts(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+    ) -> Result<Option<SiteConfig>, DeployError> {
+        self.get_site_config_body(project, site).await
     }
 
     /// Atomically REPLACE-SET one workload's runtime egress overlay
@@ -1684,7 +1841,7 @@ impl DeployStore {
                 .egress_allow
                 .insert(workload.to_string(), hosts);
         }
-        self.set_site_config_locked(project, site, &config, true, None)
+        self.set_site_config_locked(project, site, &config, true, None, false)
             .await
     }
 
@@ -1703,6 +1860,11 @@ impl DeployStore {
         // [`DeployError::Conflict`]. Closes the control-plane put_site_config read→write TOCTOU on the
         // egress overlay (a stale authz decision / a clobbered concurrent egress edit). `None` ⇒ no check.
         expected_egress: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+        // `true` ⇒ the incoming `domains.contexts` is the COMPLETE per-host tenant-context map (a full
+        // overwrite): the stored map is replaced, not merged — and an UNDECODABLE stored map is the
+        // one thing this write may discard (it is the repair path for a corrupt contexts record,
+        // which otherwise blocks every write to the site's config).
+        replace_contexts: bool,
     ) -> Result<(), DeployError> {
         // Validate the gateway on EVERY write, not just the CLI `gateway`/`apply` paths: a raw
         // operator-API PUT or a guest `admin:site` write must not persist a gateway a `gateway apply`
@@ -1712,11 +1874,36 @@ impl DeployStore {
             crate::gateway::validate_site_gateway(gw)
                 .map_err(|e| DeployError::Invalid(format!("gateway: {e}")))?;
         }
+        let exists = self
+            .kv
+            .get(&keys::site_pointer(project, site))
+            .await?
+            .is_some();
+        self.ensure_default_scope_name_free(project, site, exists)
+            .await?;
         let owner = DomainOwner::new(project.as_str(), site);
         // The current config ONCE (its `domains.contexts` already overlaid from the context store
         // by `get_site_config`). Reused for the context base, the alias oracle, and the
         // stale-domain-key deletes below.
-        let old = self.get_site_config(project, site).await?;
+        let old = if replace_contexts {
+            // Repair path: the body, overlaid with the stored contexts only when they decode (they
+            // are being replaced wholesale anyway).
+            let mut body = self.get_site_config_body(project, site).await?;
+            match self.get_site_contexts(project, site).await {
+                Ok(Some(ctx)) => {
+                    if let Some(b) = body.as_mut() {
+                        b.domains.contexts = ctx;
+                    }
+                }
+                Ok(None) => {}
+                // Undecodable: discarded — the write below replaces it with the incoming map.
+                Err(DeployError::UndecodableRecords { .. }) => {}
+                Err(e) => return Err(e),
+            }
+            body
+        } else {
+            self.get_site_config(project, site).await?
+        };
 
         // LOW-3 egress precondition: fail-closed CONFLICT if the stored egress overlay changed since the
         // caller read it (under THIS lock, so the check + the write are one critical section). Only the
@@ -1745,10 +1932,13 @@ impl DeployStore {
         // structurally cannot wipe a runtime tenant tag. (Migration: a pre-v0.4.23 site's contexts
         // arrive here via `old` — overlaid from the still-embedded blob field — and get seeded into
         // the store on this write; the blob is stripped below.)
-        let mut effective_ctx: BTreeMap<String, String> = old
-            .as_ref()
-            .map(|o| o.domains.contexts.clone())
-            .unwrap_or_default();
+        let mut effective_ctx: BTreeMap<String, String> = if replace_contexts {
+            BTreeMap::new()
+        } else {
+            old.as_ref()
+                .map(|o| o.domains.contexts.clone())
+                .unwrap_or_default()
+        };
         for (host, tag) in &config.domains.contexts {
             effective_ctx.insert(host.clone(), tag.clone());
         }
@@ -2117,19 +2307,59 @@ impl DeployStore {
         &self,
         project: ProjectRef<'_>,
     ) -> Result<Vec<crate::function::Function>, DeployError> {
+        let (out, undecodable) = self.list_stored_functions_lossy(project).await?;
+        if !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: format!("project {project:?} functions"),
+                keys: undecodable,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every stored function record of `project`, as `(decoded, undecodable_keys)`. A record this
+    /// build cannot decode (e.g. written by a newer version) is NEVER silently dropped: it is
+    /// returned by key, for a caller that can safely continue with the others (the scheduler keeps
+    /// running the decodable functions and logs the rest). A caller making an authorization or
+    /// deletion decision uses [`list_stored_functions`](Self::list_stored_functions), which errors.
+    pub async fn list_stored_functions_lossy(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<(Vec<crate::function::Function>, Vec<String>), DeployError> {
         let prefix = crate::function::keys::functions_prefix(project.as_str());
         let mut out = Vec::new();
+        let mut undecodable = Vec::new();
         for key in self.kv.list_prefix(&prefix).await? {
             if key[prefix.len()..].contains('/') {
                 continue;
             }
-            if let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(f) = serde_json::from_slice(&bytes)
-            {
-                out.push(f);
+            if let Some(bytes) = self.kv.get(&key).await? {
+                match serde_json::from_slice(&bytes) {
+                    Ok(f) => out.push(f),
+                    Err(_) => undecodable.push(key),
+                }
             }
         }
-        Ok(out)
+        Ok((out, undecodable))
+    }
+
+    /// The names of every stored function of `project`, read from the KEYS (so a record this build
+    /// cannot decode is still named — the project-delete cascade must remove it too).
+    async fn stored_function_names(
+        &self,
+        project: ProjectRef<'_>,
+    ) -> Result<Vec<String>, DeployError> {
+        let prefix = crate::function::keys::functions_prefix(project.as_str());
+        Ok(self
+            .kv
+            .list_prefix(&prefix)
+            .await?
+            .into_iter()
+            .filter_map(|key| {
+                let rest = &key[prefix.len()..];
+                (!rest.is_empty() && !rest.contains('/')).then(|| rest.to_string())
+            })
+            .collect())
     }
 
     /// Delete a stored function. Returns whether it existed. The component blobs
@@ -3261,7 +3491,7 @@ impl DeployStore {
         config.domains.wildcards.retain(|wildcard| wildcard != host);
         changed |= config.domains.wildcards.len() != before;
         if changed {
-            self.set_site_config_locked(project, site.as_str(), &config, false, None)
+            self.set_site_config_locked(project, site.as_str(), &config, false, None, false)
                 .await?;
         }
         // 2. Drop the ownership-verification record (lock already held). Ordered AFTER the routing
@@ -3335,7 +3565,7 @@ impl DeployStore {
         // Entry-level write (attach a verified domain): non-cooperative — this path already
         // read-modified-write the full config, so a merge would be redundant, and it must be able
         // to reflect the exact `config` it computed.
-        self.set_site_config_locked(project, site.as_str(), &config, false, None)
+        self.set_site_config_locked(project, site.as_str(), &config, false, None, false)
             .await?;
         Ok(config)
     }
@@ -3379,7 +3609,7 @@ impl DeployStore {
         // its effective context map is now the host-free store, so the host's routing-index value
         // is re-stamped without the tag. If the site has no config, just drop cached resolutions.
         if let Some(cfg) = self.get_site_config(project, site).await? {
-            self.set_site_config_locked(project, site, &cfg, false, None)
+            self.set_site_config_locked(project, site, &cfg, false, None, false)
                 .await?;
         } else {
             self.bump_domain_epoch();
@@ -3493,11 +3723,19 @@ impl DeployStore {
     /// whether a matching token was found. The marker makes every node deny the
     /// token (and its attenuations) on the next request.
     pub async fn revoke_token(&self, id_or_prefix: &str) -> Result<bool, DeployError> {
+        // The revocation id is read from the KEY (`authz/tokens/<id>`), not the decoded record, so a
+        // token whose metadata this build cannot decode can still be revoked (it used to be skipped,
+        // reporting "no such token").
         let ids: Vec<String> = self
-            .list_token_meta()
+            .kv
+            .list_prefix(crate::authz::TOKEN_META_PREFIX)
             .await?
             .into_iter()
-            .map(|m| m.revocation_id)
+            .filter_map(|key| {
+                key.strip_prefix(crate::authz::TOKEN_META_PREFIX)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            })
             .collect();
         let matches: Vec<&String> = ids
             .iter()
@@ -3789,6 +4027,16 @@ impl DeployStore {
         project: ProjectRef<'_>,
         workload: &crate::compute::ComputeWorkload,
     ) -> Result<(), DeployError> {
+        let exists = self
+            .kv
+            .get(&crate::compute::workload_key(
+                project.as_str(),
+                &workload.name,
+            ))
+            .await?
+            .is_some();
+        self.ensure_default_scope_name_free(project, &workload.name, exists)
+            .await?;
         // Crown-jewel (C2): the compute workload's declared desired-state identity — low-frequency,
         // so frontier-sync it (parallel to a function identity) rather than treat it as a hot pointer.
         self.kv
@@ -3806,48 +4054,87 @@ impl DeployStore {
         project: ProjectRef<'_>,
         name: &str,
     ) -> Result<Option<crate::compute::ComputeWorkload>, DeployError> {
-        match self
-            .kv
-            .get(&crate::compute::workload_key(project.as_str(), name))
-            .await?
-        {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        let key = crate::compute::workload_key(project.as_str(), name);
+        match self.kv.get(&key).await? {
+            // Undecodable (e.g. written by a newer version) is its own error, so the reaper can
+            // HOLD it (never treat the workload as absent and reap its replicas).
+            Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+                DeployError::UndecodableRecords {
+                    what: format!("project {project:?} compute workload"),
+                    keys: vec![key],
+                }
+            }),
             None => Ok(None),
         }
     }
 
-    /// List a project's compute workloads' desired state.
+    /// List a project's compute workloads' desired state. STRICT: a record this build cannot decode
+    /// is an error naming its key (never a partial desired-state set) — for the project-scoped
+    /// callers (the project's own listing, the project-delete cascade). The cross-project fan-out
+    /// uses [`list_compute_workloads_all`](Self::list_compute_workloads_all), which isolates such a
+    /// record per workload instead.
     pub async fn list_compute_workloads(
         &self,
         project: ProjectRef<'_>,
     ) -> Result<Vec<crate::compute::ComputeWorkload>, DeployError> {
-        let prefix = crate::compute::workloads_prefix(project.as_str());
-        let mut out = Vec::new();
-        for key in self.kv.list_prefix(&prefix).await? {
-            if let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(w) = serde_json::from_slice::<crate::compute::ComputeWorkload>(&bytes)
-            {
-                out.push(w);
-            }
+        let (out, held) = self.list_compute_workloads_lossy(project).await?;
+        if !held.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: format!("project {project:?} compute workloads"),
+                keys: held.into_iter().map(|h| h.key).collect(),
+            });
         }
         Ok(out)
     }
 
-    /// List **every** compute workload across **all** projects, each paired with
-    /// its owning project — the cross-project fan-out the scheduler runs.
-    pub async fn list_compute_workloads_all(
+    /// A project's compute workloads as `(decoded, held)`: a record this build cannot decode (e.g.
+    /// written by a newer version during a rolling upgrade / after a rollback) is returned as a
+    /// [`HeldWorkload`] by key — never silently dropped, never fatal to the others.
+    pub async fn list_compute_workloads_lossy(
         &self,
-    ) -> Result<Vec<(String, crate::compute::ComputeWorkload)>, DeployError> {
+        project: ProjectRef<'_>,
+    ) -> Result<(Vec<crate::compute::ComputeWorkload>, Vec<HeldWorkload>), DeployError> {
+        let prefix = crate::compute::workloads_prefix(project.as_str());
         let mut out = Vec::new();
-        for project in self.discover_projects().await? {
-            for w in self
-                .list_compute_workloads(ProjectRef::new(&project))
-                .await?
-            {
-                out.push((project.clone(), w));
+        let mut held = Vec::new();
+        for key in self.kv.list_prefix(&prefix).await? {
+            if let Some(bytes) = self.kv.get(&key).await? {
+                match serde_json::from_slice::<crate::compute::ComputeWorkload>(&bytes) {
+                    Ok(w) => out.push(w),
+                    Err(_) => held.push(HeldWorkload {
+                        project: project.as_str().to_string(),
+                        name: key[prefix.len()..].to_string(),
+                        // Best effort: the content-addressed active spec id, so the held
+                        // workload's volumes stay known (and kept) while it is undecodable.
+                        active: serde_json::from_slice::<serde_json::Value>(&bytes)
+                            .ok()
+                            .and_then(|v| v.get("active")?.as_str().map(str::to_string)),
+                        references: possible_references(&bytes),
+                        acknowledged: self.undecodable_acknowledged(&key).await?,
+                        key,
+                    }),
+                }
             }
         }
-        Ok(out)
+        Ok((out, held))
+    }
+
+    /// Every compute workload across **all** projects (the cross-project fan-out the scheduler,
+    /// the volume reaper and the health alerts run). PER-PROJECT ISOLATION: a record this build
+    /// cannot decode in one project never fails (or empties) the listing for any other — it is
+    /// returned in [`ComputeWorkloadsAll::held`], and every consumer must treat it as HELD (its
+    /// replicas left running, its volumes kept, never rescheduled) rather than as absent.
+    pub async fn list_compute_workloads_all(&self) -> Result<ComputeWorkloadsAll, DeployError> {
+        let mut all = ComputeWorkloadsAll::default();
+        for project in self.discover_projects().await? {
+            let (rows, held) = self
+                .list_compute_workloads_lossy(ProjectRef::new(&project))
+                .await?;
+            all.rows
+                .extend(rows.into_iter().map(|w| (project.clone(), w)));
+            all.held.extend(held);
+        }
+        Ok(all)
     }
 
     /// Remove a workload's desired state (the executor then stops its replicas).
@@ -3992,10 +4279,72 @@ impl DeployStore {
     /// Create or update a project: store its content-addressed spec body (idempotent)
     /// and flip the `projectmeta/<name>` pointer to it, recording the prior pointer in
     /// the history ring for rollback.
+    ///
+    /// Creating a project (no record yet under the name) also mints its
+    /// [incarnation](crate::project::INCARNATION_PREFIX), and is REFUSED while managed-database
+    /// security state from an earlier project of the same name remains (see
+    /// [`managed_sql_leftovers`](Self::managed_sql_leftovers)): that state belongs to the earlier
+    /// project, and its derived database and role names would collide with the new one's.
     pub async fn put_project(&self, p: &crate::project::Project) -> Result<String, DeployError> {
         let hash = p.id();
         let body = serde_json::to_vec(p).map_err(|e| DeployError::Serde(e.to_string()))?;
         let pointer = crate::project::pointer_key(&p.name);
+        let current_pointer = self.kv.get_fresh(&pointer).await?;
+        let creating = current_pointer.is_none();
+        let mut incarnation_op = None;
+        if p.name != crate::project::DEFAULT_PROJECT {
+            if creating {
+                // While the default-scope re-home is unfinished, a name equal to a default-project
+                // site or compute shares that resource's data-plane keyspace: refuse it.
+                if let Some(why) = self.default_scope_name_collision(&p.name).await? {
+                    return Err(DeployError::Conflict(format!(
+                        "project `{}` cannot be created yet: {why}",
+                        p.name
+                    )));
+                }
+                // The leftover check runs BEFORE any (re-)mint — including over a stale incarnation
+                // a non-incarnation-aware node left behind when it deleted the name.
+                let leftovers = self.managed_sql_leftovers(&p.name).await?;
+                if !leftovers.is_empty() {
+                    return Err(DeployError::Conflict(leftover_refusal(&p.name, &leftovers)));
+                }
+                // An earlier project's data plane under the name (left by a node that does not
+                // purge it on delete, or written by an in-flight request after the purge): refuse
+                // rather than hand it to the new project.
+                let data = self.project_name_data_leftovers(&p.name, 8).await?;
+                if !data.is_empty() {
+                    return Err(DeployError::Conflict(format!(
+                        "project `{}` cannot be created yet: an earlier project of the same name left \
+                         data behind ({}{}). It is not this project's — purge it with `boatramp \
+                         project rm --force {}` and create the project again.",
+                        p.name,
+                        data.join(", "),
+                        if data.len() >= 8 { ", …" } else { "" },
+                        p.name
+                    )));
+                }
+                incarnation_op = Some(incarnation_record_op(
+                    &p.name,
+                    &crate::project::mint_incarnation(),
+                    p.created_at,
+                )?);
+            } else {
+                // An UPDATE keeps the incarnation and re-binds it to the new record (its name and
+                // `created_at`). A pre-incarnation record freezes its derived id; a STALE
+                // incarnation (the name was re-created behind our back) is refused — the operator
+                // resolves it first.
+                let id = load_project_incarnation(self.kv.as_ref(), &p.name).await?;
+                if id == crate::project::STALE_INCARNATION {
+                    return Err(DeployError::Conflict(format!(
+                        "project `{}` has a stale incarnation (it was deleted and created again by \
+                         a node that does not track incarnations); resolve it with `boatramp db \
+                         leftovers` before updating the project",
+                        p.name
+                    )));
+                }
+                incarnation_op = Some(incarnation_record_op(&p.name, &id, p.created_at)?);
+            }
+        }
         // Record the currently-active version in history (most-recent first, capped),
         // so a `rollback_project` can restore it.
         let mut history: Vec<String> =
@@ -4003,7 +4352,7 @@ impl DeployStore {
                 Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
                 None => Vec::new(),
             };
-        if let Some(current) = self.kv.get(&pointer).await? {
+        if let Some(current) = current_pointer {
             let current = String::from_utf8_lossy(&current).into_owned();
             if current != hash {
                 history.retain(|h| h != &current);
@@ -4013,17 +4362,573 @@ impl DeployStore {
         }
         // Crown-jewel (C2): first-creating the PROJECT identity (the tenant boundary) — advance the
         // frontier synchronously so an acked project create survives a crash.
-        self.kv
-            .write_batch_checkpointed(vec![
-                WriteOp::Put(crate::project::spec_key(&hash), body),
-                WriteOp::Put(pointer, hash.clone().into_bytes()),
-                WriteOp::Put(
-                    crate::project::history_key(&p.name),
-                    serde_json::to_vec(&history).map_err(|e| DeployError::Serde(e.to_string()))?,
-                ),
-            ])
-            .await?;
+        let mut ops = vec![
+            WriteOp::Put(crate::project::spec_key(&hash), body),
+            WriteOp::Put(pointer, hash.clone().into_bytes()),
+            WriteOp::Put(
+                crate::project::history_key(&p.name),
+                serde_json::to_vec(&history).map_err(|e| DeployError::Serde(e.to_string()))?,
+            ),
+        ];
+        ops.extend(incarnation_op);
+        self.kv.write_batch_checkpointed(ops).await?;
         Ok(hash)
+    }
+
+    /// Whether the default-scope re-home of the data plane is UNFINISHED: the store is un-migrated
+    /// (the default project's guest data still lives at the bare `{family}{site}/…` spelling) or
+    /// migration 2 is in its dual soak (the bare copies still exist, and the blob read-fallback is
+    /// live). Until it is finished, the default project's data shares the name-keyed `{family}{name}/…`
+    /// keyspace a project named like one of its sites would use. An unreadable schema state counts
+    /// as unfinished (fail closed).
+    pub async fn default_scope_rehome_unfinished(&self) -> Result<bool, DeployError> {
+        let backend = |e: crate::migrate::MigrateError| {
+            DeployError::Kv(crate::kv::KvError::Backend(format!(
+                "default-scope migration state: {e}"
+            )))
+        };
+        if crate::migrate::default_scope_compat_needed(self.kv.as_ref())
+            .await
+            .map_err(backend)?
+        {
+            return Ok(true);
+        }
+        let state = crate::migrate::read_state(self.kv.as_ref())
+            .await
+            .map_err(backend)?;
+        Ok(state
+            .unfinalized
+            .contains(&crate::migrate::DEFAULT_SCOPE_REHOME_VERSION))
+    }
+
+    /// The names of the default project's sites (configured or deployed) and compute workloads (both
+    /// the `project/default/<kind>/<name>` and the pre-project flat `<kind>/<name>` layouts) — the
+    /// bare data-plane scopes the default project uses until the default-scope re-home is finished.
+    async fn default_project_scope_names(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, DeployError> {
+        let mut names = std::collections::BTreeSet::new();
+        for kind in ["site", "current", "compute"] {
+            for prefix in [
+                format!("project/{}/{kind}/", crate::project::DEFAULT_PROJECT),
+                format!("{kind}/"),
+            ] {
+                for key in self.kv.list_prefix(&prefix).await? {
+                    if let Some(name) = key
+                        .strip_prefix(&prefix)
+                        .and_then(|rest| rest.split('/').next())
+                        .filter(|n| !n.is_empty())
+                    {
+                        names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Why `name` cannot be used as a name-keyed project scope right now, if it cannot. While the
+    /// default-scope re-home is unfinished ([`default_scope_rehome_unfinished`](Self::default_scope_rehome_unfinished)),
+    /// the default project's data plane lives at the bare `{family}{scope}/…` spelling — a site's at
+    /// `{site}/…`, a function's at `fn/<function>/…`, a compute workload's blobs at `_compute/…` —
+    /// which is exactly project `name`'s keyspace. The name collides when:
+    /// - it is a reserved scope segment (`fn`, `bus`, or one starting with `_`, like `_compute`);
+    /// - the default project has a site (configured or deployed) or compute workload of that name; or
+    /// - the data actually stored under `{name}/…` — every [`DEFAULT_SCOPE_FAMILIES`](crate::migrate::DEFAULT_SCOPE_FAMILIES)
+    ///   KV family, plus the blob objects and per-site SQL files the node's [`ProjectDataPurger`]
+    ///   holds — has a bare marker, or a second segment that is not one of project `name`'s own
+    ///   (its sites, compute workloads, and the reserved segments). For a name with no project that
+    ///   is everything under it. Derived from the keys themselves (paged, stopping at the first
+    ///   stranger), never from a config list alone.
+    ///
+    /// A project of the name is then neither created, nor deleted, nor purged, nor counted for
+    /// leftovers: purging would delete the default project's data, and creating would hand it over.
+    pub async fn default_scope_name_collision(
+        &self,
+        name: &str,
+    ) -> Result<Option<String>, DeployError> {
+        Ok(self.scope_verdict(name).await?.err())
+    }
+
+    /// What a purge of project `name`'s name-keyed data may delete (see [`PurgeScope`]): the
+    /// whole `{family}{name}/…` keyspace once the default-scope re-home is finished, else ONLY the
+    /// segments the project owns right now — computed here, BEFORE anything is torn down, and
+    /// handed to [`purge_project_scoped`](Self::purge_project_scoped), so data written under any
+    /// other segment between this check and the purge (it may be the default project's) is never
+    /// touched. A name that collides ([`default_scope_name_collision`](Self::default_scope_name_collision))
+    /// is refused (`Conflict`).
+    pub async fn project_purge_scope(&self, name: &str) -> Result<PurgeScope, DeployError> {
+        self.scope_verdict(name)
+            .await?
+            .map_err(|why| DeployError::Conflict(format!("project `{name}`: {why}")))
+    }
+
+    async fn scope_verdict(&self, name: &str) -> Result<Result<PurgeScope, String>, DeployError> {
+        if name == crate::project::DEFAULT_PROJECT
+            || !self.default_scope_rehome_unfinished().await?
+        {
+            return Ok(Ok(PurgeScope::Whole));
+        }
+        let finish = "Finish the migration first — `boatramp migrate`, `boatramp blob rehome \
+                      --finalize`, then `boatramp migrate --finalize`.";
+        if crate::project::RESERVED_SCOPE_PREFIXES.contains(&name) || name.starts_with('_') {
+            return Ok(Err(format!(
+                "`{name}` is a reserved data-plane scope segment, and until the default-scope \
+                 migration is finished the default project's own `{name}/…` data (its functions, \
+                 bus or compute namespaces) shares that keyspace. {finish}"
+            )));
+        }
+        if self.default_project_scope_names().await?.contains(name) {
+            return Ok(Err(format!(
+                "the `default` project has a site or compute workload named `{name}`, and until \
+                 the default-scope migration is finished its data shares the `{name}/` data-plane \
+                 keyspace (guest KV, messaging, blobs, SQL databases) a project of that name uses. \
+                 {finish} Or rename the default-project resource."
+            )));
+        }
+        let own = self.project_own_segments(name).await?;
+        if let Some(what) = self.first_unowned_scope_item(name, &own).await? {
+            return Ok(Err(format!(
+                "data under the `{name}/` data-plane keyspace ({what}) is not attributable to a \
+                 project `{name}`, and until the default-scope migration is finished it may be the \
+                 `default` project's. {finish}"
+            )));
+        }
+        Ok(Ok(PurgeScope::Segments(own)))
+    }
+
+    /// The second-level scope segments project `name` owns now: its sites (configured or
+    /// deployed), its compute workloads, and the reserved segments (`fn`, `bus`, `_compute`).
+    async fn project_own_segments(
+        &self,
+        name: &str,
+    ) -> Result<std::collections::BTreeSet<String>, DeployError> {
+        let mut own: std::collections::BTreeSet<String> = crate::project::RESERVED_SCOPE_PREFIXES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        own.insert(COMPUTE_SCOPE_SEGMENT.to_string());
+        for kind in ["site", "current", "compute"] {
+            let prefix = format!("project/{name}/{kind}/");
+            for key in self.kv.list_prefix(&prefix).await? {
+                if let Some(seg) = key
+                    .strip_prefix(&prefix)
+                    .and_then(|r| r.split('/').next())
+                    .filter(|s| !s.is_empty())
+                {
+                    own.insert(seg.to_string());
+                }
+            }
+        }
+        Ok(own)
+    }
+
+    /// The first stored item under scope `name` whose second segment is not in `own` (or a bare
+    /// single-segment marker), across the default-scope KV families and the node's object / SQL
+    /// stores. Paged; stops at the first hit.
+    async fn first_unowned_scope_item(
+        &self,
+        name: &str,
+        own: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<String>, DeployError> {
+        const PAGE: usize = 256;
+        for family in crate::migrate::DEFAULT_SCOPE_FAMILIES {
+            let marker = format!("{family}{name}");
+            if self.kv.get(&marker).await?.is_some() {
+                return Ok(Some(marker));
+            }
+            let prefix = format!("{family}{name}/");
+            let mut after = String::new();
+            loop {
+                let keys = self.kv.list_from(&prefix, &after, PAGE).await?;
+                for key in &keys {
+                    let seg = key
+                        .strip_prefix(&prefix)
+                        .and_then(|r| r.split('/').next())
+                        .unwrap_or("");
+                    if !own.contains(seg) {
+                        return Ok(Some(key.clone()));
+                    }
+                }
+                match keys.last() {
+                    Some(last) if keys.len() == PAGE => {
+                        after = last.strip_prefix(&prefix).unwrap_or(last).to_string();
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if let Some(purger) = self.data_purger() {
+            return purger
+                .first_unowned(name, own)
+                .await
+                .map_err(|e| DeployError::Kv(crate::kv::KvError::Backend(e)));
+        }
+        Ok(None)
+    }
+
+    /// The other direction of [`default_scope_name_collision`](Self::default_scope_name_collision):
+    /// while the default-scope re-home is unfinished, the `default` project gets no NEW site or
+    /// compute workload named like an existing project — its bare data-plane scope would be that
+    /// project's keyspace. `exists` says whether the resource already exists (an update is fine).
+    async fn ensure_default_scope_name_free(
+        &self,
+        project: ProjectRef<'_>,
+        name: &str,
+        exists: bool,
+    ) -> Result<(), DeployError> {
+        if project.as_str() != crate::project::DEFAULT_PROJECT || exists {
+            return Ok(());
+        }
+        if self
+            .kv
+            .get(&crate::project::pointer_key(name))
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        if !self.default_scope_rehome_unfinished().await? {
+            return Ok(());
+        }
+        Err(DeployError::Conflict(format!(
+            "the `default` project cannot get a site or compute workload named `{name}` yet: a \
+             project of that name exists, and until the default-scope migration is finished the \
+             default project's `{name}` would share its data-plane keyspace. Finish the migration \
+             first (`boatramp migrate`, `boatramp blob rehome --finalize`, then `boatramp migrate \
+             --finalize`), or pick another name."
+        )))
+    }
+
+    /// The managed-database security state still recorded under `project`'s name (credentials,
+    /// ownership markers, soft-deleted or failed-teardown leftovers, legacy tombstones — see
+    /// [`crate::managed_sql_state`]). For a project that does not exist, every such key is a
+    /// leftover of an earlier project of the same name. Keys only; nothing is unsealed.
+    pub async fn managed_sql_leftovers(&self, project: &str) -> Result<Vec<String>, DeployError> {
+        let mut out = Vec::new();
+        for prefix in crate::managed_sql_state::project_prefixes(project) {
+            out.extend(self.kv.list_prefix(&prefix).await?);
+        }
+        Ok(out)
+    }
+
+    /// Delete the live managed-database security state still recorded under a DELETED project's
+    /// name — credentials and ownership markers (bound to the deleted incarnation, so unusable by
+    /// anyone) and legacy tombstones (the node's deprovisioner has migrated those into bound
+    /// leftover records by now). Leftover records under `managed-sql-orphan/` are kept: they stand
+    /// for databases that still exist. Called by a plain project delete after the deprovisioner
+    /// ran; [`purge_project`](Self::purge_project) does the same as part of its cascade.
+    pub async fn purge_managed_sql_live_state(&self, project: &str) -> Result<usize, DeployError> {
+        if project == crate::project::DEFAULT_PROJECT {
+            return Ok(0);
+        }
+        let mut ops = Vec::new();
+        for prefix in crate::managed_sql_state::purged_with_project(project) {
+            for key in self.kv.list_prefix(&prefix).await? {
+                ops.push(WriteOp::Delete(key));
+            }
+        }
+        let n = ops.len();
+        if !ops.is_empty() {
+            self.kv.write_batch_checkpointed(ops).await?;
+        }
+        Ok(n)
+    }
+
+    /// Record an operator ACKNOWLEDGEMENT of the undecodable record `key` (see
+    /// [`ACK_UNDECODABLE_PREFIX`]). Refused unless `key` exists and really does not decode — an
+    /// acknowledgement never applies to a record this build can read.
+    pub async fn acknowledge_undecodable(&self, key: &str, note: &str) -> Result<(), DeployError> {
+        let Some(bytes) = self.kv.get(key).await? else {
+            return Err(DeployError::NotFound(format!("no record {key:?}")));
+        };
+        if self.record_decodes(key, &bytes) {
+            return Err(DeployError::Conflict(format!(
+                "record {key:?} decodes — only an undecodable record can be acknowledged"
+            )));
+        }
+        let ack = UndecodableAck {
+            key: key.to_string(),
+            at: now_unix(),
+            note: note.to_string(),
+        };
+        self.kv
+            .put(
+                &format!("{ACK_UNDECODABLE_PREFIX}{key}"),
+                serde_json::to_vec(&ack).map_err(|e| DeployError::Serde(e.to_string()))?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Withdraw an acknowledgement. Returns whether one existed.
+    pub async fn unacknowledge_undecodable(&self, key: &str) -> Result<bool, DeployError> {
+        let ack_key = format!("{ACK_UNDECODABLE_PREFIX}{key}");
+        let existed = self.kv.get(&ack_key).await?.is_some();
+        self.kv.delete(&ack_key).await?;
+        Ok(existed)
+    }
+
+    /// Every acknowledgement (an undecodable one is skipped — it acknowledges nothing).
+    pub async fn list_undecodable_acks(&self) -> Result<Vec<UndecodableAck>, DeployError> {
+        let mut out = Vec::new();
+        for k in self.kv.list_prefix(ACK_UNDECODABLE_PREFIX).await? {
+            if let Some(bytes) = self.kv.get(&k).await?
+                && let Ok(ack) = serde_json::from_slice::<UndecodableAck>(&bytes)
+                && k.strip_prefix(ACK_UNDECODABLE_PREFIX) == Some(ack.key.as_str())
+            {
+                out.push(ack);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the undecodable record `key` is acknowledged. The acknowledgement covers the key
+    /// until withdrawn; once the record decodes again it is no longer held, so it is moot.
+    pub async fn undecodable_acknowledged(&self, key: &str) -> Result<bool, DeployError> {
+        Ok(self
+            .kv
+            .get(&format!("{ACK_UNDECODABLE_PREFIX}{key}"))
+            .await?
+            .is_some())
+    }
+
+    /// Whether `bytes` decode as the record type stored under `key` (the families whose records
+    /// can be HELD: compute workloads, managed-database declarations, functions, histories,
+    /// manifests). An unknown family counts as decoding (it is never held, so never acknowledged).
+    fn record_decodes(&self, key: &str, bytes: &[u8]) -> bool {
+        let fam = keys::project_of_key(key).and_then(|p| {
+            key.strip_prefix(&format!("project/{p}/"))
+                .and_then(|rest| rest.split('/').next())
+        });
+        match fam {
+            Some("compute") => {
+                serde_json::from_slice::<crate::compute::ComputeWorkload>(bytes).is_ok()
+            }
+            Some("database") => {
+                serde_json::from_slice::<crate::compute::ApplyDatabase>(bytes).is_ok()
+            }
+            Some("functions") => serde_json::from_slice::<crate::function::Function>(bytes).is_ok(),
+            Some("history") => serde_json::from_slice::<Vec<HistoryEntry>>(bytes).is_ok(),
+            _ if key.starts_with("manifests/") => Manifest::from_bytes(bytes).is_ok(),
+            _ => true,
+        }
+    }
+
+    /// Up to `limit` keys of `project`'s data plane still in the control-plane KV (see
+    /// [`project_data_plane_prefixes`]).
+    pub async fn project_data_plane_leftovers(
+        &self,
+        project: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DeployError> {
+        let mut out = Vec::new();
+        for prefix in project_data_plane_prefixes(project) {
+            for key in self.kv.list_from(&prefix, "", limit).await? {
+                out.push(key);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// What an earlier project of the name left of its data: up to `limit` control-plane keys
+    /// ([`project_data_plane_leftovers`](Self::project_data_plane_leftovers)) plus what the node's
+    /// [`ProjectDataPurger`] reports (blob objects, per-site SQL databases).
+    pub async fn project_name_data_leftovers(
+        &self,
+        project: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DeployError> {
+        // Refused (an error, never an empty answer) for a name whose keyspace the default project
+        // still shares: what is there may be the default project's own data, not a leftover.
+        if let Some(why) = self.default_scope_name_collision(project).await? {
+            return Err(DeployError::Conflict(format!(
+                "what project `{project}` left behind cannot be told apart yet: {why}"
+            )));
+        }
+        let mut data = self.project_data_plane_leftovers(project, limit).await?;
+        if let Some(purger) = self.data_purger() {
+            data.extend(
+                purger
+                    .project_data_remains(project)
+                    .await
+                    .map_err(|e| DeployError::Kv(crate::kv::KvError::Backend(e)))?,
+            );
+        }
+        Ok(data)
+    }
+
+    /// Delete `project`'s whole data plane in the control-plane KV (see
+    /// [`project_data_plane_prefixes`]), plus the routing challenge index entries that name it.
+    /// Batched, so a project with millions of messages is purged in bounded writes. Returns how
+    /// many keys were deleted.
+    pub async fn purge_project_data_plane(&self, project: &str) -> Result<usize, DeployError> {
+        if project == crate::project::DEFAULT_PROJECT {
+            return Err(DeployError::Conflict(
+                "the `default` project's data cannot be purged".to_string(),
+            ));
+        }
+        let scope = self.project_purge_scope(project).await?;
+        self.purge_project_data_plane_unchecked(project, &scope)
+            .await
+    }
+
+    async fn purge_project_data_plane_unchecked(
+        &self,
+        project: &str,
+        scope: &PurgeScope,
+    ) -> Result<usize, DeployError> {
+        let mut purged = 0;
+        for base in project_data_plane_prefixes(project) {
+            // Only the families the default project may share are narrowed to the scope; the rest
+            // are keyed by the qualified (`default/…`) scope for the default project already.
+            let shared = crate::migrate::DEFAULT_SCOPE_FAMILIES
+                .iter()
+                .chain(["mqp/", "mqgp/"].iter())
+                .any(|f| base.starts_with(f));
+            let prefixes = if shared {
+                scope.prefixes(&base)
+            } else {
+                vec![base]
+            };
+            for prefix in prefixes {
+                loop {
+                    let keys = self.kv.list_from(&prefix, "", 512).await?;
+                    if keys.is_empty() {
+                        break;
+                    }
+                    purged += keys.len();
+                    let ops = keys.into_iter().map(WriteOp::Delete).collect();
+                    self.kv.write_batch(ops).await?;
+                }
+            }
+        }
+        // `httpchallenge/<host>/<token>` → `{project, site}`: the entries pointing at this project.
+        let mut ops = Vec::new();
+        for key in self.kv.list_prefix("httpchallenge/").await? {
+            if let Some(bytes) = self.kv.get(&key).await?
+                && DomainOwner::from_bytes(&bytes).project == project
+            {
+                ops.push(WriteOp::Delete(key));
+            }
+        }
+        purged += ops.len();
+        if !ops.is_empty() {
+            self.kv.write_batch(ops).await?;
+        }
+        self.kv.checkpoint().await?;
+        Ok(purged)
+    }
+
+    /// Every project name whose stored incarnation is STALE (see [`load_project_incarnation`]) —
+    /// a name deleted and possibly re-created by a node that does not track incarnations.
+    pub async fn stale_incarnations(&self) -> Result<Vec<String>, DeployError> {
+        let mut out = Vec::new();
+        for key in self
+            .kv
+            .list_prefix(crate::project::INCARNATION_PREFIX)
+            .await?
+        {
+            let Some(name) = key.strip_prefix(crate::project::INCARNATION_PREFIX) else {
+                continue;
+            };
+            if load_project_incarnation(self.kv.as_ref(), name).await?
+                == crate::project::STALE_INCARNATION
+            {
+                out.push(name.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// RESOLVE a stale incarnation (operator, `boatramp db leftovers reap projectinc/<name>`): bind
+    /// a FRESH incarnation to the live project record (or, with no record, remove the stale one).
+    /// Refused unless the incarnation really is stale, and while any live managed-database
+    /// credential or ownership marker remains under the name: none of it can be attributed to the
+    /// project that holds the name now, so the node first MOVES it into a recoverable leftover
+    /// record bound to the stale incarnation (`managed-sql-orphan/<name>/<stale id>/…`) — nothing is
+    /// deleted here. The databases themselves are untouched.
+    pub async fn reset_stale_incarnation(&self, name: &str) -> Result<(), DeployError> {
+        if load_project_incarnation(self.kv.as_ref(), name).await?
+            != crate::project::STALE_INCARNATION
+        {
+            return Err(DeployError::Conflict(format!(
+                "project `{name}`'s incarnation is not stale; nothing to resolve"
+            )));
+        }
+        for prefix in [
+            format!("{}{name}/", crate::managed_sql_state::CRED_PREFIX),
+            format!("{}{name}/", crate::managed_sql_state::OWNED_PREFIX),
+        ] {
+            if !self.kv.list_from(&prefix, "", 1).await?.is_empty() {
+                return Err(DeployError::Conflict(format!(
+                    "project `{name}` still has live managed-database state under {prefix}; move \
+                     it into a leftover record first"
+                )));
+            }
+        }
+        let op = match live_project_record(self.kv.as_ref(), name, true).await? {
+            Some(live) => {
+                incarnation_record_op(name, &crate::project::mint_incarnation(), live.created_at)?
+            }
+            None => WriteOp::Delete(crate::project::incarnation_key(name)),
+        };
+        self.kv.write_batch_checkpointed(vec![op]).await?;
+        crate::health_alert::held_records::report(
+            &format!("stale-incarnation/{name}"),
+            std::iter::empty(),
+        );
+        Ok(())
+    }
+
+    /// The incarnation record stored for `name` (fresh read), if any — e.g. the id a STALE
+    /// incarnation was minted with, which its moved-aside state is filed under.
+    pub async fn stored_project_incarnation(
+        &self,
+        name: &str,
+    ) -> Result<Option<IncarnationRecord>, DeployError> {
+        stored_incarnation(self.kv.as_ref(), name, true).await
+    }
+
+    /// The project incarnation bindings a role token minted NOW for `roles` carries (see
+    /// [`crate::authz::retain_current_incarnation_grants`]): each project a scoped grant targets
+    /// (but the reserved `default`) → its current incarnation (fresh read). Also returns the targeted
+    /// projects that have no live incarnation (no such project, or a stale one) — a grant on those is
+    /// minted unbound, so it grants nothing; an explicit mint refuses them instead.
+    pub async fn role_incarnation_bindings(
+        &self,
+        roles: &[crate::authz::GrantedRole],
+    ) -> Result<(std::collections::BTreeMap<String, String>, Vec<String>), DeployError> {
+        // Bind what the authorizer will SEE: grants normalized with the policy in effect (a legacy
+        // bare site target `publisher:blog` is the `default` project's `default/blog`, which needs
+        // no binding — not a project `blog`). A stored policy that does not decode is replaced by
+        // the built-in default, exactly as the authorizer does.
+        let policy = self
+            .get_authz_policy()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let normalized = policy.normalize_grants(roles);
+        let mut bindings = std::collections::BTreeMap::new();
+        let mut missing = Vec::new();
+        for project in crate::authz::bound_grant_projects(&normalized) {
+            let inc = load_project_incarnation(self.kv.as_ref(), &project).await?;
+            if crate::project::is_live_incarnation(&inc) {
+                bindings.insert(project, inc);
+            } else {
+                missing.push(project);
+            }
+        }
+        Ok((bindings, missing))
+    }
+
+    /// The project's current incarnation — see [`load_project_incarnation`].
+    pub async fn project_incarnation(&self, name: &str) -> Result<String, DeployError> {
+        load_project_incarnation(self.kv.as_ref(), name).await
     }
 
     /// The canonical record for the reserved `default` project — the single source
@@ -4142,10 +5047,35 @@ impl DeployStore {
     /// content-addressed spec bodies are shared + left to `prune`. Deleting the
     /// reserved `default` project is refused outright.
     pub async fn delete_project(&self, name: &str) -> Result<bool, DeployError> {
+        let existed = self.check_project_deletable(name).await?;
+        // Crown-jewel (C2): destroying a PROJECT identity must be durable-past-frontier.
+        self.kv
+            .write_batch_checkpointed(vec![
+                WriteOp::Delete(crate::project::pointer_key(name)),
+                WriteOp::Delete(crate::project::history_key(name)),
+                WriteOp::Delete(crate::project::incarnation_key(name)),
+            ])
+            .await?;
+        Ok(existed)
+    }
+
+    /// The checks of [`delete_project`](Self::delete_project), without deleting anything: refused
+    /// for the reserved `default`, for a name whose name-keyed data the default project may still
+    /// share, and while the project owns any resource (naming them). Returns whether a project
+    /// record exists. The API's plain delete runs this, then purges the data, and removes the
+    /// record LAST (via [`purge_project_scoped`](Self::purge_project_scoped)).
+    pub async fn check_project_deletable(&self, name: &str) -> Result<bool, DeployError> {
         if name == crate::project::DEFAULT_PROJECT {
             return Err(DeployError::Conflict(
                 "the `default` project cannot be deleted".to_string(),
             ));
+        }
+        // A project whose name shares the default project's unfinished-re-home keyspace is not
+        // deleted: its name-keyed data cannot be told apart from the default project's.
+        if let Some(why) = self.default_scope_name_collision(name).await? {
+            return Err(DeployError::Conflict(format!(
+                "project `{name}` cannot be deleted yet: {why}"
+            )));
         }
         let existed = self
             .kv
@@ -4166,13 +5096,6 @@ impl DeployStore {
                 Self::summarize_owned_resources(&prefix, &remaining)
             )));
         }
-        // Crown-jewel (C2): destroying a PROJECT identity must be durable-past-frontier.
-        self.kv
-            .write_batch_checkpointed(vec![
-                WriteOp::Delete(crate::project::pointer_key(name)),
-                WriteOp::Delete(crate::project::history_key(name)),
-            ])
-            .await?;
         Ok(existed)
     }
 
@@ -4256,17 +5179,16 @@ impl DeployStore {
         }
         let sites: Vec<String> = site_set.into_iter().collect();
 
-        let functions: Vec<String> = self
-            .list_stored_functions(pref)
-            .await?
-            .into_iter()
-            .map(|f| f.name)
-            .collect();
+        // By KEY, not by decoded record: an undecodable function must be torn down too.
+        let functions: Vec<String> = self.stored_function_names(pref).await?;
 
         // Compute workloads + the volumes their active spec mounts (captured now,
         // before the workload — and thus its spec pointer — is deleted).
+        let mut undecodable_records: Vec<String> = Vec::new();
         let mut compute = Vec::new();
-        for w in self.list_compute_workloads(pref).await? {
+        let (workloads, held) = self.list_compute_workloads_lossy(pref).await?;
+        undecodable_records.extend(held.into_iter().map(|h| h.key));
+        for w in workloads {
             let volumes = match self.get_compute_spec(&w.active).await? {
                 Some(spec) => spec.volumes.into_iter().map(|v| v.name).collect(),
                 None => Vec::new(),
@@ -4315,7 +5237,7 @@ impl DeployStore {
         // counted by family — the forward-compatible catch-all.
         let resource_prefix = crate::project::resource_prefix(project);
         let residual = self.kv.list_prefix(&resource_prefix).await?;
-        let covered = ["site", "functions", "compute", "secret"];
+        let covered = ["site", "functions", "compute", "secret", "database"];
         let mut other_families: std::collections::BTreeMap<String, usize> = Default::default();
         for key in &residual {
             let rest = key
@@ -4331,6 +5253,20 @@ impl DeployStore {
             *other_families.entry(family.to_string()).or_default() += 1;
         }
 
+        // Declared managed databases, read per record so an undecodable declaration is NAMED
+        // (the cascade must refuse rather than purge it with its database still provisioned).
+        let db_prefix = keys::project_database_prefix(pref);
+        let mut databases: Vec<String> = Vec::new();
+        for key in self.kv.list_prefix(&db_prefix).await? {
+            if let Some(bytes) = self.kv.get(&key).await? {
+                match serde_json::from_slice::<crate::compute::ApplyDatabase>(&bytes) {
+                    Ok(db) => databases.push(db.name),
+                    Err(_) => undecodable_records.push(key),
+                }
+            }
+        }
+        databases.sort();
+
         Ok(ProjectTeardownPlan {
             project: project.to_string(),
             sites,
@@ -4340,6 +5276,8 @@ impl DeployStore {
             safelist,
             subgraphs,
             other_families,
+            databases,
+            undecodable_records,
         })
     }
 
@@ -4365,6 +5303,38 @@ impl DeployStore {
             return Err(DeployError::Conflict(
                 "the `default` project cannot be deleted".to_string(),
             ));
+        }
+        // Checked BEFORE anything is touched: the name-keyed data plane of a name that shares the
+        // default project's unfinished-re-home keyspace may be the DEFAULT project's.
+        let scope = self.project_purge_scope(project).await?;
+        self.purge_project_scoped(project, &scope).await
+    }
+
+    /// [`purge_project`](Self::purge_project) within a [`PurgeScope`] the caller obtained from
+    /// [`project_purge_scope`](Self::project_purge_scope) BEFORE tearing the project down (the
+    /// force-delete cascade: once its sites are gone, what they left would no longer attribute to
+    /// the project). The name-keyed DATA is purged first — within the scope — and the project's
+    /// record and control-plane keys only after it succeeded, so a failed purge leaves the project
+    /// (and its attribution) in place for a retry.
+    pub async fn purge_project_scoped(
+        &self,
+        project: &str,
+        scope: &PurgeScope,
+    ) -> Result<usize, DeployError> {
+        if project == crate::project::DEFAULT_PROJECT {
+            return Err(DeployError::Conflict(
+                "the `default` project cannot be deleted".to_string(),
+            ));
+        }
+        // 0. The project's data plane outside `project/<p>/` (KV, messaging, sessions, caches, …),
+        //    and the node's blob objects + per-site SQL databases of it — FIRST.
+        self.purge_project_data_plane_unchecked(project, scope)
+            .await?;
+        if let Some(purger) = self.data_purger() {
+            purger
+                .purge_project_data(project, scope)
+                .await
+                .map_err(|e| DeployError::Kv(crate::kv::KvError::Backend(e)))?;
         }
         // Hold the domain-claim lock: delete_site already ran per-site under it, but a
         // residual `project/<proj>/…` routing key (if any) is swept here, so serialize
@@ -4397,9 +5367,20 @@ impl DeployStore {
         {
             ops.push(WriteOp::Delete(key));
         }
-        // 3. The project pointer + history ring (matches delete_project's cleanup).
+        // 3. The project pointer + history ring + incarnation (matches delete_project's cleanup).
         ops.push(WriteOp::Delete(crate::project::pointer_key(project)));
         ops.push(WriteOp::Delete(crate::project::history_key(project)));
+        ops.push(WriteOp::Delete(crate::project::incarnation_key(project)));
+        // 3b. The project's live managed-database credentials + ownership markers, and any legacy
+        //     tombstone. The node's deprovisioner ran first and moved whatever must outlive the
+        //     project (soft-deleted databases, failed teardowns) into `managed-sql-orphan/`, bound
+        //     to this incarnation; what is left here would otherwise survive the name and be found
+        //     by a later project created under it.
+        for prefix in crate::managed_sql_state::purged_with_project(project) {
+            for key in self.kv.list_prefix(&prefix).await? {
+                ops.push(WriteOp::Delete(key));
+            }
+        }
         // 4. The reverse-index entries this project owns (value == project name).
         for key in self.kv.list_prefix(crate::project::OWNER_PREFIX).await? {
             if let Some(bytes) = self.kv.get(&key).await?
@@ -4547,14 +5528,19 @@ impl DeployStore {
             {
                 // A resolvable config (body present) makes the site live; a dangling pointer
                 // (`get_site_config` → `None`) leaves it dead and the pointer itself prunable.
-                if let Some(cfg) = self.get_site_config(pref, site).await? {
-                    config_sites.insert(site.to_string(), cfg);
-                    // Fail-closed guard: a present-but-corrupt contexts store ⇒ uncertain answered set.
-                    if let Some(bytes) = self.kv.get(&keys::site_contexts(pref, site)).await?
-                        && serde_json::from_slice::<BTreeMap<String, String>>(&bytes).is_err()
-                    {
-                        contexts_uncertain.insert(site.to_string());
+                if let Some(mut cfg) = self.get_site_config_body(pref, site).await? {
+                    // Fail-closed guard: a present-but-corrupt contexts store ⇒ uncertain answered
+                    // set (the site's records are all kept); otherwise overlay it as the serve path
+                    // does.
+                    match self.get_site_contexts(pref, site).await {
+                        Ok(Some(ctx)) => cfg.domains.contexts = ctx,
+                        Ok(None) => {}
+                        Err(DeployError::UndecodableRecords { .. }) => {
+                            contexts_uncertain.insert(site.to_string());
+                        }
+                        Err(e) => return Err(e),
                     }
+                    config_sites.insert(site.to_string(), cfg);
                 }
             }
         }
@@ -4749,6 +5735,14 @@ impl DeployStore {
         if !missing.is_empty() {
             return Err(DeployError::Incomplete(missing));
         }
+        let exists = self.kv.get(&keys::current(project, site)).await?.is_some()
+            || self
+                .kv
+                .get(&keys::site_pointer(project, site))
+                .await?
+                .is_some();
+        self.ensure_default_scope_name_free(project, site, exists)
+            .await?;
 
         // The atomic switch: BOTH the `current` pointer AND the activator-class record flip together
         // (one batch), so a reader never sees a new deployment paired with a stale principal class.
@@ -4897,14 +5891,25 @@ impl DeployStore {
     /// project's live set — a body is collectable only if *no* project references
     /// it. This fans out over [`discover_projects`](Self::discover_projects) and
     /// scans each project's `history/`, `current/`, and `alias/` families.
-    async fn live_deployment_ids(&self, opts: &GcOptions) -> Result<BTreeSet<String>, DeployError> {
+    async fn live_deployment_ids(
+        &self,
+        opts: &GcOptions,
+        undecodable: &mut Vec<String>,
+    ) -> Result<BTreeSet<String>, DeployError> {
         let mut ids = BTreeSet::new();
         let now = now_unix();
         for project in self.discover_projects().await? {
             let pref = ProjectRef::new(&project);
             for key in self.kv.list_prefix(&keys::history_prefix(pref)).await? {
-                if let Some(bytes) = self.kv.get(&key).await?
-                    && let Ok(history) = serde_json::from_slice::<Vec<HistoryEntry>>(&bytes)
+                let Some(bytes) = self.kv.get(&key).await? else {
+                    continue;
+                };
+                // An undecodable history would leave its deployments unreferenced (deleted by a
+                // prune): record it, never skip it.
+                let Ok(history) = serde_json::from_slice::<Vec<HistoryEntry>>(&bytes) else {
+                    undecodable.push(key);
+                    continue;
+                };
                 {
                     for (idx, entry) in history.iter().enumerate() {
                         let within_count = opts.keep_last.is_none_or(|n| idx < n);
@@ -4983,7 +5988,22 @@ impl DeployStore {
         if prune && !self.storage.allows_prune() {
             return Err(DeployError::PruneUnsafeWithFallback);
         }
-        let live_ids = self.live_deployment_ids(&opts).await?;
+        // Every record that feeds the referenced set but cannot be decoded (a retained history, a
+        // live / in-grace manifest, a stored function — e.g. written by a newer version before a
+        // rollback) is HELD: a prune that skipped it would delete what it references. Each is
+        // resolved PER RECORD (see `hold_undecodable`): everything it could reference is kept, so
+        // one project's unreadable record never stops the prune for every other project; only a
+        // record that is not even JSON (nothing it references can be read) — and that no operator
+        // has acknowledged — refuses the prune (before anything is deleted).
+        let mut undecodable: Vec<String> = Vec::new();
+        let mut opaque: Vec<String> = Vec::new();
+        let mut live_ids = self.live_deployment_ids(&opts, &mut undecodable).await?;
+        // The held HISTORIES feed the live-deployment set (every string one holds may be an id).
+        for key in &undecodable {
+            self.hold_undecodable(key, &mut live_ids, &mut opaque)
+                .await?;
+        }
+        let held_histories = undecodable.len();
         let now = now_unix();
 
         let manifest_keys = self.kv.list_prefix("manifests/").await?;
@@ -4994,10 +6014,11 @@ impl DeployStore {
             let id = key.strip_prefix("manifests/").unwrap_or(key);
             let protected = live_ids.contains(id) || self.within_grace(id, now, &opts).await?;
             if protected {
-                if let Some(bytes) = self.kv.get(key).await?
-                    && let Ok(manifest) = Manifest::from_bytes(&bytes)
-                {
-                    referenced.extend(manifest.blob_hashes());
+                if let Some(bytes) = self.kv.get(key).await? {
+                    match Manifest::from_bytes(&bytes) {
+                        Ok(manifest) => referenced.extend(manifest.blob_hashes()),
+                        Err(_) => undecodable.push(key.clone()),
+                    }
                 }
             } else {
                 orphan_manifests.push(key.clone());
@@ -5008,8 +6029,23 @@ impl DeployStore {
         // cleanup to this prune. Without adding them to `referenced`, the blob sweep below would delete
         // the component of a LIVE function (every function invoke then 404s — a production `identity`
         // incident shape). So reference every stored function's active + retained version components.
-        self.extend_live_function_components(&mut referenced)
+        self.extend_live_function_components(&mut referenced, &mut undecodable)
             .await?;
+        // The held MANIFESTS and FUNCTIONS feed the referenced-blob set.
+        for key in &undecodable[held_histories..] {
+            self.hold_undecodable(key, &mut referenced, &mut opaque)
+                .await?;
+        }
+        crate::health_alert::held_records::report("blob-prune", undecodable.iter().cloned());
+        if prune && !opaque.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: "prune refused (nothing deleted): what these records reference cannot be \
+                       read (not JSON). Inspect them; once dealt with, acknowledge each with \
+                       `boatramp compute ack-undecodable <key>` to let the prune skip it"
+                    .to_string(),
+                keys: opaque,
+            });
+        }
 
         let blobs = self.storage.list("").await?;
         let blobs_total = blobs.len();
@@ -5072,7 +6108,30 @@ impl DeployStore {
             blobs_total,
             blobs_removed,
             bytes_reclaimed,
+            undecodable_records: undecodable,
         })
+    }
+
+    /// HOLD the undecodable record `key` for a prune: unless an operator acknowledged it, keep
+    /// everything it could reference ([`possible_references`] → `sink`), or — when it is not even
+    /// JSON — record it in `opaque` (the prune must then refuse). Scoped to this one record.
+    async fn hold_undecodable(
+        &self,
+        key: &str,
+        sink: &mut BTreeSet<String>,
+        opaque: &mut Vec<String>,
+    ) -> Result<(), DeployError> {
+        if self.undecodable_acknowledged(key).await? {
+            return Ok(());
+        }
+        let Some(bytes) = self.kv.get(key).await? else {
+            return Ok(()); // gone meanwhile: references nothing.
+        };
+        match possible_references(&bytes) {
+            Some(refs) => sink.extend(refs),
+            None => opaque.push(key.to_string()),
+        }
+        Ok(())
     }
 
     /// Add every LIVE function's component blob hashes (its `active` + all retained `versions`) to
@@ -5083,12 +6142,14 @@ impl DeployStore {
     async fn extend_live_function_components(
         &self,
         referenced: &mut std::collections::BTreeSet<String>,
+        undecodable: &mut Vec<String>,
     ) -> Result<(), DeployError> {
         for project in self.discover_projects().await? {
-            for f in self
-                .list_stored_functions(ProjectRef::new(&project))
-                .await?
-            {
+            let (functions, bad) = self
+                .list_stored_functions_lossy(ProjectRef::new(&project))
+                .await?;
+            undecodable.extend(bad);
+            for f in functions {
                 if !f.active.is_empty() {
                     referenced.insert(f.active.clone());
                 }
@@ -5109,20 +6170,31 @@ impl DeployStore {
         &self,
         opts: &GcOptions,
     ) -> Result<std::collections::BTreeSet<String>, DeployError> {
-        let live_ids = self.live_deployment_ids(opts).await?;
+        let mut undecodable = Vec::new();
+        let live_ids = self.live_deployment_ids(opts, &mut undecodable).await?;
         let now = now_unix();
         let mut referenced = std::collections::BTreeSet::new();
         for key in self.kv.list_prefix("manifests/").await? {
             let id = key.strip_prefix("manifests/").unwrap_or(&key);
             if (live_ids.contains(id) || self.within_grace(id, now, opts).await?)
                 && let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(manifest) = Manifest::from_bytes(&bytes)
             {
-                referenced.extend(manifest.blob_hashes());
+                match Manifest::from_bytes(&bytes) {
+                    Ok(manifest) => referenced.extend(manifest.blob_hashes()),
+                    Err(_) => undecodable.push(key.clone()),
+                }
             }
         }
-        self.extend_live_function_components(&mut referenced)
+        self.extend_live_function_components(&mut referenced, &mut undecodable)
             .await?;
+        // The referenced set is authoritative ("what must be PRESENT"): never answer it from a
+        // partial view.
+        if !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: "referenced-blob set".to_string(),
+                keys: undecodable,
+            });
+        }
         Ok(referenced)
     }
 
@@ -5152,19 +6224,30 @@ impl DeployStore {
         &self,
         opts: &GcOptions,
     ) -> Result<std::collections::BTreeMap<String, u64>, DeployError> {
-        let live_ids = self.live_deployment_ids(opts).await?;
+        let mut undecodable = Vec::new();
+        let live_ids = self.live_deployment_ids(opts, &mut undecodable).await?;
         let now = now_unix();
         let mut sizes = std::collections::BTreeMap::new();
         for key in self.kv.list_prefix("manifests/").await? {
             let id = key.strip_prefix("manifests/").unwrap_or(&key);
             if (live_ids.contains(id) || self.within_grace(id, now, opts).await?)
                 && let Some(bytes) = self.kv.get(&key).await?
-                && let Ok(manifest) = Manifest::from_bytes(&bytes)
             {
-                for (hash, size) in manifest.blob_sizes() {
-                    sizes.entry(hash).or_insert(size);
+                match Manifest::from_bytes(&bytes) {
+                    Ok(manifest) => {
+                        for (hash, size) in manifest.blob_sizes() {
+                            sizes.entry(hash).or_insert(size);
+                        }
+                    }
+                    Err(_) => undecodable.push(key.clone()),
                 }
             }
+        }
+        if !undecodable.is_empty() {
+            return Err(DeployError::UndecodableRecords {
+                what: "referenced-blob sizes".to_string(),
+                keys: undecodable,
+            });
         }
         Ok(sizes)
     }
@@ -5472,6 +6555,348 @@ fn lookup(manifest: &Manifest, path: &str) -> Option<FileEntry> {
         format!("{}/index.html", trimmed.trim_end_matches('/'))
     };
     manifest.files.get(&index).cloned()
+}
+
+/// KV prefix of the operator ACKNOWLEDGEMENTS of undecodable records:
+/// `ack-undecodable/<record key>` → when + why. An acknowledged record is SKIPPED (no longer held)
+/// by the blob prune, the volume reaper and a project force-delete — the operator's explicit,
+/// audited "I have dealt with this record; stop protecting what it may reference".
+pub const ACK_UNDECODABLE_PREFIX: &str = "ack-undecodable/";
+
+/// One operator acknowledgement of an undecodable record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndecodableAck {
+    /// The acknowledged record's key.
+    pub key: String,
+    /// Unix seconds when it was acknowledged.
+    pub at: u64,
+    /// The operator's note.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// Every reference an UNDECODABLE record could hold, over-approximated — `None` when the bytes
+/// are not JSON (then nothing can be said and the caller must hold everything).
+///
+/// Every reference the control plane stores is a string inside a JSON record (a deployment id, a
+/// content hash, a spec id), whatever the record's schema version; so the set of every string
+/// value and object key — plus every 64-hex substring of them, for a hash embedded in a path like
+/// `aa/<hash>` — contains every reference the record makes. Treating all of them as live keeps
+/// strictly MORE than the record needs: sound, and scoped to what that one record can name.
+#[must_use]
+pub fn possible_references(bytes: &[u8]) -> Option<BTreeSet<String>> {
+    fn walk(v: &serde_json::Value, out: &mut BTreeSet<String>) {
+        match v {
+            serde_json::Value::String(s) => add(s, out),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    add(k, out);
+                    walk(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn add(s: &str, out: &mut BTreeSet<String>) {
+        out.insert(s.to_string());
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_hexdigit() {
+                let start = i;
+                while i < b.len() && b[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                if i - start >= 64 {
+                    // Every 64-wide window of a longer hex run (a hash may abut other hex).
+                    for w in start..=i - 64 {
+                        out.insert(s[w..w + 64].to_ascii_lowercase());
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let mut out = BTreeSet::new();
+    walk(&value, &mut out);
+    Some(out)
+}
+
+/// The control-plane KV prefixes of a project's **data plane** that live OUTSIDE `project/<p>/` and
+/// are keyed by the project NAME — so they would otherwise outlive the project and be read by a
+/// later project created under the same name: handler KV (`hkv/`), the response cache (`hcache/`),
+/// persisted sessions (`session/`), run state (`runstate/`), every messaging family keyed by a
+/// `<p>/…` topic (messages, payloads, dead letters, consumer-group offsets, policies, pauses,
+/// ready marks, logs), async-deploy status (`functions/<p>/`), and the GraphQL registry and
+/// persisted-query safelist. Each ends in `<p>/` so a sibling name (`acme2`) is never matched.
+/// (Blob objects and per-site SQL files live in other stores: see [`ProjectDataPurger`].)
+#[must_use]
+pub fn project_data_plane_prefixes(project: &str) -> Vec<String> {
+    let mut out: Vec<String> = [
+        "hkv",
+        "hcache",
+        "session",
+        "runstate",
+        "functions",
+        "graphql",
+        "hapq",
+        "mq",
+        "mqp",
+        "mqdead",
+        "mqpause",
+        "mqpolicy",
+        "mqready",
+        "mqglog",
+        "mqgp",
+        "mqgstate",
+        "mqlogmax",
+        "mqgd",
+    ]
+    .iter()
+    .map(|f| format!("{f}/{project}/"))
+    .collect();
+    // An operator's acknowledgements of this project's undecodable records are about records that
+    // are now gone.
+    out.push(format!("{ACK_UNDECODABLE_PREFIX}project/{project}/"));
+    out
+}
+
+/// The node's purge of a project's data held OUTSIDE the control-plane KV — blob objects
+/// (`hblob/<p>/…`, in the project's blob backend) and per-site SQL databases (the libsql files) —
+/// run when the project is deleted, and consulted before a project is created under a name, so a
+/// later project of the same name never inherits them.
+#[async_trait::async_trait]
+pub trait ProjectDataPurger: Send + Sync {
+    /// Delete every object / database of `project`. Returns how many were removed.
+    async fn purge_project_data(&self, project: &str, scope: &PurgeScope) -> Result<usize, String>;
+    /// Whether anything of `project` remains (a sample of what, for an operator message).
+    async fn project_data_remains(&self, project: &str) -> Result<Vec<String>, String>;
+    /// The first object / database the node holds under scope `name` — read RAW, before any
+    /// default-scope translation — that is NOT under one of the `own` second segments (or is a bare
+    /// single-segment item), so a name whose keyspace the default project still shares is told apart
+    /// (see [`DeployStore::default_scope_name_collision`]). Paged; stops at the first hit. The
+    /// default reports nothing: a node with no such store has nothing there to purge either.
+    async fn first_unowned(
+        &self,
+        _name: &str,
+        _own: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
+/// What a purge of a project's NAME-keyed data may delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PurgeScope {
+    /// Everything under the name (the default-scope re-home is finished: the namespaces are
+    /// disjoint).
+    Whole,
+    /// Only these second-level segments under the name (`{family}{name}/{seg}/…`) — the ones the
+    /// project owned when the purge was checked, while the default project may still share the
+    /// keyspace.
+    Segments(std::collections::BTreeSet<String>),
+}
+
+impl PurgeScope {
+    /// The prefixes to delete under `base` (`{family}{name}/`): `base` itself, or one per segment.
+    #[must_use]
+    pub fn prefixes(&self, base: &str) -> Vec<String> {
+        match self {
+            Self::Whole => vec![base.to_string()],
+            Self::Segments(segs) => segs.iter().map(|s| format!("{base}{s}/")).collect(),
+        }
+    }
+}
+
+/// The reserved scope segment a compute workload's private blob namespace lives under
+/// (`hblob/{project}/_compute/{workload}/…`).
+pub const COMPUTE_SCOPE_SEGMENT: &str = "_compute";
+
+/// The stored incarnation of a project: the random id, bound to what distinguishes a RE-CREATE of
+/// the name from an update of the same project — the record's `name` and `created_at`. An update
+/// (by any version, including a 0.77 node during a rolling upgrade) keeps `created_at`, so the
+/// binding holds; a delete and create stamps a new `created_at`, so an incarnation left behind by a
+/// node that does not track incarnations (0.77 and earlier) no longer matches the live record and
+/// reads as [`STALE_INCARNATION`](crate::project::STALE_INCARNATION).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncarnationRecord {
+    /// Format version (2).
+    pub v: u32,
+    /// The incarnation id.
+    pub id: String,
+    /// The project name the id was minted for.
+    pub name: String,
+    /// The `created_at` of the project record the id was minted for.
+    pub created_at: u64,
+}
+
+/// The current [`IncarnationRecord`] format version.
+const INCARNATION_RECORD_VERSION: u32 = 2;
+
+/// The write that binds incarnation `id` to the project record `(name, created_at)`.
+fn incarnation_record_op(name: &str, id: &str, created_at: u64) -> Result<WriteOp, DeployError> {
+    let rec = IncarnationRecord {
+        v: INCARNATION_RECORD_VERSION,
+        id: id.to_string(),
+        name: name.to_string(),
+        created_at,
+    };
+    Ok(WriteOp::Put(
+        crate::project::incarnation_key(name),
+        serde_json::to_vec(&rec).map_err(|e| DeployError::Serde(e.to_string()))?,
+    ))
+}
+
+/// One read for [`resolve_project_incarnation`]: FRESH (linearizable) or the store's ordinary read.
+async fn incarnation_read(
+    kv: &dyn crate::kv::KvStore,
+    key: &str,
+    fresh: bool,
+) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+    if fresh {
+        kv.get_fresh(key).await
+    } else {
+        kv.get(key).await
+    }
+}
+
+/// The live project record of `name` (pointer → content-addressed body), if any.
+async fn live_project_record(
+    kv: &dyn crate::kv::KvStore,
+    name: &str,
+    fresh: bool,
+) -> Result<Option<crate::project::Project>, DeployError> {
+    let Some(hash) = incarnation_read(kv, &crate::project::pointer_key(name), fresh).await? else {
+        return Ok(None);
+    };
+    let hash = String::from_utf8_lossy(&hash).into_owned();
+    let Some(body) = incarnation_read(kv, &crate::project::spec_key(&hash), fresh).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|_| DeployError::UndecodableRecords {
+            what: "project".to_string(),
+            keys: vec![crate::project::spec_key(&hash)],
+        })
+}
+
+/// The stored incarnation record of `name`, if any (undecodable → an error: it may bind anything).
+async fn stored_incarnation(
+    kv: &dyn crate::kv::KvStore,
+    name: &str,
+    fresh: bool,
+) -> Result<Option<IncarnationRecord>, DeployError> {
+    let key = crate::project::incarnation_key(name);
+    match incarnation_read(kv, &key, fresh).await? {
+        None => Ok(None),
+        Some(bytes) => serde_json::from_slice::<IncarnationRecord>(&bytes)
+            .ok()
+            .filter(|r| r.v == INCARNATION_RECORD_VERSION)
+            .map(Some)
+            .ok_or(DeployError::UndecodableRecords {
+                what: "project incarnation".to_string(),
+                keys: vec![key],
+            }),
+    }
+}
+
+/// A project's current **incarnation** (see [`crate::project::INCARNATION_PREFIX`]):
+/// - the reserved `default` project → [`DEFAULT_INCARNATION`](crate::project::DEFAULT_INCARNATION);
+/// - a project created by this version → the random id minted at creation, ONLY while its stored
+///   binding names the live project record (same `name` and `created_at` — see
+///   [`IncarnationRecord`]);
+/// - a stored incarnation whose binding does not match the live record, or with no live record
+///   (the name was deleted — and maybe re-created — by a node that does not track incarnations) →
+///   [`STALE_INCARNATION`](crate::project::STALE_INCARNATION), never the old id; it raises the
+///   `undecodable_records` / held-records alert and refuses every managed-database path;
+/// - a project created by 0.77 or earlier → [`legacy_incarnation`](crate::project::legacy_incarnation)
+///   of its record's creation time;
+/// - no record and no stored incarnation → [`IMPLICIT_INCARNATION`](crate::project::IMPLICIT_INCARNATION).
+///
+/// Every read is FRESH ([`KvStore::get_fresh`](crate::kv::KvStore::get_fresh)): an ownership
+/// decision is never made on a cached or lagging view of the binding. (The per-request admission
+/// checks use [`cached_project_incarnation`], over the store's ordinary invalidated reads.)
+pub async fn load_project_incarnation(
+    kv: &dyn crate::kv::KvStore,
+    name: &str,
+) -> Result<String, DeployError> {
+    resolve_project_incarnation(kv, name, true).await
+}
+
+/// [`load_project_incarnation`] over the store's ORDINARY reads (a cluster node's invalidated
+/// cache, never a replicated barrier) — for the per-request admission of credentials bound to an
+/// incarnation (role grants, S3 sessions, shim tokens). A create or delete of the name rewrites or
+/// removes the very keys read here, so a cached view is invalidated by the same write that changes
+/// the answer.
+pub async fn cached_project_incarnation(
+    kv: &dyn crate::kv::KvStore,
+    name: &str,
+) -> Result<String, DeployError> {
+    resolve_project_incarnation(kv, name, false).await
+}
+
+async fn resolve_project_incarnation(
+    kv: &dyn crate::kv::KvStore,
+    name: &str,
+    fresh: bool,
+) -> Result<String, DeployError> {
+    if name == crate::project::DEFAULT_PROJECT {
+        return Ok(crate::project::DEFAULT_INCARNATION.to_string());
+    }
+    let stored = stored_incarnation(kv, name, fresh).await?;
+    let live = live_project_record(kv, name, fresh).await?;
+    let stale_source = format!("stale-incarnation/{name}");
+    match (stored, live) {
+        (Some(rec), Some(live)) if rec.name == live.name && rec.created_at == live.created_at => {
+            crate::health_alert::held_records::report(&stale_source, std::iter::empty());
+            Ok(rec.id)
+        }
+        (Some(_), _) => {
+            if fresh {
+                tracing::error!(
+                    project = name,
+                    "project incarnation is STALE: it was minted for a different project record \
+                     (the name was deleted and re-created by a node that does not track \
+                     incarnations) — managed databases and project-bound credentials are refused \
+                     for this project until `boatramp db leftovers` resolves it"
+                );
+            }
+            crate::health_alert::held_records::report(
+                &stale_source,
+                std::iter::once(crate::project::incarnation_key(name)),
+            );
+            Ok(crate::project::STALE_INCARNATION.to_string())
+        }
+        (None, Some(live)) => Ok(crate::project::legacy_incarnation(live.created_at)),
+        (None, None) => Ok(crate::project::IMPLICIT_INCARNATION.to_string()),
+    }
+}
+
+/// The refusal for creating a project whose name still has managed-database state left by an
+/// earlier project of the same name.
+fn leftover_refusal(project: &str, keys: &[String]) -> String {
+    let shown: Vec<&str> = keys.iter().take(8).map(String::as_str).collect();
+    let more = keys.len().saturating_sub(shown.len());
+    format!(
+        "project `{project}` cannot be created yet: an earlier project of the same name left \
+         managed-database state behind ({} record(s): {}{}). It belongs to that project — its \
+         databases and roles would collide with the new project's, and handing them over would \
+         expose the earlier project's data. List it with `boatramp db leftovers ls`, then reap it \
+         (`boatramp db leftovers reap`) or recover it, and create the project again.",
+        keys.len(),
+        shown.join(", "),
+        if more > 0 {
+            format!(", +{more} more")
+        } else {
+            String::new()
+        }
+    )
 }
 
 #[cfg(test)]
@@ -6650,6 +8075,699 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    fn project_named(name: &str, created_at: u64) -> crate::project::Project {
+        crate::project::Project {
+            version: 1,
+            name: name.into(),
+            created_at,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        }
+    }
+
+    /// HIGH-1 (round 3): creating a project mints a fresh, random incarnation; deleting it removes
+    /// the incarnation; creating the name again gets a DIFFERENT one. A pre-incarnation record
+    /// derives `legacy-<created_at>`, the reserved project is `default`, and a record-less name is
+    /// `implicit` — none of which a created project ever gets.
+    /// The over-approximation a held record is kept by: every string (and every 64-hex run inside
+    /// one, e.g. a hash in a path) of a JSON record; `None` for bytes that are not JSON.
+    #[test]
+    fn possible_references_over_approximates_a_json_record() {
+        let h = "ab".repeat(32);
+        let doc = format!(r#"{{"active":"{h}","nested":[{{"path":"aa/{h}"}}],"n":3,"k{h}":null}}"#);
+        let refs = possible_references(doc.as_bytes()).expect("JSON");
+        assert!(refs.contains(&h), "the bare hash");
+        assert!(refs.contains(&format!("aa/{h}")), "the whole string too");
+        assert!(refs.contains(&format!("k{h}")), "object keys count");
+        assert!(possible_references(b"\xff not json").is_none());
+    }
+
+    /// MEDIUM-1 (round 4) / MEDIUM-2 (round 5): the 0.77-writer sequence. A node that does not
+    /// track incarnations UPDATES a project created on 0.78 (kept: same `created_at`), then deletes
+    /// it (keeping `projectinc/`, an unknown key to it) and a DIFFERENT owner re-creates the name on
+    /// it. The stored incarnation is bound to the record's name and `created_at`, so it reads STALE
+    /// (never the old id), alerts, refuses a 0.78 update, and is resolved only by the operator —
+    /// after the live credential state was moved aside — with a FRESH incarnation.
+    #[tokio::test]
+    async fn a_name_recreated_by_a_non_incarnation_node_reads_stale() {
+        use crate::kv::{KvStore, MemoryKv};
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        store.put_project(&project_named("x", 10)).await.unwrap();
+        let first = store.project_incarnation("x").await.unwrap();
+        kv.put("managed-sql-cred/x/pg/t", b"old".to_vec())
+            .await
+            .unwrap();
+        kv.put("managed-sql-owned/x/pg/t", b"marker".to_vec())
+            .await
+            .unwrap();
+        // MEDIUM-2 (round 5): a 0.77 UPDATE (a new record — new content hash — with the same
+        // `created_at`, written without touching `projectinc/`) is the SAME project: the binding
+        // holds and the id is kept.
+        let mut updated_by_077 = project_named("x", 10);
+        updated_by_077.meta.display = "renamed by a 0.77 node".into();
+        let updated_hash = updated_by_077.id();
+        assert_ne!(updated_hash, project_named("x", 10).id());
+        kv.put(
+            &crate::project::spec_key(&updated_hash),
+            serde_json::to_vec(&updated_by_077).unwrap(),
+        )
+        .await
+        .unwrap();
+        kv.put(&crate::project::pointer_key("x"), updated_hash.into_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.project_incarnation("x").await.unwrap(),
+            first,
+            "an update is not a re-create"
+        );
+
+        // 0.77 delete: pointer + history only.
+        kv.delete(&crate::project::pointer_key("x")).await.unwrap();
+        kv.delete(&crate::project::history_key("x")).await.unwrap();
+        assert_eq!(store.project_incarnation("x").await.unwrap(), "stale");
+        // 0.77 re-create by another owner (no leftover check, no incarnation write).
+        let other = project_named("x", 20);
+        let hash = other.id();
+        kv.put(
+            &crate::project::spec_key(&hash),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .await
+        .unwrap();
+        kv.put(&crate::project::pointer_key("x"), hash.into_bytes())
+            .await
+            .unwrap();
+        let now = store.project_incarnation("x").await.unwrap();
+        assert_eq!(now, "stale", "never the old id ({first})");
+        assert!(
+            crate::health_alert::held_records::snapshot()
+                .get("stale-incarnation/x")
+                .is_some_and(|k| k.contains("projectinc/x")),
+            "a stale incarnation raises the held-records alert"
+        );
+        assert_eq!(
+            store.stale_incarnations().await.unwrap(),
+            vec!["x".to_string()]
+        );
+        // A 0.78 update is refused until it is resolved.
+        assert!(matches!(
+            store.put_project(&project_named("x", 20)).await,
+            Err(DeployError::Conflict(_))
+        ));
+
+        // Operator resolution: refused while live credential state remains under the name (the
+        // node moves it into a leftover record first — never deletes it); then a fresh id is bound
+        // to the live record.
+        assert!(matches!(
+            store.reset_stale_incarnation("x").await,
+            Err(DeployError::Conflict(m)) if m.contains("managed-sql-cred/x/")
+        ));
+        assert_eq!(
+            store
+                .stored_project_incarnation("x")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            first,
+            "the stale id the moved state is filed under"
+        );
+        kv.delete("managed-sql-cred/x/pg/t").await.unwrap();
+        assert!(matches!(
+            store.reset_stale_incarnation("x").await,
+            Err(DeployError::Conflict(m)) if m.contains("managed-sql-owned/x/")
+        ));
+        kv.delete("managed-sql-owned/x/pg/t").await.unwrap();
+        store.reset_stale_incarnation("x").await.unwrap();
+        let fresh = store.project_incarnation("x").await.unwrap();
+        assert!(
+            fresh != first && fresh != "stale" && fresh.len() == 32,
+            "{fresh}"
+        );
+        assert!(
+            kv.list_prefix("managed-sql-cred/x/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.list_prefix("managed-sql-owned/x/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!crate::health_alert::held_records::snapshot().contains_key("stale-incarnation/x"));
+        assert!(
+            store.reset_stale_incarnation("x").await.is_err(),
+            "not stale any more"
+        );
+        store.put_project(&project_named("x", 20)).await.unwrap();
+        assert_eq!(
+            store.project_incarnation("x").await.unwrap(),
+            fresh,
+            "kept on update"
+        );
+
+        // A 0.77 delete WITHOUT a re-create, then a 0.78 create: the leftover check runs first,
+        // then the stale record is replaced by a fresh mint.
+        store.put_project(&project_named("y", 1)).await.unwrap();
+        let y1 = store.project_incarnation("y").await.unwrap();
+        kv.delete(&crate::project::pointer_key("y")).await.unwrap();
+        kv.put("managed-sql-cred/y/pg/t", b"old".to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.put_project(&project_named("y", 2)).await,
+            Err(DeployError::Conflict(_))
+        ));
+        kv.delete("managed-sql-cred/y/pg/t").await.unwrap();
+        store.put_project(&project_named("y", 2)).await.unwrap();
+        let y2 = store.project_incarnation("y").await.unwrap();
+        assert!(y2 != y1 && y2 != "stale", "{y2}");
+    }
+
+    /// Round 6 LOW-2: a token binds what the authorizer will see — grants normalized with the
+    /// policy. A legacy bare site target (`publisher:blog`) is the `default` project's
+    /// `default/blog`: no binding, and no "no such project" refusal; a project role on `blog`
+    /// binds project `blog`.
+    #[tokio::test]
+    async fn mint_bindings_follow_the_normalized_grants() {
+        use crate::authz::GrantedRole;
+        use crate::kv::MemoryKv;
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()));
+        let legacy = [GrantedRole::scoped("publisher", "blog")];
+        let (b, missing) = store.role_incarnation_bindings(&legacy).await.unwrap();
+        assert!(b.is_empty() && missing.is_empty(), "{b:?} {missing:?}");
+        store.put_project(&project_named("blog", 1)).await.unwrap();
+        let (b, _) = store.role_incarnation_bindings(&legacy).await.unwrap();
+        assert!(b.is_empty(), "still the default project's: {b:?}");
+        let (b, _) = store
+            .role_incarnation_bindings(&[GrantedRole::scoped("project_admin", "blog")])
+            .await
+            .unwrap();
+        assert_eq!(
+            b.get("blog"),
+            Some(&store.project_incarnation("blog").await.unwrap())
+        );
+    }
+
+    /// Round 7 (b): the unowned-data scan pages through the KV (a bounded `list_from` per page,
+    /// never the whole family in memory) and still finds a stranger past the first page.
+    #[tokio::test]
+    async fn unowned_scan_pages_past_the_first_page() {
+        use crate::kv::{KvStore, MemoryKv};
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        kv.put("project/default/site/blog", b"cfg".to_vec())
+            .await
+            .unwrap();
+        kv.put("hkv/blog/k", b"x".to_vec()).await.unwrap(); // un-migrated: bare default data
+        store.put_project(&project_named("shop", 1)).await.unwrap();
+        store
+            .set_site_config(ProjectRef::new("shop"), "web", &SiteConfig::default())
+            .await
+            .unwrap();
+        for i in 0..600 {
+            kv.put(&format!("hkv/shop/web/{i:04}"), b"own".to_vec())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.default_scope_name_collision("shop").await.unwrap(),
+            None
+        );
+        kv.put("hkv/shop/zzz/late", b"stranger".to_vec())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .default_scope_name_collision("shop")
+                .await
+                .unwrap()
+                .is_some_and(|m| m.contains("hkv/shop/zzz/late"))
+        );
+    }
+
+    /// A purger that reports a fixed first unowned item, and can be made to fail its purge.
+    struct Segments {
+        stored: std::collections::BTreeSet<String>,
+        bare: bool,
+        fail_purge: bool,
+    }
+    #[async_trait::async_trait]
+    impl ProjectDataPurger for Segments {
+        async fn purge_project_data(&self, _: &str, _: &PurgeScope) -> Result<usize, String> {
+            if self.fail_purge {
+                Err("object store unreachable".into())
+            } else {
+                Ok(0)
+            }
+        }
+        async fn project_data_remains(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        async fn first_unowned(
+            &self,
+            name: &str,
+            own: &std::collections::BTreeSet<String>,
+        ) -> Result<Option<String>, String> {
+            if self.bare {
+                return Ok(Some(format!("a bare `{name}` object")));
+            }
+            Ok(self
+                .stored
+                .iter()
+                .find(|s| !own.contains(*s))
+                .map(|s| format!("`{name}/{s}/` objects")))
+        }
+    }
+
+    /// HIGH (round 5): while the default-scope re-home is unfinished — the store un-migrated (the
+    /// default project's data at the bare `{family}{site}/…` spelling) or in migration 2's dual
+    /// soak (the bare copies still there) — a name equal to a default-project site shares that
+    /// site's data-plane keyspace. Such a project is neither created, nor deleted, nor purged, nor
+    /// counted for leftovers (each refused with a "finish the migration" error, nothing touched);
+    /// a non-colliding name is unaffected. Once the re-home is finalized, the name is free and a
+    /// purge of the project never touches the default project's (re-homed) data.
+    #[tokio::test]
+    async fn a_name_sharing_the_unfinished_default_scope_is_never_purged_or_created() {
+        use crate::kv::{KvStore, MemoryKv};
+        use crate::migrate::{SCHEMA_KEY, SchemaState};
+        let set_state = |kv: Arc<MemoryKv>, version: u32, unfinalized: Vec<u32>| async move {
+            let state = SchemaState {
+                version,
+                unfinalized,
+                ..Default::default()
+            };
+            kv.put(SCHEMA_KEY, serde_json::to_vec(&state).unwrap())
+                .await
+                .unwrap();
+        };
+        // Both unfinished layouts.
+        for dual in [false, true] {
+            let kv = Arc::new(MemoryKv::new());
+            let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+            // The default project's site `blog`, with guest data at the bare (un-re-homed) spelling.
+            kv.put("project/default/site/blog", b"cfg".to_vec())
+                .await
+                .unwrap();
+            kv.put("hkv/blog/k", b"default's data".to_vec())
+                .await
+                .unwrap();
+            if dual {
+                kv.put("hkv/default/blog/k", b"default's data".to_vec())
+                    .await
+                    .unwrap();
+                set_state(kv.clone(), 2, vec![2]).await;
+            }
+            assert!(
+                store.default_scope_rehome_unfinished().await.unwrap(),
+                "{dual}"
+            );
+            let refused = |r: Result<(), DeployError>, what: &str| match r {
+                Err(DeployError::Conflict(m)) => assert!(
+                    m.contains("boatramp migrate") && m.contains("`blog`"),
+                    "{what} ({dual}): {m}"
+                ),
+                other => panic!("{what} ({dual}) must be refused: {other:?}"),
+            };
+            refused(
+                store
+                    .put_project(&project_named("blog", 1))
+                    .await
+                    .map(|_| ()),
+                "create",
+            );
+            refused(
+                store
+                    .project_name_data_leftovers("blog", 8)
+                    .await
+                    .map(|_| ()),
+                "leftover count",
+            );
+            refused(store.purge_project("blog").await.map(|_| ()), "purge");
+            refused(
+                store.purge_project_data_plane("blog").await.map(|_| ()),
+                "data-plane purge",
+            );
+            refused(store.delete_project("blog").await.map(|_| ()), "delete");
+            assert_eq!(
+                kv.get("hkv/blog/k").await.unwrap().as_deref(),
+                Some(&b"default's data"[..]),
+                "nothing of the default project touched ({dual})"
+            );
+            // A name the default project does not use is unaffected.
+            store.put_project(&project_named("acme", 1)).await.unwrap();
+            // …but the default project gets no NEW site or workload named like it meanwhile.
+            let err = store
+                .set_site_config(ProjectRef::DEFAULT, "acme", &SiteConfig::default())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, DeployError::Conflict(m) if m.contains("boatramp migrate")),
+                "{err}"
+            );
+            store.purge_project("acme").await.unwrap();
+            // With no project of the name, a default site of any name is fine.
+            store
+                .set_site_config(ProjectRef::DEFAULT, "acme", &SiteConfig::default())
+                .await
+                .unwrap();
+
+            // Round 6 MEDIUM-1: the default project's FUNCTIONS live at the bare `fn/<function>`
+            // scope — project `fn`'s keyspace (a project that predates the `fn` reservation).
+            kv.put("hkv/fn/mailer/k", b"default function's data".to_vec())
+                .await
+                .unwrap();
+            kv.put("mq/fn/mailer/1", b"queued".to_vec()).await.unwrap();
+            let fn_project = project_named("fn", 1);
+            let fn_hash = fn_project.id();
+            kv.put(
+                &crate::project::spec_key(&fn_hash),
+                serde_json::to_vec(&fn_project).unwrap(),
+            )
+            .await
+            .unwrap();
+            kv.put(&crate::project::pointer_key("fn"), fn_hash.into_bytes())
+                .await
+                .unwrap();
+            let reserved = |r: Result<(), DeployError>, what: &str| match r {
+                Err(DeployError::Conflict(m)) => {
+                    assert!(m.contains("boatramp migrate"), "{what} ({dual}): {m}");
+                }
+                other => panic!("{what} ({dual}) must be refused: {other:?}"),
+            };
+            reserved(store.purge_project("fn").await.map(|_| ()), "purge fn");
+            reserved(store.delete_project("fn").await.map(|_| ()), "delete fn");
+            reserved(
+                store.project_name_data_leftovers("fn", 8).await.map(|_| ()),
+                "leftovers fn",
+            );
+            reserved(
+                store
+                    .default_scope_name_collision("_compute")
+                    .await
+                    .unwrap()
+                    .map_or(Ok(()), |m| {
+                        Err(DeployError::Conflict(format!("{m} boatramp migrate")))
+                    }),
+                "_compute",
+            );
+            assert!(kv.get("hkv/fn/mailer/k").await.unwrap().is_some());
+            assert!(kv.get("mq/fn/mailer/1").await.unwrap().is_some());
+
+            // Derived from the KEYS: a name no config lists, whose stored data no project owns
+            // (a default site deleted earlier, say), is refused too…
+            kv.put("hkv/ghost/k", b"default's".to_vec()).await.unwrap();
+            let err = store
+                .put_project(&project_named("ghost", 1))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, DeployError::Conflict(m) if m.contains("not attributable")),
+                "{err}"
+            );
+            // …while a live project's own site data attributes to it, and a stray second segment
+            // under it does not.
+            store.put_project(&project_named("shop", 1)).await.unwrap();
+            store
+                .set_site_config(ProjectRef::new("shop"), "web", &SiteConfig::default())
+                .await
+                .unwrap();
+            kv.put("hkv/shop/web/k", b"shop's".to_vec()).await.unwrap();
+            kv.put("hkv/shop/fn/f/k", b"shop's function".to_vec())
+                .await
+                .unwrap();
+            assert_eq!(
+                store.default_scope_name_collision("shop").await.unwrap(),
+                None
+            );
+            kv.put("mqgstate/shop/zzz/g", b"default's?".to_vec())
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .default_scope_name_collision("shop")
+                    .await
+                    .unwrap()
+                    .is_some_and(|m| m.contains("mqgstate/shop/zzz/g"))
+            );
+            kv.delete("mqgstate/shop/zzz/g").await.unwrap();
+            // The node's object store / SQL files count the same way.
+            store.set_project_data_purger(Arc::new(Segments {
+                stored: ["web".to_string(), "stray".to_string()].into(),
+                bare: false,
+                fail_purge: false,
+            }));
+            assert!(
+                store
+                    .default_scope_name_collision("shop")
+                    .await
+                    .unwrap()
+                    .is_some_and(|m| m.contains("shop/stray/"))
+            );
+            store.set_project_data_purger(Arc::new(Segments {
+                stored: Default::default(),
+                bare: true,
+                fail_purge: false,
+            }));
+            assert!(
+                store
+                    .default_scope_name_collision("shop")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            store.set_project_data_purger(Arc::new(Segments {
+                stored: Default::default(),
+                bare: false,
+                fail_purge: false,
+            }));
+
+            // Round 7 (a): the purge deletes ONLY the segments the check attributed to the project.
+            // Data written under another segment between the check and the purge (it may be the
+            // default project's) survives; the project's own does not.
+            let scope = store.project_purge_scope("shop").await.unwrap();
+            assert!(
+                matches!(&scope, PurgeScope::Segments(s) if s.contains("web") && s.contains("fn")),
+                "{scope:?}"
+            );
+            kv.put(
+                "hkv/shop/late/k",
+                b"default's, written after the check".to_vec(),
+            )
+            .await
+            .unwrap();
+            store.purge_project_scoped("shop", &scope).await.unwrap();
+            assert!(kv.get("hkv/shop/web/k").await.unwrap().is_none());
+            assert!(kv.get("hkv/shop/fn/f/k").await.unwrap().is_none());
+            assert!(
+                kv.get("hkv/shop/late/k").await.unwrap().is_some(),
+                "never wiped: not attributed at the check"
+            );
+            kv.delete("hkv/shop/late/k").await.unwrap();
+
+            // …and the project record goes only AFTER the data purge succeeded: a failing purge
+            // leaves the project (and its attribution) in place for a retry.
+            store.put_project(&project_named("shop", 2)).await.unwrap();
+            store.set_project_data_purger(Arc::new(Segments {
+                stored: Default::default(),
+                bare: false,
+                fail_purge: true,
+            }));
+            assert!(store.purge_project("shop").await.is_err());
+            assert!(
+                kv.get(&crate::project::pointer_key("shop"))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "the record outlives a failed data purge"
+            );
+            store.set_project_data_purger(Arc::new(Segments {
+                stored: Default::default(),
+                bare: false,
+                fail_purge: false,
+            }));
+            store.purge_project("shop").await.unwrap();
+        }
+
+        // Finalized: the bare copies are gone, the name is free, and the project's purge never
+        // touches the default project's re-homed data.
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        kv.put("project/default/site/blog", b"cfg".to_vec())
+            .await
+            .unwrap();
+        kv.put("hkv/default/blog/k", b"default's data".to_vec())
+            .await
+            .unwrap();
+        set_state(kv.clone(), 2, vec![]).await;
+        assert!(!store.default_scope_rehome_unfinished().await.unwrap());
+        store.put_project(&project_named("blog", 1)).await.unwrap();
+        kv.put("hkv/blog/web/k", b"the project's".to_vec())
+            .await
+            .unwrap();
+        store.purge_project("blog").await.unwrap();
+        assert!(kv.get("hkv/blog/web/k").await.unwrap().is_none());
+        assert!(kv.get("hkv/default/blog/k").await.unwrap().is_some());
+    }
+
+    /// LOW-3 (round 4): a FRESH read bypasses the read cache — an ownership decision never acts on
+    /// a value another writer has since changed behind the cache.
+    #[tokio::test]
+    async fn get_fresh_reads_through_the_cache() {
+        use crate::kv::{CachedKv, KvStore, MemoryKv};
+        let backing: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let cached = CachedKv::new(backing.clone(), 16);
+        backing.put("k", b"v1".to_vec()).await.unwrap();
+        assert_eq!(cached.get("k").await.unwrap().as_deref(), Some(&b"v1"[..]));
+        // Another writer (bypassing this cache) changes it.
+        backing.put("k", b"v2".to_vec()).await.unwrap();
+        assert_eq!(
+            cached.get("k").await.unwrap().as_deref(),
+            Some(&b"v1"[..]),
+            "cached"
+        );
+        assert_eq!(
+            cached.get_fresh("k").await.unwrap().as_deref(),
+            Some(&b"v2"[..])
+        );
+        backing.delete("k").await.unwrap();
+        assert_eq!(cached.get_fresh("k").await.unwrap(), None);
+        assert_eq!(
+            cached.get("k").await.unwrap(),
+            None,
+            "the cache was refreshed too"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_project_creation_gets_a_fresh_incarnation() {
+        use crate::kv::{KvStore, MemoryKv};
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+
+        assert_eq!(
+            store.project_incarnation("default").await.unwrap(),
+            "default"
+        );
+        assert_eq!(store.project_incarnation("acme").await.unwrap(), "implicit");
+
+        store.put_project(&project_named("acme", 10)).await.unwrap();
+        let first = store.project_incarnation("acme").await.unwrap();
+        assert_eq!(first.len(), 32, "128 random bits, hex: {first}");
+        assert!(!crate::project::is_legacy_class_incarnation(&first));
+        // Updating the record keeps it.
+        let mut updated = project_named("acme", 10);
+        updated.meta.display = "Acme".into();
+        store.put_project(&updated).await.unwrap();
+        assert_eq!(store.project_incarnation("acme").await.unwrap(), first);
+
+        assert!(store.delete_project("acme").await.unwrap());
+        assert_eq!(store.project_incarnation("acme").await.unwrap(), "implicit");
+        store.put_project(&project_named("acme", 20)).await.unwrap();
+        let second = store.project_incarnation("acme").await.unwrap();
+        assert_ne!(first, second, "a re-created project is a new incarnation");
+
+        // A record an older version wrote (no incarnation key) derives from its creation time.
+        kv.delete(&crate::project::incarnation_key("acme"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.project_incarnation("acme").await.unwrap(),
+            crate::project::legacy_incarnation(20)
+        );
+    }
+
+    /// HIGH-1 (round 3): a project cannot be created under a name that still has managed-database
+    /// security state from an earlier project (credentials, markers, leftover records, legacy
+    /// tombstones); a purge removes the live credentials, markers and legacy tombstones but KEEPS
+    /// the leftover records (they stand for databases that still exist).
+    #[tokio::test]
+    async fn creation_refuses_leftovers_and_purge_keeps_leftover_records() {
+        use crate::kv::{KvStore, MemoryKv};
+        let kv = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        for key in [
+            "managed-sql-cred/acme/pg/x",
+            "managed-sql-owned/acme/pg/x",
+            "managed-sql-orphan/acme/0123/db__deleted_1",
+            "tenant-tombstone/acme/db__deleted_0",
+        ] {
+            kv.put(key, b"v".to_vec()).await.unwrap();
+            let err = store
+                .put_project(&project_named("acme", 1))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, DeployError::Conflict(m) if m.contains(key)),
+                "{key}: {err}"
+            );
+            assert!(
+                kv.get(&crate::project::pointer_key("acme"))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "nothing created"
+            );
+            kv.delete(key).await.unwrap();
+        }
+        // A sibling name's state is not a leftover of `acme`.
+        kv.put("managed-sql-cred/acme2/pg/x", b"v".to_vec())
+            .await
+            .unwrap();
+        store.put_project(&project_named("acme", 1)).await.unwrap();
+
+        // Purge: live state + legacy tombstone go, the bound leftover record stays.
+        for key in [
+            "managed-sql-cred/acme/pg/x",
+            "managed-sql-owned/acme/pg/x",
+            "tenant-tombstone/acme/db__deleted_0",
+            "managed-sql-orphan/acme/0123/db__deleted_1",
+        ] {
+            kv.put(key, b"v".to_vec()).await.unwrap();
+        }
+        store.purge_project("acme").await.unwrap();
+        assert!(
+            kv.list_prefix("managed-sql-cred/acme/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.list_prefix("managed-sql-owned/acme/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.list_prefix("tenant-tombstone/acme/")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kv.get(&crate::project::incarnation_key("acme"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            kv.list_prefix("managed-sql-orphan/acme/").await.unwrap(),
+            vec!["managed-sql-orphan/acme/0123/db__deleted_1".to_string()]
+        );
+        assert!(
+            kv.get("managed-sql-cred/acme2/pg/x")
+                .await
+                .unwrap()
+                .is_some(),
+            "a sibling name is untouched"
         );
     }
 
@@ -8970,6 +11088,216 @@ mod tests {
         );
     }
 
+    /// Two-version safety: records written by a NEWER version (here: an extra tenancy key this build
+    /// refuses) are never silently skipped where skipping weakens a decision. A prune is REFUSED with
+    /// the keys named and NOTHING deleted (the undecodable function's component and the undecodable
+    /// live manifest's blobs used to be treated as garbage); a dry run lists them; the function
+    /// listing errors (the persona scan reads it fail-closed) while the lossy listing names them; the
+    /// project-delete cascade still names the function; a token whose metadata cannot be decoded can
+    /// still be revoked; workloads / databases / backend policy error instead of reading as absent.
+    #[tokio::test]
+    async fn undecodable_stored_records_are_never_silently_skipped() {
+        use crate::function::{Function, FunctionConfig, Lifecycle, Owner};
+        use crate::kv::MemoryKv;
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(MemStorage::default()), kv.clone());
+        let newer_tenancy = serde_json::json!({
+            "mode": "scoped", "column": "tenant_id",
+            "sources": [{"kind": "token", "claim": "tid", "namespacex": "idp-b"}],
+            "read": "own", "write": "own"
+        });
+
+        // A live function, then its record rewritten by a "newer version".
+        let component = sha256_hex(b"fn.wasm");
+        store
+            .put_blob(&component, once_bytes(b"fn.wasm"))
+            .await
+            .unwrap();
+        let f = Function::new(
+            "svc",
+            Owner::Project("default".into()),
+            &component,
+            FunctionConfig::default(),
+            Lifecycle::Independent,
+            1,
+        );
+        store.put_function(ProjectRef::DEFAULT, &f).await.unwrap();
+        let fkey = crate::function::keys::meta("default", "svc");
+        let mut rec: serde_json::Value =
+            serde_json::from_slice(&kv.get(&fkey).await.unwrap().unwrap()).unwrap();
+        rec["config"]["tenancy"] = newer_tenancy.clone();
+        kv.put(&fkey, serde_json::to_vec(&rec).unwrap())
+            .await
+            .unwrap();
+
+        // A live (activated) site deployment, then its manifest rewritten likewise.
+        let page = sha256_hex(b"page");
+        store.put_blob(&page, once_bytes(b"page")).await.unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(
+            "index.html".to_string(),
+            FileEntry {
+                hash: page.clone(),
+                size: 4,
+                content_type: None,
+                variants: BTreeMap::new(),
+            },
+        );
+        let id = store
+            .put_manifest(&Manifest {
+                files,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .activate(ProjectRef::DEFAULT, "web", &id)
+            .await
+            .unwrap();
+        let mkey = keys::manifest(&id);
+        let mut man: serde_json::Value =
+            serde_json::from_slice(&kv.get(&mkey).await.unwrap().unwrap()).unwrap();
+        man["config"]["handlers"] = serde_json::json!([{
+            "route": "/api/*", "component": "app.wasm", "tenancy": newer_tenancy
+        }]);
+        kv.put(&mkey, serde_json::to_vec(&man).unwrap())
+            .await
+            .unwrap();
+
+        // An unreferenced blob — garbage either way.
+        let junk = sha256_hex(b"junk");
+        store.put_blob(&junk, once_bytes(b"junk")).await.unwrap();
+
+        // Prune (round 3, MEDIUM-1): the held records are JSON, so everything they could reference
+        // is KEPT and the prune RUNS — one unreadable record no longer stops it for everything else.
+        let report = store.collect_garbage(true).await.expect("prune runs");
+        assert!(
+            report.undecodable_records.contains(&fkey)
+                && report.undecodable_records.contains(&mkey),
+            "{:?}",
+            report.undecodable_records
+        );
+        assert!(
+            store.has_blob(&component).await.unwrap(),
+            "function component kept"
+        );
+        assert!(store.has_blob(&page).await.unwrap(), "live site file kept");
+        assert!(kv.get(&mkey).await.unwrap().is_some(), "live manifest kept");
+        assert!(
+            !store.has_blob(&junk).await.unwrap(),
+            "real garbage reclaimed"
+        );
+
+        // A held record that is not even JSON: nothing it references can be read, so the prune
+        // REFUSES (nothing deleted) — until an operator acknowledges it.
+        let junk2 = sha256_hex(b"junk2");
+        store.put_blob(&junk2, once_bytes(b"junk2")).await.unwrap();
+        let opaque = crate::function::keys::meta("default", "opaque");
+        kv.put(&opaque, b"\xff\x00 not json".to_vec())
+            .await
+            .unwrap();
+        let err = store
+            .collect_garbage(true)
+            .await
+            .expect_err("prune refused on an opaque record");
+        assert!(
+            matches!(&err, DeployError::UndecodableRecords { keys, .. } if keys == &vec![opaque.clone()]),
+            "{err}"
+        );
+        assert!(store.has_blob(&junk2).await.unwrap(), "nothing deleted");
+        store
+            .acknowledge_undecodable(&opaque, "planted by a restore; dealt with")
+            .await
+            .unwrap();
+        store
+            .collect_garbage(true)
+            .await
+            .expect("an acknowledged record no longer holds the prune");
+        assert!(!store.has_blob(&junk2).await.unwrap());
+        assert!(store.has_blob(&component).await.unwrap(), "still kept");
+        // An acknowledgement only ever applies to a record that does not decode.
+        assert!(matches!(
+            store
+                .acknowledge_undecodable(&mkey.replace(&id, "missing"), "")
+                .await,
+            Err(DeployError::NotFound(_))
+        ));
+        kv.delete(&opaque).await.unwrap();
+        // The authoritative referenced set errors too.
+        assert!(store.referenced_blobs(&GcOptions::default()).await.is_err());
+
+        // Function listing: strict errors, lossy names the key, cascade names the function.
+        assert!(matches!(
+            store.list_stored_functions(ProjectRef::DEFAULT).await,
+            Err(DeployError::UndecodableRecords { .. })
+        ));
+        let (ok, bad) = store
+            .list_stored_functions_lossy(ProjectRef::DEFAULT)
+            .await
+            .unwrap();
+        assert!(ok.is_empty() && bad == vec![fkey.clone()]);
+        assert_eq!(
+            store
+                .stored_function_names(ProjectRef::DEFAULT)
+                .await
+                .unwrap(),
+            vec!["svc".to_string()]
+        );
+
+        // A token whose metadata this build cannot decode is still revocable.
+        kv.put(
+            &crate::authz::token_meta_key("rev-abc123"),
+            b"{\"from\":\"the future\"}".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(store.revoke_token("rev-abc").await.unwrap());
+        assert!(
+            kv.get(&crate::authz::revoked_key("rev-abc123"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Desired-state / quota / policy records: an error, never a partial or absent view.
+        kv.put(
+            &crate::compute::workload_key("default", "w"),
+            b"{\"x\":1}".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .list_compute_workloads(ProjectRef::DEFAULT)
+                .await
+                .is_err()
+        );
+        kv.put(
+            &keys::project_database(ProjectRef::DEFAULT, "db"),
+            b"{\"x\":1}".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .list_project_databases(ProjectRef::DEFAULT)
+                .await
+                .is_err()
+        );
+        kv.put(
+            &keys::project_config(ProjectRef::DEFAULT, "backend_policy"),
+            b"{\"forbid\":\"not-a-list\"}".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .get_project_backend_policy(ProjectRef::DEFAULT)
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn verify_blobs_detects_a_dead_function_reference() {
         // A live function references a component that is MISSING from the backend (the identity-404
@@ -10280,6 +12608,47 @@ mod tests {
                 "a wildcard-covered host must be kept: {k}"
             );
         }
+    }
+
+    /// A present-but-undecodable per-host tenant-context store is an ERROR for every read that feeds
+    /// the `domain` tenant source (it used to read as an EMPTY map, silently unbinding the hosts).
+    #[tokio::test]
+    async fn a_corrupt_site_context_store_is_an_error_not_empty() {
+        use crate::kv::MemoryKv;
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let acme = ProjectRef::new("acme");
+        let mut cfg = live_cfg("shop.example.com", &[]);
+        cfg.domains
+            .contexts
+            .insert("tenant.example.net".to_string(), "t".to_string());
+        store.set_site_config(acme, "shop", &cfg).await.unwrap();
+        let read = store.get_site_config(acme, "shop").await.unwrap().unwrap();
+        assert_eq!(
+            read.domains
+                .contexts
+                .get("tenant.example.net")
+                .map(String::as_str),
+            Some("t")
+        );
+
+        kv.put(
+            &keys::site_contexts(acme, "shop"),
+            b"\xff not json".to_vec(),
+        )
+        .await
+        .unwrap();
+        let err = store
+            .get_site_config(acme, "shop")
+            .await
+            .expect_err("corrupt contexts are an error");
+        assert!(err.to_string().contains("tenant contexts"), "{err}");
+        assert!(
+            store
+                .remove_site_context(acme, "shop", "tenant.example.net")
+                .await
+                .is_err()
+        );
     }
 
     /// Fail-closed on a CORRUPT `sitecontexts/<site>` store (Security review FINDING 1): a live

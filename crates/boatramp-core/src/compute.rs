@@ -4221,6 +4221,11 @@ pub struct ReconcileReport {
     pub pulling: usize,
     /// Per-action failures (the pass continues past them; retried next tick).
     pub errors: Vec<String>,
+    /// Workloads HELD this pass: their stored record cannot be decoded by this build (e.g. written
+    /// by a newer version during a rolling upgrade / after a rollback). Their replicas are left
+    /// running and their IPs kept; they are neither scheduled nor preempted until readable again.
+    /// `project/workload` per entry (an operator-facing report).
+    pub held: Vec<String>,
 }
 
 /// The cooldown (seconds) before a **failed/timed-out image pull** is re-attempted by the
@@ -4480,10 +4485,16 @@ impl PullCoordinator {
     /// nor a detached pull task. The `backend` dimension of the key is ignored here: a workload
     /// is kept alive by matching `(project, workload, spec_id)`, so a same-pass backend choice
     /// never prunes a still-valid pull.
-    fn retain_live(&self, live: &BTreeSet<(String, String, String)>) {
+    fn retain_live(
+        &self,
+        live: &BTreeSet<(String, String, String)>,
+        held: &BTreeSet<(String, String)>,
+    ) {
         let mut slots = self.inner.slots.lock().expect("pull coordinator mutex");
         slots.retain(|k, slot| {
-            let keep = live.contains(&(k.project.clone(), k.workload.clone(), k.spec_id.clone()));
+            // A HELD workload's (undecodable) active spec is unknown: keep every slot it has.
+            let keep = live.contains(&(k.project.clone(), k.workload.clone(), k.spec_id.clone()))
+                || held.contains(&(k.project.clone(), k.workload.clone()));
             if !keep && let PullSlot::InProgress { task, .. } = slot {
                 task.abort();
             }
@@ -5431,8 +5442,48 @@ pub async fn reconcile_once(
     // node config compose into this catalog at the server wiring (a thin follow-on).
     let catalog = PriorityClassCatalog::builtin();
 
-    // Every project's workloads (compute is project-scoped in 0.2.0), fetched once.
-    let mut workloads = deploy.list_compute_workloads_all().await?;
+    // Every project's workloads (compute is project-scoped in 0.2.0), fetched once. A record this
+    // build cannot decode never fails the pass for another project: it is HELD (see below).
+    let listing = deploy.list_compute_workloads_all().await?;
+    let mut workloads = listing.rows;
+    // HELD workloads: desired state unknown, so touch nothing — their replicas are charged against
+    // capacity (never double-booked), every replica's IP stays reserved (as if parked), the pull
+    // GC keeps their slots, and they are left out of placement + preemption entirely.
+    let mut held_states: Vec<ObservedInstance> = Vec::new();
+    let mut held_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    // Every held record raises the node-health `undecodable_records` alert while it stays held.
+    crate::health_alert::held_records::report(
+        "compute-reconcile",
+        listing.held.iter().map(|h| h.key.clone()),
+    );
+    for h in &listing.held {
+        tracing::error!(
+            project = %h.project,
+            workload = %h.name,
+            key = %h.key,
+            "compute: workload record cannot be decoded by this build (newer version?) — HELD: \
+             replicas left running, volumes + IPs kept, not scheduled",
+        );
+        report.held.push(format!("{}/{}", h.project, h.name));
+        held_keys.insert((h.project.clone(), h.name.clone()));
+        match deploy
+            .list_replica_states(ProjectRef::new(&h.project), &h.name)
+            .await
+        {
+            Ok(states) => held_states.extend(states),
+            Err(e) => report.errors.push(format!(
+                "{}/{}: held workload's replica states unreadable: {e}",
+                h.project, h.name
+            )),
+        }
+    }
+    for state in &held_states {
+        parked_keys.push((
+            state.handle.project.clone(),
+            state.handle.workload.clone(),
+            state.handle.replica,
+        ));
+    }
     // Each project's CURRENT priority-class ceiling (the operator per-project cap), fetched once
     // and shared by BOTH the priority-ordered placement sort and the preemption engine. The
     // ceiling is authoritative at RECONCILE, not only at the write path: a class stored while the
@@ -5523,7 +5574,7 @@ pub async fn reconcile_once(
                 )
             })
             .collect();
-        pull.retain_live(&live);
+        pull.retain_live(&live, &held_keys);
     }
 
     // BIN-PACKING PRE-PASS. Seed one shared remaining-capacity ledger for the whole pass:
@@ -5577,6 +5628,28 @@ pub async fn reconcile_once(
                 .await?;
                 capacity.reserve(state.node, res);
             }
+        }
+        // A HELD workload's running replicas still occupy their nodes: charge them (by their own
+        // launched spec, else the fail-safe floor) so nothing else is placed onto that capacity.
+        for state in &held_states {
+            if state.phase != ReplicaPhase::Running
+                || matches!(
+                    state.readiness,
+                    Readiness::LaunchFailed { .. } | Readiness::Preempted { .. }
+                )
+            {
+                continue;
+            }
+            let res = running_replica_reservation(
+                deploy,
+                &mut spec_res_cache,
+                state,
+                None,
+                tuning.unresolved_reservation,
+                &mut report,
+            )
+            .await?;
+            capacity.reserve(state.node, res);
         }
     }
 
@@ -7058,15 +7131,33 @@ async fn launch_with_artifact(
     // A hand-set operator literal that WINS is NOT recorded (provenance, not name). This
     // reuses the exact distinction the fold already makes; see [`RedactionSet`].
     let mut redaction = RedactionSet::new();
+    // A binding-contributed value that cannot reach the workload — a second binding injecting the
+    // same name, or an operator literal for it — is never dropped SILENTLY: such specs are refused
+    // at `PUT …/compute` now (`ComputeSpec::validate_binding_env`), but one stored before keeps
+    // running as it did (the first value wins) and raises an alert naming the variables, so the
+    // operator fixes the spec instead of the workload dying on upgrade.
+    let mut applied: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut unreachable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (k, v) in extra_env {
+        if let Some(prev) = applied.get(k.as_str()) {
+            if *prev != v.as_str() {
+                unreachable.insert(k.clone());
+            }
+            continue;
+        }
+        applied.insert(k.as_str(), v.as_str());
         match spec.env.get(k) {
             // Operator templated this var — take the rendered (secret-sourced) value.
-            Some(existing) if existing.contains("{{") => {
+            Some(existing) if crate::compute::is_env_template(existing) => {
                 spec.env.insert(k.clone(), v.clone());
                 redaction.push(v.clone());
             }
             // Hand-set literal — operator wins, keep it (NOT secret-sourced).
-            Some(_) => {}
+            Some(existing) => {
+                if existing != v {
+                    unreachable.insert(k.clone());
+                }
+            }
             // Unset — inject the binding default (secret-sourced).
             None => {
                 spec.env.insert(k.clone(), v.clone());
@@ -7074,6 +7165,23 @@ async fn launch_with_artifact(
             }
         }
     }
+    if !unreachable.is_empty() {
+        tracing::error!(
+            %project,
+            %workload,
+            vars = ?unreachable,
+            "compute bindings inject env vars that collide (with another binding or an `env` \
+             literal): only the first value reaches the workload — give each binding its own \
+             `url_env` (the spec is refused if set again as it is)"
+        );
+    }
+    crate::health_alert::held_records::report(
+        &format!(
+            "{}{project}/{workload}",
+            crate::health_alert::COMPUTE_ENV_COLLISION_SOURCE
+        ),
+        unreachable,
+    );
     // Carry this workload's PROJECT redaction opt-out preference (loaded once per workload by
     // the reconcile from the deploy store). Advisory — the backend honors it only under the
     // node-global admission gate (see `RedactionSet::project_opt_out` / `should_redact`).
@@ -9091,6 +9199,64 @@ mod tests {
         );
     }
 
+    /// A stored spec (pre-0.78) whose bindings inject the same env var twice keeps launching as it
+    /// did — the first value wins, nothing dies on upgrade — but the dropped binding value is never
+    /// silent: the `compute_env_collision` alert names the variables (and clears once fixed). Equal
+    /// duplicates (the same shim URL from two bindings) are not a collision.
+    #[tokio::test]
+    async fn colliding_binding_env_keeps_the_first_value_and_alerts() {
+        let backend = RedactionCaptureBackend::default();
+        let s = spec(1, 128);
+        let source = format!(
+            "{}acme/uploads",
+            crate::health_alert::COMPUTE_ENV_COLLISION_SOURCE
+        );
+        let extra_env = vec![
+            ("BOATRAMP_BLOB_URL".to_string(), "http://shim".to_string()),
+            (
+                "BOATRAMP_BLOB_URL_AUTH_TOKEN".to_string(),
+                "tok-a".to_string(),
+            ),
+            ("BOATRAMP_BLOB_URL".to_string(), "http://shim".to_string()),
+            (
+                "BOATRAMP_BLOB_URL_AUTH_TOKEN".to_string(),
+                "tok-b".to_string(),
+            ),
+        ];
+        launch_one(
+            &backend, "acme", "uploads", 0, 1, None, &s, "spec-a", &extra_env, None, None, false,
+            None,
+        )
+        .await
+        .expect("still launches");
+        let env = backend.env.lock().unwrap().clone();
+        assert_eq!(
+            env.get("BOATRAMP_BLOB_URL_AUTH_TOKEN").map(String::as_str),
+            Some("tok-a"),
+            "first value kept"
+        );
+        let held = crate::health_alert::held_records::snapshot();
+        assert_eq!(
+            held.get(&source)
+                .map(|k| k.iter().cloned().collect::<Vec<_>>()),
+            Some(vec!["BOATRAMP_BLOB_URL_AUTH_TOKEN".to_string()]),
+            "only the colliding (different-valued) var is reported"
+        );
+        // Fixed (distinct url_env per binding): the alert clears.
+        let fixed = vec![
+            ("A_URL".to_string(), "http://shim".to_string()),
+            ("A_URL_AUTH_TOKEN".to_string(), "tok-a".to_string()),
+            ("B_URL".to_string(), "http://shim".to_string()),
+            ("B_URL_AUTH_TOKEN".to_string(), "tok-b".to_string()),
+        ];
+        launch_one(
+            &backend, "acme", "uploads", 0, 1, None, &s, "spec-b", &fixed, None, None, false, None,
+        )
+        .await
+        .expect("launch");
+        assert!(!crate::health_alert::held_records::snapshot().contains_key(&source));
+    }
+
     /// `launch_one` carries the per-project redaction OPT-OUT preference onto the
     /// `LaunchRequest.redaction` so a backend can compose the two-tier decision. Plumbing
     /// test: the reconcile loads the per-project setting once and passes it here; this binds
@@ -10744,6 +10910,95 @@ mod tests {
             "http://127.0.0.1:9090",
             "the stored endpoint must FOLLOW the drifted live port (the gateway routes to it)"
         );
+    }
+
+    /// One project's workload record that this build cannot decode (a mixed-version rolling
+    /// upgrade / rollback) never halts compute fleet-wide: the pass still reconciles every OTHER
+    /// project's workloads, and the undecodable one is HELD — reported, its replicas neither
+    /// stopped nor their state deleted, never rescheduled.
+    #[tokio::test]
+    async fn an_undecodable_workload_is_held_and_never_halts_the_fleet() {
+        let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
+        let hash = deploy.put_compute_spec(&spec(1, 128)).await.unwrap();
+        let wl = |name: &str, replicas: u32| ComputeWorkload {
+            version: 1,
+            name: name.into(),
+            active: hash.clone(),
+            replicas,
+            placement: Default::default(),
+            priority: Default::default(),
+        };
+        let acme = crate::project::ProjectRef::new("acme");
+        deploy
+            .set_compute_workload(acme, &wl("held", 2))
+            .await
+            .unwrap();
+        let nodes = vec![fake_node()];
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), Arc::new(FakeBackend));
+        let policy = BackendPolicy::default();
+        let run = || {
+            reconcile_once(
+                &deploy,
+                &backends,
+                &nodes,
+                &policy,
+                &AlwaysActive,
+                None,
+                None,
+                None,
+                None,
+                BinPackTuning::default(),
+                None,
+            )
+        };
+        let r = run().await.unwrap();
+        assert_eq!(r.launched, 2, "{:?}", r.errors);
+        // A newer version rewrites acme's record in a shape this build cannot decode, and asks
+        // for ZERO replicas — which this build must not act on.
+        deploy
+            .kv()
+            .put(
+                &crate::compute::workload_key("acme", "held"),
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 9, "name": "held", "active": hash, "replicas": "zero"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Another tenant's workload still converges.
+        deploy
+            .set_compute_workload(crate::project::ProjectRef::DEFAULT, &wl("other", 1))
+            .await
+            .unwrap();
+        let r = run()
+            .await
+            .expect("one undecodable record never fails the pass");
+        assert_eq!(r.held, vec!["acme/held".to_string()]);
+        assert_eq!((r.launched, r.stopped), (1, 0), "{:?}", r.errors);
+        assert_eq!(
+            deploy
+                .list_replica_states(acme, "held")
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "the held workload's replicas are untouched"
+        );
+        assert_eq!(
+            deploy
+                .list_replica_states(crate::project::ProjectRef::DEFAULT, "other")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // The listing isolates it; the project's own strict listing still names it.
+        let all = deploy.list_compute_workloads_all().await.unwrap();
+        assert!(all.is_held("acme", "held"));
+        assert_eq!(all.held[0].active.as_deref(), Some(hash.as_str()));
+        assert!(deploy.list_compute_workloads(acme).await.is_err());
     }
 
     #[tokio::test]

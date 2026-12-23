@@ -35,6 +35,9 @@ pub enum Error {
          — re-run with -y/--yes to confirm"
     )]
     DropNotConfirmed(String),
+    /// A destructive `db leftovers` verb was invoked without `-y/--yes`.
+    #[error("`db leftovers {0}` is destructive — re-run with -y/--yes to confirm")]
+    LeftoverNotConfirmed(&'static str),
     /// `ensure --wait` observed the database end in a `provision_failed` readiness: a
     /// post-launch action failed. The reconcile keeps retrying, but the operator asked to
     /// wait, so this is surfaced as a non-zero exit with the server's reason.
@@ -101,6 +104,45 @@ enum DbCommand {
         /// The database binding name (defaults to the project's `default` database).
         #[arg(long = "db", default_value = "default")]
         db: String,
+    },
+    /// Managed-database LEFTOVERS on this node (`System·Admin`, node-global): databases a
+    /// project delete soft-deleted (recoverable during the grace window), teardowns that failed,
+    /// and records this version cannot decode — each bound to the project incarnation that left
+    /// it. A project cannot be created under a name that still has one.
+    Leftovers {
+        #[command(subcommand)]
+        what: LeftoversWhat,
+    },
+}
+
+/// `db leftovers …` verbs.
+#[derive(Debug, clap::Subcommand)]
+enum LeftoversWhat {
+    /// List every leftover (key, project, incarnation, kind, database, when it is due).
+    Ls,
+    /// Destroy a leftover NOW: drop its database, roles (or a Single tenant's volume) and the
+    /// credentials it holds. IRREVERSIBLE; requires `-y/--yes`.
+    Reap {
+        /// The leftover key, as `db leftovers ls` prints it.
+        key: String,
+        /// Confirm the irreversible drop.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+    },
+    /// Restore a soft-deleted database into its project — only into the SAME project incarnation
+    /// that deleted it (a later project of the same name can never take it over).
+    Recover {
+        /// The leftover key, as `db leftovers ls` prints it.
+        key: String,
+    },
+    /// Delete the leftover RECORD only, leaving whatever it stands for untouched (for a record
+    /// dealt with by hand, or one this version cannot decode). Requires `-y/--yes`.
+    Forget {
+        /// The leftover key, as `db leftovers ls` prints it.
+        key: String,
+        /// Confirm.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
     },
 }
 
@@ -253,6 +295,12 @@ pub enum DbOutput {
         config_applied: bool,
         replicas_restarted: usize,
     },
+    /// `db leftovers ls` — every managed-database leftover on the node.
+    Leftovers {
+        leftovers: Vec<boatramp_core::sql::LeftoverInfo>,
+    },
+    /// `db leftovers reap|recover|forget <key>` — done.
+    LeftoverDone { action: String, key: String },
 }
 
 impl crate::output::Rendered for DbOutput {
@@ -487,6 +535,50 @@ impl crate::output::Rendered for DbOutput {
                 }
                 Ok(())
             }
+            Self::Leftovers { leftovers } => {
+                if leftovers.is_empty() {
+                    return writeln!(w, "no managed-database leftovers");
+                }
+                for l in leftovers {
+                    writeln!(w, "{}", l.key)?;
+                    writeln!(
+                        w,
+                        "  {} — project `{}` (incarnation {}), database `{}` on `{}`{}",
+                        l.kind,
+                        l.project,
+                        if l.incarnation.is_empty() {
+                            "unbound"
+                        } else {
+                            &l.incarnation
+                        },
+                        l.database,
+                        l.compute,
+                        if l.aside.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (renamed aside to `{}`)", l.aside)
+                        }
+                    )?;
+                    if l.kind != "undecodable" {
+                        writeln!(
+                            w,
+                            "  left at {}, reaper acts at {}{}",
+                            l.deleted_at,
+                            l.due_at,
+                            if l.recoverable {
+                                " — recoverable (`db leftovers recover`)"
+                            } else {
+                                ""
+                            }
+                        )?;
+                    }
+                    if !l.error.is_empty() {
+                        writeln!(w, "  last error: {}", l.error)?;
+                    }
+                }
+                Ok(())
+            }
+            Self::LeftoverDone { action, key } => writeln!(w, "{action}: {key}"),
             Self::Restart {
                 name,
                 workload,
@@ -558,7 +650,34 @@ pub async fn run(args: DbArgs, config: &ProjectConfig) -> Result<DbOutput> {
             validate_name(&db)?;
             restart(&cp, &db).await
         }
+        DbCommand::Leftovers { what } => match what {
+            LeftoversWhat::Ls => Ok(DbOutput::Leftovers {
+                leftovers: cp.db_leftovers().await?,
+            }),
+            LeftoversWhat::Reap { key, yes } => {
+                if !yes {
+                    return Err(Error::LeftoverNotConfirmed("reap"));
+                }
+                leftover_action(&cp, "reap", key).await
+            }
+            LeftoversWhat::Recover { key } => leftover_action(&cp, "recover", key).await,
+            LeftoversWhat::Forget { key, yes } => {
+                if !yes {
+                    return Err(Error::LeftoverNotConfirmed("forget"));
+                }
+                leftover_action(&cp, "forget", key).await
+            }
+        },
     }
+}
+
+/// `db leftovers reap|recover|forget <key>`.
+async fn leftover_action(cp: &ControlPlane, action: &str, key: String) -> Result<DbOutput> {
+    cp.db_leftover_action(action, &key).await?;
+    Ok(DbOutput::LeftoverDone {
+        action: action.to_string(),
+        key,
+    })
 }
 
 /// `db ensure user <name> --database <db>` — ensure a login role, printing a freshly

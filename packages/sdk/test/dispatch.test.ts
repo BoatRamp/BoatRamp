@@ -90,6 +90,12 @@ describe("declared triggers", () => {
     resetRegistry();
     expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("boatramp:stripe-secret")] }, () => "")).not.toThrow();
     resetRegistry();
+    const w = handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("boatramp:s", { toleranceSecs: 300 })] }, () => "");
+    expect(w.triggers).toEqual([{ on: "webhook", secret_env: "boatramp:s", timestamp_tolerance_secs: 300 }]);
+    resetRegistry();
+    expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("boatramp:s", { toleranceSecs: 0 })] }, () => "")).toThrow(/replay window/);
+    expect(() => handler({ route: "POST /", authorize: "trigger", triggers: [trigger.webhook("boatramp:s", { toleranceSecs: 1.5 })] }, () => "")).toThrow(/replay window/);
+    resetRegistry();
     expect(() => handler({ route: "POST /", authorize: "trigger(ftp)" }, () => "")).toThrow(/cron, queue, blob or webhook/);
     expect(() => http(() => "", { authorize: "trigger", triggers: [trigger.queue("jobs")] })).not.toThrow();
   });

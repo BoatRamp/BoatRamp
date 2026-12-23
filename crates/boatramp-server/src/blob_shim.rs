@@ -78,7 +78,6 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use base64::Engine as _;
 use boatramp_core::blob_backends::BlobBackends;
 use boatramp_core::compute::{
     BindingKind, ComputeBinding, ComputeBindingResolver, SurfaceContribution,
@@ -88,7 +87,6 @@ use boatramp_core::project::{
 };
 use boatramp_core::{ByteStream, ObjectMeta, PutMeta, Storage, StorageError};
 use futures::StreamExt as _;
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -143,6 +141,9 @@ struct BlobScope {
     container: Option<String>,
 }
 
+/// The token → (scope, incarnation binding it was minted under) registry.
+type Registry = HashMap<[u8; 32], (BlobScope, crate::shim_token::ShimBinding)>;
+
 /// The shim's token → resolved [`BlobScope`] registry, shared with the HTTP handlers.
 ///
 /// The registry is keyed on `SHA-256(salt ∥ token)`, never the raw bearer token, so token
@@ -151,7 +152,7 @@ struct BlobScope {
 /// Security review — defense-in-depth atop the already-unguessable HMAC token).
 #[derive(Clone)]
 pub struct BlobShim {
-    registry: Arc<RwLock<HashMap<[u8; 32], BlobScope>>>,
+    registry: Arc<RwLock<Registry>>,
     salt: [u8; 32],
     /// Per-object PUT ceiling in bytes (`0` = unlimited); a larger write is refused `413`.
     max_object_bytes: u64,
@@ -196,9 +197,14 @@ impl BlobShim {
 
     /// Register a bearer `token` for an already-resolved, site-scoped `scope`.
     /// Idempotent: re-registering the same token replaces the mapping.
-    async fn register(&self, token: &str, scope: BlobScope) {
+    async fn register(
+        &self,
+        token: &str,
+        scope: BlobScope,
+        binding: crate::shim_token::ShimBinding,
+    ) {
         let key = self.key(token);
-        self.registry.write().await.insert(key, scope);
+        self.registry.write().await.insert(key, (scope, binding));
     }
 
     /// Drop a token when its workload replica is torn down.
@@ -215,12 +221,15 @@ impl BlobShim {
     async fn authenticate(&self, token: Option<&str>) -> Option<BlobScope> {
         let reg = self.registry.read().await;
         if let Some(t) = token
-            && let Some(scope) = reg.get(&self.key(t)).cloned()
+            && let Some((scope, binding)) = reg.get(&self.key(t)).cloned()
         {
-            return Some(scope);
+            drop(reg);
+            // Admitted only while the token's project still has the incarnation it was minted
+            // under (see `crate::shim_token`).
+            return binding.still_current().await.then_some(scope);
         }
         if blob_mutation().as_deref() == Some("admit_unmatched") {
-            return reg.values().next().cloned();
+            return reg.values().next().map(|(scope, _)| scope.clone());
         }
         None
     }
@@ -254,7 +263,7 @@ pub struct BlobShimResolver {
     provider: Arc<dyn BlobBackends>,
     shim: BlobShim,
     base_url: String,
-    secret: [u8; 32],
+    tokens: crate::shim_token::ShimTokens,
     /// The optional **direct-S3 STS minter** (PLAN-compute-managed-resources Phase 3) + its
     /// lease TTL (seconds). `Some` ⇒ a `--bind blob:<container>` ALSO gets short-lived
     /// `TempCredentials` so an off-the-shelf S3 client talks DIRECTLY to R2/Tigris (`AWS_*` env
@@ -297,10 +306,19 @@ impl BlobShimResolver {
             provider,
             shim,
             base_url,
-            secret,
+            tokens: crate::shim_token::ShimTokens::new(secret),
             #[cfg(feature = "blob-upload")]
             blob_minter: None,
         }
+    }
+
+    /// Mix each project's INCARNATION (read from `kv`) into the tokens this resolver mints, so a
+    /// project deleted and created again never re-issues the earlier project's token (see
+    /// [`crate::shim_token`]).
+    #[must_use]
+    pub fn with_incarnations(mut self, kv: Arc<dyn boatramp_core::kv::KvStore>) -> Self {
+        self.tokens.set_incarnations(kv);
+        self
     }
 
     /// Attach the direct-S3 STS minter + its lease TTL + the operator per-object size ceiling.
@@ -314,34 +332,6 @@ impl BlobShimResolver {
     ) -> Self {
         self.blob_minter = minter.map(|m| (m, max_ttl_secs, max_bytes_ceiling));
         self
-    }
-
-    /// A deterministic, unguessable bearer token for one `(project, workload, replica,
-    /// binding)` — `HMAC-SHA256(secret, project ∥ workload ∥ name ∥ replica ∥ kind)`.
-    /// Identical derivation to the sql-shim's, so a blob and a sql binding on the same
-    /// replica mint DISTINCT tokens (the `kind` byte differs).
-    fn token(
-        &self,
-        project: &str,
-        workload: &str,
-        replica: u32,
-        binding: &ComputeBinding,
-    ) -> String {
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.secret).expect("hmac accepts any key len");
-        for part in [
-            project.as_bytes(),
-            workload.as_bytes(),
-            binding.name.as_bytes(),
-        ] {
-            mac.update(part);
-            mac.update(&[0]);
-        }
-        mac.update(&replica.to_le_bytes());
-        // A STABLE discriminant byte — never `format!("{:?}", kind)`, which would silently rotate
-        // every live token if the enum were reordered/renamed.
-        mac.update(&[binding.kind.stable_tag()]);
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
     }
 
     /// The [`BlobScope`] for a `blob` binding on this `(project, workload)` — the ONE confined
@@ -428,8 +418,8 @@ impl ComputeBindingResolver for BlobShimResolver {
             let Some(scope) = self.scope(project, workload, binding) else {
                 continue;
             };
-            let token = self.token(project, workload, replica, binding);
-            self.shim.register(&token, scope).await;
+            let (token, shim_binding) = self.tokens.mint(project, workload, replica, binding).await;
+            self.shim.register(&token, scope, shim_binding).await;
             let url_env = binding.url_env();
             env.push((url_env.clone(), self.base_url.clone()));
             env.push((format!("{url_env}_AUTH_TOKEN"), token));
@@ -464,7 +454,7 @@ impl ComputeBindingResolver for BlobShimResolver {
             let Some(scope) = self.scope(project, workload, binding) else {
                 continue;
             };
-            let token = self.token(project, workload, replica, binding);
+            let (token, shim_binding) = self.tokens.mint(project, workload, replica, binding).await;
             let url_env = binding.url_env();
             out.defaults.push((url_env.clone(), self.base_url.clone()));
             out.defaults
@@ -488,7 +478,7 @@ impl ComputeBindingResolver for BlobShimResolver {
                 .await;
             // Register the HMAC capability LAST: `register` consumes `scope`, which the STS path above
             // borrows. Order is immaterial to correctness (both populate maps before `out` returns).
-            self.shim.register(&token, scope).await;
+            self.shim.register(&token, scope, shim_binding).await;
         }
         out
     }
@@ -503,7 +493,12 @@ impl ComputeBindingResolver for BlobShimResolver {
         for binding in bindings {
             if binding.kind == BindingKind::Blob {
                 self.shim
-                    .deregister(&self.token(project, workload, replica, binding))
+                    .deregister(
+                        &self
+                            .tokens
+                            .release(project, workload, replica, binding)
+                            .await,
+                    )
                     .await;
             }
         }
@@ -698,6 +693,7 @@ pub async fn spawn_blob_shim(
     shim_url: Option<String>,
     max_object_bytes: Option<u64>,
     mint_slot: BlobMintSlot,
+    incarnations: Option<Arc<dyn boatramp_core::kv::KvStore>>,
 ) -> Option<Arc<dyn ComputeBindingResolver>> {
     let blob = blob?;
     let base_url = shim_url?;
@@ -732,7 +728,10 @@ pub async fn spawn_blob_shim(
             return None;
         }
     }
-    let resolver = BlobShimResolver::new(blob, shim, base_url, secret);
+    let mut resolver = BlobShimResolver::new(blob, shim, base_url, secret);
+    if let Some(kv) = incarnations {
+        resolver = resolver.with_incarnations(kv);
+    }
     // Attach the direct-S3 STS minter (PLAN-compute-managed-resources Phase 3), when wired. Without
     // the `blob-upload` feature `mint_slot` is `()` and there is no minter to attach.
     #[cfg(feature = "blob-upload")]

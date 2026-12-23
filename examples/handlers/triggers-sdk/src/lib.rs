@@ -9,7 +9,7 @@ use boatramp_sdk::{Ctx, Request, Response, kv};
     cron("* * * * *"),
     queue("jobs"),
     blob("uploads/"),
-    webhook("BR_TRIGGERS_WEBHOOK_SECRET"),
+    webhook("boatramp:triggers-webhook", tolerance_secs = 300),
 ])]
 fn on_trigger(_ctx: Ctx, req: Request) -> Response {
     // `authorize = "trigger"` already guaranteed a host-fired request; record which kind.

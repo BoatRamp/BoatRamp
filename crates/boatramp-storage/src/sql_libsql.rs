@@ -637,8 +637,138 @@ impl LibsqlSqlBackends {
     }
 }
 
+/// How many `.db` files are under `root` (recursively).
+fn walk_count_db_files(root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                walk_count_db_files(&p)
+            } else {
+                usize::from(p.extension().is_some_and(|x| x == "db"))
+            }
+        })
+        .sum()
+}
+
 #[async_trait]
 impl SqlBackends for LibsqlSqlBackends {
+    async fn purge_project(
+        &self,
+        project: &str,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<usize, SqlError> {
+        boatramp_core::project::validate_resource_name("project", project)
+            .map_err(|e| SqlError::Other(e.to_string()))?;
+        if project == boatramp_core::project::DEFAULT_PROJECT {
+            return Err(SqlError::Other(
+                "the default project's databases are never purged".to_string(),
+            ));
+        }
+        // Drop the cached handles first, so nothing keeps the files open (or re-creates them).
+        let in_scope = |site: &str| -> bool {
+            let Some(rest) = site.strip_prefix(&format!("{project}/")) else {
+                return false;
+            };
+            match only {
+                None => true,
+                Some(segs) => segs.contains(rest.split('/').next().unwrap_or("")),
+            }
+        };
+        self.cache
+            .lock()
+            .await
+            .retain(|(site, _), _| !in_scope(site));
+        match &self.mode {
+            // Every database of the project lives under `{dir}/{project}/` (the identity is
+            // `"<project>/<site>"`), so the directory IS the project's SQL data — or, narrowed,
+            // each `{dir}/{project}/<seg>.db` (+ sidecars) and `{dir}/{project}/<seg>/`.
+            Mode::Local { dir } => {
+                let root = dir.join(project);
+                let remove_dir = |path: &Path| -> Result<usize, SqlError> {
+                    let count = walk_count_db_files(path);
+                    match std::fs::remove_dir_all(path) {
+                        Ok(()) => Ok(count),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                        Err(e) => Err(SqlError::other(e)),
+                    }
+                };
+                let Some(segs) = only else {
+                    return remove_dir(&root);
+                };
+                let mut removed = 0;
+                for seg in segs {
+                    for suffix in [".db", ".db-wal", ".db-shm"] {
+                        match std::fs::remove_file(root.join(format!("{seg}{suffix}"))) {
+                            Ok(()) => removed += usize::from(suffix == ".db"),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(SqlError::other(e)),
+                        }
+                    }
+                    removed += remove_dir(&root.join(seg))?;
+                }
+                Ok(removed)
+            }
+            // A sqld namespace is derived from the site identity through a DNS-safe token, so a
+            // project's namespaces cannot be enumerated from the name alone; they are dropped
+            // per site by the operator (documented residual).
+            Mode::Remote { .. } => Ok(0),
+        }
+    }
+
+    async fn project_databases(&self, project: &str) -> Result<Vec<String>, SqlError> {
+        match &self.mode {
+            Mode::Local { dir }
+                if boatramp_core::project::validate_resource_name("project", project).is_ok() =>
+            {
+                let root = dir.join(project);
+                Ok(if root.exists() {
+                    vec![root.display().to_string()]
+                } else {
+                    Vec::new()
+                })
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    async fn first_unowned_scope_item(
+        &self,
+        name: &str,
+        own: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<String>, SqlError> {
+        let Mode::Local { dir } = &self.mode else {
+            return Ok(None);
+        };
+        if boatramp_core::project::validate_resource_name("project", name).is_err() {
+            return Ok(None);
+        }
+        let bare = dir.join(format!("{name}.db"));
+        if bare.exists() {
+            return Ok(Some(bare.display().to_string()));
+        }
+        // Streamed (read_dir), stopping at the first stranger.
+        if let Ok(entries) = std::fs::read_dir(dir.join(name)) {
+            for entry in entries.flatten() {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                let seg = if entry.path().is_dir() {
+                    file.clone()
+                } else {
+                    // `<seg>.db` and its `-wal` / `-shm` sidecars belong to `<seg>`.
+                    file.split(".db").next().unwrap_or(&file).to_string()
+                };
+                if !own.contains(&seg) {
+                    return Ok(Some(entry.path().display().to_string()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn database(
         &self,
         project: &str,

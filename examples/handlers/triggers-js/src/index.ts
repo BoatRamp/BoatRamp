@@ -9,7 +9,7 @@ handler(
   {
     route: "POST /",
     authorize: "trigger",
-    triggers: [trigger.cron("* * * * *"), trigger.queue("jobs"), trigger.blob("uploads/"), trigger.webhook("BR_TRIGGERS_WEBHOOK_SECRET")],
+    triggers: [trigger.cron("* * * * *"), trigger.queue("jobs"), trigger.blob("uploads/"), trigger.webhook("boatramp:triggers-webhook", { toleranceSecs: 300 })],
   },
   (_ctx, req) => {
     const kind = hostTrigger(req) ?? "none";

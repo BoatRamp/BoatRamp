@@ -382,6 +382,7 @@ mod tests {
 
     fn scope(target: S3Target, perms: Vec<S3Perm>, constraints: S3Constraints) -> S3SessionScope {
         S3SessionScope {
+            incarnation: None,
             project: "default".into(),
             site: "blog".into(),
             container: "photos".into(),

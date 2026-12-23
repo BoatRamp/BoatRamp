@@ -233,6 +233,18 @@ async fn construens_selfheal_preserves_live_until_swap_live() {
     .await;
 
     // === 1. Provision the Shared tenant through the SHIPPED path (derived roles + live db). ===
+    // Managed databases are only provisioned for a CREATED project: record the tenant first.
+    deploy
+        .put_project(&boatramp_core::project::Project {
+            version: 1,
+            name: TENANT.into(),
+            created_at: 1,
+            meta: Default::default(),
+            config: Default::default(),
+            secrets_ref: None,
+        })
+        .await
+        .expect("create the tenant's project record");
     provision_tenant(&deploy, &kv, &envelope, &binding, TENANT, "")
         .await
         .expect("provision construens tenant");

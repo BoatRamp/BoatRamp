@@ -53,6 +53,7 @@ mod blob_ref;
 pub mod blob_shim;
 pub mod kv_shim;
 pub mod messaging_shim;
+mod shim_token;
 pub mod sql_shim;
 #[cfg(feature = "oidc")]
 pub(crate) use admin_api::auth_exchange;
@@ -63,10 +64,10 @@ pub(crate) use admin_api::{
     compute_dev_bind_blob, compute_dev_bind_messaging, compute_dns, compute_dns_resolve,
     compute_exec, compute_ipam, compute_netdiag, compute_reap, compute_reconcile, compute_restart,
     compute_set_health, compute_status, create_deployment, current_deployment, database_status,
-    declare_database, delete_compute, delete_compute_volume, delete_operator_registry_auth,
-    delete_project_backend_policy, delete_project_log_redaction, delete_project_tenancy,
-    delete_site, drop_database, drop_user, ensure_database, ensure_user, get_compute,
-    get_daemon_config, get_database, get_deployment, get_project_backend_policy,
+    db_leftover_action, db_leftovers_list, declare_database, delete_compute, delete_compute_volume,
+    delete_operator_registry_auth, delete_project_backend_policy, delete_project_log_redaction,
+    delete_project_tenancy, delete_site, drop_database, drop_user, ensure_database, ensure_user,
+    get_compute, get_daemon_config, get_database, get_deployment, get_project_backend_policy,
     get_project_log_redaction, get_project_tenancy, get_site_config, invalidate_cache,
     kv_stratum_read, kv_stratum_write, list_aliases, list_compute, list_compute_volumes,
     list_databases, list_deployments, list_operator_registry_auth, list_sites, migrate_apply,
@@ -75,7 +76,8 @@ pub(crate) use admin_api::{
     put_daemon_config, put_project_tenancy, put_site_config, remove_alias, repair_apply,
     repair_dry_run, restart_database, rollback_daemon_config, scrub_blobs, set_alias,
     set_operator_registry_auth, set_project_backend_policy, set_project_log_redaction, sql_exec,
-    sql_move, sql_ping, sql_query, sql_status,
+    sql_move, sql_ping, sql_query, sql_status, undecodable_ack, undecodable_ack_withdraw,
+    undecodable_acks_list,
 };
 #[cfg(feature = "handlers")]
 pub(crate) use admin_api::{
@@ -715,6 +717,10 @@ struct HandlerRuntimeInner {
     /// at each in-project enforcement point via [`HandlerRuntimeInner::project_tenancy_knobs`];
     /// **unset / a project not listed ⇒ the node base** (today's behavior). Set once at startup.
     #[cfg(feature = "handlers")]
+    /// Whether a credential minted before project incarnations existed (a target capability with no
+    /// audience incarnation) is still honoured on a pre-0.78 project — the `honour_unbound_tokens`
+    /// posture knob. Unset ⇒ the 0.78 default (on).
+    honour_unbound_credentials: std::sync::OnceLock<bool>,
     tenancy_posture_overrides: std::sync::OnceLock<
         Arc<std::collections::BTreeMap<String, boatramp_core::security::ResolvedProjectTenancy>>,
     >,
@@ -1163,6 +1169,7 @@ impl HandlerRuntime {
                 blob_upload_cloud_minter: std::sync::OnceLock::new(),
                 #[cfg(feature = "handlers")]
                 tenancy_posture_overrides: std::sync::OnceLock::new(),
+                honour_unbound_credentials: std::sync::OnceLock::new(),
                 #[cfg(feature = "handlers")]
                 delivery_config: std::sync::OnceLock::new(),
                 #[cfg(feature = "run-streaming")]
@@ -1993,6 +2000,16 @@ impl HandlerRuntime {
         }
     }
 
+    /// Wire the `honour_unbound_tokens` posture knob: whether a target capability minted before
+    /// project incarnations existed is still redeemed on a pre-0.78 project. Set once at startup;
+    /// unset ⇒ the 0.78 default (on).
+    #[cfg(feature = "handlers")]
+    pub fn set_honour_unbound_credentials(&self, honour: bool) {
+        if let Some(inner) = self.inner.as_ref() {
+            let _ = inner.honour_unbound_credentials.set(honour);
+        }
+    }
+
     /// Wire per-project tenancy/capability posture overrides (Gap 4a): project name → the resolved
     /// knobs (fleet base ⊕ the operator's `[security.projects.<p>]` override). A project not in the
     /// map uses the node base ([`set_tenancy_posture`](Self::set_tenancy_posture) +
@@ -2106,6 +2123,7 @@ impl HandlerRuntime {
                 signer: signer.clone(),
                 secret: cfg.secret.clone(),
                 config: cfg.face.clone(),
+                incarnations: Some(inner.kv.clone()),
             });
         Some((minter, cfg.max_ttl_secs, cfg.max_bytes_ceiling))
     }
@@ -2314,9 +2332,14 @@ impl HandlerRuntime {
         let projects = deploy.discover_projects().await.unwrap_or_default();
         for project_name in &projects {
             let project = boatramp_core::project::ProjectRef::new(project_name);
-            let Ok(fns) = deploy.list_stored_functions(project).await else {
+            // A report: list the decodable functions, and name (never silently drop) any record
+            // this build cannot decode.
+            let Ok((fns, undecodable)) = deploy.list_stored_functions_lossy(project).await else {
                 continue;
             };
+            for key in &undecodable {
+                tracing::warn!(%key, "async status: a stored function record this build cannot decode");
+            }
             for function in fns {
                 let key = async_shard_key_function(project_name, &function.name);
                 if !inner.async_shard_owns(deploy, &key).await {
@@ -3239,6 +3262,12 @@ pub struct ServerOptions {
     /// fail-closed (no desired workload + container gone) before any destroy. Wired by the
     /// node with the compute backends + store.
     pub compute_reaper: Option<Arc<dyn boatramp_core::compute::ComputeReaper>>,
+    /// The managed-database LEFTOVER verbs (list / reap / recover / forget the soft-deleted
+    /// databases and failed teardowns bound to the incarnation that left them). Backs
+    /// `/api/compute/maintenance/db-leftovers{,/reap,/recover,/forget}` (System·Admin,
+    /// `is_compute_maintenance_path`); `None` ⇒ `501`. Wired by the node when a secrets envelope
+    /// is present.
+    pub managed_db_leftovers: Option<Arc<dyn boatramp_core::sql::ManagedDbLeftovers>>,
     /// U14 cross-node scale-to-zero snapshot store. Used by the project force-delete cascade to
     /// sweep a purged tenant's parked snapshots (`csnap/<project>/`) — guest-RAM images that may
     /// hold secrets/PII — so they never orphan in Storage after the tenant is gone (`purge_project`
@@ -4471,7 +4500,16 @@ fn deploy_error_response(err: DeployError) -> Response {
     let body = match &err {
         DeployError::Storage(
             StorageError::BackendRead { .. } | StorageError::Backend(_) | StorageError::Io(_),
-        ) => "backend unavailable\n".to_string(),
+        )
+        | DeployError::Kv(_) => "backend unavailable\n".to_string(),
+        // A stored record this build cannot decode: the keys (which can name ANOTHER tenant's
+        // project / workload, e.g. on a cross-project listing) and the decode detail stay in the
+        // WARN above — the client gets a generic message.
+        DeployError::UndecodableRecords { .. } | DeployError::Serde(_) => {
+            "a stored record could not be read by this server version; the operator has the \
+             details in the server log\n"
+                .to_string()
+        }
         _ => format!("{err}\n"),
     };
     (status, body).into_response()
@@ -4536,6 +4574,117 @@ mod drain_tests {
 #[path = "../../boatramp-handlers/tests/common/js_fixture.rs"]
 mod js_fixture;
 
+/// Test support shared by every test module of this crate, whatever its features.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+
+    use boatramp_core::deploy::DeployStore;
+    use boatramp_core::kv::KvStore;
+    use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, StorageError};
+    use futures::StreamExt as _;
+
+    /// Create a project record for each of `names` (each with a fresh incarnation) and return the
+    /// project incarnation bindings a role token minted now for them carries.
+    pub(crate) async fn create_projects(
+        kv: &Arc<dyn KvStore>,
+        names: &[&str],
+    ) -> std::collections::BTreeMap<String, String> {
+        let deploy = DeployStore::new(Arc::new(MemStorage::default()), kv.clone());
+        let mut out = std::collections::BTreeMap::new();
+        for name in names {
+            if deploy.get_project(name).await.unwrap().is_none() {
+                deploy
+                    .put_project(&boatramp_core::project::Project {
+                        version: 1,
+                        name: (*name).to_string(),
+                        created_at: 1,
+                        meta: Default::default(),
+                        config: Default::default(),
+                        secrets_ref: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            out.insert(
+                (*name).to_string(),
+                deploy.project_incarnation(name).await.unwrap(),
+            );
+        }
+        out
+    }
+
+    #[derive(Default)]
+    pub(crate) struct MemStorage {
+        objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl boatramp_core::Storage for MemStorage {
+        async fn get(&self, key: &str) -> Result<GetObject, StorageError> {
+            let bytes = self
+                .objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| StorageError::NotFound(key.to_string()))?;
+            let body: ByteStream =
+                futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed();
+            Ok(GetObject {
+                meta: ObjectMeta {
+                    key: key.to_string(),
+                    ..Default::default()
+                },
+                body,
+            })
+        }
+        async fn get_range(
+            &self,
+            key: &str,
+            _: u64,
+            _: Option<u64>,
+        ) -> Result<GetObject, StorageError> {
+            self.get(key).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            mut body: ByteStream,
+            _: PutMeta,
+        ) -> Result<ObjectMeta, StorageError> {
+            use futures::StreamExt;
+            let mut buf = Vec::new();
+            while let Some(chunk) = body.next().await {
+                buf.extend_from_slice(&chunk?);
+            }
+            self.objects.lock().unwrap().insert(key.to_string(), buf);
+            Ok(ObjectMeta {
+                key: key.to_string(),
+                ..Default::default()
+            })
+        }
+        async fn head(&self, key: &str) -> Result<ObjectMeta, StorageError> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|_| ObjectMeta {
+                    key: key.to_string(),
+                    ..Default::default()
+                })
+                .ok_or_else(|| StorageError::NotFound(key.to_string()))
+        }
+        async fn delete(&self, key: &str) -> Result<(), StorageError> {
+            self.objects.lock().unwrap().remove(key);
+            Ok(())
+        }
+        async fn list(&self, _: &str) -> Result<Vec<ObjectMeta>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+}
+
 #[cfg(all(test, feature = "handlers"))]
 mod tests {
     use super::*;
@@ -4580,6 +4729,33 @@ mod tests {
     /// PUBLIC serve/dispatch response body; it collapses to a coarse reason (the operator
     /// still gets the full detail in the WARN log). The surgical collapse must not touch
     /// the deterministic, caller-facing variants (e.g. `NotFound` keeps its message + 404).
+    /// A stored record this build cannot decode answers a GENERIC public body: the keys (which can
+    /// name another tenant's project / workload) and the decode detail stay in the server log.
+    #[tokio::test]
+    async fn deploy_error_response_hides_undecodable_record_keys() {
+        for err in [
+            DeployError::UndecodableRecords {
+                what: "project \"othertenant\" compute workloads".into(),
+                keys: vec!["project/othertenant/compute/secretworkload".into()],
+            },
+            DeployError::Serde("unknown field `secretfield` at project/othertenant".into()),
+        ] {
+            let resp = deploy_error_response(err);
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains("could not be read"), "{body}");
+            for leak in ["othertenant", "secretworkload", "secretfield"] {
+                assert!(
+                    !body.contains(leak),
+                    "public body leaked `{leak}`: {body:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn deploy_error_response_hides_backend_internals_from_the_public_body() {
         // The new granular read fault, carrying would-be-leaky backend metadata.
@@ -5737,80 +5913,12 @@ mod tests {
 
     use boatramp_core::kv::{KvStore, MemoryKv};
     use boatramp_core::messaging::{LogMessaging, Messaging};
-    use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, StorageError};
+    use boatramp_core::{ByteStream, StorageError};
 
     const EVENT_CONSUMER: &[u8] =
         include_bytes!("../../boatramp-handlers/tests/fixtures/event-consumer.wasm");
 
-    #[derive(Default)]
-    pub(crate) struct MemStorage {
-        objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl boatramp_core::Storage for MemStorage {
-        async fn get(&self, key: &str) -> Result<GetObject, StorageError> {
-            let bytes = self
-                .objects
-                .lock()
-                .unwrap()
-                .get(key)
-                .cloned()
-                .ok_or_else(|| StorageError::NotFound(key.to_string()))?;
-            let body: ByteStream =
-                futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed();
-            Ok(GetObject {
-                meta: ObjectMeta {
-                    key: key.to_string(),
-                    ..Default::default()
-                },
-                body,
-            })
-        }
-        async fn get_range(
-            &self,
-            key: &str,
-            _: u64,
-            _: Option<u64>,
-        ) -> Result<GetObject, StorageError> {
-            self.get(key).await
-        }
-        async fn put(
-            &self,
-            key: &str,
-            mut body: ByteStream,
-            _: PutMeta,
-        ) -> Result<ObjectMeta, StorageError> {
-            use futures::StreamExt;
-            let mut buf = Vec::new();
-            while let Some(chunk) = body.next().await {
-                buf.extend_from_slice(&chunk?);
-            }
-            self.objects.lock().unwrap().insert(key.to_string(), buf);
-            Ok(ObjectMeta {
-                key: key.to_string(),
-                ..Default::default()
-            })
-        }
-        async fn head(&self, key: &str) -> Result<ObjectMeta, StorageError> {
-            self.objects
-                .lock()
-                .unwrap()
-                .get(key)
-                .map(|_| ObjectMeta {
-                    key: key.to_string(),
-                    ..Default::default()
-                })
-                .ok_or_else(|| StorageError::NotFound(key.to_string()))
-        }
-        async fn delete(&self, key: &str) -> Result<(), StorageError> {
-            self.objects.lock().unwrap().remove(key);
-            Ok(())
-        }
-        async fn list(&self, _: &str) -> Result<Vec<ObjectMeta>, StorageError> {
-            Ok(Vec::new())
-        }
-    }
+    pub(crate) use crate::test_support::{MemStorage, create_projects};
 
     /// Seed `storage` with `content` at the raw guest key `hblob/{site}/{container}/{object}` — the
     /// exact key `read_object_through_guest_binding` reads back, so a per-project isolation test can
@@ -8763,6 +8871,8 @@ mod tests {
                 domain_context: domain.map(str::to_string),
                 target_handle: None,
                 capability_anchor: None,
+                project_incarnation: boatramp_core::project::DEFAULT_INCARNATION.into(),
+                honour_unbound: true,
             }))
         };
 
@@ -9100,6 +9210,8 @@ mod tests {
             domain_context: Some("tenant_B".into()),
             target_handle: None,
             capability_anchor: None,
+            project_incarnation: boatramp_core::project::DEFAULT_INCARNATION.into(),
+            honour_unbound: true,
         }));
 
         let out = crate::graphql_gateway::execute(&plan, &router, &serde_json::json!({})).await;
@@ -9552,8 +9664,18 @@ mod tests {
         let settled = poll_invocation_settled(&deploy, acme, "worker", "inv1").await;
         // The invocation settled Succeeded **in `acme`** …
         assert_eq!(settled.status, InvocationStatus::Succeeded);
-        // … metered in `acme` …
-        let metering = deploy.get_metering(acme, "worker").await.unwrap().unwrap();
+        // … metered in `acme` … The drain meters only AFTER its settle CAS wins (a stale outcome is
+        // never metered), so the metering write trails the observable `Succeeded` by a scheduling
+        // gap that widens under contention: poll for it (same hang-guard as the settle poll).
+        let mut metering = None;
+        for _ in 0..600 {
+            metering = deploy.get_metering(acme, "worker").await.unwrap();
+            if metering.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let metering = metering.expect("the settled invocation is metered in `acme`");
         assert_eq!(metering.invocations, 1);
         // … and nothing leaked into `default` (no record, no metering there).
         assert!(

@@ -675,6 +675,36 @@ pub fn force_rls_sweep_ddl(kind: ExternalSqlKind) -> Vec<String> {
     }
 }
 
+/// A query listing which of a tenant's provisioning objects ALREADY EXIST on the shared server:
+/// its database and its login / owner roles. One text column, one row per existing object (an
+/// empty result means none exists). The adoption guard runs this BEFORE any provisioning DDL for
+/// a tenant this node holds no credential for — so a database / role left behind by a previous
+/// owner of the same derived name (a project deleted without a completed deprovision) is never
+/// adopted: provisioning would otherwise re-password the old roles to the NEW tenant's
+/// credentials and hand it the old tenant's data.
+pub fn existing_tenant_objects_sql(
+    kind: ExternalSqlKind,
+    database: &str,
+    role: &str,
+    owner_role: &str,
+) -> String {
+    let (db, r, o) = (
+        quote_literal(kind, database),
+        quote_literal(kind, role),
+        quote_literal(kind, owner_role),
+    );
+    match kind {
+        ExternalSqlKind::Postgres => format!(
+            "SELECT datname::text FROM pg_database WHERE datname = {db} \
+             UNION ALL SELECT rolname::text FROM pg_roles WHERE rolname IN ({r}, {o})"
+        ),
+        ExternalSqlKind::Mysql => format!(
+            "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = {db} \
+             UNION ALL SELECT User FROM mysql.user WHERE User IN ({r}, {o})"
+        ),
+    }
+}
+
 /// Ordered, **idempotent** DDL to create a tenant's isolated database + login
 /// role. `db` and `role` are already-derived names (see [`tenant_db_name`] /
 /// [`tenant_role_name`]); `password` is the role's login password (hex in
@@ -1412,6 +1442,24 @@ pub fn drop_dynamic_role_ddl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_tenant_objects_sql_probes_the_db_and_both_roles_quoted() {
+        let pg = existing_tenant_objects_sql(
+            ExternalSqlKind::Postgres,
+            "appdb_acme",
+            "pg_role'x",
+            "owner",
+        );
+        assert!(
+            pg.contains("FROM pg_database WHERE datname = 'appdb_acme'"),
+            "{pg}"
+        );
+        assert!(pg.contains("rolname IN ('pg_role''x', 'owner')"), "{pg}");
+        let my = existing_tenant_objects_sql(ExternalSqlKind::Mysql, "appdb_acme", "r", "o");
+        assert!(my.contains("SCHEMA_NAME = 'appdb_acme'"), "{my}");
+        assert!(my.contains("mysql.user WHERE User IN ('r', 'o')"), "{my}");
+    }
     use std::collections::HashSet;
 
     // ---- escape-hatch containment (v0.7.0 name-allowlist gate G6) ---------
