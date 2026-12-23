@@ -45,6 +45,98 @@ let
   defaultConfig = pkgs.writeText "boatramp.cfg" ''
     (serve: (addr: "127.0.0.1:8080", data_dir: "/var/lib/boatramp/data"))
   '';
+
+  # Every VM gate runs on a SHARED, oversubscribed CI pool (nested VMs + builds on one host), so
+  # the guest must TOLERATE heavy CPU steal, and a VM that dies must say how. Imported into every
+  # node by `mkBoatrampVmTest`.
+  stressTolerantGuest =
+    { lib, pkgs, ... }:
+    {
+      # Starvation (steal) may stall the guest for a long time; that must stay a delay, never a
+      # self-inflicted reboot. (These are the kernel defaults, pinned so nothing flips them.)
+      boot.kernelParams = [
+        "softlockup_panic=0"
+        "hung_task_panic=0"
+        "panic_on_warn=0"
+      ];
+      boot.kernel.sysctl = {
+        "kernel.softlockup_panic" = 0;
+        "kernel.hung_task_panic" = 0;
+      };
+      # dhcpcd manages every interface by default, including each short-lived container veth
+      # and bridge — and dhcpcd 10.3.2 use-after-frees a removed interface in its IPv6
+      # neighbour-discovery expiry (SIGSEGV + a core dump each time: 38 crash/restart/core-dump
+      # cycles in one export-import run on a 1-vCPU guest). Keep it to the VM's own NICs.
+      networking.dhcpcd.denyInterfaces = [
+        "veth*"
+        "docker*"
+        "br-*"
+        "vth-*"
+        "cth-*"
+      ];
+      # A heartbeat on the console every 15 s: load, CPU pressure and the steal counter, so a run
+      # that dies shows whether the guest was alive and how starved it was right up to the end.
+      systemd.services.vm-heartbeat = {
+        wantedBy = [ "multi-user.target" ];
+        path = [
+          pkgs.coreutils
+          pkgs.gawk
+        ];
+        serviceConfig.Restart = "always";
+        script = ''
+          while true; do
+            steal=$(awk '/^cpu /{print $9}' /proc/stat)
+            echo "vm-heartbeat: load=[$(cut -d' ' -f1-3 /proc/loadavg)] steal_ticks=$steal psi_cpu=[$(head -n1 /proc/pressure/cpu 2>/dev/null)]" > /dev/kmsg
+            sleep 15
+          done
+        '';
+      };
+    };
+
+  # Prepended to every VM gate's test script: when a machine call fails because the VM went
+  # away (the driver's shell socket hit EOF / a broken pipe), report HOW qemu ended before the
+  # driver's cleanup kills it — its exit status distinguishes a guest reset or poweroff (0: the
+  # driver runs qemu with -no-reboot, and a triple fault prints nothing in the guest), an
+  # external kill (negative: the signal) and a qemu error (positive).
+  postmortemPreamble = ''
+    def _vm_postmortem(m, err):
+        proc = getattr(m, "process", None)
+        rc = None
+        if proc is not None:
+            try:
+                rc = proc.wait(timeout=20)
+            except Exception:
+                rc = proc.poll()
+        if rc is None:
+            how = "qemu is still running (the shell connection broke, not the VM)"
+        elif rc == 0:
+            how = "qemu exited cleanly: the guest reset or powered off (-no-reboot; a triple fault prints nothing in the guest)"
+        elif rc < 0:
+            how = f"qemu was killed by signal {-rc} (from outside the VM: OOM killer, runner teardown, ...)"
+        else:
+            how = f"qemu exited with error status {rc} (see its stderr above)"
+        m.log(f"VM POSTMORTEM ({type(err).__name__}: {err}): qemu exit status {rc}: {how}")
+        tail = getattr(m, "full_console_log", [])[-40:]
+        m.log("VM POSTMORTEM: last guest console lines:\n" + "\n".join(tail))
+
+    def _vm_watch(m):
+        orig = m.execute
+
+        def execute(*args, **kwargs):
+            try:
+                return orig(*args, **kwargs)
+            # A dead VM surfaces as a broken pipe, or as a truncated reply (bad base64 / an
+            # empty status line → ValueError).
+            except (BrokenPipeError, ConnectionResetError, EOFError, ValueError) as err:
+                _vm_postmortem(m, err)
+                raise
+
+        setattr(m, "execute", execute)
+
+    for _m in machines:
+        _vm_watch(_m)
+
+  '';
 in
 {
   # Docker-in-VM that TOLERATES a loaded nested-VM first boot. Import it (instead of a bare
@@ -88,38 +180,57 @@ in
       services ? { },
       testScript,
       kind ? "gate",
+      # The driver's whole-test deadline in seconds (null = the driver default, 1 h). A long
+      # serial suite on a shared, oversubscribed pool needs room well beyond its quiet-host time.
+      globalTimeout ? null,
     }:
     assert lib.assertMsg (
       kind == "gate" || kind == "bench"
     ) ''mkBoatrampVmTest ("${name}"): kind must be "gate" or "bench", got "${kind}"'';
-    pkgs.testers.runNixOSTest {
-      inherit name testScript;
-      nodes = {
-        machine =
-          { lib, ... }:
-          {
-            # The boatramp service module + the caller's extra machine-node module.
-            # `services` can override the defaults below (it is a full module), e.g.
-            # `services.boatramp.enable = false;` for a bench that only needs the VM,
-            # or `environment.systemPackages = [ driver ];` to ship a load driver.
-            imports = [
-              boatrampModule
-              services
-            ];
-            # Point the service straight at the flake-built binary (the overlay
-            # pins `nixpkgs.overlays`, which `runNixOSTest` already sets — so the
-            # package is wired directly rather than through the overlay).
-            services.boatramp = {
-              enable = lib.mkDefault true;
-              package = lib.mkDefault boatrampPackage;
-              configFile = lib.mkDefault defaultConfig;
-            };
-            virtualisation = lib.mkMerge [
-              (lib.mkIf (cores != null) { cores = cores; })
-              (lib.mkIf (memoryMB != null) { memorySize = memoryMB; })
-            ];
-          };
+    pkgs.testers.runNixOSTest (
+      {
+        inherit name;
+        testScript = postmortemPreamble + testScript;
       }
-      // extraNodes;
-    };
+      // lib.optionalAttrs (globalTimeout != null) { inherit globalTimeout; }
+      // {
+        nodes = {
+          machine =
+            { lib, ... }:
+            {
+              # The boatramp service module + the caller's extra machine-node module.
+              # `services` can override the defaults below (it is a full module), e.g.
+              # `services.boatramp.enable = false;` for a bench that only needs the VM,
+              # or `environment.systemPackages = [ driver ];` to ship a load driver.
+              imports = [
+                boatrampModule
+                stressTolerantGuest
+                services
+              ];
+              # Point the service straight at the flake-built binary (the overlay
+              # pins `nixpkgs.overlays`, which `runNixOSTest` already sets — so the
+              # package is wired directly rather than through the overlay).
+              services.boatramp = {
+                enable = lib.mkDefault true;
+                package = lib.mkDefault boatrampPackage;
+                configFile = lib.mkDefault defaultConfig;
+              };
+              virtualisation = lib.mkMerge [
+                (lib.mkIf (cores != null) { cores = cores; })
+                (lib.mkIf (memoryMB != null) { memorySize = memoryMB; })
+              ];
+            };
+        }
+        // lib.mapAttrs (
+          _: node:
+          { ... }:
+          {
+            imports = [
+              stressTolerantGuest
+              node
+            ];
+          }
+        ) extraNodes;
+      }
+    );
 }
