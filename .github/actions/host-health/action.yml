@@ -41,6 +41,13 @@ runs:
         echo "::group::host-health: OOM evidence (dmesg tail)"
         dmesg 2>/dev/null | tail -80 | grep -iE 'oom|killed process|out of memory' || true
         echo "::endgroup::"
+        echo "::group::host-health: VM / kernel trouble (dmesg tail: kvm, qemu, crashes, stalls)"
+        # A nested test VM that vanished leaves its trace HERE, not in the guest: a qemu crash
+        # (segfault/traps), a KVM error or L2 triple fault, a SIGKILL, or host stalls under load.
+        dmesg -T 2>/dev/null | tail -400 \
+          | grep -iE 'kvm|qemu|virtiofsd|segfault|traps:|general protection|triple|killed process|oom|hung_task|blocked for more than|soft lockup|rcu.*stall|watchdog' \
+          | tail -60 || true
+        echo "::endgroup::"
 
         echo "::group::host-health: atticd probe (127.0.0.1:8080)"
         # No -f: show the body + HTTP code of a 500 (the diagnostic), rather than hiding

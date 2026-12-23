@@ -2649,6 +2649,13 @@
             export-import-live = vmtest.mkBoatrampVmTest {
               name = "boatramp-export-import-live";
               kind = "gate";
+              # The serial suite took ~30 min on a loaded pool before the VM vanished (and far less
+              # on a quiet host): give the whole test 2 h so steal stretches it, never fails it.
+              globalTimeout = 7200;
+              # Two vCPUs: on one, the guest's own load (dockerd, two DB servers, a stream of
+              # ephemeral client containers, the test binary) serialized behind the host's steal
+              # — starting one client container took 27 s in a failed pool run.
+              cores = 2;
               # A docker-in-VM run of two DB servers + several ephemeral client containers +
               # the loaded image closure needs headroom over the default guest disk/RAM.
               memoryMB = 6144;
@@ -2767,7 +2774,7 @@
                     # timed out mid-suite; 3000s gives generous headroom plus room for future gates.
                     # (Follow-up: split this suite across VM-gate legs if it keeps growing.)
                     f"{env} project_export_roundtrip --nocapture --test-threads=1 2>&1",
-                    timeout=3000,
+                    timeout=5400,
                 )
                 print(out)
 
@@ -2878,6 +2885,8 @@
             native-container-live = vmtest.mkBoatrampVmTest {
               name = "boatramp-native-container-live";
               kind = "gate";
+              # Five serial gates, each allowed 30 min under load: room beyond the 1 h default.
+              globalTimeout = 7200;
               cores = 2;
               memoryMB = 6144;
               services = {
