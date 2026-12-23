@@ -38,11 +38,6 @@ jobs:
       - name: Check out the current tip under test
         uses: actions/checkout@v5
 
-      - name: Wire the in-VM attic cache
-        run: |
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)"
-          attic use boatramp
-
       - name: Disk layout (diagnostic) + pick a disk-backed cargo base
         id: disk
         run: |
