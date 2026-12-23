@@ -1119,7 +1119,10 @@ fn map_store_err(e: SecretError) -> dns_publish::PublishError {
         SecretError::Conflict(_) => {
             P::Backend("the dns credential store is contended; retry".into())
         }
+        SecretError::EmptyValue => P::InvalidRecord("dns credential token is empty".into()),
         SecretError::Backend(_) => P::Backend("dns credential store error".into()),
+        // A future store error: generic, never its detail.
+        _ => P::Backend("dns credential store error".into()),
     }
 }
 

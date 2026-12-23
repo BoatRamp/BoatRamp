@@ -3812,6 +3812,125 @@ async fn webhook_secret_refs_follow_the_posture_and_never_leak_existence() {
     }
 }
 
+/// An EMPTY webhook secret is never an HMAC key (the review's L1): an HMAC over an empty key is
+/// computable by anyone, so delivery answers the uniform `401` for it — even for exactly that
+/// signature — and a deploy whose secret already resolves to empty is refused (`400`). And a
+/// host-env webhook stored while the node ran the single-tenant posture stops delivering once the
+/// node runs the multi-tenant posture (the review's L2): delivery re-applies the posture.
+#[cfg(feature = "handlers")]
+#[tokio::test]
+async fn an_empty_or_no_longer_permitted_webhook_secret_never_verifies() {
+    use boatramp_handlers::{HandlerEngine, Limits};
+    const HTTP_200: &[u8] = include_bytes!("../../boatramp-handlers/tests/fixtures/http-200.wasm");
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    // Stored (bypassing the deploy check) — what an older host, or a value emptied after deploy,
+    // leaves behind.
+    deploy_webhook_function(&deploy, "emptyhook", HTTP_200, "EMPTY_HOOK_SECRET", None).await;
+    deploy_webhook_function(&deploy, "envhook", HTTP_200, "HOOK_SECRET", None).await;
+    let env = || {
+        Arc::new(
+            boatramp_core::env::MapEnv::new()
+                .with("EMPTY_HOOK_SECRET", "")
+                .with("HOOK_SECRET", "operator-secret"),
+        )
+    };
+    let body = br#"{"event":"push"}"#;
+
+    // Single-tenant posture.
+    let runtime = HandlerRuntime::new(
+        HandlerEngine::new(Limits::default(), 16).unwrap(),
+        kv.clone(),
+        storage.clone(),
+        None,
+        None,
+    );
+    runtime.set_allow_env_secret_refs(true);
+    runtime.set_env_source(env());
+    let app = router(deploy.clone(), Auth::disabled(), runtime);
+    // The empty key: even the "correct" HMAC over it is refused, with the uniform body.
+    let resp = app
+        .clone()
+        .oneshot(webhook_request(
+            "emptyhook",
+            body,
+            Some(&hmac_sha256_hex(b"", body)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let text = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&text[..], b"invalid webhook signature\n");
+    // The permitted host-env secret delivers under this posture.
+    let resp = app
+        .clone()
+        .oneshot(webhook_request(
+            "envhook",
+            body,
+            Some(&hmac_sha256_hex(b"operator-secret", body)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Deploying a webhook whose secret resolves to empty is refused now.
+    let hash = sha256_hex(HTTP_200);
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/functions/newhook")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "component": hash, "lifecycle": "independent",
+                "config": { "webhook": { "secret_env": "EMPTY_HOOK_SECRET" } },
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let text = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&text)
+    );
+    assert!(String::from_utf8_lossy(&text).contains("is empty"));
+    assert!(
+        deploy
+            .get_function(ProjectRef::DEFAULT, "newhook")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The node now runs the MULTI-tenant posture (same store, a restarted runtime): the stored
+    // host-env webhook no longer delivers — the same uniform 401, even for the right signature.
+    let runtime = HandlerRuntime::new(
+        HandlerEngine::new(Limits::default(), 16).unwrap(),
+        kv.clone(),
+        storage,
+        None,
+        None,
+    );
+    runtime.set_allow_env_secret_refs(false);
+    runtime.set_env_source(env());
+    let app = router(deploy, Auth::disabled(), runtime);
+    let resp = app
+        .clone()
+        .oneshot(webhook_request(
+            "envhook",
+            body,
+            Some(&hmac_sha256_hex(b"operator-secret", body)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let text = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&text[..], b"invalid webhook signature\n");
+}
+
 /// Deploy-time: a function webhook whose secret is a host-env ref is refused (`400`) under the
 /// multi-tenant posture; a `boatramp:` ref is admitted.
 #[cfg(feature = "handlers")]

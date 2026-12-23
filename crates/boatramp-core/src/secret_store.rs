@@ -143,6 +143,7 @@ async fn conditional_delete(kv: &dyn KvStore, key: &str) -> Result<bool, SecretE
 /// envelope failure whose detail (KV key shapes, a KMS endpoint/status) is logged
 /// server-side and **not** returned (maps to `500`).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SecretError {
     /// The secret name is not a valid KV key segment.
     InvalidName(String),
@@ -154,6 +155,9 @@ pub enum SecretError {
     InvalidTenant(String),
     /// The value exceeds [`MAX_SECRET_VALUE_LEN`].
     ValueTooLarge { len: usize, max: usize },
+    /// The value is empty. A **client** error (`400`): an empty project secret is never a usable
+    /// credential — as a webhook's HMAC key it would make every delivery forgeable.
+    EmptyValue,
     /// A `(project, tenant)` already holds [`MAX_TENANT_SECRET_NAMES`] distinct names and this `set`
     /// would introduce a NEW one (a rotation of an existing name is always allowed). A **client**
     /// error (the message is about the request → `400`), bounding the Raft-amplified write set.
@@ -175,6 +179,7 @@ impl std::fmt::Display for SecretError {
             Self::ValueTooLarge { len, max } => {
                 write!(f, "secret value is {len} bytes; the maximum is {max}")
             }
+            Self::EmptyValue => f.write_str("a secret value must not be empty"),
             Self::TooManyNames { max } => {
                 write!(
                     f,
@@ -199,6 +204,7 @@ impl SecretError {
             Self::InvalidName(_)
                 | Self::InvalidTenant(_)
                 | Self::ValueTooLarge { .. }
+                | Self::EmptyValue
                 | Self::TooManyNames { .. }
         )
     }
@@ -286,6 +292,9 @@ impl SecretStore {
         plaintext: &[u8],
     ) -> Result<SecretMeta, SecretError> {
         validate_name(name)?;
+        if plaintext.is_empty() {
+            return Err(SecretError::EmptyValue);
+        }
         if plaintext.len() > MAX_SECRET_VALUE_LEN {
             return Err(SecretError::ValueTooLarge {
                 len: plaintext.len(),
@@ -1307,6 +1316,21 @@ mod tests {
             matches!(err, SecretError::ValueTooLarge { .. }) && err.is_client_error(),
             "{err}"
         );
+    }
+
+    /// An empty project secret is refused (a client error, nothing written): as a webhook's HMAC
+    /// key it would make every delivery forgeable.
+    #[tokio::test]
+    async fn an_empty_value_is_refused() {
+        let s = store();
+        let p = ProjectRef::new("acme");
+        let err = s.set(p, "hook", b"").await.expect_err("empty refused");
+        assert!(
+            matches!(err, SecretError::EmptyValue) && err.is_client_error(),
+            "{err}"
+        );
+        assert!(s.get(p, "hook").await.unwrap().is_none(), "nothing stored");
+        assert!(s.set(p, "hook", b"k").await.is_ok());
     }
 
     #[tokio::test]

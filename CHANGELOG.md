@@ -11,6 +11,9 @@ versions.
 
 - **`boatramp-sdk`:** `SqlError` gains `Unsupported`.
 
+- **`boatramp-core`:** `secret_store::SecretError` gains `EmptyValue` and is now
+  `#[non_exhaustive]` (match it with a wildcard arm).
+
 - **Guest WIT:** `boatramp:handlers` `0.17.0` adds `tenancy.current-principal-issuer()`. The change
   is append-only: already-deployed guests keep working, and a guest that imports it requires a
   0.17-capable host.
@@ -121,6 +124,13 @@ versions.
   and a host-side golden test pins the message shape.
 
 ### Security
+
+- **An empty webhook secret no longer makes deliveries forgeable (0.78.1 and earlier).** A function
+  webhook whose secret resolved to an empty value (an empty project secret, or an empty host env
+  var under the single-tenant posture) was used as an empty HMAC key, so anyone could compute a
+  valid signature. An empty resolved secret is now unavailable — the same uniform `401` as an unset
+  one — a deploy whose webhook secret already resolves to empty is refused (`400`), and
+  `boatramp secrets set` / the project secret store refuse an empty value (`400`).
 
 - **The release no longer skips a registry version it did not publish (dependency confusion).**
   `just publish` skipped any crate version already on crates.io, and the release `npm` job any

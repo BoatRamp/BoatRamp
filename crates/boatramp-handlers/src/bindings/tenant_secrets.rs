@@ -214,8 +214,14 @@ fn refuse(err: SecretError) -> TenantSecretRefused {
         // A concurrent rotation/delete won the CAS — the guest retries. The message is request-
         // level (no key shapes / value bytes), so it is safe to surface.
         e @ SecretError::Conflict(_) => TenantSecretRefused::Other(e.to_string()),
+        e @ SecretError::EmptyValue => TenantSecretRefused::Other(e.to_string()),
         SecretError::Backend(detail) => {
             tracing::warn!(%detail, "tenant-secrets backend error");
+            TenantSecretRefused::Other("tenant-secrets backend error".to_string())
+        }
+        // A future store error: generic, never its detail.
+        other => {
+            tracing::warn!(error = %other, "tenant-secrets store error");
             TenantSecretRefused::Other("tenant-secrets backend error".to_string())
         }
     }

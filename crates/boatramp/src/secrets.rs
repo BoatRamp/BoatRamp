@@ -138,7 +138,7 @@ pub async fn run(args: SecretsArgs, config: &ProjectConfig) -> Result<SecretsOut
 
     match args.command {
         SecretsCommand::Set { name, source } | SecretsCommand::Rotate { name, source } => {
-            let value = read_value(source)?;
+            let value = non_empty(read_value(source)?)?;
             let resp = http
                 .post(format!("{server}/api/{seg}"))
                 .json(&SetRequest {
@@ -175,6 +175,19 @@ pub async fn run(args: SecretsArgs, config: &ProjectConfig) -> Result<SecretsOut
 struct SetRequest<'a> {
     name: &'a str,
     value: &'a str,
+}
+
+/// Refuse an empty value before it reaches the server (which refuses it too): an empty secret is
+/// never a usable credential — as a webhook's HMAC key it would make every delivery forgeable. A
+/// `--stdin` / `--file` source that is only a newline is empty after the trim.
+fn non_empty(value: String) -> Result<String> {
+    if value.is_empty() {
+        return Err(Error::Read(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the secret value is empty: refusing to store an empty secret",
+        )));
+    }
+    Ok(value)
 }
 
 /// Read the plaintext from exactly one of stdin / a file / an inline `--value`.
@@ -262,6 +275,8 @@ mod tests {
         // A single source parses.
         assert!(parse(&["secrets", "set", "api-key", "--value", "s3cr3t"]).is_ok());
         assert!(parse(&["secrets", "set", "api-key", "--stdin"]).is_ok());
+        assert!(super::non_empty(String::new()).is_err());
+        assert_eq!(super::non_empty("v".into()).unwrap(), "v");
         assert!(parse(&["secrets", "set", "api-key", "--file", "/tmp/k"]).is_ok());
         // Two sources at once are mutually exclusive → a parse error.
         assert!(parse(&["secrets", "set", "api-key", "--stdin", "--value", "x"]).is_err());

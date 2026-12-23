@@ -918,6 +918,28 @@ pub(super) async fn deploy_function(
         )
             .into_response();
     }
+    // Where the secret already resolves, an EMPTY value is refused now (delivery refuses it too,
+    // with the uniform 401): an empty HMAC key makes every delivery forgeable. An unset secret is
+    // fine here — it may be set after the deploy.
+    #[cfg(feature = "handlers")]
+    if let (Some(webhook), Some(inner)) = (&body.config.webhook, handlers.inner.as_deref())
+        && let Err(crate::function_runtime::WebhookSecretUnavailable::Empty) =
+            crate::function_runtime::resolve_webhook_secret(
+                inner,
+                project.as_ref(),
+                &webhook.secret_env,
+            )
+            .await
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "function webhook: the secret {:?} is empty — set a non-empty value\n",
+                webhook.secret_env
+            ),
+        )
+            .into_response();
+    }
     #[cfg(feature = "handlers")]
     if let Err(err) = crate::handler_dispatch::admit_secret_refs(
         &body.config.secrets,

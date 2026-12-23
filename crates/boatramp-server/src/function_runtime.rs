@@ -3510,24 +3510,54 @@ pub(super) async fn webhook_ingress(
 
 /// Resolve a webhook's secret reference (`secret_env`) for `project`: `boatramp:NAME` from the
 /// project's sealed secret store; a host env var (bare / `env:VAR`) only when the posture allows
-/// host-env refs. `Err` names why it is unavailable (for the log only).
+/// host-env refs. `Err` names why it is unavailable (for the log only). An EMPTY value is
+/// unavailable too: as the HMAC key it would let anyone compute a valid signature, so it gets the
+/// same uniform `401` as an unset secret.
 #[cfg(feature = "handlers")]
-async fn resolve_webhook_secret(
+pub(super) async fn resolve_webhook_secret(
     inner: &HandlerRuntimeInner,
     project: boatramp_core::project::ProjectRef<'_>,
     secret_ref: &str,
-) -> Result<String, String> {
+) -> Result<String, WebhookSecretUnavailable> {
     let allow_env = inner.allow_env_secret_refs.get().copied().unwrap_or(false);
     let store = inner.secret_store.get().map(std::convert::AsRef::as_ref);
-    crate::handler_dispatch::resolve_one_secret_ref(
+    let secret = crate::handler_dispatch::resolve_one_secret_ref(
         project,
         secret_ref,
         allow_env,
         store,
         inner.env_source(),
     )
-    .await?
-    .ok_or_else(|| format!("{secret_ref:?} is not set"))
+    .await
+    .map_err(WebhookSecretUnavailable::Refused)?
+    .ok_or_else(|| WebhookSecretUnavailable::Unset(format!("{secret_ref:?} is not set")))?;
+    if secret.is_empty() {
+        return Err(WebhookSecretUnavailable::Empty);
+    }
+    Ok(secret)
+}
+
+/// Why a webhook's secret is unavailable — for the log and the deploy-time check only; delivery
+/// answers every case with the same `401`.
+#[cfg(feature = "handlers")]
+#[derive(Debug)]
+pub(super) enum WebhookSecretUnavailable {
+    /// Not permitted / unsupported (the posture or the scheme).
+    Refused(String),
+    /// Not set (yet).
+    Unset(String),
+    /// Set, but empty: an empty HMAC key would make every delivery forgeable.
+    Empty,
+}
+
+#[cfg(feature = "handlers")]
+impl std::fmt::Display for WebhookSecretUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(m) | Self::Unset(m) => f.write_str(m),
+            Self::Empty => f.write_str("the secret is empty"),
+        }
+    }
 }
 
 /// Verify a webhook signature over `body`, constant-time. HMAC-SHA256 accepts the
