@@ -55,16 +55,22 @@ echo "cargo package --list: wit/ ($(wc -l <<<"$got_wit") files) + sdk-wit/ + src
 pkgdir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')/package"
 ver="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
 # shellcheck disable=SC2086
-cargo package -p boatramp-sdk-macros -p boatramp-sdk --no-verify $flags >/dev/null
+# The SDK's in-repo dependencies (incl. the dev-dependency boatramp-types) are packaged together (cargo resolves them from this set, not
+# crates.io — a version this release publishes alongside the SDK is not on the registry yet).
+cargo package -p boatramp-types -p boatramp-connect-frame -p boatramp-sdk-macros -p boatramp-sdk --no-verify $flags >/dev/null
 iso="$(mktemp -d)"
 trap 'rm -rf "$iso"' EXIT
 tar xzf "$pkgdir/boatramp-sdk-$ver.crate" -C "$iso"
 tar xzf "$pkgdir/boatramp-sdk-macros-$ver.crate" -C "$iso"
+tar xzf "$pkgdir/boatramp-connect-frame-$ver.crate" -C "$iso"
+tar xzf "$pkgdir/boatramp-types-$ver.crate" -C "$iso"
 [[ ! -e "$iso/boatramp-handlers" ]] || fail "isolation broken: a neighbour exists"
 (
   cd "$iso/boatramp-sdk-$ver"
   CARGO_TARGET_DIR="$iso/target" cargo build --target wasm32-wasip2 \
-    --config "patch.crates-io.boatramp-sdk-macros.path=\"$iso/boatramp-sdk-macros-$ver\""
+    --config "patch.crates-io.boatramp-sdk-macros.path=\"$iso/boatramp-sdk-macros-$ver\"" \
+    --config "patch.crates-io.boatramp-connect-frame.path=\"$iso/boatramp-connect-frame-$ver\"" \
+    --config "patch.crates-io.boatramp-types.path=\"$iso/boatramp-types-$ver\""
 )
 echo "packaged boatramp-sdk builds in isolation for wasm32-wasip2 — OK"
 
