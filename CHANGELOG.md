@@ -356,6 +356,15 @@ versions.
   `--discover-refresh-secs`, `route add <MATCH> <UPSTREAM>`); new worked example "Expose a
   container's HTTP port on a domain".
 
+- **A `wasi:http` handler that writes SQL answers only after its write is committed.** The handler
+  produces its response before it returns, and its transaction commits only after it returns, so a
+  client could receive `201 Created` and, on its very next request, miss the row it had just
+  written (seen intermittently in CI as an order created and then missing). A handler granted SQL is
+  now answered once its commit has run: the host holds the response (buffering a body of up to
+  4 MiB) until the guest is done. A commit that fails now turns the handler's response into a `500`
+  instead of reporting success. Streaming handlers and bodies over 4 MiB are passed through as
+  before (a failed commit there is still logged and counted on `commit_failed`).
+
 - **`function rm` no longer leaks a blob trigger's cloud notification pipeline.** Removing a
   function swept its trigger records without retracting the S3→SQS (or other provider) pipeline
   a `blob` trigger had provisioned. Every trigger is now unregistered through the one removal path
