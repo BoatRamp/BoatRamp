@@ -327,9 +327,12 @@ pub fn install(allow: &[String]) -> Result<(), InstallError> {
 
     let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
     for name in allow {
+        let Some(name) = arch_syscall_name(name) else {
+            continue; // a legacy syscall this arch does not have (its *at/2 form is listed)
+        };
         let sysno: syscalls::Sysno = name
             .parse()
-            .map_err(|_| InstallError::UnknownSyscall(name.clone()))?;
+            .map_err(|_| InstallError::UnknownSyscall(name.to_string()))?;
         // An empty rule list = match the syscall unconditionally → the match
         // action (Allow).
         rules.insert(i64::from(sysno.id()), Vec::new());
@@ -346,6 +349,58 @@ pub fn install(allow: &[String]) -> Result<(), InstallError> {
         .map_err(|e: seccompiler::BackendError| InstallError::Seccomp(e.to_string()))?;
     seccompiler::apply_filter(&program).map_err(|e| InstallError::Seccomp(e.to_string()))?;
     Ok(())
+}
+
+/// The name this arch knows a (portable, x86_64-spelled) allow-list syscall by, or `None` when the
+/// arch does not have it at all. The allow-list is written against x86_64; arm64 (the generic
+/// syscall table) dropped the legacy calls (`open`, `stat`, `fork`, `pipe`, …) — programs there use
+/// the `*at`/`2` forms, which the list carries too — and spells two differently. An unknown name
+/// that is NOT a known legacy call still fails the install (a typo is never silently skipped).
+#[cfg(target_os = "linux")]
+fn arch_syscall_name(name: &str) -> Option<&str> {
+    if cfg!(target_arch = "aarch64") {
+        const ABSENT_ON_AARCH64: &[&str] = &[
+            "access",
+            "alarm",
+            "arch_prctl",
+            "chmod",
+            "chown",
+            "creat",
+            "dup2",
+            "epoll_create",
+            "epoll_wait",
+            "eventfd",
+            "fork",
+            "getpgrp",
+            "inotify_init",
+            "lchown",
+            "link",
+            "lstat",
+            "mkdir",
+            "open",
+            "pause",
+            "pipe",
+            "poll",
+            "readlink",
+            "rename",
+            "rmdir",
+            "select",
+            "signalfd",
+            "stat",
+            "symlink",
+            "unlink",
+            "utime",
+            "utimes",
+            "vfork",
+        ];
+        return match name {
+            "newfstatat" => Some("fstatat"),
+            "sync_file_range" => Some("sync_file_range2"),
+            n if ABSENT_ON_AARCH64.contains(&n) => None,
+            n => Some(n),
+        };
+    }
+    Some(name)
 }
 
 /// The seccomp target arch for the current build (the filter is installed on the
@@ -477,11 +532,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn every_allowed_name_resolves_to_a_syscall_number() {
-        for name in default_allowlist() {
-            assert!(
-                name.parse::<syscalls::Sysno>().is_ok(),
-                "allow-list entry is not a known syscall on this arch: {name}"
-            );
-        }
+        let unknown: Vec<String> = default_allowlist()
+            .into_iter()
+            .filter(|name| {
+                arch_syscall_name(name).is_some_and(|n| n.parse::<syscalls::Sysno>().is_err())
+            })
+            .collect();
+        assert!(unknown.is_empty(), "unknown on this arch: {unknown:?}");
     }
 }
