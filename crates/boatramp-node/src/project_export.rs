@@ -4550,6 +4550,12 @@ impl NodeProjectExport {
                     ProjectRef::new(project),
                 )
                 .map_err(Perr::Refused)?;
+                // The deploy store's instance-id guard, over the workloads the slice would create
+                // (the import writes the slice directly, so `set_compute_workload` never sees them).
+                self.deploy
+                    .check_imported_compute_workloads(ProjectRef::new(project), &decoded.entries)
+                    .await
+                    .map_err(|e| Perr::Refused(e.to_string()))?;
                 if !vetted.stripped.is_empty() {
                     tracing::warn!(
                         project = %project,
@@ -4655,6 +4661,11 @@ impl NodeProjectExport {
                     ProjectRef::new(project),
                 )
                 .map_err(Perr::Refused)?;
+                // The deploy store's instance-id guard, as for a full slice.
+                self.deploy
+                    .check_imported_compute_workloads(ProjectRef::new(project), &upserts)
+                    .await
+                    .map_err(|e| Perr::Refused(e.to_string()))?;
                 if !vetted.stripped.is_empty() {
                     report.notes.push(format!(
                         "kv delta: {} security / node-runtime record(s) not imported",
@@ -13569,6 +13580,77 @@ INSERT INTO `logs` VALUES (1,'note CREATE DEFINER=`evil`@`host` PROCEDURE foo');
     /// attacker-influenceable; a tombstone that escapes the target's owned scope would be a
     /// CROSS-TENANT delete. The `KvDelta` restore arm REFUSES it fail-closed. The mutation that
     /// drops this refuse is exactly the cross-tenant-delete bug it guards.
+    #[tokio::test]
+    async fn delta_restore_refuses_a_workload_whose_instance_ids_collide() {
+        use boatramp_core::kv::KvDumpEntry;
+        use boatramp_core::project_delta::{self as pd, KvDelta};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shared_base = tmp.path().join("exports");
+        let (drv, kv, _blobs) = mk_delta_driver(tmp.path(), &shared_base, "t");
+        let workload = |name: &str| {
+            serde_json::to_vec(&boatramp_core::compute::ComputeWorkload {
+                version: boatramp_core::SCHEMA_VERSION,
+                name: name.to_string(),
+                active: "h".to_string(),
+                replicas: 1,
+                placement: Default::default(),
+                priority: Default::default(),
+            })
+            .unwrap()
+        };
+        // The `default` workload `pg-shared`: project `pg`'s `shared` would take its ids.
+        kv.put(
+            &boatramp_core::compute::workload_key("default", "pg-shared"),
+            workload("pg-shared"),
+        )
+        .await
+        .unwrap();
+        let delta = KvDelta {
+            upserts: vec![KvDumpEntry {
+                key: boatramp_core::compute::workload_key("pg", "shared"),
+                value: workload("shared"),
+                version: 1,
+            }],
+            tombstones: vec![],
+        };
+        let temp = tmp.path().join("collide.brkvdelta");
+        tokio::fs::write(&temp, pd::encode_kv_delta(&delta, 0))
+            .await
+            .unwrap();
+        let spec = project_bundle::MemberSpec::sidecar(
+            project_bundle::KV_DELTA_MEMBER_PATH.to_string(),
+            MemberKind::KvDelta,
+            None,
+        );
+        let mut report = ImportReport::default();
+        let mut saw = false;
+        let r = drv
+            .restore_member(
+                "pg",
+                BundleHead::from(false),
+                "pg",
+                &spec,
+                &temp,
+                &ImportOptions {
+                    apply: true,
+                    ..Default::default()
+                },
+                &mut report,
+                &mut saw,
+            )
+            .await;
+        let err = format!("{}", r.expect_err("a colliding workload must be refused"));
+        assert!(err.contains("would equal another"), "{err}");
+        assert!(
+            kv.get(&boatramp_core::compute::workload_key("pg", "shared"))
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing written"
+        );
+    }
+
     #[tokio::test]
     async fn delta_restore_refuses_a_cross_tenant_kv_tombstone() {
         use boatramp_core::kv::KvDumpEntry;
