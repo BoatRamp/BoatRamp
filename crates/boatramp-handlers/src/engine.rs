@@ -5064,7 +5064,7 @@ impl HandlerEngine {
             let commit_failed = {
                 // Commit only if the commit-gate backstop has not stopped this invocation (then it
                 // rolls back — the client was already told its writes were not committed).
-                let committing = result.is_ok() && drive_gate.begin_commit();
+                let committing = commit_decision(result.is_ok(), &drive_gate);
                 let failed = store.data_mut().sql.finalize(committing).await.is_err() && committing;
                 if failed {
                     commit_stats.record_commit_failed(&commit_hash);
@@ -5181,7 +5181,7 @@ async fn commit_gated_response<E>(
                     tracing::debug!(
                         target: "boatramp::handler",
                         buffered,
-                        "response body exceeds the commit-gate buffer; streaming it without waiting                          for the SQL commit"
+                        "response body exceeds the commit-gate buffer; streaming it without waiting for the SQL commit"
                     );
                     return http::Response::from_parts(parts, replay_then(frames, Some(body)));
                 }
@@ -5207,12 +5207,11 @@ async fn commit_gated_response<E>(
             tracing::warn!(
                 target: "boatramp::handler",
                 max_wait_ms = u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX),
-                "handler did not finish within the commit-gate backstop; aborted before its SQL                  commit (its transaction rolls back)"
+                "handler did not finish within the commit-gate backstop; aborted before its SQL commit (its transaction rolls back)"
             );
             return gate_error_response(
                 http::StatusCode::GATEWAY_TIMEOUT,
-                "the handler did not finish; its database writes were not committed
-",
+                "the handler did not finish; its database writes were not committed\n",
             );
         }
         // Already committing: never cut a commit off — wait for its outcome a little longer.
@@ -5221,12 +5220,11 @@ async fn commit_gated_response<E>(
             Err(_) => {
                 tracing::error!(
                     target: "boatramp::handler",
-                    "handler's SQL commit did not finish within the commit-gate backstop; its                      outcome is unknown"
+                    "handler's SQL commit did not finish within the commit-gate backstop; its outcome is unknown"
                 );
                 return gate_error_response(
                     http::StatusCode::GATEWAY_TIMEOUT,
-                    "the handler did not finish; its database writes may or may not have been committed
-",
+                    "the handler did not finish; its database writes may or may not have been committed\n",
                 );
             }
         },
@@ -5239,18 +5237,24 @@ async fn commit_gated_response<E>(
         Ok((Ok(()), true)) => commit_failed_response(),
         Ok((Err(_), _)) => gate_error_response(
             http::StatusCode::INTERNAL_SERVER_ERROR,
-            "internal error: the handler failed after responding; its database writes were rolled back
-",
+            "internal error: the handler failed after responding; its database writes were rolled back\n",
         ),
         Err(join) => {
             tracing::error!(target: "boatramp::handler", error = %join, "handler drive task failed after responding");
             gate_error_response(
                 http::StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error: the handler failed after responding; its database writes were not committed
-",
+                "internal error: the handler failed after responding; its database writes were not committed\n",
             )
         }
     }
+}
+
+/// Whether the drive task commits: only a guest that did not trap, and only if the commit-gate
+/// backstop has not already stopped the invocation (then it rolls back — the client was told its
+/// writes were not committed). Claims the gate as `COMMITTING` when it says yes.
+#[cfg(feature = "sql")]
+fn commit_decision(guest_ok: bool, gate: &CommitGate) -> bool {
+    guest_ok && gate.begin_commit()
 }
 
 /// How much longer [`commit_gated_response`] waits for a commit that was already running when its
@@ -5713,6 +5717,27 @@ mod commit_gate_tests {
         // a commit now.
         assert!(tokio::time::timeout(WAIT, rx).await.unwrap().is_err());
         assert!(!gate.begin_commit(), "an aborted invocation never commits");
+    }
+
+    /// R4: the drive task's decision — an invocation the backstop stopped rolls back even if the guest
+    /// succeeded; a trapped guest never commits; and deciding to commit blocks a later abort.
+    #[test]
+    fn the_drive_task_commits_only_when_not_aborted() {
+        let aborted = CommitGate::default();
+        assert!(aborted.try_abort());
+        assert!(
+            !commit_decision(true, &aborted),
+            "stopped by the backstop: roll back"
+        );
+        let trapped = CommitGate::default();
+        assert!(!commit_decision(false, &trapped), "a trap never commits");
+        assert!(trapped.try_abort(), "and does not claim the gate");
+        let ok = CommitGate::default();
+        assert!(commit_decision(true, &ok));
+        assert!(
+            !ok.try_abort(),
+            "a commit in flight can no longer be aborted"
+        );
     }
 
     /// N3: a guest already COMMITTING when the backstop fires is never cut off mid-commit — its

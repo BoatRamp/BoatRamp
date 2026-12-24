@@ -52,13 +52,29 @@ const ASSUMED_CERT_LIFETIME_SECS: u64 = 60 * 24 * 3600;
 /// control-plane certs that share the `cert/` keyspace on a cluster. Self-migrating: a cert issued
 /// before markers existed gains one the first time it is served.
 const OWNED_PREFIX: &str = "ondemand-cert/";
-/// Ownership-marker value for a cert the engine ISSUED (first issuance: no cert was stored). Only such
-/// a cert is ever deleted from the shared store.
-const OWNED_ISSUED: &[u8] = b"issued";
+/// Ownership-marker prefix for a cert the engine ISSUED itself (a first issuance or a renewal it
+/// ordered): `issued:<sha256 of the leaf, hex>`. The fingerprint binds the claim to that exact cert —
+/// the engine deletes a stored cert only while it is still the one it issued, never one another tier
+/// (a static control-plane refresh on a cluster) has since written over it.
+const OWNED_ISSUED_PREFIX: &str = "issued:";
 /// Ownership-marker value for a cert the engine found in the store and ADOPTED for renewal (one issued
-/// before markers existed). It is renewed and served, but never deleted from the shared store: the
-/// store's `cert/` keyspace is shared with the static control-plane certs on a cluster.
+/// before markers existed). It is renewed and served, but never deleted from the shared store until
+/// the engine has itself renewed it (then it is `issued:<fp>`).
 const OWNED_ADOPTED: &[u8] = b"adopted";
+
+/// The SHA-256 fingerprint (hex) of a PEM chain's leaf certificate.
+fn leaf_fingerprint(chain_pem: &str) -> Option<String> {
+    use sha2::Digest as _;
+    let der = rustls_pemfile::certs(&mut chain_pem.as_bytes())
+        .next()?
+        .ok()?;
+    Some(hex::encode(sha2::Sha256::digest(der.as_ref())))
+}
+
+/// The marker value claiming `stored` as engine-issued.
+fn issued_marker(stored: &StoredCert) -> Option<Vec<u8>> {
+    leaf_fingerprint(&stored.chain_pem).map(|fp| format!("{OWNED_ISSUED_PREFIX}{fp}").into_bytes())
+}
 /// Markers read per page by the sweep and the pre-warm.
 const OWNED_BATCH: usize = 64;
 /// How often the renewal sweep runs by default (`renew_check_interval_secs`).
@@ -392,30 +408,41 @@ impl OnDemandIssuer {
     }
 
     /// Record that the engine owns `sni`'s cert ([`OWNED_PREFIX`]), so the sweep renews it and the
-    /// pre-warm loads it after a restart. Idempotent; best-effort (a missed marker only defers both
-    /// until the name is next served).
+    /// pre-warm loads it after a restart. Best-effort (a missed marker only defers both until the name
+    /// is next served).
     ///
-    /// `issued` says the engine placed the FIRST order for this name (no cert was stored); otherwise the
-    /// cert is adopted. An existing marker is kept as it is: a renewal never turns an adopted cert into
-    /// an issued (deletable) one.
-    async fn mark_owned(&self, sni: &str, issued: bool) {
+    /// `issued` is the cert the engine just ordered itself: the marker is (re)written to
+    /// `issued:<its fingerprint>`, whatever it said before (a renewal moves the fingerprint on; a
+    /// follower's `adopted` written in between is superseded). Otherwise the cert was found in the
+    /// store: it is claimed as `adopted` only if no marker exists yet (create-if-absent, so it never
+    /// downgrades an `issued` claim).
+    async fn mark_owned(&self, sni: &str, issued: Option<&StoredCert>) {
         let key = format!("{OWNED_PREFIX}{sni}");
-        if matches!(self.certreq_kv.get(&key).await, Ok(Some(_))) {
-            return;
-        }
-        let value = if issued { OWNED_ISSUED } else { OWNED_ADOPTED };
-        if let Err(e) = self.certreq_kv.put(&key, value.to_vec()).await {
+        let result = match issued.and_then(issued_marker) {
+            Some(value) => self.certreq_kv.put(&key, value).await,
+            None if issued.is_some() => return,
+            None => self
+                .certreq_kv
+                .compare_and_swap(&key, None, OWNED_ADOPTED.to_vec())
+                .await
+                .map(|_| ()),
+        };
+        if let Err(e) = result {
             tracing::debug!(target: "boatramp::acme", %sni, error = %e, "could not record on-demand cert ownership");
         }
     }
 
-    /// Whether the engine issued `sni`'s cert itself (its marker says so) — the only case in which it
-    /// may delete the cert from the shared store.
-    async fn issued_by_engine(&self, sni: &str) -> bool {
-        matches!(
-            self.certreq_kv.get(&format!("{OWNED_PREFIX}{sni}")).await,
-            Ok(Some(v)) if v == OWNED_ISSUED
-        )
+    /// Whether the cert stored for `sni` right now is the very one the engine issued (its leaf
+    /// fingerprint matches the `issued:<fp>` marker) — the only case in which the engine may delete it
+    /// from the shared store.
+    async fn stored_is_engine_issued(&self, sni: &str) -> bool {
+        let Ok(Some(marker)) = self.certreq_kv.get(&format!("{OWNED_PREFIX}{sni}")).await else {
+            return false;
+        };
+        let Ok(Some(stored)) = self.cert_store.get(sni).await else {
+            return false;
+        };
+        issued_marker(&stored).is_some_and(|expected| expected == marker)
     }
 
     /// Whether another edge tier serves `sni` on this node (see [`Self::excluded`]).
@@ -469,9 +496,9 @@ impl OnDemandIssuer {
             *m.entry(sni.to_string()).or_insert_with(Instant::now)
         };
         if (self.is_leader)() && since.elapsed() >= self.cfg.unauthorized_grace {
-            // Only a cert the engine issued itself is deleted; an adopted one is just disowned (no
-            // longer renewed or served) — it may be a cert another tier wrote to the shared store.
-            if self.issued_by_engine(sni).await
+            // Only the cert the engine itself issued — still the stored one (fingerprint match) — is
+            // deleted; anything else (adopted, or since overwritten by another tier) is just disowned.
+            if self.stored_is_engine_issued(sni).await
                 && let Err(e) = self.cert_store.delete(sni).await
             {
                 tracing::warn!(target: "boatramp::acme", %sni, error = %e, "could not remove an unauthorized on-demand cert");
@@ -530,13 +557,18 @@ impl OnDemandIssuer {
     async fn sweep_once(self: &Arc<Self>) -> usize {
         let names = self.owned_names().await;
         for sni in &names {
-            // A name another tier serves here is not the engine's: drop the claim, touch nothing else.
+            // A name another tier serves here is not the engine's: never serve, renew or delete it.
+            // Only the leader (the shared store's single writer) drops the claim — and says so: a claim
+            // on a name the leader serves statically means the nodes' `--acme-domain` sets differ.
             if self.is_excluded(sni) {
-                let _ = self
-                    .certreq_kv
-                    .delete(&format!("{OWNED_PREFIX}{sni}"))
-                    .await;
                 self.cache.remove_issued(sni);
+                if (self.is_leader)() {
+                    tracing::warn!(target: "boatramp::acme", %sni, "dropping an on-demand claim on a name this node serves from its static set or a cert source; keep `--acme-domain` and `[serve.cert_sources]` identical on every cluster node");
+                    let _ = self
+                        .certreq_kv
+                        .delete(&format!("{OWNED_PREFIX}{sni}"))
+                        .await;
+                }
                 continue;
             }
             match self.gate.verdict(sni).await {
@@ -579,7 +611,7 @@ impl OnDemandIssuer {
             && self.cache_stored(sni, &stored)
         {
             // Adopted, as in `issue_one`.
-            self.mark_owned(sni, false).await;
+            self.mark_owned(sni, None).await;
             return;
         }
         // Issue on its own task, so the issuance survives this handshake giving up.
@@ -623,6 +655,9 @@ impl OnDemandIssuer {
             Ok(Some(existing)) => (renew_window(&existing, self.cfg.renew_before_secs), true),
             _ => (self.cfg.renew_before_secs, false),
         };
+        // Set when THIS call placed the order (a first issuance or a renewal) — the cert it stores is
+        // then claimed as engine-issued, bound to its fingerprint.
+        let ordered = std::sync::atomic::AtomicBool::new(false);
         let result = ensure_cert(&*self.cert_store, sni, leader, now, window, || async {
             let budget = if renewal {
                 &self.renew_limiter
@@ -632,16 +667,20 @@ impl OnDemandIssuer {
             if !budget.allow() {
                 return Err("on-demand issuance rate limit exceeded".to_string());
             }
-            self.issuer.issue(sni).await
+            let cert = self.issuer.issue(sni).await;
+            ordered.store(cert.is_ok(), std::sync::atomic::Ordering::SeqCst);
+            cert
         })
         .await;
         match result {
             Ok(Some(stored)) => {
-                // Claimed for the sweep: as ISSUED when this was the name's first cert, else ADOPTED
-                // (a cert found in the store — say one issued before ownership markers existed — is
-                // renewed, but never deleted). Excluded names never get here.
+                // Claimed for the sweep: as ISSUED (bound to this cert's fingerprint) when this call
+                // ordered it, else ADOPTED (a cert found in the store — say one issued before
+                // ownership markers existed — is renewed, but never deleted). Excluded names never get
+                // here.
                 if self.cache_stored(sni, &stored) {
-                    self.mark_owned(sni, !renewal).await;
+                    let ordered = ordered.load(std::sync::atomic::Ordering::SeqCst);
+                    self.mark_owned(sni, ordered.then_some(&stored)).await;
                 }
             }
             // Follower with no stored cert for an AUTHORIZED name (we passed the gate above): record a
@@ -742,9 +781,10 @@ impl OnDemandIssuer {
         };
         for key in keys {
             let sni = key.strip_prefix(CERTREQ_PREFIX).unwrap_or(&key).to_string();
-            // Already have the cert, or the name is no longer authorized ⇒ drop the marker.
+            // Already have the cert, the name is no longer authorized, or another tier serves it here
+            // (the engine never issues it) ⇒ drop the marker.
             let have_cert = matches!(self.cert_store.get(&sni).await, Ok(Some(_)));
-            if have_cert || !self.gate.is_authorized(&sni).await {
+            if have_cert || self.is_excluded(&sni) || !self.gate.is_authorized(&sni).await {
                 let _ = self.certreq_kv.delete(&key).await;
                 continue;
             }
@@ -1881,7 +1921,10 @@ mod tests {
             .await
             .unwrap();
         eng.certreq_kv
-            .put(&format!("{OWNED_PREFIX}{sni}"), OWNED_ISSUED.to_vec())
+            .put(
+                &format!("{OWNED_PREFIX}{sni}"),
+                issued_marker(&eng.cert_store.get(sni).await.unwrap().unwrap()).unwrap(),
+            )
             .await
             .unwrap();
     }
@@ -2013,7 +2056,7 @@ mod tests {
             .certreq_kv
             .put(
                 &format!("{OWNED_PREFIX}static.example.test"),
-                OWNED_ISSUED.to_vec(),
+                issued_marker(&store.get("static.example.test").await.unwrap().unwrap()).unwrap(),
             )
             .await
             .unwrap();
@@ -2087,21 +2130,168 @@ mod tests {
                 .is_some(),
             "but never deleted"
         );
-        // A cert the engine issued itself is marked as such (and so may be deleted).
+        // A cert the engine issued itself is marked as such, bound to its fingerprint.
         let fresh = engine(
             &["new.example.com"],
             orders.clone(),
             Arc::new(AtomicUsize::new(0)),
         );
         fresh.issue_one("new.example.com").await;
+        let stored = fresh
+            .cert_store
+            .get("new.example.com")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             fresh
                 .certreq_kv
                 .get(&format!("{OWNED_PREFIX}new.example.com"))
                 .await
+                .unwrap(),
+            issued_marker(&stored)
+        );
+    }
+
+    /// R1: the engine deletes a stored cert only while it is still the very cert it issued. One that
+    /// another tier has since written over (a static refresh on a cluster) is kept, even though the
+    /// marker still says `issued`.
+    #[tokio::test]
+    async fn a_cert_overwritten_by_another_tier_is_never_deleted() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let issuer = engine(
+            &["x.example.com"],
+            orders.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        issuer.issue_one("x.example.com").await;
+        assert_eq!(orders.load(Ordering::SeqCst), 1);
+        // Another tier writes its own cert over it.
+        let (c, k) = self_signed("x.example.com");
+        issuer
+            .cert_store
+            .put(
+                "x.example.com",
+                &StoredCert::new(c, k, 1_000_000 + 60 * 86_400),
+            )
+            .await
+            .unwrap();
+        let gone = engine_parts(
+            Arc::new(StubGate {
+                allowed: HashSet::new(),
+                lookups: Arc::new(AtomicUsize::new(0)),
+            }),
+            orders.clone(),
+            true,
+            Arc::clone(&issuer.cert_store),
+            Arc::clone(&issuer.certreq_kv),
+            OnDemandConfig {
+                unauthorized_grace: Duration::ZERO,
+                ..OnDemandConfig::default()
+            },
+        );
+        gone.sweep_once().await;
+        assert!(
+            gone.cert_store
+                .get("x.example.com")
+                .await
                 .unwrap()
-                .as_deref(),
-            Some(OWNED_ISSUED)
+                .is_some(),
+            "not the cert the engine issued: kept"
+        );
+        // A follower's `adopted` written over the leader's claim never downgrades a later issuance:
+        // the next order the engine places re-binds the marker to its cert.
+        let (c2, k2) = self_signed("y.example.com");
+        let eng = engine(
+            &["y.example.com"],
+            orders.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        eng.certreq_kv
+            .put(
+                &format!("{OWNED_PREFIX}y.example.com"),
+                OWNED_ADOPTED.to_vec(),
+            )
+            .await
+            .unwrap();
+        eng.cert_store
+            .put(
+                "y.example.com",
+                &StoredCert::new(c2, k2, 1_000_000 + 86_400),
+            )
+            .await
+            .unwrap();
+        eng.issue_one("y.example.com").await; // inside the renew window: the engine renews it
+        let renewed = eng.cert_store.get("y.example.com").await.unwrap().unwrap();
+        assert_eq!(
+            eng.certreq_kv
+                .get(&format!("{OWNED_PREFIX}y.example.com"))
+                .await
+                .unwrap(),
+            issued_marker(&renewed),
+            "re-bound to the cert the engine ordered"
+        );
+    }
+
+    /// R2: on a follower the sweep never drops a claim on an excluded name (only the leader writes
+    /// the shared store), and the leader drains an excluded name's cross-node request instead of
+    /// retrying it forever.
+    #[tokio::test]
+    async fn excluded_names_are_handled_by_the_leader_only() {
+        let kv: Arc<dyn boatramp_core::kv::KvStore> = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let store = mem_store();
+        let follower = engine_full(
+            &["s.example.com"],
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            false,
+            Arc::clone(&store),
+            Arc::clone(&kv),
+        );
+        follower
+            .excluded
+            .write()
+            .unwrap()
+            .push("s.example.com".into());
+        kv.put(
+            &format!("{OWNED_PREFIX}s.example.com"),
+            OWNED_ADOPTED.to_vec(),
+        )
+        .await
+        .unwrap();
+        follower.sweep_once().await;
+        assert!(
+            owned(&follower, "s.example.com").await,
+            "a follower leaves the claim alone"
+        );
+        let leader = engine_full(
+            &["s.example.com"],
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            true,
+            store,
+            Arc::clone(&kv),
+        );
+        leader
+            .excluded
+            .write()
+            .unwrap()
+            .push("s.example.com".into());
+        kv.put(&format!("{CERTREQ_PREFIX}s.example.com"), vec![1])
+            .await
+            .unwrap();
+        leader.certreq_drain_once().await;
+        assert!(
+            kv.get(&format!("{CERTREQ_PREFIX}s.example.com"))
+                .await
+                .unwrap()
+                .is_none(),
+            "the excluded request is drained"
+        );
+        leader.sweep_once().await;
+        assert!(
+            !owned(&leader, "s.example.com").await,
+            "the leader drops the claim"
         );
     }
 

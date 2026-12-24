@@ -238,7 +238,8 @@ versions.
   cache is now bounded, and a follower records a cross-node issuance request at most once per drain
   interval. The engine never issues, loads, renews or deletes a certificate for a name the static
   set or a `[serve.cert_sources]` entry serves, and deletes from the shared store only a certificate
-  it issued itself (one it found already stored is renewed, and only disowned once unauthorized).
+  it issued itself and that is still the stored one (its marker carries the certificate's
+  fingerprint); one it found already stored is renewed, and only disowned once unauthorized.
 - **A restart no longer fails the first handshake for every on-demand domain.** The in-memory
   certificate cache started empty, so each name's first connection after a restart failed while its
   stored certificate was reloaded. `serve` now loads every stored, still-authorized on-demand

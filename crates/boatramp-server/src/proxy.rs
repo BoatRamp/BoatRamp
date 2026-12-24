@@ -1894,8 +1894,12 @@ impl ProbeSlots {
         let share = {
             let mut map = self.per_project.lock().ok()?;
             if map.len() > 4096 {
-                // Forget idle projects' shares (all permits back).
-                map.retain(|_, s| s.available_permits() < PROBE_CONCURRENCY_PER_PROJECT);
+                // Forget idle projects' shares: all permits back AND no task holding a clone (one
+                // about to acquire must not lose its share to a fresh, second one).
+                map.retain(|_, s| {
+                    std::sync::Arc::strong_count(s) > 1
+                        || s.available_permits() < PROBE_CONCURRENCY_PER_PROJECT
+                });
             }
             std::sync::Arc::clone(map.entry(project.to_string()).or_insert_with(|| {
                 std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY_PER_PROJECT))
