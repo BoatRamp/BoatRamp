@@ -30,6 +30,13 @@ use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, Storage, Storage
 use bytes::Bytes;
 use futures::StreamExt;
 
+// The ONE offline-image feed shared with the node's native-container gates: when
+// `BOATRAMP_TEST_OFFLINE_IMAGES` is set (the hermetic `native-container-live` CI VM, no network),
+// each image is pre-staged into the backend's cache exactly as a completed pull leaves it, so
+// `materialize` / `run_ephemeral` never pull. Unset (a dev box with network) ⇒ a no-op.
+#[path = "../../boatramp-node/tests/support/offline_images.rs"]
+mod offline_images;
+
 /// A `Storage` that serves one on-disk blob (the rootfs `.tar.gz`) for every key.
 struct FileBlob(Vec<u8>);
 
@@ -220,6 +227,7 @@ async fn run_pg_e2e(host_root: bool) {
     // Rootless (default) shifts the rootfs into the mapped host range; host-root maps
     // `0 → host 0` (single-tenant opt-in). Both must reach a serving Postgres.
     .with_host_root(host_root);
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     let pw = "s3cr3t-pw";
     // Build the spec through the SHARED synthesizer the node's auto-register path uses,
@@ -604,6 +612,7 @@ async fn container_colocated_managed_dbs_get_isolated_volumes() {
         PathBuf::from(&bin),
     )
     .expect("backend");
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     // Launch BOTH co-located managed DBs, each requesting the bare `"data"` volume.
     let pg = launch_managed_pg(&backend, &spec, "pg").await;
@@ -708,14 +717,16 @@ async fn container_legacy_data_volume_adopted_only_by_the_claimant() {
     let pw = "s3cr3t-pw";
     let spec = managed_pg_spec(pw);
     let mk = || {
-        ContainerBackend::new(
+        let backend = ContainerBackend::new(
             Arc::new(FileBlob(Vec::new())),
             data_dir.clone(),
             bridge.clone(),
             &subnet,
             PathBuf::from(&bin),
         )
-        .expect("backend")
+        .expect("backend");
+        offline_images::prestage(&data_dir, backend.userns_base());
+        backend
     };
     let legacy = data_dir.join("compute/volumes/data");
 
@@ -834,14 +845,16 @@ async fn container_f4_node_default_pg_adopts_data_colocated_control_fresh() {
     let pw = "s3cr3t-pw";
     let spec = managed_pg_spec(pw);
     let mk = || {
-        ContainerBackend::new(
+        let backend = ContainerBackend::new(
             Arc::new(FileBlob(Vec::new())),
             data_dir.clone(),
             bridge.clone(),
             &subnet,
             PathBuf::from(&bin),
         )
-        .expect("backend")
+        .expect("backend");
+        offline_images::prestage(&data_dir, backend.userns_base());
+        backend
     };
     let legacy = data_dir.join("compute/volumes/data");
 
@@ -1015,14 +1028,16 @@ async fn container_diag_reused_volume_mapping() {
     );
 
     let mk = || {
-        ContainerBackend::new(
+        let backend = ContainerBackend::new(
             Arc::new(FileBlob(Vec::new())),
             data_dir.clone(),
             bridge.clone(),
             &subnet,
             PathBuf::from(&bin),
         )
-        .expect("backend")
+        .expect("backend");
+        offline_images::prestage(&data_dir, backend.userns_base());
+        backend
     };
 
     // Backing dir keyed by the per-(project, workload) scope: default project + workload
@@ -1499,6 +1514,7 @@ async fn container_live_run_ephemeral() {
         PathBuf::from(bin),
     )
     .expect("backend");
+    offline_images::prestage(&data_dir, backend.userns_base());
 
     // (A) Streamed stdout + exit code: `sh -c 'echo hi'`.
     let mut sink = futures::io::Cursor::new(Vec::<u8>::new());

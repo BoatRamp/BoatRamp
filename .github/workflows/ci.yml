@@ -2089,13 +2089,15 @@ jobs:
   # The managed-database ROOT gates (owner decision 2026-12-22: moved here from the manually
   # disabled capability workflow): cross-tenant isolation with the adoption / incarnation / stale
   # guards, the rls_session guard on Postgres and MySQL, Single-mode volume isolation and
-  # reconcile stability — root + the NATIVE container backend inside a NixOS VM (no host sudo),
-  # images fed offline from the pinned tarballs. Every gate runs before any is asserted; exact
-  # passed counts + every success marker.
+  # reconcile stability — plus the backend's own `container_live` seam (run_ephemeral, the
+  # project export/import engine; co-located pgvector rootless + host-root; co-located managed-DB
+  # volume isolation + legacy adoption + F4 turnkey) — root + the NATIVE container backend inside
+  # a NixOS VM (no host sudo), images fed offline from the pinned tarballs. Every gate runs before
+  # any is asserted; exact passed counts + every success marker.
   test-native-container-live:
     name: test (managed-DB root gates — native container backend, VM)
     runs-on: [self-hosted, boatramp-ci, kvm]
-    timeout-minutes: 150
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
       - name: Build the native-container-live VM gate
