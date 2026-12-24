@@ -19,6 +19,7 @@ Exported at `/api/metrics`.
 | `boatramp_deployments_total` | counter | — | Deployment manifests created. |
 | `boatramp_activations_total` | counter | — | Activations (live / alias pointer flips). |
 | `boatramp_cert_renewals_total` | counter | — | ACME certificate issues and renewals. |
+| `boatramp_ondemand_refusals_total` | counter | `reason`, `scope` | On-demand TLS orders not placed: `reason="budget"` (the project's or node's issuance budget is spent; `scope` = project) or `reason="zone_cap"` (the zone reached `max_names_per_zone`; `scope` = zone). |
 | `boatramp_daemon_config_info` | gauge | `generation` | Always `1`; the `generation` label is the active [dynamic-config](./daemon-config.md) content address (`none` on the pure file baseline). Scrape it fleet-wide to confirm every node converged. |
 
 With the `handlers` feature the exporter also renders per-`(site, trigger,

@@ -280,6 +280,10 @@ fn build_app_routers(
             "/api/sites/{site}/domain-verifications",
             get(domain_verify::list_domain_verifications),
         )
+        .route(
+            "/api/sites/{site}/domain-ondemand",
+            get(domain_verify::domain_ondemand_usage),
+        )
         // Admin-only: attach a host WITHOUT an ownership proof (`domain add
         // --unverified`). Gated at `system·admin` in `authz::Right::required`.
         .route(

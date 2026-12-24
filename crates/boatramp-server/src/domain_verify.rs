@@ -603,6 +603,48 @@ pub(crate) async fn list_domain_verifications(
     }
 }
 
+/// The most names counted per zone by [`domain_ondemand_usage`].
+const ONDEMAND_USAGE_COUNT_LIMIT: usize = 100_000;
+
+/// `GET /api/sites/:site/domain-ondemand` — for each DNS-verified zone of the site: how many names
+/// under it the on-demand TLS engine issued certificates for, against the node's per-zone cap
+/// (`[serve.on_demand_tls] max_names_per_zone`). Backs `boatramp domain ls`.
+pub(crate) async fn domain_ondemand_usage(
+    State(deploy): State<DeployStore>,
+    Extension(project): Extension<crate::ProjectContext>,
+    Path(site): Path<String>,
+) -> Response {
+    let verifications = match deploy
+        .list_domain_verifications(
+            project.as_ref(),
+            &boatramp_core::site::SiteName::new(site.as_str()),
+        )
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => return deploy_error_response(err),
+    };
+    let mut usage = Vec::new();
+    for v in verifications
+        .iter()
+        .filter(|v| v.verified && v.method == VerificationMethod::Dns)
+    {
+        match boatramp_core::cert::ondemand_zone_usage(
+            deploy.kv().as_ref(),
+            &v.host,
+            ONDEMAND_USAGE_COUNT_LIMIT,
+        )
+        .await
+        {
+            Ok(zone) => usage.push(zone),
+            Err(err) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, format!("{err}\n")).into_response();
+            }
+        }
+    }
+    Json(usage).into_response()
+}
+
 /// `POST …/verification?method=` — start (or return) a challenge.
 pub(crate) async fn start_domain_verification(
     State(deploy): State<DeployStore>,

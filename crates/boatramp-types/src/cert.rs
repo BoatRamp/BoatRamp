@@ -17,3 +17,36 @@ pub struct CertStatus {
     /// `notAfter` as a Unix timestamp (seconds).
     pub not_after_unix: u64,
 }
+
+/// How many names the on-demand TLS engine has issued certificates for under one DNS-verified zone,
+/// against the node's per-zone cap (`GET /api/sites/{site}/domain-ondemand`, shown by
+/// `boatramp domain ls`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct OnDemandZoneUsage {
+    /// The DNS-verified zone.
+    pub zone: String,
+    /// Distinct names under it the engine issued a certificate for.
+    pub issued: u64,
+    /// The per-zone cap (`[serve.on_demand_tls] max_names_per_zone`); `None` when on-demand TLS
+    /// is not configured on the node, `Some(0)` when the cap is off.
+    pub cap: Option<u64>,
+}
+
+impl OnDemandZoneUsage {
+    /// One zone's usage.
+    #[must_use]
+    pub fn new(zone: impl Into<String>, issued: u64, cap: Option<u64>) -> Self {
+        Self {
+            zone: zone.into(),
+            issued,
+            cap,
+        }
+    }
+
+    /// Whether the zone has reached its cap (new names under it are refused).
+    #[must_use]
+    pub fn at_cap(&self) -> bool {
+        matches!(self.cap, Some(cap) if cap > 0 && self.issued >= cap)
+    }
+}

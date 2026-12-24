@@ -2342,6 +2342,24 @@ impl ControlPlane {
     }
 
     /// List all ownership challenges for a site (pending and verified).
+    /// On-demand TLS name usage per DNS-verified zone of `site` (`None` from a server that predates
+    /// the endpoint).
+    pub async fn domain_ondemand_usage(
+        &self,
+        site: &str,
+    ) -> Result<Option<Vec<boatramp_core::cert::OnDemandZoneUsage>>> {
+        let seg = self.sites_seg();
+        let response = self
+            .http
+            .get(format!("{}/api/{seg}/{site}/domain-ondemand", self.base))
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(response.error_for_status()?.json().await?))
+    }
+
     pub async fn list_domain_verifications(&self, site: &str) -> Result<Vec<DomainVerification>> {
         let seg = self.sites_seg();
         let Self {

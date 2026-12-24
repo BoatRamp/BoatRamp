@@ -33,6 +33,9 @@ pub struct ServerMetrics {
     cert_renewals: AtomicU64,
     unbound_token_honoured: AtomicU64,
     unbound_token_refused: AtomicU64,
+    /// On-demand TLS orders not placed, by (reason, scope): `budget` (scope = project) and
+    /// `zone_cap` (scope = zone).
+    ondemand_refusals: Mutex<std::collections::BTreeMap<(&'static str, String), u64>>,
 }
 
 impl ServerMetrics {
@@ -53,6 +56,18 @@ impl ServerMetrics {
     /// Record a deployment activation (the live/alias pointer flip).
     pub fn record_activation(&self) {
         self.activations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an on-demand TLS order that was not placed: `reason` is `budget` (the project's or the
+    /// node's issuance budget is spent; `scope` = project) or `zone_cap` (the covering zone reached its
+    /// name cap; `scope` = zone).
+    pub fn record_ondemand_refusal(&self, reason: &'static str, scope: &str) {
+        if let Ok(mut map) = self.ondemand_refusals.lock() {
+            if map.len() >= 4096 && !map.contains_key(&(reason, scope.to_string())) {
+                return;
+            }
+            *map.entry((reason, scope.to_string())).or_insert(0) += 1;
+        }
     }
 
     /// Record a TLS certificate (re)issue (ACME issuance / renewal).
@@ -96,6 +111,18 @@ impl ServerMetrics {
              `honoured` for a while means `[security] honour_unbound_tokens` can be turned off.\n\
              # TYPE boatramp_unbound_token_uses_total counter\n",
         );
+        out.push_str(
+            "# HELP boatramp_ondemand_refusals_total On-demand TLS orders not placed, by reason \
+             (budget: the project's or node's issuance budget is spent, scope = project; zone_cap: the \
+             zone reached max_names_per_zone, scope = zone).\n\
+             # TYPE boatramp_ondemand_refusals_total counter\n",
+        );
+        for ((reason, scope), value) in self.ondemand_refusals.lock().unwrap().iter() {
+            out.push_str(&format!(
+                "boatramp_ondemand_refusals_total{{reason=\"{reason}\",scope=\"{}\"}} {value}\n",
+                scope.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
+        }
         let (honoured, refused) = self.unbound_token_uses();
         out.push_str(&format!(
             "boatramp_unbound_token_uses_total{{outcome=\"honoured\"}} {honoured}\n\
@@ -160,6 +187,26 @@ pub fn cache_result(status: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On-demand refusals render by reason and scope.
+    #[test]
+    fn ondemand_refusals_render_by_reason_and_scope() {
+        let m = ServerMetrics::default();
+        m.record_ondemand_refusal("zone_cap", "z.example");
+        m.record_ondemand_refusal("zone_cap", "z.example");
+        m.record_ondemand_refusal("budget", "acme");
+        let out = m.render_prometheus();
+        assert!(
+            out.contains(
+                "boatramp_ondemand_refusals_total{reason=\"zone_cap\",scope=\"z.example\"} 2"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("boatramp_ondemand_refusals_total{reason=\"budget\",scope=\"acme\"} 1"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn records_and_renders_request_dimensions() {

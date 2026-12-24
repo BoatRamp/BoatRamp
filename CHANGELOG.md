@@ -213,6 +213,23 @@ versions.
 
 ### Fixed
 
+- **One tenant can no longer exhaust the node's on-demand TLS budget.** A DNS-verified zone covers
+  its whole subtree, so a tenant with one verified zone could request certificates for unbounded
+  names, spend the node-wide hourly CA budget (which a budget refusal then negative-cached for every
+  legitimate name), and starve renewals of everyone's certificates. Now:
+  - one project may use at most a quarter of `rate_limit_per_hour`, separately for first issuance
+    and renewals, with a tenth reserved per project even when the rest is spent;
+  - at most `max_names_per_zone` (new key, default 100) distinct names under one DNS-verified zone
+    get certificates, which is logged once per zone, counted on
+    `boatramp_ondemand_refusals_total{reason="zone_cap"}` and shown by `boatramp domain ls`
+    (via the new `GET /api/sites/{site}/domain-ondemand`);
+  - a budget refusal no longer negative-caches the name;
+  - the renewal sweep renews the soonest-expiring certificates first;
+  - a name not served for `unserved_expiry_secs` (new key, default 30 days) is no longer renewed.
+
+  Both keys have `BOATRAMP_ON_DEMAND_TLS_*` env parity. `boatramp-core` gains
+  `DeployStore::host_issuance_authority` / `IssuanceAuthority` and `cert::ondemand_zone_usage`.
+
 - **An orphaned topic no longer floods the log.** The scheduler logged a WARN on every maintenance pass
   (about twice a second) while a topic held claimable messages and no consumer covered it, so one
   orphan wrote thousands of lines an hour. Now a topic that no declared consumer or stream matches

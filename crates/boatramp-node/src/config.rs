@@ -3682,6 +3682,15 @@ pub struct OnDemandTlsConfig {
     /// CA's rate limits). Absent ⇒ 86400 (a day); `0` ⇒ delete on the first definite refusal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unauthorized_grace_secs: Option<u64>,
+    /// The most distinct names the engine issues certificates for under ONE DNS-verified ancestor
+    /// zone (a zone covers its subtree, so one tenant's zone could otherwise take the node's whole
+    /// CA budget). A name verified on its own is not counted. Absent ⇒ 100; `0` ⇒ no cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_names_per_zone: Option<u32>,
+    /// A name the edge has not served for this long (seconds) is disowned: no longer renewed (its
+    /// cert serves until it expires; returning traffic re-adopts it). Absent ⇒ 30 days; `0` ⇒ never.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unserved_expiry_secs: Option<u64>,
 }
 
 /// How [`OnDemandTlsConfig`] proves control of a name to the CA — **Concept 2: the ON-DEMAND engine's
@@ -8032,6 +8041,14 @@ pub(crate) mod figment_resolve {
             "BOATRAMP_ON_DEMAND_TLS_UNAUTHORIZED_GRACE_SECS",
             &["serve", "on_demand_tls", "unauthorized_grace_secs"],
         ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_MAX_NAMES_PER_ZONE",
+            &["serve", "on_demand_tls", "max_names_per_zone"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_UNSERVED_EXPIRY_SECS",
+            &["serve", "on_demand_tls", "unserved_expiry_secs"],
+        ),
     ];
 
     /// Insert `value` at the nested `path`, creating intermediate dicts as needed.
@@ -8871,6 +8888,8 @@ pub(crate) mod figment_resolve {
                 ("BOATRAMP_ON_DEMAND_TLS_RENEW_CHECK_INTERVAL_SECS", "600"),
                 ("BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS", "0"),
                 ("BOATRAMP_ON_DEMAND_TLS_UNAUTHORIZED_GRACE_SECS", "0"),
+                ("BOATRAMP_ON_DEMAND_TLS_MAX_NAMES_PER_ZONE", "250"),
+                ("BOATRAMP_ON_DEMAND_TLS_UNSERVED_EXPIRY_SECS", "86400"),
             ]))
             .expect("extract");
             let od = cfg
@@ -8897,6 +8916,8 @@ pub(crate) mod figment_resolve {
             assert_eq!(od.renew_check_interval_secs, Some(600));
             assert_eq!(od.handshake_wait_secs, Some(0));
             assert_eq!(od.unauthorized_grace_secs, Some(0));
+            assert_eq!(od.max_names_per_zone, Some(250));
+            assert_eq!(od.unserved_expiry_secs, Some(86400));
         }
 
         /// Forgot-a-knob guard (the v0.4.18 shape, for `serve.on_demand_tls`): every scalar field on
@@ -8919,6 +8940,8 @@ pub(crate) mod figment_resolve {
                 renew_check_interval_secs: _,
                 handshake_wait_secs: _,
                 unauthorized_grace_secs: _,
+                max_names_per_zone: _,
+                unserved_expiry_secs: _,
             } = super::super::OnDemandTlsConfig::default();
             for field in [
                 "enabled",
@@ -8933,6 +8956,8 @@ pub(crate) mod figment_resolve {
                 "renew_check_interval_secs",
                 "handshake_wait_secs",
                 "unauthorized_grace_secs",
+                "max_names_per_zone",
+                "unserved_expiry_secs",
             ] {
                 let var = format!("BOATRAMP_ON_DEMAND_TLS_{}", field.to_uppercase());
                 assert!(

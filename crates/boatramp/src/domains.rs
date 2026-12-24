@@ -257,6 +257,9 @@ pub enum DomainOutput {
         site: String,
         domains: boatramp_core::config::DomainConfig,
         pending: Vec<boatramp_core::domain_verify::DomainVerification>,
+        /// On-demand TLS names issued per DNS-verified zone, against the node's per-zone cap.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        ondemand: Vec<boatramp_core::cert::OnDemandZoneUsage>,
     },
     /// `domain verify-records`: every record verified (a failing set prints the table
     /// then returns `Err`, so this variant only ever carries a passing report).
@@ -379,6 +382,7 @@ impl crate::output::Rendered for DomainOutput {
                 site,
                 domains,
                 pending,
+                ondemand,
             } => {
                 let mut any = false;
                 if let Some(primary) = &domains.primary {
@@ -407,7 +411,7 @@ impl crate::output::Rendered for DomainOutput {
                         writeln!(w, "  {}  ({}, {state})", v.host, v.method)?;
                     }
                 }
-                Ok(())
+                write_ondemand_usage(ondemand, w)
             }
             Self::Records { host, records, .. } => {
                 write_records_table(records, w)?;
@@ -656,6 +660,33 @@ async fn add_via_provider(
 }
 
 /// List attached hostnames plus any started-but-not-yet-attached verifications.
+/// The on-demand name usage per zone, flagging a zone at its cap with how to lift it.
+fn write_ondemand_usage(
+    usage: &[boatramp_core::cert::OnDemandZoneUsage],
+    w: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let shown: Vec<_> = usage.iter().filter(|u| u.cap.is_some()).collect();
+    if shown.is_empty() {
+        return Ok(());
+    }
+    writeln!(w, "\non-demand TLS names per verified zone:")?;
+    for u in shown {
+        match u.cap {
+            Some(0) => writeln!(w, "  {}  {} names (no cap)", u.zone, u.issued)?,
+            Some(cap) if u.at_cap() => writeln!(
+                w,
+                "  {}  {} of {cap} names — AT CAP: new names under it get no certificate. Raise \
+                 [serve.on_demand_tls] max_names_per_zone on the node, or serve the zone from a \
+                 DNS-01 wildcard certificate",
+                u.zone, u.issued
+            )?,
+            Some(cap) => writeln!(w, "  {}  {} of {cap} names", u.zone, u.issued)?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 async fn ls(cp: &crate::client::ControlPlane, site: &str) -> Result<DomainOutput> {
     let site_config = cp.fetch_site_config(site).await?;
     let domains = site_config.domains.clone();
@@ -675,16 +706,48 @@ async fn ls(cp: &crate::client::ControlPlane, site: &str) -> Result<DomainOutput
         .into_iter()
         .filter(|v| !attached.contains(&v.host))
         .collect();
+    let ondemand = cp.domain_ondemand_usage(site).await?.unwrap_or_default();
     Ok(DomainOutput::List {
         site: site.to_string(),
         domains,
         pending,
+        ondemand,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `domain ls` flags a zone at its on-demand cap and says how to lift it; zones of a node
+    /// without on-demand TLS are not shown.
+    #[test]
+    fn domain_ls_flags_a_zone_at_its_ondemand_cap() {
+        use boatramp_core::cert::OnDemandZoneUsage;
+        let mut out = Vec::new();
+        write_ondemand_usage(
+            &[
+                OnDemandZoneUsage::new("full.example.com", 100, Some(100)),
+                OnDemandZoneUsage::new("room.example.com", 3, Some(100)),
+                OnDemandZoneUsage::new("off.example.com", 7, Some(0)),
+                OnDemandZoneUsage::new("none.example.com", 0, None),
+            ],
+            &mut out,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("full.example.com  100 of 100 names — AT CAP"),
+            "{out}"
+        );
+        assert!(
+            out.contains("max_names_per_zone") && out.contains("wildcard"),
+            "{out}"
+        );
+        assert!(out.contains("room.example.com  3 of 100 names\n"), "{out}");
+        assert!(out.contains("off.example.com  7 names (no cap)"), "{out}");
+        assert!(!out.contains("none.example.com"), "{out}");
+    }
 
     #[test]
     fn sanitize_escapes_control_chars_but_keeps_printable() {

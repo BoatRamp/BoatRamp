@@ -375,6 +375,8 @@ env-settable. See [`serve.on_demand_tls`](./boatramp-cfg.md#serveon_demand_tls).
 | `BOATRAMP_ON_DEMAND_TLS_RENEW_CHECK_INTERVAL_SECS` | How often (seconds) the renewal sweep re-checks every issued certificate (default 3600). |
 | `BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS` | How long (seconds) a first handshake may wait for its certificate (default 10, at most 60; `0` ⇒ never wait). |
 | `BOATRAMP_ON_DEMAND_TLS_UNAUTHORIZED_GRACE_SECS` | How long (seconds) a name must stay definitely unauthorized before its stored certificate is deleted (default 86400; `0` ⇒ at once). |
+| `BOATRAMP_ON_DEMAND_TLS_MAX_NAMES_PER_ZONE` | The most distinct names under one DNS-verified zone that get on-demand certificates (default 100; `0` ⇒ no cap). |
+| `BOATRAMP_ON_DEMAND_TLS_UNSERVED_EXPIRY_SECS` | How long (seconds) a name may go unserved before it is no longer renewed (default 2592000; `0` ⇒ never). |
 
 The per-control-plane-domain challenge override
 ([`serve.control_plane_tls`](./boatramp-cfg.md#servecontrol_plane_tls), **Concept 1**) is

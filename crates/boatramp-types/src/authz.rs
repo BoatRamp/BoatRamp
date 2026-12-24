@@ -1030,7 +1030,7 @@ fn site_subpath_action(method: &str, get: bool, sub: &[&str]) -> Option<Action> 
                 None
             }
         }
-        Some("domain-verifications") if get => Some(Action::Read),
+        Some("domain-verifications" | "domain-ondemand") if get => Some(Action::Read),
         Some("aliases") => {
             if get {
                 Some(Action::Read)
@@ -2112,6 +2112,15 @@ mod tests {
             (
                 "GET",
                 "/api/sites/blog/domain-verifications",
+                Some(Right::new(
+                    Resource::Site,
+                    Some("default/blog".into()),
+                    Action::Read,
+                )),
+            ),
+            (
+                "GET",
+                "/api/sites/blog/domain-ondemand",
                 Some(Right::new(
                     Resource::Site,
                     Some("default/blog".into()),

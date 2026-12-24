@@ -264,9 +264,77 @@ where
     }
 }
 
+pub use boatramp_types::cert::OnDemandZoneUsage;
+
+/// KV prefix of the on-demand engine's per-zone name index: `ondemand-zone/<zone>/<name>`, one key per
+/// distinct name it issued a certificate for under a DNS-verified ancestor zone (counted against the
+/// per-zone cap).
+pub const ONDEMAND_ZONE_PREFIX: &str = "ondemand-zone/";
+/// KV prefix of the reverse index `ondemand-zoneof/<name>` → zone (to drop a name from its zone).
+pub const ONDEMAND_ZONE_OF_PREFIX: &str = "ondemand-zoneof/";
+/// KV key where a node with on-demand TLS publishes its per-zone cap (decimal; `0` = off).
+pub const ONDEMAND_ZONE_CAP_KEY: &str = "ondemand-config/max_names_per_zone";
+
+/// The per-zone index key for `name` under `zone`.
+#[must_use]
+pub fn ondemand_zone_key(zone: &str, name: &str) -> String {
+    format!("{ONDEMAND_ZONE_PREFIX}{zone}/{name}")
+}
+
+/// How many names the engine issued under `zone`, and the published cap (see [`OnDemandZoneUsage`]).
+/// Counts at most `limit` names.
+pub async fn ondemand_zone_usage(
+    kv: &dyn crate::kv::KvStore,
+    zone: &str,
+    limit: usize,
+) -> Result<OnDemandZoneUsage, crate::kv::KvError> {
+    let issued = kv
+        .list_from(&format!("{ONDEMAND_ZONE_PREFIX}{zone}/"), "", limit)
+        .await?
+        .len() as u64;
+    let cap = kv
+        .get(ONDEMAND_ZONE_CAP_KEY)
+        .await?
+        .and_then(|v| String::from_utf8(v).ok())
+        .and_then(|v| v.parse().ok());
+    Ok(OnDemandZoneUsage::new(zone, issued, cap))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zone usage counts the names indexed under exactly that zone, with the published cap.
+    #[tokio::test]
+    async fn ondemand_zone_usage_counts_names_under_the_zone() {
+        let kv = crate::kv::MemoryKv::new();
+        use crate::kv::KvStore as _;
+        for name in ["a.z.example", "b.z.example"] {
+            kv.put(&ondemand_zone_key("z.example", name), Vec::new())
+                .await
+                .unwrap();
+        }
+        kv.put(
+            &ondemand_zone_key("x.z.example", "c.x.z.example"),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let none = ondemand_zone_usage(&kv, "z.example", 100).await.unwrap();
+        assert_eq!(
+            (none.issued, none.cap),
+            (2, None),
+            "no cap published: not configured"
+        );
+        kv.put(ONDEMAND_ZONE_CAP_KEY, b"2".to_vec()).await.unwrap();
+        let usage = ondemand_zone_usage(&kv, "z.example", 100).await.unwrap();
+        assert_eq!((usage.issued, usage.cap), (2, Some(2)));
+        assert!(usage.at_cap());
+        assert!(
+            !OnDemandZoneUsage::new("z", 5, Some(0)).at_cap(),
+            "0 = no cap"
+        );
+    }
 
     /// `Debug` redacts the private key.
     #[test]

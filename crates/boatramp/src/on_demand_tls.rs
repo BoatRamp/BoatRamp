@@ -62,6 +62,11 @@ const OWNED_ISSUED_PREFIX: &str = "issued:";
 /// the engine has itself renewed it (then it is `issued:<fp>`).
 const OWNED_ADOPTED: &[u8] = b"adopted";
 
+/// A stored decimal unix time.
+fn parse_unix(v: &[u8]) -> Option<u64> {
+    std::str::from_utf8(v).ok()?.parse().ok()
+}
+
 /// The SHA-256 fingerprint (hex) of a PEM chain's leaf certificate.
 fn leaf_fingerprint(chain_pem: &str) -> Option<String> {
     use sha2::Digest as _;
@@ -156,6 +161,13 @@ pub struct OnDemandConfig {
     /// being served the moment it is found unauthorized; the grace only protects the stored cert from
     /// a brief misconfiguration (re-issuing many certs at once would hit the CA's rate limits).
     pub unauthorized_grace: Duration,
+    /// The most distinct names the engine issues certificates for under ONE DNS-verified ancestor
+    /// zone (a zone covers its whole subtree, so without a cap one tenant's zone could take the whole
+    /// node's CA budget). `0` ⇒ no cap. A name verified on its own is not counted.
+    pub max_names_per_zone: u32,
+    /// A name the edge has not served a handshake for in this long is disowned: no longer renewed
+    /// (its cert serves until it expires; traffic returning re-adopts it). Zero ⇒ never.
+    pub unserved_expiry: Duration,
 }
 
 impl Default for OnDemandConfig {
@@ -168,9 +180,29 @@ impl Default for OnDemandConfig {
             renew_check_interval: DEFAULT_RENEW_CHECK,
             handshake_wait: DEFAULT_HANDSHAKE_WAIT,
             unauthorized_grace: DEFAULT_UNAUTHORIZED_GRACE,
+            max_names_per_zone: DEFAULT_MAX_NAMES_PER_ZONE,
+            unserved_expiry: DEFAULT_UNSERVED_EXPIRY,
         }
     }
 }
+
+/// Why [`OnDemandIssuer::issue_one`] placed no order, when it was a budget or cap decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The project's (or the node's) issuance budget is spent for now.
+    Budget,
+    /// The covering zone has reached its name cap.
+    ZoneCap,
+}
+
+/// Default for [`OnDemandConfig::max_names_per_zone`].
+pub(crate) const DEFAULT_MAX_NAMES_PER_ZONE: u32 = 100;
+/// Default for [`OnDemandConfig::unserved_expiry`] (30 days).
+pub(crate) const DEFAULT_UNSERVED_EXPIRY: Duration = Duration::from_secs(30 * 24 * 3600);
+/// KV prefix of a name's last-served time (`ondemand-served/<name>` → unix seconds).
+const SERVED_PREFIX: &str = "ondemand-served/";
+/// A node refreshes a name's last-served time at most this often.
+const SERVED_REFRESH_SECS: u64 = 24 * 3600;
 
 /// Decides whether an SNI is authorized for on-demand issuance (THE abuse gate). The real
 /// implementation is the #02 verified-domain allowlist; a refusal is fail-closed.
@@ -190,6 +222,22 @@ pub trait IssuanceGate: Send + Sync {
             GateVerdict::Unauthorized
         }
     }
+
+    /// Who authorizes `sni` (project + covering zone), for the per-project budgets and the per-zone
+    /// cap. `None` ⇒ unknown (the name then draws on the node-wide budget only, uncapped by zone).
+    async fn authority(&self, _sni: &str) -> Option<GateAuthority> {
+        None
+    }
+}
+
+/// Who authorizes a name ([`IssuanceGate::authority`]): its owning project and the verified zone that
+/// covers it (the name itself, or a DNS-verified ancestor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateAuthority {
+    /// The owning project (issuance and renewal budgets are shared per project).
+    pub project: String,
+    /// The covering verified zone (the per-zone name cap counts names under an ancestor zone).
+    pub zone: String,
 }
 
 /// [`IssuanceGate::verdict`]: whether a name is authorized, definitely not, or unknown right now.
@@ -223,6 +271,13 @@ impl IssuanceGate for DeployGate {
         // or a DNS-verified ancestor zone), fail-closed. See `DeployStore::is_host_issuance_authorized`.
         self.deploy.is_host_issuance_authorized(sni).await
     }
+    async fn authority(&self, sni: &str) -> Option<GateAuthority> {
+        let authority = self.deploy.host_issuance_authority(sni).await.ok()??;
+        Some(GateAuthority {
+            project: authority.project,
+            zone: authority.zone,
+        })
+    }
     async fn verdict(&self, sni: &str) -> GateVerdict {
         match self.deploy.host_issuance_authorization(sni).await {
             Ok(true) => GateVerdict::Authorized,
@@ -249,6 +304,9 @@ pub trait CertIssuer: Send + Sync {
 pub struct CertCache {
     exact: Mutex<HashMap<String, Arc<CertifiedKey>>>,
     challenge: Mutex<HashMap<String, Arc<CertifiedKey>>>,
+    /// Names the edge served a handshake for since the last sweep (see
+    /// [`OnDemandConfig::unserved_expiry`]).
+    served: Mutex<HashSet<String>>,
 }
 
 // A cache of signing keys is not meaningfully printable (and a `Debug` that locked the mutexes could
@@ -272,6 +330,22 @@ impl CertCache {
             m.insert(sni.to_string(), key);
         }
     }
+    /// Record that the edge served `sni`'s issued cert to a client.
+    pub fn note_served(&self, sni: &str) {
+        if let Ok(mut served) = self.served.lock()
+            && !served.contains(sni)
+            && served.len() < MAX_NEGATIVE_ENTRIES
+        {
+            served.insert(sni.to_string());
+        }
+    }
+    /// The names served since the last call.
+    pub fn take_served(&self) -> HashSet<String> {
+        self.served
+            .lock()
+            .map(|mut served| std::mem::take(&mut *served))
+            .unwrap_or_default()
+    }
     /// Stop serving `sni`'s issued cert (its domain is no longer authorized).
     pub fn remove_issued(&self, sni: &str) {
         if let Ok(mut m) = self.exact.lock() {
@@ -293,6 +367,64 @@ impl CertCache {
         if let Ok(mut m) = self.challenge.lock() {
             m.remove(sni);
         }
+    }
+}
+
+/// A CA order budget shared fairly between projects: the node-wide rolling-hour cap
+/// ([`OnDemandConfig::rate_limit_per_hour`]), of which one project may use at most a share (a quarter)
+/// — and a small floor per project (a tenth) is RESERVED, granted even when the node-wide budget is
+/// spent, so one tenant can never starve another's issuance or renewals. `0` ⇒ unlimited.
+struct IssuanceBudget {
+    cap: u32,
+    global: RateLimiter,
+    per_project: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl IssuanceBudget {
+    fn new(cap: u32) -> Self {
+        Self {
+            cap,
+            global: RateLimiter::new(cap),
+            per_project: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// One project's share of the node-wide cap.
+    fn share(&self) -> u32 {
+        (self.cap / 4).max(1)
+    }
+
+    /// The per-project floor granted regardless of the node-wide budget.
+    fn floor(&self) -> u32 {
+        (self.cap / 10).max(1).min(self.share())
+    }
+
+    /// Take one order slot for `project` (`None` ⇒ unattributed: the node-wide budget only).
+    fn allow(&self, project: Option<&str>) -> bool {
+        if self.cap == 0 {
+            return true;
+        }
+        let Some(project) = project else {
+            return self.global.allow();
+        };
+        let Ok(mut map) = self.per_project.lock() else {
+            return false; // poisoned ⇒ fail-closed
+        };
+        let now = Instant::now();
+        if map.len() >= 4096 {
+            map.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(3600));
+        }
+        let entry = map.entry(project.to_string()).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(3600) {
+            *entry = (now, 0);
+        }
+        // Within its share, an order draws on the node-wide budget; once that is spent, a project's
+        // first `floor` orders of the hour still go through (the reserved floor).
+        if (entry.1 < self.share() && self.global.allow()) || entry.1 < self.floor() {
+            entry.1 += 1;
+            return true;
+        }
+        false
     }
 }
 
@@ -342,11 +474,13 @@ pub struct OnDemandIssuer {
     inflight: Mutex<HashSet<String>>,
     negative: Mutex<HashMap<String, Instant>>,
     sem: Arc<Semaphore>,
-    /// The CA order budget for FIRST issuance (a name with no stored cert).
-    limiter: RateLimiter,
+    /// The CA order budget for FIRST issuance (a name with no stored cert), shared per project.
+    limiter: IssuanceBudget,
     /// A separate budget for RENEWALS, so a burst of first issuances (say, a tenant cycling
     /// subdomains of a DNS-verified zone) can never starve the renewal of existing certs.
-    renew_limiter: RateLimiter,
+    renew_limiter: IssuanceBudget,
+    /// Zones whose name cap was reached, already warned about (once per zone per process).
+    zone_cap_warned: Mutex<HashSet<String>>,
     /// Names found DEFINITELY unauthorized, and since when — the leader deletes a stored cert only
     /// after [`OnDemandConfig::unauthorized_grace`].
     unauthorized_since: Mutex<HashMap<String, Instant>>,
@@ -504,10 +638,7 @@ impl OnDemandIssuer {
                 tracing::warn!(target: "boatramp::acme", %sni, error = %e, "could not remove an unauthorized on-demand cert");
                 return;
             }
-            let _ = self
-                .certreq_kv
-                .delete(&format!("{OWNED_PREFIX}{sni}"))
-                .await;
+            self.forget_name(sni).await;
             if let Ok(mut m) = self.unauthorized_since.lock() {
                 m.remove(sni);
             }
@@ -555,7 +686,64 @@ impl OnDemandIssuer {
     /// limit) and every node refreshes its cache from the shared store (a follower picks up the
     /// leader's renewal). Returns how many names were checked.
     async fn sweep_once(self: &Arc<Self>) -> usize {
-        let names = self.owned_names().await;
+        let now = (self.now_unix)();
+        // Every node records when the edge last served each name (at most once a day per name).
+        for sni in self.cache.take_served() {
+            let key = format!("{SERVED_PREFIX}{sni}");
+            let stale = match self.certreq_kv.get(&key).await {
+                Ok(Some(v)) => {
+                    parse_unix(&v).is_none_or(|t| now.saturating_sub(t) >= SERVED_REFRESH_SECS)
+                }
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if stale {
+                let _ = self
+                    .certreq_kv
+                    .put(&key, now.to_string().into_bytes())
+                    .await;
+            }
+        }
+        let mut names = self.owned_names().await;
+        // The leader disowns a name nobody has been served for `unserved_expiry` (junk names are not
+        // renewed forever); a name with no served record starts its clock now.
+        if (self.is_leader)() && !self.cfg.unserved_expiry.is_zero() {
+            let expiry = self.cfg.unserved_expiry.as_secs();
+            let mut kept = Vec::with_capacity(names.len());
+            for sni in names {
+                let key = format!("{SERVED_PREFIX}{sni}");
+                match self.certreq_kv.get(&key).await {
+                    Ok(Some(v))
+                        if parse_unix(&v).is_some_and(|t| now.saturating_sub(t) > expiry) =>
+                    {
+                        tracing::info!(target: "boatramp::acme", %sni, "on-demand cert disowned: not served for a long while (no longer renewed)");
+                        self.forget_name(&sni).await;
+                        self.cache.remove_issued(&sni);
+                        continue;
+                    }
+                    Ok(None) => {
+                        let _ = self
+                            .certreq_kv
+                            .put(&key, now.to_string().into_bytes())
+                            .await;
+                    }
+                    _ => {}
+                }
+                kept.push(sni);
+            }
+            names = kept;
+        }
+        // Soonest expiry first: when the renewal budget is tight, the certs closest to expiring get it.
+        let mut by_expiry = Vec::with_capacity(names.len());
+        for sni in names {
+            let not_after = match self.cert_store.get(&sni).await {
+                Ok(Some(stored)) => stored.not_after_unix,
+                _ => 0,
+            };
+            by_expiry.push((not_after, sni));
+        }
+        by_expiry.sort();
+        let names: Vec<String> = by_expiry.into_iter().map(|(_, sni)| sni).collect();
         for sni in &names {
             // A name another tier serves here is not the engine's: never serve, renew or delete it.
             // Only the leader (the shared store's single writer) drops the claim — and says so: a claim
@@ -566,10 +754,7 @@ impl OnDemandIssuer {
                 // means the leader keeps renewing over this node's static cert).
                 tracing::warn!(target: "boatramp::acme", %sni, leader = (self.is_leader)(), "found an on-demand claim on a name this node serves from its static set or a cert source; keep `--acme-domain` and `[serve.cert_sources]` identical on every cluster node");
                 if (self.is_leader)() {
-                    let _ = self
-                        .certreq_kv
-                        .delete(&format!("{OWNED_PREFIX}{sni}"))
-                        .await;
+                    self.forget_name(sni).await;
                 }
                 continue;
             }
@@ -660,13 +845,38 @@ impl OnDemandIssuer {
         // Set when THIS call placed the order (a first issuance or a renewal) — the cert it stores is
         // then claimed as engine-issued, bound to its fingerprint.
         let ordered = std::sync::atomic::AtomicBool::new(false);
+        // Why an order was NOT placed, when that is a budget or cap matter (not a CA failure).
+        let refused: Mutex<Option<Refusal>> = Mutex::new(None);
+        let authority = self.gate.authority(sni).await;
+        let project = authority.as_ref().map(|a| a.project.as_str());
+        // The per-zone cap counts names under a DNS-verified ANCESTOR (a name verified on its own
+        // covers only itself).
+        let capped_zone = authority
+            .as_ref()
+            .map(|a| a.zone.as_str())
+            .filter(|zone| *zone != sni);
         let result = ensure_cert(&*self.cert_store, sni, leader, now, window, || async {
+            if !renewal
+                && let Some(zone) = capped_zone
+                && self.zone_at_cap(zone, sni).await
+            {
+                *refused
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Refusal::ZoneCap);
+                return Err(format!(
+                    "the zone {zone} has reached its on-demand name cap ({})",
+                    self.cfg.max_names_per_zone
+                ));
+            }
             let budget = if renewal {
                 &self.renew_limiter
             } else {
                 &self.limiter
             };
-            if !budget.allow() {
+            if !budget.allow(project) {
+                *refused
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Refusal::Budget);
                 return Err("on-demand issuance rate limit exceeded".to_string());
             }
             let cert = self.issuer.issue(sni).await;
@@ -683,6 +893,12 @@ impl OnDemandIssuer {
                 if self.cache_stored(sni, &stored) {
                     let ordered = ordered.load(std::sync::atomic::Ordering::SeqCst);
                     self.mark_owned(sni, ordered.then_some(&stored)).await;
+                    if ordered
+                        && !renewal
+                        && let Some(zone) = capped_zone
+                    {
+                        self.index_zone_name(zone, sni).await;
+                    }
                 }
             }
             // Follower with no stored cert for an AUTHORIZED name (we passed the gate above): record a
@@ -713,11 +929,103 @@ impl OnDemandIssuer {
                     tracing::debug!(target: "boatramp::acme", %sni, error = %e, "could not record a cross-node certreq");
                 }
             }
-            Err(e) => {
-                tracing::warn!(target: "boatramp::acme", %sni, error = %e, "on-demand issuance failed");
-                self.deny(sni);
-            }
+            Err(e) => match refused
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                // Out of budget is not the NAME's fault: never negative-cache it (that would refuse a
+                // legitimate name for the negative TTL). The next handshake, the next sweep, or the
+                // pending cross-node request retries it once budget frees up.
+                Some(Refusal::Budget) => {
+                    let scope = project.unwrap_or("-");
+                    tracing::debug!(target: "boatramp::acme", %sni, project = scope, "on-demand order deferred: issuance budget spent");
+                    boatramp_server::server_metrics().record_ondemand_refusal("budget", scope);
+                }
+                Some(Refusal::ZoneCap) => {
+                    let zone = capped_zone.unwrap_or_default();
+                    let first = self
+                        .zone_cap_warned
+                        .lock()
+                        .is_ok_and(|mut warned| warned.insert(zone.to_string()));
+                    if first {
+                        tracing::warn!(target: "boatramp::acme", %zone, cap = self.cfg.max_names_per_zone, "on-demand TLS: the zone has reached its name cap; new names under it get no certificate. Raise [serve.on_demand_tls] max_names_per_zone, or serve the zone from a DNS-01 wildcard certificate instead");
+                    }
+                    boatramp_server::server_metrics().record_ondemand_refusal("zone_cap", zone);
+                    self.deny(sni);
+                }
+                None => {
+                    tracing::warn!(target: "boatramp::acme", %sni, error = %e, "on-demand issuance failed");
+                    self.deny(sni);
+                }
+            },
         }
+    }
+
+    /// Whether `zone` already has [`OnDemandConfig::max_names_per_zone`] names indexed (and `sni` is
+    /// not one of them).
+    async fn zone_at_cap(&self, zone: &str, sni: &str) -> bool {
+        let cap = self.cfg.max_names_per_zone as usize;
+        if cap == 0 {
+            return false;
+        }
+        let key = boatramp_core::cert::ondemand_zone_key(zone, sni);
+        if matches!(self.certreq_kv.get(&key).await, Ok(Some(_))) {
+            return false;
+        }
+        match self
+            .certreq_kv
+            .list_from(
+                &format!("{}{zone}/", boatramp_core::cert::ONDEMAND_ZONE_PREFIX),
+                "",
+                cap,
+            )
+            .await
+        {
+            Ok(names) => names.len() >= cap,
+            // An unanswered count refuses (fail-closed: the cap is an abuse bound).
+            Err(_) => true,
+        }
+    }
+
+    /// Count `sni` against `zone`'s name cap.
+    async fn index_zone_name(&self, zone: &str, sni: &str) {
+        let _ = self
+            .certreq_kv
+            .put(
+                &boatramp_core::cert::ondemand_zone_key(zone, sni),
+                Vec::new(),
+            )
+            .await;
+        let _ = self
+            .certreq_kv
+            .put(
+                &format!("{}{sni}", boatramp_core::cert::ONDEMAND_ZONE_OF_PREFIX),
+                zone.as_bytes().to_vec(),
+            )
+            .await;
+    }
+
+    /// Forget everything the engine tracks for `sni`: its ownership marker, last-served time, and its
+    /// place in its zone's name count. The stored cert is NOT touched here.
+    async fn forget_name(&self, sni: &str) {
+        let _ = self
+            .certreq_kv
+            .delete(&format!("{OWNED_PREFIX}{sni}"))
+            .await;
+        let _ = self
+            .certreq_kv
+            .delete(&format!("{SERVED_PREFIX}{sni}"))
+            .await;
+        let zone_of = format!("{}{sni}", boatramp_core::cert::ONDEMAND_ZONE_OF_PREFIX);
+        if let Ok(Some(zone)) = self.certreq_kv.get(&zone_of).await
+            && let Ok(zone) = String::from_utf8(zone)
+        {
+            let _ = self
+                .certreq_kv
+                .delete(&boatramp_core::cert::ondemand_zone_key(&zone, sni))
+                .await;
+        }
+        let _ = self.certreq_kv.delete(&zone_of).await;
     }
 
     /// Per-node single-flight wrapper: coalesce concurrent/duplicate triggers for the same SNI to ONE
@@ -828,9 +1136,21 @@ impl OnDemandTls {
         certreq_kv: Arc<dyn boatramp_core::kv::KvStore>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(TRIGGER_QUEUE);
+        // Publish the per-zone name cap for `GET /api/sites/{site}/domain-ondemand` (`domain ls`).
+        {
+            let (kv, cap) = (Arc::clone(&certreq_kv), cfg.max_names_per_zone);
+            tokio::spawn(async move {
+                let _ = kv
+                    .put(
+                        boatramp_core::cert::ONDEMAND_ZONE_CAP_KEY,
+                        cap.to_string().into_bytes(),
+                    )
+                    .await;
+            });
+        }
         let sem = Arc::new(Semaphore::new(cfg.max_inflight.max(1)));
-        let limiter = RateLimiter::new(cfg.rate_limit_per_hour);
-        let renew_limiter = RateLimiter::new(cfg.rate_limit_per_hour);
+        let limiter = IssuanceBudget::new(cfg.rate_limit_per_hour);
+        let renew_limiter = IssuanceBudget::new(cfg.rate_limit_per_hour);
         let engine = Arc::new(OnDemandIssuer {
             gate,
             issuer,
@@ -844,6 +1164,7 @@ impl OnDemandTls {
             sem,
             limiter,
             renew_limiter,
+            zone_cap_warned: Mutex::new(HashSet::new()),
             unauthorized_since: Mutex::new(HashMap::new()),
             certreq_recent: Mutex::new(HashMap::new()),
             excluded: std::sync::RwLock::default(),
@@ -1049,6 +1370,13 @@ pub fn from_serve_config(
             .unauthorized_grace_secs
             .map(Duration::from_secs)
             .unwrap_or(defaults.unauthorized_grace),
+        max_names_per_zone: cfg
+            .max_names_per_zone
+            .unwrap_or(defaults.max_names_per_zone),
+        unserved_expiry: cfg
+            .unserved_expiry_secs
+            .map(Duration::from_secs)
+            .unwrap_or(defaults.unserved_expiry),
     };
     if !envelope_wrapped {
         tracing::warn!(
@@ -1136,6 +1464,7 @@ impl OnDemandResolver {
             match scope.deploy.cached_owner(sni) {
                 Some(owner) if owner.project == scope.project => {
                     if let Some(key) = self.cache.get_issued(sni) {
+                        self.cache.note_served(sni);
                         return Some(key);
                     }
                     // In-project but not yet issued: trigger, fail this handshake, serve on retry.
@@ -1158,6 +1487,7 @@ impl OnDemandResolver {
         }
         // Unscoped edge: serve any issued cert, else trigger (gated + single-flighted in the worker).
         if let Some(key) = self.cache.get_issued(sni) {
+            self.cache.note_served(sni);
             return Some(key);
         }
         // Miss: nudge the issuer (non-blocking; gated + single-flighted in the worker) and fail this
@@ -1893,8 +2223,9 @@ mod tests {
             inflight: Mutex::new(HashSet::new()),
             negative: Mutex::new(HashMap::new()),
             sem: Arc::new(Semaphore::new(4)),
-            limiter: RateLimiter::new(0),
-            renew_limiter: RateLimiter::new(0),
+            limiter: IssuanceBudget::new(0),
+            renew_limiter: IssuanceBudget::new(0),
+            zone_cap_warned: Mutex::new(HashSet::new()),
             unauthorized_since: Mutex::new(HashMap::new()),
             certreq_recent: Mutex::new(HashMap::new()),
             excluded: std::sync::RwLock::default(),
@@ -2331,8 +2662,8 @@ mod tests {
     async fn renewals_are_not_starved_by_first_issuances() {
         let orders = Arc::new(AtomicUsize::new(0));
         let eng = Arc::new(OnDemandIssuer {
-            limiter: RateLimiter::new(1),
-            renew_limiter: RateLimiter::new(1),
+            limiter: IssuanceBudget::new(1),
+            renew_limiter: IssuanceBudget::new(1),
             ..Arc::into_inner(engine(
                 &["a.example.com", "b.example.com", "old.example.com"],
                 orders.clone(),
@@ -2354,6 +2685,252 @@ mod tests {
             2,
             "the renewal still goes through"
         );
+    }
+
+    /// A gate that authorizes `allowed` names, all owned by project `p` under `zone` (a DNS-verified
+    /// ancestor, unless the name IS the zone).
+    struct ZoneGate {
+        allowed: HashSet<String>,
+        zone: String,
+    }
+    #[async_trait]
+    impl IssuanceGate for ZoneGate {
+        async fn is_authorized(&self, sni: &str) -> bool {
+            self.allowed.contains(sni)
+        }
+        async fn authority(&self, sni: &str) -> Option<GateAuthority> {
+            self.allowed.contains(sni).then(|| GateAuthority {
+                project: "p".into(),
+                zone: self.zone.clone(),
+            })
+        }
+    }
+
+    fn zone_engine(
+        names: &[&str],
+        zone: &str,
+        cap: u32,
+        orders: Arc<AtomicUsize>,
+    ) -> Arc<OnDemandIssuer> {
+        engine_parts(
+            Arc::new(ZoneGate {
+                allowed: names.iter().copied().map(String::from).collect(),
+                zone: zone.into(),
+            }),
+            orders,
+            true,
+            mem_store(),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+            OnDemandConfig {
+                max_names_per_zone: cap,
+                ..OnDemandConfig::default()
+            },
+        )
+    }
+
+    /// M1(1): the CA budget is shared fairly — one project gets at most a quarter of the node-wide
+    /// cap, and a floor (a tenth) stays reserved for every project even once the node-wide budget is
+    /// spent.
+    #[test]
+    fn the_issuance_budget_is_shared_fairly_between_projects() {
+        let budget = IssuanceBudget::new(40); // share 10, floor 4
+        assert_eq!((budget.share(), budget.floor()), (10, 4));
+        for _ in 0..10 {
+            assert!(budget.allow(Some("hog")));
+        }
+        assert!(
+            !budget.allow(Some("hog")),
+            "one project's share is a quarter of the node's"
+        );
+        for p in ["b", "c", "d"] {
+            for _ in 0..10 {
+                assert!(budget.allow(Some(p)));
+            }
+        }
+        // The node-wide 40 is spent; a fresh project still gets its reserved floor.
+        for _ in 0..4 {
+            assert!(budget.allow(Some("late")), "the reserved floor");
+        }
+        assert!(!budget.allow(Some("late")));
+        assert!(
+            !budget.allow(None),
+            "unattributed orders draw on the spent node budget"
+        );
+        assert!(IssuanceBudget::new(0).allow(Some("any")), "0 = unlimited");
+    }
+
+    /// M1(3): a name refused only because the budget is spent is NOT negative-cached — it is retried
+    /// as soon as budget frees up (the next handshake, sweep or cross-node request).
+    #[tokio::test]
+    async fn a_budget_refusal_never_negative_caches_the_name() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = Arc::new(OnDemandIssuer {
+            limiter: IssuanceBudget::new(1),
+            ..Arc::into_inner(engine(
+                &["a.example.com", "b.example.com"],
+                orders.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            ))
+            .unwrap()
+        });
+        eng.issue_one("a.example.com").await;
+        eng.issue_one("b.example.com").await;
+        assert_eq!(orders.load(Ordering::SeqCst), 1, "the budget is spent");
+        assert!(
+            !eng.negative_cached("b.example.com"),
+            "but b is not refused for the TTL"
+        );
+    }
+
+    /// M1(2): one DNS-verified zone gets certificates for at most `max_names_per_zone` distinct names;
+    /// the next is refused (no order) until a name leaves the zone's count. A name verified on its
+    /// own is not counted.
+    #[tokio::test]
+    async fn a_zone_gets_at_most_its_name_cap() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = zone_engine(
+            &["a.z.example", "b.z.example", "c.z.example"],
+            "z.example",
+            2,
+            orders.clone(),
+        );
+        eng.issue_one("a.z.example").await;
+        eng.issue_one("b.z.example").await;
+        assert_eq!(orders.load(Ordering::SeqCst), 2);
+        eng.issue_one("c.z.example").await;
+        assert_eq!(
+            orders.load(Ordering::SeqCst),
+            2,
+            "the third name is over the cap"
+        );
+        assert!(
+            eng.zone_cap_warned.lock().unwrap().contains("z.example"),
+            "warned once"
+        );
+        // A name leaving the zone's count frees a slot.
+        eng.forget_name("a.z.example").await;
+        eng.negative.lock().unwrap().clear();
+        eng.issue_one("c.z.example").await;
+        assert_eq!(orders.load(Ordering::SeqCst), 3, "a freed slot is used");
+        // A name verified on its own (zone == name) is never capped.
+        let own = zone_engine(&["solo.example"], "solo.example", 1, orders.clone());
+        own.index_zone_name("solo.example", "other.solo.example")
+            .await;
+        own.issue_one("solo.example").await;
+        assert_eq!(orders.load(Ordering::SeqCst), 4);
+    }
+
+    /// M1(4): the sweep renews the certs closest to expiry first, so a tight renewal budget goes
+    /// where it matters.
+    #[tokio::test]
+    async fn the_sweep_renews_the_soonest_expiry_first() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = Arc::new(OnDemandIssuer {
+            renew_limiter: IssuanceBudget::new(1),
+            ..Arc::into_inner(engine(
+                &["later.example.com", "sooner.example.com"],
+                orders.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            ))
+            .unwrap()
+        });
+        // `later` sorts first by name; `sooner` expires first.
+        seed_owned(&eng, "later.example.com", 1_000_000 + 2 * 86_400).await;
+        seed_owned(&eng, "sooner.example.com", 1_000_000 + 86_400).await;
+        eng.sweep_once().await;
+        assert_eq!(orders.load(Ordering::SeqCst), 1, "one renewal in budget");
+        let sooner = eng
+            .cert_store
+            .get("sooner.example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            sooner.not_after_unix,
+            1_000_000 + 86_400,
+            "the soonest expiry was renewed"
+        );
+    }
+
+    /// M1(4): a name the edge has not served for `unserved_expiry` is disowned by the leader's sweep
+    /// (no longer renewed); serving a name keeps its clock fresh.
+    #[tokio::test]
+    async fn an_unserved_name_is_disowned() {
+        let eng = engine_parts(
+            Arc::new(StubGate {
+                allowed: ["idle.example.com", "busy.example.com"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                lookups: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(AtomicUsize::new(0)),
+            true,
+            mem_store(),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+            OnDemandConfig {
+                unserved_expiry: Duration::from_secs(3600),
+                ..OnDemandConfig::default()
+            },
+        );
+        seed_owned(&eng, "idle.example.com", 1_000_000 + 60 * 86_400).await;
+        seed_owned(&eng, "busy.example.com", 1_000_000 + 60 * 86_400).await;
+        // idle: last served long ago; busy: served just now (through the resolver's record).
+        eng.certreq_kv
+            .put(&format!("{SERVED_PREFIX}idle.example.com"), b"1".to_vec())
+            .await
+            .unwrap();
+        eng.cache.note_served("busy.example.com");
+        eng.sweep_once().await;
+        assert!(
+            !owned(&eng, "idle.example.com").await,
+            "the idle name is disowned"
+        );
+        assert!(
+            owned(&eng, "busy.example.com").await,
+            "the served one is kept"
+        );
+        assert!(
+            eng.cert_store
+                .get("idle.example.com")
+                .await
+                .unwrap()
+                .is_some(),
+            "disowning never deletes the cert"
+        );
+        assert_eq!(
+            eng.certreq_kv
+                .get(&format!("{SERVED_PREFIX}busy.example.com"))
+                .await
+                .unwrap()
+                .and_then(|v| parse_unix(&v)),
+            Some(1_000_000),
+            "the served time was recorded"
+        );
+    }
+
+    /// The edge records a served handshake (what keeps a name's unserved clock fresh); a miss or an
+    /// `acme-tls/1` validation does not.
+    #[test]
+    fn serving_a_cert_is_recorded() {
+        let cache = Arc::new(CertCache::default());
+        let (c, k) = self_signed("app.example.com");
+        cache.insert_issued(
+            "app.example.com",
+            Arc::new(crate::acme_dns::certified_key_from_pem(&c, &k).unwrap()),
+        );
+        let edge = OnDemandResolver::from_cache(Arc::clone(&cache));
+        assert!(edge.resolve_sni("app.example.com", true).is_none());
+        assert!(
+            cache.take_served().is_empty(),
+            "a validation handshake is not a serve"
+        );
+        assert!(edge.resolve_sni("app.example.com", false).is_some());
+        assert_eq!(
+            cache.take_served().into_iter().collect::<Vec<_>>(),
+            vec!["app.example.com".to_string()]
+        );
+        assert!(cache.take_served().is_empty(), "taken");
     }
 
     /// M5: the negative cache is bounded — a flood of distinct refused names can't grow it forever.
@@ -3320,8 +3897,9 @@ mod tests {
             inflight: Mutex::new(HashSet::new()),
             negative: Mutex::new(HashMap::new()),
             sem: Arc::new(Semaphore::new(4)),
-            limiter: RateLimiter::new(0),
-            renew_limiter: RateLimiter::new(0),
+            limiter: IssuanceBudget::new(0),
+            renew_limiter: IssuanceBudget::new(0),
+            zone_cap_warned: Mutex::new(HashSet::new()),
             unauthorized_since: Mutex::new(HashMap::new()),
             certreq_recent: Mutex::new(HashMap::new()),
             excluded: std::sync::RwLock::default(),

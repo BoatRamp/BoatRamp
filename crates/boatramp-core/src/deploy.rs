@@ -3364,16 +3364,32 @@ impl DeployStore {
     /// answer. A destructive decision (dropping a cert) must act only on a definite `Ok(false)` —
     /// a transient store error must never look like a revoked domain.
     pub async fn host_issuance_authorization(&self, host: &str) -> Result<bool, DeployError> {
+        Ok(self.host_issuance_authority(host).await?.is_some())
+    }
+
+    /// WHO authorizes issuance for `host`, or `None` when nothing does (see
+    /// [`host_issuance_authorization`](Self::host_issuance_authorization)): the owning project + site
+    /// and the verified `zone` that covers it — `host` itself for an exact verified record, else the
+    /// DNS-verified ancestor. Lookup errors surface as `Err`.
+    pub async fn host_issuance_authority(
+        &self,
+        host: &str,
+    ) -> Result<Option<IssuanceAuthority>, DeployError> {
         // Not routable here ⇒ not ours.
         let Some(owner) = self.resolve_site_by_host(host).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let project = ProjectRef::new(&owner.project);
         let site = SiteName::new(owner.site.clone());
         let host = canon_host(host);
+        let authority = |zone: &str| IssuanceAuthority {
+            project: owner.project.clone(),
+            site: owner.site.clone(),
+            zone: zone.to_string(),
+        };
         // (a) exact verified record for this host.
         if self.is_domain_verified(project, &site, &host).await? {
-            return Ok(true);
+            return Ok(Some(authority(&host)));
         }
         // (b) a DNS-verified ancestor (zone control ⇒ subtree coverage). Walk the parent suffixes.
         let mut rest = host.as_str();
@@ -3382,11 +3398,11 @@ impl DeployStore {
                 && v.verified
                 && v.method == VerificationMethod::Dns
             {
-                return Ok(true);
+                return Ok(Some(authority(parent)));
             }
             rest = parent;
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Mark `(site, host)`'s challenge verified and persist it. Errors if no
@@ -6934,6 +6950,20 @@ fn leftover_refusal(project: &str, keys: &[String]) -> String {
             String::new()
         }
     )
+}
+
+/// Who authorizes on-demand certificate issuance for a host
+/// ([`DeployStore::host_issuance_authority`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IssuanceAuthority {
+    /// The project that owns the host.
+    pub project: String,
+    /// The site the host is attached to.
+    pub site: String,
+    /// The verified name that covers the host: the host itself (an exact verified record), or the
+    /// DNS-verified ancestor zone.
+    pub zone: String,
 }
 
 #[cfg(test)]

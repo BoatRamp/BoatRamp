@@ -107,6 +107,27 @@ ACME orders and burn your certificate-authority rate budget. The engine fails
 closed, bounds concurrent issuances, and caps orders per hour (see
 `rate_limit_per_hour` below).
 
+**One tenant can't take the budget from the others.** A DNS-verified zone covers
+its whole subtree, so a tenant with one verified zone could otherwise ask for
+certificates for any number of names under it. Three bounds keep that fair:
+
+- **Per-project shares.** One project may use at most a quarter of
+  `rate_limit_per_hour` for first issuance, and separately a quarter for
+  renewals. A tenth stays reserved for every project even once the node-wide
+  budget is spent. A name refused only because the budget is spent is not
+  negatively cached: the next handshake, sweep or cross-node request retries it.
+- **A per-zone name cap.** At most `max_names_per_zone` distinct names (default
+  100) under one DNS-verified ancestor zone get certificates; a name verified on
+  its own doesn't count. Reaching the cap logs a WARN once per zone, counts on
+  `boatramp_ondemand_refusals_total{reason="zone_cap"}`, and shows in
+  `boatramp domain ls` ("AT CAP"). To lift it, raise `max_names_per_zone`, or
+  serve the zone from a DNS-01 wildcard certificate (one certificate for every
+  name, no per-name orders) instead of on-demand.
+- **Unserved names expire.** A name the edge hasn't served a handshake for in
+  `unserved_expiry_secs` (default 30 days) is disowned and no longer renewed; its
+  certificate serves until it expires, and returning traffic adopts it again.
+  The renewal sweep also renews the certificates closest to expiry first.
+
 ## Set it up
 
 ### 1. Enable the engine
@@ -124,7 +145,8 @@ serve: (
 ```
 
 The full key list — `challenge`, `directory_url`, `contact_email`,
-`max_inflight`, `negative_ttl_secs`, `rate_limit_per_hour`,
+`max_inflight`, `negative_ttl_secs`, `rate_limit_per_hour`, `max_names_per_zone`,
+`unserved_expiry_secs`,
 `renew_check_interval_secs`, `handshake_wait_secs`, `unauthorized_grace_secs`, and the two DNS-01
 propagation knobs — is in the [config reference](../reference/boatramp-cfg.md#serveon_demand_tls).
 The default challenge is **TLS-ALPN-01**, which validates on the `443` edge with

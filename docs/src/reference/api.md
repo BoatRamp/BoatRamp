@@ -352,6 +352,7 @@ single JSON report (not NDJSON — a reconcile is a bounded one-pass operation):
 | `GET`/`POST`/`DELETE` | `/api/sites/:site/domains/:host/verification` | Manage a domain-ownership challenge. |
 | `POST` | `/api/sites/:site/domains/:host/verification/check` | Check the challenge. |
 | `GET` | `/api/sites/:site/domain-verifications` | List pending verifications. |
+| `GET` | `/api/sites/:site/domain-ondemand` | Per DNS-verified zone of the site: names the on-demand TLS engine issued certificates for, against the node's `max_names_per_zone` cap (`cap` is `null` when on-demand TLS is not configured). |
 
 ## Tokens
 
