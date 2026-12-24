@@ -58,7 +58,8 @@ name: CI
 #                       over the boatramp-connect-client shim, both wires — PLAN-connect-grpc §9 /
 #                       IU-5),
 #                       test-cluster (raft consensus + messaging DLQ
-#                       matrix), test-orm-tenancy (in-site isolation on libsql),
+#                       matrix) + test-cluster-gates (its 16 crane sub-gates, a matrix on the
+#                       crane lanes), test-orm-tenancy (in-site isolation on libsql),
 #                       test-orm-tenancy-sqlx (SAME on real Postgres + MySQL service
 #                       containers, per-dialect — now also the raw-SQL own/session
 #                       confinement gate + its mutation loop), test-export-import-live
@@ -87,6 +88,11 @@ name: CI
 # so jobs do NO per-job cache wiring: a down or cold cache just builds from source. Jobs
 # only PUSH (`xilo push boatramp/ci -`, using the runner's pre-seeded login), always
 # bounded and non-fatal — the cache is an optimization, never a source of truth.
+#
+# Pool-job `timeout-minutes` (a cold cache must DEGRADE to slow, never be cancelled): each job
+# that builds crane/VM checks gets ~3x its WORST observed duration (2026-12 runs, including the
+# first cold xilo run), rounded up to 30 min, floored at 120 and capped at the 360-min
+# self-hosted maximum. Re-measure and raise when a job's worst case grows.
 on:
   # Fire on EVERY branch push — the team's direct-merge / client-side-push workflow lands
   # both on branches and on main, so the gate runs before each client-side merge and again
@@ -343,7 +349,7 @@ jobs:
   shipped-clippy:
     name: clippy (shipped config — all features, musl)
     runs-on: [self-hosted, boatramp-ci, cpu4]
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
       - name: Build the musl-clippy crane check
@@ -405,7 +411,7 @@ jobs:
   test:
     name: test (lean fs+slatedb run)
     runs-on: [self-hosted, boatramp-ci, cpu2]
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
       - name: Build the test-lean crane check (the main --workspace --lib fs+slatedb suite)
@@ -459,7 +465,7 @@ jobs:
   test-server-features:
     name: test (server-features ${{ matrix.check }})
     runs-on: [self-hosted, boatramp-ci, crane]
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -2017,7 +2023,7 @@ jobs:
   test-name-allowlist:
     name: test (resource-name allowlist gate)
     runs-on: [self-hosted, boatramp-ci, cpu2]
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
       - name: Build the test-name-allowlist crane checks
@@ -2147,7 +2153,7 @@ jobs:
   test-orm-tenancy-sqlx:
     name: test (ORM tenant isolation on Postgres + MySQL)
     runs-on: [self-hosted, boatramp-ci, kvm]
-    timeout-minutes: 120
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v5
       - name: Build the test-orm-tenancy-sqlx crane check
@@ -2179,7 +2185,7 @@ jobs:
   test-export-import-live:
     name: test (project export/import live — Postgres pgvector + MySQL, VM)
     runs-on: [self-hosted, boatramp-ci, kvm]
-    timeout-minutes: 150
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
       - name: Build the export-import-live VM gate
@@ -2232,7 +2238,7 @@ jobs:
   test-boatramp-docker:
     name: test (docker compute backend + managed-DB drop/re-provision, VM)
     runs-on: [self-hosted, boatramp-ci, kvm]
-    timeout-minutes: 150
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v5
       - name: Build the test-boatramp-docker VM gate
@@ -2278,7 +2284,7 @@ jobs:
   test-kv-sql-backend:
     name: test (kv-sql backend + shared-mode security gates)
     runs-on: [self-hosted, boatramp-ci, kvm]
-    timeout-minutes: 120
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v5
       - name: Build the test-kv-sql-backend crane checks
@@ -2330,33 +2336,52 @@ jobs:
           fi
           echo "R2 OK: no *-gate-mutation feature in the default (shipped) feature resolve."
 
-  # The embedded-Raft cluster tests (consensus, leader-loss failover, mesh admit,
-  # cron single-firing) live behind the `raft`/`http` features and so ran ONLY in
-  # nightly `--all-features` — the same merge-gate blind spot as the GraphQL surface.
-  # They're the correctness core of the cluster (a replicated write surviving a leader
-  # kill), so they gate merges here. Scoped to `boatramp-cluster` (+ openraft) — ~26s
-  # with a warm cache.
-  test-cluster:
-    name: test (cluster consensus)
-    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
-    timeout-minutes: 120
+  # test-cluster's 16 crane sub-gates, split out into a matrix on the `crane` lanes. They used to
+  # build SERIALLY inside test-cluster, on the reserved cpu4-timing lane: ~20-60 min warm, and over
+  # the 2 h job limit on the first cold xilo run (51496603917, cancelled mid-build). None of them is
+  # timing-sensitive (the timing-sensitive raft suite + #499 stay in test-cluster), so they belong
+  # with test-server-features' crane checks: parallel across ci-2/3/4, never the timing lane.
+  # A sub-check on a cold runner still builds the shared deps closure, so it keeps the cap.
+  # MERGE NOTE: adds per-check required checks "test (cluster-gates <check>)" -- reconcile the
+  # branch-protection required-check list when this lands on main.
+  test-cluster-gates:
+    name: test (cluster-gates ${{ matrix.check }})
+    runs-on: [self-hosted, boatramp-ci, crane]
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - test-conformance-markers
+          - test-requires-admission
+          - test-tenancy-strict
+          - test-managed-db-declare
+          - test-managed-db-authz
+          - test-async-shard-b10
+          - test-mut-s3-ingress
+          - test-mut-s3-sealed-cred
+          - test-mut-blob-migrate
+          - test-mut-blob-drain
+          - test-mut-blob-fallback
+          - test-mut-blob-upload
+          - test-s3-ingress-cloud
+          - test-blob-purge
+          - test-config-json-node
+          - test-config-json-boatramp
     steps:
       - uses: actions/checkout@v5
       # control-8a store-exhaustion diagnostic (cold-run ENOSPC on 6 gates) -- see
       # test-server-features's identical bracket for the rationale. Not a gate -- informational.
       - name: "/nix/store usage before the crane-check build (store-exhaustion diagnostic)"
         run: df -h /nix/store
-      - name: "Build test-cluster's 16 crane sub-gate checks (conformance markers, requires admission, tenancy strict, managed-db x2, async-shard-b10, s3/blob mutation gates, glibc leftovers) -- pinned OFF the isolated lane core(s)"
+      - name: "Build the ${{ matrix.check }} crane check"
         run: |
           set -eo pipefail
-          for check in test-conformance-markers test-requires-admission test-tenancy-strict test-managed-db-declare test-managed-db-authz test-async-shard-b10 test-mut-s3-ingress test-mut-s3-sealed-cred test-mut-blob-migrate test-mut-blob-drain test-mut-blob-fallback test-mut-blob-upload test-s3-ingress-cloud test-blob-purge test-config-json-node test-config-json-boatramp; do
-            echo "::group::nix build $check"
-            nix build -L --print-build-logs -o "result-$check" ".#checks.x86_64-linux.$check"
-            mkdir -p "$NIX_GCROOT_DIR" || true
-            nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-            echo "::endgroup::"
-          done
+          nix build -L --print-build-logs -o "result-${{ matrix.check }}" ".#checks.x86_64-linux.${{ matrix.check }}"
+          mkdir -p "$NIX_GCROOT_DIR" || true
+          nix build -L ".#checks.x86_64-linux.${{ matrix.check }}.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
       - name: "/nix/store usage after the crane-check build (store-exhaustion diagnostic)"
+        if: always()
         run: df -h /nix/store
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
@@ -2366,14 +2391,27 @@ jobs:
             [ -e "$link" ] || continue
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- fail it OPEN,
+            # bounded above a normal incremental push and well below a hang.
             [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           done
+      - name: Host health (on failure — infra self-diagnosis)
+        if: failure()
+        uses: ./.github/actions/host-health
 
+  # The embedded-Raft cluster tests (consensus, leader-loss failover, mesh admit,
+  # cron single-firing) live behind the `raft`/`http` features and so ran ONLY in
+  # nightly `--all-features` — the same merge-gate blind spot as the GraphQL surface.
+  # They're the correctness core of the cluster (a replicated write surviving a leader
+  # kill), so they gate merges here. Scoped to `boatramp-cluster` (+ openraft) — ~26s
+  # with a warm cache. Only the timing-sensitive work stays on the reserved cpu4-timing lane;
+  # the 16 crane sub-gates that used to build first in this job are test-cluster-gates.
+  test-cluster:
+    name: test (cluster consensus)
+    runs-on: [self-hosted, boatramp-ci, cpu4-timing]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
       # test-cluster's CORE raft-timing suite -- NOT a crane check (it's the same
       # direct-exec recipe as cluster-raft-suite on ci-pool-phaseb.yml; mirrored here
       # verbatim so this job's own run is the gate, not a dependency on that separate
