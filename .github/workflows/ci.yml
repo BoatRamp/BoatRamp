@@ -81,6 +81,12 @@ name: CI
 # full `--all-features` test RUN, darwin/windows builds, reproducible OCI images, the
 # combinatorial matrix, operator e2e. Fork PRs never reach a secret-bearing step — the
 # cachix PUSH + release run only on push-to-main / tags; Tier 1 only PULLS (anonymous).
+#
+# The self-hosted pool's in-VM Nix cache is xilo. The runner VM's SYSTEM nix.conf carries
+# its substituter (http://127.0.0.1:8080/c/boatramp/ci) + signing key with `fallback = true`,
+# so jobs do NO per-job cache wiring: a down or cold cache just builds from source. Jobs
+# only PUSH (`xilo push boatramp/ci -`, using the runner's pre-seeded login), always
+# bounded and non-fatal — the cache is an optimization, never a source of truth.
 on:
   # Fire on EVERY branch push — the team's direct-merge / client-side-push workflow lands
   # both on branches and on main, so the gate runs before each client-side merge and again
@@ -340,35 +346,25 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the musl-clippy crane check
         run: |
           set -eo pipefail
           nix build -L --print-build-logs ".#checks.x86_64-linux.musl-clippy"
           mkdir -p "$NIX_GCROOT_DIR" || true
           nix build -L ".#checks.x86_64-linux.musl-clippy.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -412,35 +408,25 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-lean crane check (the main --workspace --lib fs+slatedb suite)
         run: |
           set -eo pipefail
           nix build -L --print-build-logs ".#checks.x86_64-linux.test-lean"
           mkdir -p "$NIX_GCROOT_DIR" || true
           nix build -L ".#checks.x86_64-linux.test-lean.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
 
       # NOT YET a dedicated crane check (no pool-check exists for this exact scope) --
@@ -505,23 +491,13 @@ jobs:
           - test-mut-blob-fault
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: "Build the ${{ matrix.check }} crane check"
         run: |
           set -eo pipefail
           nix build -L --print-build-logs -o "result-${{ matrix.check }}" ".#checks.x86_64-linux.${{ matrix.check }}"
           mkdir -p "$NIX_GCROOT_DIR" || true
           nix build -L ".#checks.x86_64-linux.${{ matrix.check }}.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
@@ -529,9 +505,9 @@ jobs:
             [ -e "$link" ] || continue
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- fail it OPEN,
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- fail it OPEN,
             # bounded above a normal incremental push and well below a hang.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           done
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -550,17 +526,6 @@ jobs:
           df -h /run | cat
 
       - uses: actions/checkout@v5
-
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -643,17 +608,6 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
-
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
         run: |
@@ -727,17 +681,6 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
-
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
         run: |
@@ -809,17 +752,6 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
-
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
         run: |
@@ -888,17 +820,6 @@ jobs:
           df -h /run | cat
 
       - uses: actions/checkout@v5
-
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1026,17 +947,6 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
-
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
         run: |
@@ -1131,17 +1041,6 @@ jobs:
           df -h /run | cat
 
       - uses: actions/checkout@v5
-
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1249,17 +1148,6 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
-
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
         run: |
@@ -1359,17 +1247,6 @@ jobs:
           df -h /run | cat
 
       - uses: actions/checkout@v5
-
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1513,17 +1390,6 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
-
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
         run: |
@@ -1595,17 +1461,6 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
-
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
         run: |
@@ -1676,17 +1531,6 @@ jobs:
           df -h /run | cat
 
       - uses: actions/checkout@v5
-
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1760,17 +1604,6 @@ jobs:
           df -h /run | cat
 
       - uses: actions/checkout@v5
-
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -1884,17 +1717,6 @@ jobs:
           df -h /run | cat
 
       - uses: actions/checkout@v5
-
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
 
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
@@ -2017,17 +1839,6 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Wire the in-VM attic cache (so `nix develop` substitutes the dev shell closure)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
-
       - name: Pick a disk-backed cargo base (off the small /run tmpfs)
         id: disk
         run: |
@@ -2089,35 +1900,25 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-handlers crane check
         run: |
           set -eo pipefail
           nix build -L --print-build-logs ".#checks.x86_64-linux.test-handlers"
           mkdir -p "$NIX_GCROOT_DIR" || true
           nix build -L ".#checks.x86_64-linux.test-handlers.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2129,35 +1930,25 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-slatedb-wal-recovery crane check
         run: |
           set -eo pipefail
           nix build -L --print-build-logs ".#checks.x86_64-linux.test-slatedb-wal-recovery"
           mkdir -p "$NIX_GCROOT_DIR" || true
           nix build -L ".#checks.x86_64-linux.test-slatedb-wal-recovery.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2169,35 +1960,25 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-orm-tenancy crane check
         run: |
           set -eo pipefail
           nix build -L --print-build-logs ".#checks.x86_64-linux.test-orm-tenancy"
           mkdir -p "$NIX_GCROOT_DIR" || true
           nix build -L ".#checks.x86_64-linux.test-orm-tenancy.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2209,35 +1990,25 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-rawsql-own-confinement crane check
         run: |
           set -eo pipefail
           nix build -L --print-build-logs ".#checks.x86_64-linux.test-rawsql-own-confinement"
           mkdir -p "$NIX_GCROOT_DIR" || true
           nix build -L ".#checks.x86_64-linux.test-rawsql-own-confinement.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2249,16 +2020,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-name-allowlist crane checks
         run: |
           set -eo pipefail
@@ -2269,7 +2030,7 @@ jobs:
             nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
             echo "::endgroup::"
           done
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
@@ -2277,12 +2038,12 @@ jobs:
             [ -e "$link" ] || continue
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           done
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2294,16 +2055,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-wildcard-consumer crane checks
         run: |
           set -eo pipefail
@@ -2314,7 +2065,7 @@ jobs:
             nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
             echo "::endgroup::"
           done
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
@@ -2322,12 +2073,12 @@ jobs:
             [ -e "$link" ] || continue
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           done
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2339,35 +2090,25 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-gdc-target crane check
         run: |
           set -eo pipefail
           nix build -L --print-build-logs ".#checks.x86_64-linux.test-gdc-target"
           mkdir -p "$NIX_GCROOT_DIR" || true
           nix build -L ".#checks.x86_64-linux.test-gdc-target.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2379,35 +2120,25 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-target-plain-wasm crane check
         run: |
           set -eo pipefail
           nix build -L --print-build-logs ".#checks.x86_64-linux.test-target-plain-wasm"
           mkdir -p "$NIX_GCROOT_DIR" || true
           nix build -L ".#checks.x86_64-linux.test-target-plain-wasm.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2419,31 +2150,21 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-orm-tenancy-sqlx crane check
         run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-orm-tenancy-sqlx"
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
           if [ -e ./result ]; then
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2461,17 +2182,9 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the export-import-live VM gate
         run: nix build -L --print-build-logs ".#checks.x86_64-linux.export-import-live"
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
@@ -2479,7 +2192,7 @@ jobs:
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
             # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2497,17 +2210,9 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the native-container-live VM gate
         run: nix build -L --print-build-logs ".#checks.x86_64-linux.native-container-live"
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
@@ -2515,7 +2220,7 @@ jobs:
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
             # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2530,17 +2235,9 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-boatramp-docker VM gate
         run: nix build -L --print-build-logs ".#checks.x86_64-linux.test-boatramp-docker"
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
@@ -2548,7 +2245,7 @@ jobs:
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
             # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2562,17 +2259,9 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the sync-blob-robustness-live VM gate
         run: nix build -L --print-build-logs ".#checks.x86_64-linux.sync-blob-robustness-live"
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
@@ -2580,7 +2269,7 @@ jobs:
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
             # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           fi
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2592,16 +2281,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       - name: Build the test-kv-sql-backend crane checks
         run: |
           set -eo pipefail
@@ -2612,7 +2291,7 @@ jobs:
             nix build -L ".#checks.x86_64-linux.$check.cargoArtifacts" --out-link "$NIX_GCROOT_DIR/cargoArtifacts" || true
             echo "::endgroup::"
           done
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
@@ -2620,12 +2299,12 @@ jobs:
             [ -e "$link" ] || continue
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           done
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
@@ -2663,16 +2342,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
-      - name: Wire the in-VM attic cache (substituter + push)
-        run: |
-          # Self-heal: remove any substituter-timeout lines a prior (buggy) run appended to the
-          # persistent user nix.conf; they belong in the system /etc/nix/nix.conf, not here.
-          [ -f "$HOME/.config/nix/nix.conf" ] && sed -i -E '/connect-timeout|stalled-download-timeout|download-attempts/d' "$HOME/.config/nix/nix.conf" 2>/dev/null || true
-          # A sick/500ing atticd must DEGRADE to build-from-source, never FAIL the lane.
-          # (1) Cache wiring is non-fatal: if atticd is down, skip the substituter and
-          #     build from source (correct either way) instead of failing the job here.
-          attic login local http://127.0.0.1:8080 "$(cat /var/lib/ci-cache/attic-push-token)" || echo "attic unavailable; building from source"
-          attic use boatramp || echo "attic unavailable; building from source"
       # control-8a store-exhaustion diagnostic (cold-run ENOSPC on 6 gates) -- see
       # test-server-features's identical bracket for the rationale. Not a gate -- informational.
       - name: "/nix/store usage before the crane-check build (store-exhaustion diagnostic)"
@@ -2689,7 +2358,7 @@ jobs:
           done
       - name: "/nix/store usage after the crane-check build (store-exhaustion diagnostic)"
         run: df -h /nix/store
-      - name: Push build outputs to the in-VM attic (deps + result)
+      - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
         run: |
@@ -2697,12 +2366,12 @@ jobs:
             [ -e "$link" ] || continue
             paths="$(nix-store --query --requisites --include-outputs \
               "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The attic push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
+            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
             # just means the next build re-fetches/recompiles instead of substituting. It was
             # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
             # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
             # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && timeout 900 attic push boatramp $paths || true
+            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
           done
 
       # test-cluster's CORE raft-timing suite -- NOT a crane check (it's the same

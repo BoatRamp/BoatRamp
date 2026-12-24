@@ -2,8 +2,8 @@ name: Host health snapshot (self-hosted pool)
 description: >-
   Best-effort host-health dump written INTO the job log so an infra failure on the
   self-hosted boatramp-ci pool (host OOM, zram/swap exhaustion, a disk-full nix build
-  dir, a sick/500ing atticd) is diagnosable from the GitHub job log alone — no box-side
-  access needed. This closes the gap where a run OOMed / atticd 500'd and the failure
+  dir, a sick/500ing in-VM cache (xilo)) is diagnosable from the GitHub job log alone — no
+  box-side access needed. This closes the gap where a run OOMed / the cache 500'd and the failure
   could only be diagnosed with box-side eyes. Every probe is best-effort (errexit +
   pipefail OFF, plus a trailing `|| true`): this step is PURE DIAGNOSTICS and must NEVER
   fail or mask the real job failure. Wired as the on-failure step of every pool job
@@ -49,10 +49,10 @@ runs:
           | tail -60 || true
         echo "::endgroup::"
 
-        echo "::group::host-health: atticd probe (127.0.0.1:8080)"
+        echo "::group::host-health: in-VM cache (xilo) probe (127.0.0.1:8080)"
         # No -f: show the body + HTTP code of a 500 (the diagnostic), rather than hiding
-        # it. Bounded at 3s so a hung atticd can't stall even this diagnostic step.
-        curl -sS -m 3 -w '\n[atticd probe: HTTP %{http_code}, %{time_total}s]\n' \
+        # it. Bounded at 3s so a hung cache can't stall even this diagnostic step.
+        curl -sS -m 3 -w '\n[in-VM cache (xilo) probe: HTTP %{http_code}, %{time_total}s]\n' \
           http://127.0.0.1:8080/ 2>&1 | head -n 40 || true
         echo "::endgroup::"
 
