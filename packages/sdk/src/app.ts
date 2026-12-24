@@ -311,10 +311,24 @@ function checkAuthorize(what: string, authorize: unknown): void {
 }
 
 /**
- * Validate a handler's declared triggers (a frozen copy). A handler that declares any must admit
- * only host-fired requests (`authorize: "trigger"` / `"trigger(<kind>)"`): any other criterion
- * would leave its `POST /` callable by ordinary requests too.
+ * Why a handler's `authorize` cannot front its declared `triggers`, if it cannot. It must admit only
+ * host-fired requests (`"trigger"` / `"trigger(<kind>)"`): any other criterion would leave its
+ * `POST /` callable by ordinary requests too. And a `"trigger(<kind>)"` must cover every declared
+ * kind, or the host's deliveries of the others would be refused.
  */
+function declaredTriggersAuthorizeError(authorize: string, triggers: readonly DeclaredTrigger[]): string | undefined {
+  if (triggers.length === 0) return undefined;
+  const kind = triggerCriterion(authorize);
+  if (kind === undefined) {
+    return `a handler that declares triggers must use authorize: "trigger" or "trigger(<kind>)", not ${JSON.stringify(authorize)} — any other criterion would leave the trigger route callable by ordinary requests too`;
+  }
+  if (kind === null) return undefined;
+  const uncovered = [...new Set(triggers.map((t) => t.on))].filter((on) => on !== kind);
+  if (uncovered.length === 0) return undefined;
+  return `authorize: "trigger(${kind})" admits only ${kind} deliveries, but the handler also declares ${uncovered.join(", ")} trigger(s), which the host would deliver and the handler refuse: use authorize: "trigger" (any declared trigger), or move them to a handler of their own`;
+}
+
+/** Validate a handler's declared triggers (a frozen copy), including the `authorize` that fronts them. */
 function checkTriggers(what: string, triggers: readonly DeclaredTrigger[] | undefined, authorize: string): readonly DeclaredTrigger[] {
   if (triggers === undefined) return Object.freeze([]);
   if (!Array.isArray(triggers)) throw new Error(`${what}: triggers is an array of trigger.cron / queue / blob / webhook`);
@@ -322,11 +336,8 @@ function checkTriggers(what: string, triggers: readonly DeclaredTrigger[] | unde
     const why = triggerError(t);
     if (why) throw new Error(`${what}: ${why}`);
   }
-  if (triggers.length > 0 && triggerCriterion(authorize) === undefined) {
-    throw new Error(
-      `${what}: a handler that declares triggers must use authorize: "trigger" or "trigger(<kind>)", not ${JSON.stringify(authorize)} — any other criterion would leave the trigger route callable by ordinary requests too`,
-    );
-  }
+  const why = declaredTriggersAuthorizeError(authorize, triggers);
+  if (why) throw new Error(`${what}: ${why}`);
   return Object.freeze(triggers.map((t) => Object.freeze({ ...t })));
 }
 

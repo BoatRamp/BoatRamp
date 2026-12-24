@@ -115,6 +115,23 @@ describe("declared triggers", () => {
     expect(() => handler({ route: "POST /", authorize: "public" }, () => "")).not.toThrow();
   });
 
+  test("trigger(kind) must cover every declared kind; plain trigger covers all", () => {
+    resetRegistry();
+    expect(() =>
+      handler({ route: "POST /", authorize: "trigger(cron)", triggers: [trigger.cron("* * * * *"), trigger.queue("jobs"), trigger.blob("u/"), trigger.queue("bus:x")] }, () => ""),
+    ).toThrow(/admits only cron deliveries, but the handler also declares queue, blob trigger/);
+    expect(() => http(() => "", { authorize: "trigger(webhook)", triggers: [trigger.queue("jobs")] })).toThrow(/declares queue trigger/);
+    resetRegistry();
+    expect(() => handler({ route: "POST /", authorize: "trigger(queue)", triggers: [trigger.queue("jobs"), trigger.queue("bus:x", { group: "g" })] }, () => "")).not.toThrow();
+    resetRegistry();
+    expect(() =>
+      handler({ route: "POST /", authorize: "trigger", triggers: [trigger.cron("* * * * *"), trigger.queue("jobs"), trigger.blob("u/"), trigger.webhook("boatramp:s")] }, () => ""),
+    ).not.toThrow();
+    resetRegistry();
+    // A kind-scoped handler with no declarations (operator-added triggers) is fine.
+    expect(() => handler({ route: "POST /", authorize: "trigger(cron)" }, () => "")).not.toThrow();
+  });
+
   test("trigger / trigger(kind) admit only host-fired requests", async () => {
     handler({ route: "POST /", authorize: "trigger(cron)", triggers: [trigger.cron("* * * * *")] }, () => "fired");
     expect(await (await dispatch(fired("cron"))).text()).toBe("fired");

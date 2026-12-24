@@ -600,6 +600,9 @@ The host marks each delivery in a host-only header no client, `invoke` caller or
 guest can set, so such a handler is never reachable any other way. Declaring
 `triggers` therefore requires `authorize = "trigger"` or `"trigger(<kind>)"`: any
 other `authorize` would leave the trigger route callable by ordinary requests too.
+A `"trigger(<kind>)"` must cover every kind the handler declares (with a cron and a
+queue trigger, `"trigger(cron)"` would refuse the queue deliveries), so use plain
+`"trigger"` or split the kinds across handlers.
 That, a trigger on any route other than `POST /`, an unknown kind, or a malformed
 schedule / topic / secret reference is a compile error (Rust) or a registration error
 (TypeScript).

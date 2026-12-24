@@ -328,8 +328,9 @@ declarations with what the deployed function has registered.
 a request the host fired for a trigger: the host marks each delivery with its kind
 in a host-only header that no client, `invoke` caller or guest can set, so the
 handler cannot be called through `/api/functions/<name>/invoke` or the site. An SDK
-handler that declares `triggers` must use one of these `authorize` forms (anything
-else is a compile or registration error). It proves the host delivered the event, not
+handler that declares `triggers` must use one of these `authorize` forms, and a
+`trigger(<kind>)` must cover every kind it declares (anything else is a compile or
+registration error). It proves the host delivered the event, not
 who produced it: a queue trigger's body is whatever a publisher to that queue or bus
 topic sent, so validate it like any request body. A site route's component cannot
 declare triggers (its triggers are the site config): activating one that does is

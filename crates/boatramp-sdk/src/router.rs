@@ -161,6 +161,27 @@ pub enum Entry {
 /// }
 /// ```
 ///
+/// A `"trigger(<kind>)"` must cover every kind the handler declares (the host's deliveries of the
+/// others would be refused); plain `"trigger"` covers them all:
+///
+/// ```compile_fail
+/// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger(cron)", triggers = [
+///     cron("* * * * *"), queue("jobs"),
+/// ])]
+/// fn tick(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
+/// ```
+/// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger(queue)", triggers = [
+///     queue("jobs"), queue("bus:events", group = "billing"),
+/// ])]
+/// fn on_job(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
 /// ```compile_fail
 /// #[boatramp_sdk::http(authorize = "authenticated", triggers = [cron("* * * * *")])]
 /// fn all(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {

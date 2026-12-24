@@ -109,7 +109,8 @@ versions.
   `authorize = "trigger"` / `"trigger(<kind>)"` criteria admit exactly those requests (never an
   `invoke` call). A handler that declares `triggers` must use one of them (any other `authorize`
   is a compile error in Rust and a registration-time throw in TypeScript), so a trigger route is
-  never also an ordinary route. A trigger proves the host delivered the event, not who produced
+  never also an ordinary route; a `"trigger(<kind>)"` must likewise cover every kind the handler
+  declares. A trigger proves the host delivered the event, not who produced
   it: a queue trigger's body is whatever a publisher sent, so validate it. A site route's
   component that declares triggers is refused at activation.
   `function build` lists the declared triggers and grants; `function routes --function <name>`

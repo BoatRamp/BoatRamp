@@ -296,12 +296,61 @@ fn trigger_criterion_error(s: &str) -> Option<String> {
     })
 }
 
-/// `trigger` or `trigger(<kind>)` (the kind itself is checked by [`trigger_criterion_error`]).
-fn is_trigger_criterion(s: &str) -> bool {
+/// `Some(None)` for `trigger`, `Some(Some(kind))` for `trigger(<kind>)` (the kind itself is checked
+/// by [`trigger_criterion_error`]), `None` for any other criterion.
+fn trigger_criterion_kind(s: &str) -> Option<Option<&str>> {
     let s = s.trim();
-    s == "trigger"
-        || s.split_once('(')
-            .is_some_and(|(name, _)| name.trim() == "trigger")
+    if s == "trigger" {
+        return Some(None);
+    }
+    match s.split_once('(') {
+        Some((name, rest)) if name.trim() == "trigger" => {
+            Some(Some(rest.strip_suffix(')').unwrap_or(rest).trim()))
+        }
+        _ => None,
+    }
+}
+
+/// Why a handler's `authorize` cannot front its declared `triggers`, if it cannot. It must admit
+/// only host-fired requests (`trigger` / `trigger(<kind>)`): any other criterion would leave the
+/// `POST /` callable by ordinary requests too. And a `trigger(<kind>)` must cover every declared
+/// kind, or the host's deliveries of the others would be refused.
+fn declared_triggers_authorize_error(
+    authorize: &str,
+    triggers: &[serde_json::Value],
+) -> Option<String> {
+    if triggers.is_empty() {
+        return None;
+    }
+    let kind = match trigger_criterion_kind(authorize) {
+        None => {
+            return Some(format!(
+                "a handler that declares `triggers` must use `authorize = \"trigger\"` or \
+                 `\"trigger(<kind>)\"`, not `{authorize}`: any other criterion would leave the \
+                 trigger route callable by ordinary requests too"
+            ));
+        }
+        Some(None) => return None,
+        Some(Some(kind)) => kind,
+    };
+    let mut uncovered: Vec<&str> = Vec::new();
+    for t in triggers {
+        let on = t
+            .get("on")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?");
+        if on != kind && !uncovered.contains(&on) {
+            uncovered.push(on);
+        }
+    }
+    (!uncovered.is_empty()).then(|| {
+        format!(
+            "`authorize = \"trigger({kind})\"` admits only {kind} deliveries, but the handler also \
+             declares {} trigger(s), which the host would deliver and the handler refuse: use \
+             `authorize = \"trigger\"` (any declared trigger), or move them to a handler of their own",
+            uncovered.join(", ")
+        )
+    })
 }
 
 /// The SDK's criterion grammar (`boatramp_sdk::Criterion::parse`): `name` or `name(arg, …)`.
@@ -510,21 +559,14 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
             ),
         ));
     };
-    // A handler that receives declared triggers admits only host-fired requests: any other
-    // criterion would leave its `POST /` callable by ordinary requests as well.
-    if !args.triggers.is_empty() && !is_trigger_criterion(&authorize) {
+    // A handler that receives declared triggers admits only host-fired requests, of every kind it
+    // declares.
+    if let Some(why) = declared_triggers_authorize_error(&authorize, &args.triggers) {
         let span = args
             .authorize
             .as_ref()
             .map_or_else(Span::call_site, |(_, s)| *s);
-        return Err(syn::Error::new(
-            span,
-            format!(
-                "a handler that declares `triggers` must use `authorize = \"trigger\"` or \
-                 `\"trigger(<kind>)\"`, not `{authorize}`: any other criterion would leave the \
-                 trigger route callable by ordinary requests too"
-            ),
-        ));
+        return Err(syn::Error::new(span, why));
     }
 
     let site = ident.span().unwrap();
