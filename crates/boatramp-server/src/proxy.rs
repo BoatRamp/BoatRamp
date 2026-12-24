@@ -1452,7 +1452,7 @@ pub(super) async fn dispatch_gateway(
     };
     // Arm active probing (no-op unless the upstream has active_health) so the
     // background prober has a current config snapshot.
-    state.arm_active_probe(upstream);
+    state.arm_active_probe_pool(upstream, compute_backends.as_deref());
     let now = std::time::Instant::now();
     // Merge compute-derived replica regions into the upstream so the nearest LB
     // sees them (a per-request clone only when there are regions to add).
@@ -3884,6 +3884,55 @@ Connection: close\r\n\r\n";
         assert!(
             !cands.contains(&sb0),
             "a backend-origin 503 must be recorded and eject the backend; candidates: {cands:?}"
+        );
+    }
+
+    /// A compute-backed upstream has no static/DNS pool, so the serving path hands the active
+    /// prober the workload's live replica endpoints it just resolved — without that, active health
+    /// checks silently probed nothing for a `compute:` upstream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dispatch_gateway_arms_active_probing_with_the_live_compute_replicas() {
+        use boatramp_core::gateway::{ActiveHealth, Upstream};
+
+        let (site, proj, name) = ("dispatch-compute-probe-site", "proj-c", "up-c");
+        let r0 = format!("http://127.0.0.1:{}", free_dead_addr().await.port());
+        let r1 = format!("http://127.0.0.1:{}", free_dead_addr().await.port());
+        let up = Upstream {
+            compute: Some("web".into()),
+            active_health: Some(ActiveHealth {
+                path: "/healthz".into(),
+                interval_ms: 1_000,
+                timeout_ms: 200,
+                healthy_threshold: 1,
+                unhealthy_threshold: 1,
+                expected_status: 200,
+            }),
+            ..Default::default()
+        };
+        let get = Request::builder()
+            .method(Method::GET)
+            .uri("http://edge.test/")
+            .body(Body::empty())
+            .unwrap();
+        let _ = dispatch_gateway(
+            get,
+            site,
+            Some(proj),
+            name,
+            &up,
+            GatewayTargetPolicy::ProjectOwnWorkload,
+            "/",
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            Some(vec![r0.clone(), r1.clone()]),
+            None,
+        )
+        .await;
+        let state = gateway::upstream_state(site, &format!("p\u{1}{proj}\u{1}{name}"));
+        assert!(state.is_probe_armed());
+        assert_eq!(
+            state.probe_targets(&up, &gateway::SystemResolver, std::time::Instant::now()),
+            vec![r0, r1],
+            "the prober probes the compute workload's live replicas"
         );
     }
 

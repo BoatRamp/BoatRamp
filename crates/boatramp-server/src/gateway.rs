@@ -66,6 +66,10 @@ pub struct UpstreamState {
     probe_cfg: Mutex<Option<Upstream>>,
     /// When the active prober last ran for this upstream (interval gate).
     last_probe: Mutex<Option<Instant>>,
+    /// A compute-backed upstream's live replica endpoints, as the serving path last resolved
+    /// them (`arm_active_probe_pool`): what the prober probes, since such an upstream has no
+    /// static/DNS pool of its own.
+    compute_pool: Mutex<Option<Vec<String>>>,
 }
 
 impl UpstreamState {
@@ -196,10 +200,36 @@ impl UpstreamState {
     /// Arm (or refresh) the active-health probe config for this upstream — the
     /// serving path calls this each time it routes through an upstream that has
     /// `active_health`, so the background prober has a current snapshot.
-    pub fn arm_active_probe(&self, up: &Upstream) {
+    ///
+    /// For a compute-backed upstream `pool` is the workload's live replica endpoints the serving
+    /// path just resolved, which the prober then probes (refreshed on every routed request, so a
+    /// replaced replica is picked up); `None` for a static/DNS upstream.
+    pub fn arm_active_probe_pool(&self, up: &Upstream, pool: Option<&[String]>) {
         if up.active_health.is_some() {
             *self.probe_cfg.lock().unwrap() = Some(up.clone());
+            if let Some(pool) = pool {
+                *self.compute_pool.lock().unwrap() = Some(pool.to_vec());
+            }
         }
+    }
+
+    /// The backends the active prober probes: a compute-backed upstream's live replica pool,
+    /// else the static/DNS pool.
+    pub(crate) fn probe_targets(
+        &self,
+        up: &Upstream,
+        resolver: &dyn Resolver,
+        now: Instant,
+    ) -> Vec<String> {
+        if up.compute.is_some() {
+            return self
+                .compute_pool
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default();
+        }
+        self.backends(up, resolver, now)
     }
 
     /// Whether this upstream is armed for active probing.
@@ -229,7 +259,7 @@ impl UpstreamState {
 
     /// Run one active-probe pass if the interval has elapsed: probe every current
     /// backend (a `GET` of the health path) and fold the result into the up/down
-    /// verdict. A no-op unless armed (`arm_active_probe`) with `active_health`.
+    /// verdict. A no-op unless armed (`arm_active_probe_pool`) with `active_health`.
     pub async fn probe_once(&self, resolver: &dyn Resolver, now: Instant) {
         let Some(up) = self.probe_cfg.lock().unwrap().clone() else {
             return;
@@ -246,13 +276,19 @@ impl UpstreamState {
             }
             *last = Some(now);
         }
+        // The probe goes to exactly the backend: never a redirect (a backend could otherwise steer
+        // the host-side prober at any address), and only a request path (`/…`) is appended.
+        if !boatramp_core::gateway::active_health_path_ok(&health.path) {
+            return;
+        }
         let Ok(client) = reqwest::Client::builder()
             .timeout(Duration::from_millis(health.timeout_ms.max(1)))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
         else {
             return;
         };
-        for backend in self.backends(&up, resolver, now) {
+        for backend in self.probe_targets(&up, resolver, now) {
             let url = format!("{}{}", backend.trim_end_matches('/'), health.path);
             let ok = match client.get(&url).send().await {
                 Ok(resp) => resp.status().as_u16() == health.expected_status,
@@ -708,6 +744,93 @@ mod tests {
         assert!(!state.is_unavailable("a", now), "two successes → back up");
     }
 
+    #[tokio::test]
+    async fn active_probe_covers_a_compute_backed_upstreams_live_replicas() {
+        let healthy = spawn_status("200 OK").await;
+        let dead = spawn_status("503 Service Unavailable").await;
+        // A compute-backed upstream: no static targets; its pool is the workload's replicas.
+        let up = Upstream {
+            compute: Some("web".into()),
+            active_health: Some(ActiveHealth {
+                path: "/healthz".into(),
+                interval_ms: 1,
+                timeout_ms: 500,
+                healthy_threshold: 1,
+                unhealthy_threshold: 2,
+                expected_status: 200,
+            }),
+            ..Default::default()
+        };
+        assert!(up.static_backends().is_empty());
+        let pool = vec![healthy.clone(), dead.clone()];
+        let state = UpstreamState::default();
+        state.arm_active_probe_pool(&up, Some(&pool));
+        let t0 = Instant::now();
+        state.probe_once(&EmptyResolver, t0).await;
+        state
+            .probe_once(&EmptyResolver, t0 + Duration::from_millis(10))
+            .await;
+        let seen: std::collections::HashSet<String> = (0..8)
+            .flat_map(|_| state.candidates(&pool, &up, t0 + Duration::from_millis(20), None))
+            .collect();
+        assert!(seen.contains(&healthy), "healthy replica stays in rotation");
+        assert!(
+            !seen.contains(&dead),
+            "a failing compute replica is taken out by active probing: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_probe_never_follows_a_redirect() {
+        // A backend answering 302 to a healthy target is NOT healthy: the prober stays on it.
+        let healthy = spawn_status("200 OK").await;
+        let redirector = spawn_redirect(format!("{healthy}/healthz")).await;
+        let up = Upstream {
+            targets: vec![redirector.clone()],
+            active_health: Some(ActiveHealth {
+                path: "/healthz".into(),
+                interval_ms: 1,
+                timeout_ms: 500,
+                healthy_threshold: 1,
+                unhealthy_threshold: 1,
+                expected_status: 200,
+            }),
+            ..Default::default()
+        };
+        let state = UpstreamState::default();
+        state.arm_active_probe_pool(&up, None);
+        state.probe_once(&EmptyResolver, Instant::now()).await;
+        assert!(
+            state.is_unavailable(&redirector, Instant::now()),
+            "a redirect was followed (the 302 must count as a failed probe)"
+        );
+        assert!(!boatramp_core::gateway::active_health_path_ok(
+            "@127.0.0.1:9/x"
+        ));
+        assert!(!boatramp_core::gateway::active_health_path_ok("//evil/x"));
+        assert!(boatramp_core::gateway::active_health_path_ok("/healthz"));
+    }
+
+    async fn spawn_redirect(location: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
     /// A raw-TCP mock that answers every request with a fixed status line.
     async fn spawn_status(status: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -745,7 +868,7 @@ mod tests {
             ..Default::default()
         };
         let state = UpstreamState::default();
-        state.arm_active_probe(&up);
+        state.arm_active_probe_pool(&up, None);
         assert!(state.is_probe_armed());
 
         let t0 = Instant::now();

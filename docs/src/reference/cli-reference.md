@@ -1815,7 +1815,7 @@ Manage upstreams (declared backends)
 
 #### `boatramp gateway upstream add`
 
-Declare or replace an upstream. Give a single positional `target`, a pool of `--backend` URLs, or `--discover-host`/`--discover-port` for a DNS-discovered pool
+Declare or replace an upstream. Give a single positional `target`, a pool of `--backend` URLs, `--discover-host`/`--discover-port` for a DNS-discovered pool, or `--compute <workload>` to route to a compute workload's live replicas
 
 **Usage:** `boatramp gateway upstream add [OPTIONS] <NAME> [TARGET]`
 
@@ -1836,6 +1836,7 @@ Declare or replace an upstream. Give a single positional `target`, a pool of `--
 | `--probe-expected-status <PROBE_EXPECTED_STATUS>` | — | — | — | HTTP status a healthy probe must return |
 | `--discover-host <DISCOVER_HOST>` | — | — | — | DNS-discover the pool: resolve this host's A/AAAA records |
 | `--discover-port <DISCOVER_PORT>` | — | — | — | Port for DNS-discovered backends |
+| `--compute <WORKLOAD>` | — | — | — | Route to a compute workload's live, healthy replicas (its `port`), resolved on every request — replicas come and go with the reconcile loop, and a parked (scaled-to-zero) workload is woken. Replaces the positional target, `--backend` and `--discover-host` |
 | `--discover-scheme <DISCOVER_SCHEME>` | — | `http` | — | Scheme for DNS-discovered backends |
 | `--discover-refresh-secs <DISCOVER_REFRESH_SECS>` | — | `30` | — | Re-resolve the discovered pool at most this often (seconds) |
 | `--host-header <HOST_HEADER>` | — | — | — | Override the `Host` header sent upstream |
