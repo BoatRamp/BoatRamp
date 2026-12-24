@@ -204,7 +204,7 @@ impl ManagedDbDsnResolver {
             runtime.password = dynamic.password;
             runtime.database = dynamic.database;
         }
-        // `require_auth=scram-sha-256` unless this binding opts out (a legacy client).
+        // `require_auth=scram-sha-256` only when this binding opts in.
         runtime.require_auth = binding.requires_auth();
         let mut migration = migration;
         migration.require_auth = binding.requires_auth();
@@ -676,7 +676,7 @@ mod tests {
         let default_url = get(&out, "BOATRAMP_SQL_URL").expect("default url_env injected");
         assert!(default_url.starts_with("postgres://app:"));
         assert!(default_url.contains("@pg-acme"));
-        assert!(default_url.ends_with(":5432/appdb?require_auth=scram-sha-256"));
+        assert!(default_url.ends_with(":5432/appdb"));
         // MEDIUM-2: the separate owner-login migration DSN is OPT-IN (this binding leaves
         // `migration_url_env` unset), so it is NOT injected by default — the runtime DSN above
         // serves a self-migrating app (operate-as-owner), and revoke-on-stop cuts it off.
@@ -703,31 +703,45 @@ mod tests {
             .await;
         let url = get(&out, "BOATRAMP_SQL_URL").expect("default DSN injected");
         assert!(url.contains("@pg-acme"));
-        // The client refuses a server that cannot prove it knows the password (ON by default).
-        assert!(
-            url.ends_with(":5432/appdb?require_auth=scram-sha-256"),
-            "{url}"
-        );
+        // `require_auth` is opt-in: the default DSN is plain.
+        assert!(url.ends_with(":5432/appdb"), "{url}");
         // MEDIUM-2: migration DSN is opt-in; unset `migration_url_env` ⇒ not injected by default.
         assert!(get(&out, "BOATRAMP_SQL_URL_MIGRATION").is_none());
-        // A legacy client opts out on the binding: plain DSNs (runtime and migration alike).
-        let legacy = sql_binding("app")
-            .with_require_auth(Some(false))
+        let templates = BTreeMap::from([
+            ("T_DSN".to_string(), "{{sql.dsn}}".to_string()),
+            ("T_MIG".to_string(), "{{sql.migration_dsn}}".to_string()),
+        ]);
+        fn all(out: &[(String, String)]) -> Vec<String> {
+            ["BOATRAMP_SQL_URL", "MIGRATE_URL", "T_DSN", "T_MIG"]
+                .iter()
+                .map(|k| {
+                    get(out, k)
+                        .unwrap_or_else(|| panic!("{k} injected"))
+                        .to_string()
+                })
+                .collect()
+        }
+        // Not opted in: every managed DSN — runtime, migration, both templates — stays plain.
+        let plain = sql_binding("app").with_migration_url_env(Some("MIGRATE_URL".to_string()));
+        let out = resolver
+            .resolve_with_env("acme", "simertec", 0, &[plain], &templates)
+            .await;
+        for dsn in all(&out) {
+            assert!(!dsn.contains("require_auth"), "{dsn}");
+        }
+        // Opted in: every one of them carries it.
+        let opted = sql_binding("app")
+            .with_require_auth(Some(true))
             .with_migration_url_env(Some("MIGRATE_URL".to_string()));
         let out = resolver
-            .resolve_with_env("acme", "simertec", 0, &[legacy], &BTreeMap::new())
+            .resolve_with_env("acme", "simertec", 0, &[opted], &templates)
             .await;
-        let url = get(&out, "BOATRAMP_SQL_URL").expect("default DSN injected");
-        assert!(url.ends_with(":5432/appdb"), "{url}");
-        let mig = get(&out, "MIGRATE_URL").expect("migration DSN injected");
-        assert!(!mig.contains("require_auth"), "{mig}");
-        // ...and the migration DSN carries it by default.
-        let opted = sql_binding("app").with_migration_url_env(Some("MIGRATE_URL".to_string()));
-        let out = resolver
-            .resolve_with_env("acme", "simertec", 0, &[opted], &BTreeMap::new())
-            .await;
-        let mig = get(&out, "MIGRATE_URL").expect("migration DSN injected");
-        assert!(mig.ends_with("?require_auth=scram-sha-256"), "{mig}");
+        for dsn in all(&out) {
+            assert!(
+                dsn.ends_with(":5432/appdb?require_auth=scram-sha-256"),
+                "{dsn}"
+            );
+        }
     }
 
     /// MEDIUM-2 opt-in: a workload that declares a distinct migration step by NAMING its

@@ -4799,7 +4799,7 @@ impl NodeTenantSqlResolver {
                     user: names.owner_role,
                     password,
                     database: names.database,
-                    require_auth: true,
+                    require_auth: false,
                 });
             }
         }
@@ -4905,7 +4905,7 @@ impl NodeTenantSqlResolver {
             user,
             password,
             database: names.database,
-            require_auth: true,
+            require_auth: false,
         })
     }
 }
@@ -4948,13 +4948,12 @@ pub(crate) struct SqlConnParts {
     pub password: String,
     /// The physical database to connect to.
     pub database: String,
-    /// Postgres only: append `require_auth=scram-sha-256` (the client refuses a server that does
-    /// not prove it knows the password — a spoofed server never collects it). ON by default; a
-    /// binding opts out for a legacy client.
+    /// Postgres only: append `require_auth=scram-sha-256` (a client that enforces it refuses a
+    /// server that does not prove it knows the password). Off unless the binding opts in.
     pub require_auth: bool,
 }
 
-/// The query a managed Postgres DSN carries unless the binding opts out.
+/// The query a managed Postgres DSN carries when the binding opts in.
 pub(crate) const PG_REQUIRE_AUTH: &str = "require_auth=scram-sha-256";
 
 impl SqlConnParts {
@@ -5644,8 +5643,12 @@ mod tests {
         );
         // The DSN is a real postgres:// URL (scheme + host/port/db present).
         assert!(parts.dsn().starts_with("postgres://app:"));
+        assert!(parts.dsn().ends_with("@pg:5432/appdb"));
+        // Opted in: the parameter is appended (Postgres only).
+        let mut opted = parts.clone();
+        opted.require_auth = true;
         assert!(
-            parts
+            opted
                 .dsn()
                 .ends_with("@pg:5432/appdb?require_auth=scram-sha-256")
         );

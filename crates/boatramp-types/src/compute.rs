@@ -604,10 +604,11 @@ pub struct ComputeBinding {
     pub site: Option<String>,
     /// For a `sql` binding to a managed co-located **Postgres** database: whether the injected
     /// DSNs (`url_env`, `migration_url_env`, `{{sql.dsn}}`, `{{sql.migration_dsn}}`) carry
-    /// `require_auth=scram-sha-256`, so the client refuses any server that does not prove it knows
-    /// the password (a spoofed server can never collect it). `None` (the default) means ON; set
-    /// `false` only for a client that rejects the parameter (libpq older than 16, or a driver that
-    /// passes unknown parameters to the server). Omitted from the wire when `None`.
+    /// `require_auth=scram-sha-256`, so a client that enforces it refuses any server that does not
+    /// prove it knows the password (a spoofed server can never collect it). OPT-IN: `None` (the
+    /// default) or `false` leaves the DSNs plain, because several common drivers reject the
+    /// parameter (libpq older than 16, tokio-postgres, asyncpg, Go's lib/pq). Set `true` for a
+    /// client that enforces it (libpq 16+, pgx, postgres.js). Omitted from the wire when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_auth: Option<bool>,
 }
@@ -649,17 +650,17 @@ impl ComputeBinding {
         }
     }
 
-    /// Opt this binding's managed Postgres DSNs out of (`Some(false)`) or explicitly into
-    /// `require_auth=scram-sha-256` (see [`require_auth`](Self::require_auth)).
+    /// Opt this binding's managed Postgres DSNs into (`Some(true)`) `require_auth=scram-sha-256`
+    /// (see [`require_auth`](Self::require_auth)).
     #[must_use]
     pub fn with_require_auth(mut self, require_auth: Option<bool>) -> Self {
         self.require_auth = require_auth;
         self
     }
 
-    /// Whether the managed Postgres DSNs carry `require_auth=scram-sha-256` (ON unless opted out).
+    /// Whether the managed Postgres DSNs carry `require_auth=scram-sha-256` (only when opted in).
     pub fn requires_auth(&self) -> bool {
-        self.require_auth.unwrap_or(true)
+        self.require_auth.unwrap_or(false)
     }
 
     /// Set the named database/store within the kind (`""` = the site default).
@@ -1930,6 +1931,135 @@ pub fn legacy_clamp_identifier(id: &str, max: usize) -> String {
         &id[..cut],
         legacy_stable_b36_digest(id, IDENTIFIER_DIGEST_LEN)
     )
+}
+
+/// Generation markers for boatramp's nftables tables: an applier stamps the script it installs
+/// with a digest of its content and, every tick, checks the installed table still carries that
+/// marker and every rule ([`in_force`](nft_generation::in_force)), re-applying when it does not —
+/// a firewall reload (`nft flush ruleset`, `nft flush table`) must never leave isolation silently
+/// off. Pure string logic; the caller runs `nft`.
+pub mod nft_generation {
+    use std::collections::BTreeMap;
+
+    const GEN_SET: &str = "set gen { type ifname; elements = { \"";
+
+    /// Stamp `script` (which defines `table <family> <table> {`) with a one-element `gen` set
+    /// holding a digest of the script.
+    pub fn stamp_generation(script: &str, table: &str, family: &str) -> String {
+        let marker = format!("g{}", super::stable_b36_digest(script, 14));
+        let head = format!("table {family} {table} {{\n");
+        script.replacen(
+            &head,
+            &format!("{head}    set gen {{ type ifname; elements = {{ \"{marker}\" }}; }}\n"),
+            1,
+        )
+    }
+
+    /// The generation marker [`stamp_generation`] put into `script`.
+    pub fn generation_of(script: &str) -> Option<String> {
+        let at = script.find(GEN_SET)?;
+        let rest = &script[at + GEN_SET.len()..];
+        Some(rest[..rest.find('"')?].to_string())
+    }
+
+    /// The number of rules each table `script` defines holds: `(family, table) -> rules`,
+    /// counting every line of a chain body but its hook declaration.
+    pub fn rule_counts(script: &str) -> BTreeMap<(String, String), usize> {
+        let mut out = BTreeMap::new();
+        let mut table: Option<(String, String)> = None;
+        let mut in_chain = false;
+        for line in script.lines().map(str::trim) {
+            if let Some(rest) = line.strip_prefix("table ")
+                && let Some(head) = rest.strip_suffix(" {")
+            {
+                let mut w = head.split_whitespace();
+                if let (Some(f), Some(t)) = (w.next(), w.next()) {
+                    let key = (f.to_string(), t.to_string());
+                    out.entry(key.clone()).or_insert(0);
+                    table = Some(key);
+                }
+            } else if line.starts_with("chain ") && line.ends_with('{') {
+                in_chain = true;
+            } else if line == "}" {
+                if in_chain {
+                    in_chain = false;
+                } else {
+                    table = None;
+                }
+            } else if in_chain
+                && !line.is_empty()
+                && !line.starts_with("type ")
+                && let Some(key) = &table
+            {
+                *out.entry(key.clone()).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+
+    /// Whether the tables `script` defines are installed as applied: the marked table
+    /// (`family`/`table`) carries this generation's marker, and every table holds exactly the
+    /// rules the script defines (a `flush table` keeps a table and its sets but empties its
+    /// chains). `run(args)` runs `nft <args>`, returning stdout on success.
+    pub fn in_force(
+        script: &str,
+        family: &str,
+        table: &str,
+        run: impl Fn(&[&str]) -> Option<String>,
+    ) -> bool {
+        let Some(marker) = generation_of(script) else {
+            return false;
+        };
+        run(&["list", "set", family, table, "gen"]).is_some_and(|out| out.contains(&marker))
+            && rule_counts(script).iter().all(|((f, t), want)| {
+                run(&["-j", "list", "table", f, t])
+                    .is_some_and(|out| out.matches("{\"rule\":").count() == *want)
+            })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const SCRIPT: &str = "table inet t {\n    set s { type ifname; }\n    chain c {\n        \
+                              type filter hook forward priority 0; policy accept;\n        \
+                              iifname @s accept\n        counter drop\n    }\n}\n";
+
+        #[test]
+        fn a_stamped_table_is_in_force_only_with_its_marker_and_every_rule() {
+            let s = stamp_generation(SCRIPT, "t", "inet");
+            let stamped = generation_of(&s).unwrap();
+            assert_eq!(rule_counts(&s)[&("inet".to_string(), "t".to_string())], 2);
+            let listing = |rules: usize, marker: &str| {
+                let marker = marker.to_string();
+                move |args: &[&str]| -> Option<String> {
+                    Some(if args[0] == "list" {
+                        format!("elements = {{ \"{marker}\" }}")
+                    } else {
+                        "{\"rule\":{}}".repeat(rules)
+                    })
+                }
+            };
+            assert!(in_force(&s, "inet", "t", listing(2, &stamped)));
+            assert!(
+                !in_force(&s, "inet", "t", listing(0, &stamped)),
+                "a flushed table"
+            );
+            assert!(
+                !in_force(&s, "inet", "t", listing(2, "gother")),
+                "another generation"
+            );
+            assert!(!in_force(&s, "inet", "t", |_: &[&str]| None), "no table");
+            assert_ne!(
+                generation_of(&stamp_generation(
+                    &SCRIPT.replace("drop", "accept"),
+                    "t",
+                    "inet"
+                )),
+                Some(stamped)
+            );
+        }
+    }
 }
 
 /// Process-wide counters of the native compute isolation firewall (the per-project table), exported on `/api/metrics` so an alert can fire on them.

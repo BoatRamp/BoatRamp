@@ -23,8 +23,11 @@
 //!   from the bridge subnet to ANY of the host's own addresses is accepted only for the host
 //!   services guests use — the internal DNS (53/udp+tcp) and ICMP on the gateway address, and the
 //!   declared TCP service ports (the binding shims, the public edge) — or as a reply to a
-//!   connection the host opened; everything else is dropped. Routing a packet from the bridge back
-//!   into the bridge (a hairpin through the host, DNAT included) is dropped, and so is IPv6 from
+//!   connection the host opened; everything else is dropped. A packet DNAT'ed from the bridge back
+//!   into it (a hairpin through the host) is dropped (a plain routed hairpin is already stopped by
+//!   the bridge table's input chain); bridge-to-bridge traffic otherwise passes, because with
+//!   `br_netfilter` loaded (any docker host) BRIDGED frames between two guests reach this hook
+//!   too, and their filtering is the bridge table's job. IPv6 from
 //!   the bridge to the host beyond neighbour discovery. A packet the host ROUTES INTO the bridge
 //!   from any other interface (a docker network, the uplink, an overlay) is accepted only as part
 //!   of a connection a guest opened (NAT egress replies); anything else is dropped — host-routed
@@ -37,6 +40,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
+
+use boatramp_types::compute::nft_generation;
+pub use boatramp_types::compute::nft_generation::{generation_of, stamp_generation};
 
 /// After this many consecutive failed applies the fabric installs a table without any one-shot
 /// grant (fail closed) and raises an alert.
@@ -230,7 +236,8 @@ pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> Strin
              \x20   }}\n\
              \x20   chain iso_host_forward {{\n\
              \x20       type filter hook forward priority 0; policy accept;\n\
-             \x20       iifname {br} oifname {br} counter drop\n\
+             \x20       iifname {br} oifname {br} ct status dnat counter drop\n\
+             \x20       iifname {br} oifname {br} accept\n\
              \x20       oifname {br} ct state established,related accept\n\
              \x20       oifname {br} counter drop\n\
              \x20   }}\n\
@@ -238,30 +245,6 @@ pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> Strin
         ));
     }
     stamp_generation(&out, ISOLATION_TABLE, "bridge")
-}
-
-/// Stamp `script` (which defines `table <family> <table> {`) with a generation marker: a
-/// one-element `gen` set holding a digest of the script. Each tick the applier checks the marker
-/// is still in force ([`generation_of`]) and re-applies when it is not — a wiped ruleset (`nft
-/// flush ruleset` on a firewall reload) must never leave isolation silently off.
-pub fn stamp_generation(script: &str, table: &str, family: &str) -> String {
-    let marker = format!(
-        "g{}",
-        boatramp_types::compute::stable_b36_digest(script, 14)
-    );
-    let head = format!("table {family} {table} {{\n");
-    script.replacen(
-        &head,
-        &format!("{head}    set gen {{ type ifname; elements = {{ \"{marker}\" }}; }}\n"),
-        1,
-    )
-}
-
-/// The generation marker [`stamp_generation`] put into `script`.
-pub fn generation_of(script: &str) -> Option<String> {
-    let at = script.find("set gen { type ifname; elements = { \"")?;
-    let rest = &script[at + "set gen { type ifname; elements = { \"".len()..];
-    Some(rest[..rest.find('"')?].to_string())
 }
 
 /// One backend's contribution to the model.
@@ -594,72 +577,24 @@ impl IsolationFabric {
     }
 }
 
-/// Whether the tables `script` defines are still installed as applied: its bridge table carries
-/// the same generation marker, and its inet host table (when it defines one) exists.
+/// Whether the tables `script` defines are still installed as applied (see
+/// [`nft_generation::in_force`]).
 #[cfg(any(feature = "build", feature = "backend"))]
 async fn in_force(nft: &str, script: &str) -> bool {
-    let Some(marker) = generation_of(script) else {
-        return false;
-    };
     let nft = nft.to_string();
-    let expected = rule_counts(script);
+    let script = script.to_string();
     tokio::task::spawn_blocking(move || {
-        let run = |args: &[&str]| {
+        nft_generation::in_force(&script, "bridge", ISOLATION_TABLE, |args| {
             std::process::Command::new(&nft)
                 .args(args)
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        };
-        // This generation's table is the one installed...
-        let gen_ok = run(&["list", "set", "bridge", ISOLATION_TABLE, "gen"])
-            .is_some_and(|out| out.contains(&marker));
-        // ...and every table still holds every rule (a `flush table` / `flush chain` keeps the
-        // table and its sets but empties the chains).
-        gen_ok
-            && expected.iter().all(|((family, table), want)| {
-                run(&["-j", "list", "table", family, table])
-                    .is_some_and(|out| out.matches("{\"rule\":").count() == *want)
-            })
+        })
     })
     .await
     .unwrap_or(false)
-}
-
-/// The number of rules each table `script` defines holds: `(family, table) -> rules`, counting
-/// every line of a chain body but its hook declaration.
-fn rule_counts(script: &str) -> BTreeMap<(String, String), usize> {
-    let mut out = BTreeMap::new();
-    let mut table: Option<(String, String)> = None;
-    let mut in_chain = false;
-    for line in script.lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("table ")
-            && let Some(head) = rest.strip_suffix(" {")
-        {
-            let mut w = head.split_whitespace();
-            if let (Some(f), Some(t)) = (w.next(), w.next()) {
-                let key = (f.to_string(), t.to_string());
-                out.entry(key.clone()).or_insert(0);
-                table = Some(key);
-            }
-        } else if line.starts_with("chain ") && line.ends_with('{') {
-            in_chain = true;
-        } else if line == "}" {
-            if in_chain {
-                in_chain = false;
-            } else {
-                table = None;
-            }
-        } else if in_chain
-            && !line.is_empty()
-            && !line.starts_with("type ")
-            && let Some(key) = &table
-        {
-            *out.entry(key.clone()).or_insert(0) += 1;
-        }
-    }
-    out
 }
 
 /// Whether bridge-family connection tracking works here (the reply rules need it — the
@@ -839,7 +774,15 @@ mod tests {
         assert!(s.contains("iifname \"br-boatramp\" ip saddr 10.0.0.0/24 jump iso_guest_host"));
         assert!(s.contains("ip daddr 10.0.0.1 udp dport 53 accept"));
         assert!(s.contains("tcp dport { 443, 8082 } accept"));
-        assert!(s.contains("iifname \"br-boatramp\" oifname \"br-boatramp\" counter drop"));
+        assert!(s.contains(
+            "iifname \"br-boatramp\" oifname \"br-boatramp\" ct status dnat counter drop"
+        ));
+        // Bridged frames reach this hook under br_netfilter: they pass (the bridge table filters
+        // them), before the catch-all drop of host-routed traffic.
+        let bridged = s
+            .find("iifname \"br-boatramp\" oifname \"br-boatramp\" accept")
+            .unwrap();
+        assert!(bridged < s.find("oifname \"br-boatramp\" counter drop").unwrap());
         // Host-routed traffic INTO the bridge: only replies on guest-opened connections.
         assert!(s.contains("oifname \"br-boatramp\" ct state established,related accept"));
         assert!(s.contains("oifname \"br-boatramp\" counter drop"));
@@ -856,7 +799,7 @@ mod tests {
     #[test]
     fn rule_counts_cover_every_chain_of_both_tables() {
         let s = ruleset(&model(), "10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
-        let counts = rule_counts(&s);
+        let counts = nft_generation::rule_counts(&s);
         let bridge = counts[&("bridge".to_string(), ISOLATION_TABLE.to_string())];
         let inet = counts[&("inet".to_string(), HOST_TABLE.to_string())];
         // Every non-hook chain line of each table is a rule.

@@ -335,6 +335,17 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
     let subnet = std::env::var("CONTAINER_SUBNET").unwrap_or_else(|_| "10.0.0.0/24".into());
     boatramp_container::probe_nft_bridge()
         .expect("this gate needs usable nftables (bridge family)");
+    // Bridged frames through the IP hooks too (`br_netfilter`, loaded on any docker host): the
+    // host table must not cut same-project traffic then.
+    let br_nf = Path::new("/proc/sys/net/bridge/bridge-nf-call-iptables");
+    if br_nf.exists() {
+        std::fs::write(br_nf, "1").expect("enable bridge-nf-call-iptables");
+        eprintln!("br_netfilter: bridged frames pass the IP hooks");
+    } else {
+        eprintln!(
+            "br_netfilter not loaded: the bridged path through the IP hooks is not exercised"
+        );
+    }
 
     let data_dir = std::env::temp_dir().join(format!("boatramp-native-iso-{}", std::process::id()));
     let backend = Arc::new(
