@@ -160,19 +160,205 @@ pub trait RunStore: Send + Sync {
     async fn status(&self, run_id: &str) -> Result<RunStatus, RunStoreError>;
 }
 
-/// Store-resident binding (a field of `HostState.bindings`): the host-held, baked [`RunStore`].
-/// Borrowed (not owned) by the per-call [`RunHost`] view. The node posture is NOT carried here — it
-/// is applied by the view from the invocation's `HostState`, exactly like `EgressRegisterHost`.
+/// Why a guest's `run.*` call is answered `access-denied` — logged (rate-limited) for the operator
+/// when the guest actually calls `run`, never on an invocation that doesn't.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunDenyReason {
+    /// The node posture `[security] allow_guest_run_streaming` is off (it gates every run op).
+    PostureDisabled,
+    /// The component imports `run`, but the route's site does not allow it (`allow_imports`).
+    NotGranted,
+    /// The invocation is on a lane that never carries the run capability (a function callee, a
+    /// federated subgraph, a data-connector call).
+    WrongLane,
+    /// The node has no messaging substrate (the run event log lives there).
+    NoSubstrate,
+    /// No own-tenant resolved for the invocation, under a multi-tenant posture.
+    NoTenantFact,
+    /// The resolved tenant is not a clean key segment; the rule it broke (never the tenant itself).
+    TenantFailedKeyScreen(&'static str),
+}
+
+impl RunDenyReason {
+    /// The stable reason code carried on the log line (`tenant_failed_key_screen:<rule>`).
+    #[must_use]
+    pub fn code(&self) -> String {
+        match self {
+            Self::PostureDisabled => "posture_disabled".into(),
+            Self::NotGranted => "not_granted".into(),
+            Self::WrongLane => "wrong_lane".into(),
+            Self::NoSubstrate => "no_substrate".into(),
+            Self::NoTenantFact => "no_tenant_fact".into(),
+            Self::TenantFailedKeyScreen(rule) => format!("tenant_failed_key_screen:{rule}"),
+        }
+    }
+
+    /// What the operator should know (and usually do).
+    #[must_use]
+    pub fn explanation(&self) -> String {
+        match self {
+            Self::PostureDisabled => "the run capability is disabled on this node: set [security] \
+                 allow_guest_run_streaming = true (it gates run create/emit/attach/cancel, not only \
+                 streaming)"
+                .into(),
+            Self::NotGranted => "`run` is not granted to this route: add \"run\" to the site's \
+                 [handlers] allow_imports"
+                .into(),
+            Self::WrongLane => "the run capability is not available on this lane (routes, \
+                 consumers and crons carry it; function callees, federated subgraphs and data \
+                 connectors do not)"
+                .into(),
+            Self::NoSubstrate => {
+                "the node has no messaging substrate, which the run event log needs".into()
+            }
+            Self::NoTenantFact => "no tenant resolved for this invocation under a multi-tenant \
+                 posture (an untenanted run would share the per-project scope across tenants)"
+                .into(),
+            Self::TenantFailedKeyScreen(rule) => format!(
+                "the resolved tenant is not a valid key segment ({rule}), so it cannot scope a run"
+            ),
+        }
+    }
+}
+
+/// Where a run call came from, for the denial log line. Every field is optional context.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RunCallContext {
+    /// The project.
+    pub project: String,
+    /// The site (empty for a top-level function).
+    pub site: String,
+    /// The route (empty off the request lane).
+    pub route: String,
+    /// The lane: `route`, `consumer`, `cron`, `callee`, …
+    pub lane: &'static str,
+    /// The request id, when the invocation has one.
+    pub request_id: Option<String>,
+}
+
+impl RunCallContext {
+    /// Context for `project`/`site` on `lane`.
+    #[must_use]
+    pub fn new(project: impl Into<String>, site: impl Into<String>, lane: &'static str) -> Self {
+        Self {
+            project: project.into(),
+            site: site.into(),
+            route: String::new(),
+            lane,
+            request_id: None,
+        }
+    }
+
+    /// The route.
+    #[must_use]
+    pub fn route(mut self, route: impl Into<String>) -> Self {
+        self.route = route.into();
+        self
+    }
+
+    /// The request id.
+    #[must_use]
+    pub fn request_id(mut self, request_id: Option<String>) -> Self {
+        self.request_id = request_id;
+        self
+    }
+}
+
+/// How long one (project, site, route, reason) denial stays quiet after it was logged.
+const DENIAL_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+/// Bound on the remembered denial keys.
+const MAX_DENIAL_KEYS: usize = 4096;
+
+fn denial_log() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>
+{
+    static LOG: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    LOG.get_or_init(Default::default)
+}
+
+/// Log a denied run call once per (project, site, route, reason) per [`DENIAL_LOG_INTERVAL`].
+/// Returns whether it logged.
+fn log_denial(reason: RunDenyReason, ctx: &RunCallContext) -> bool {
+    let code = reason.code();
+    let key = format!("{}|{}|{}|{code}", ctx.project, ctx.site, ctx.route);
+    let now = std::time::Instant::now();
+    {
+        let Ok(mut log) = denial_log().lock() else {
+            return false;
+        };
+        if log
+            .get(&key)
+            .is_some_and(|at| now.duration_since(*at) < DENIAL_LOG_INTERVAL)
+        {
+            return false;
+        }
+        if log.len() >= MAX_DENIAL_KEYS {
+            log.retain(|_, at| now.duration_since(*at) < DENIAL_LOG_INTERVAL);
+        }
+        if log.len() < MAX_DENIAL_KEYS {
+            log.insert(key, now);
+        }
+    }
+    tracing::warn!(
+        target: "boatramp::run",
+        project = %ctx.project,
+        site = %ctx.site,
+        route = %ctx.route,
+        lane = ctx.lane,
+        request_id = ctx.request_id.as_deref().unwrap_or("-"),
+        reason = %code,
+        "run call denied: {}",
+        reason.explanation()
+    );
+    #[cfg(test)]
+    tests::record_logged(&ctx.project, &code);
+    true
+}
+
+/// Store-resident binding (a field of `HostState.bindings`): the host-held, baked [`RunStore`] — or,
+/// for a component that imports `run` but may not use it here, the REASON (logged only if the guest
+/// actually calls `run`). Borrowed (not owned) by the per-call [`RunHost`] view. The node posture is
+/// NOT carried here — it is applied by the view from the invocation's `HostState`, exactly like
+/// `EgressRegisterHost`.
 #[derive(Clone)]
 pub struct RunBinding {
-    store: Arc<dyn RunStore>,
+    access: Result<Arc<dyn RunStore>, RunDenyReason>,
+    ctx: RunCallContext,
 }
 
 impl RunBinding {
     /// Grant the capability, backed by the host-held, baked `store`.
     #[must_use]
     pub fn new(store: Arc<dyn RunStore>) -> Self {
-        Self { store }
+        Self::granted(store, RunCallContext::default())
+    }
+
+    /// Grant the capability, with the call context its denial logs carry (posture off).
+    #[must_use]
+    pub fn granted(store: Arc<dyn RunStore>, ctx: RunCallContext) -> Self {
+        Self {
+            access: Ok(store),
+            ctx,
+        }
+    }
+
+    /// Why the capability is refused here, or `None` when it is granted.
+    #[must_use]
+    pub fn denial(&self) -> Option<RunDenyReason> {
+        self.access.as_ref().err().copied()
+    }
+
+    /// Refuse the capability for `reason`: every run op is `access-denied`, and the first call logs
+    /// why (rate-limited).
+    #[must_use]
+    pub fn refused(reason: RunDenyReason, ctx: RunCallContext) -> Self {
+        Self {
+            access: Err(reason),
+            ctx,
+        }
     }
 }
 
@@ -207,15 +393,28 @@ impl<'a> RunHost<'a> {
         }
     }
 
-    /// The admitted store, or the fail-closed `access-denied` (posture off / ungranted). A cheap `Arc`
-    /// clone so no borrow of `self` outlives it (the table is used separately for the resource).
+    /// The admitted store, or the fail-closed `access-denied` (posture off / ungranted / refused). A
+    /// cheap `Arc` clone so no borrow of `self` outlives it (the table is used separately for the
+    /// resource). A denial is logged for the operator (rate-limited) — here, when the guest actually
+    /// calls `run`, never when it merely imports it.
     fn admit(&self) -> Result<Arc<dyn RunStore>, run_types::RunError> {
+        let ctx = self.binding.map(|b| &b.ctx);
+        let denied = |reason: RunDenyReason| {
+            log_denial(reason, ctx.unwrap_or(&RunCallContext::default()));
+            Err(run_types::RunError::AccessDenied)
+        };
         if !self.posture_enabled {
-            return Err(run_types::RunError::AccessDenied);
+            return denied(RunDenyReason::PostureDisabled);
         }
         match self.binding {
-            Some(b) => Ok(b.store.clone()),
-            None => Err(run_types::RunError::AccessDenied),
+            Some(RunBinding {
+                access: Ok(store), ..
+            }) => Ok(store.clone()),
+            Some(RunBinding {
+                access: Err(reason),
+                ..
+            }) => denied(*reason),
+            None => denied(RunDenyReason::NotGranted),
         }
     }
 }
@@ -424,6 +623,98 @@ mod tests {
         async fn status(&self, _run_id: &str) -> Result<RunStatus, RunStoreError> {
             Ok(RunStatus::Active)
         }
+    }
+
+    pub(super) fn record_logged(project: &str, code: &str) {
+        logged().lock().unwrap().push(format!("{project}|{code}"));
+    }
+
+    fn logged() -> &'static std::sync::Mutex<Vec<String>> {
+        static LOGGED: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+            std::sync::OnceLock::new();
+        LOGGED.get_or_init(Default::default)
+    }
+
+    fn logged_for(project: &str) -> Vec<String> {
+        logged()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with(&format!("{project}|")))
+            .cloned()
+            .collect()
+    }
+
+    /// Each denial reason is logged with its code when the guest CALLS `run` — once per (project,
+    /// site, route, reason) per interval — and never when nothing calls it.
+    #[tokio::test]
+    async fn a_denied_run_call_logs_its_reason_once() {
+        let store = Arc::new(StubStore::default());
+        let mut table = ResourceTable::new();
+        let ctx = |p: &str| {
+            RunCallContext::new(p, "shop", "route")
+                .route("/orders")
+                .request_id(Some("req-1".into()))
+        };
+        // Posture off: posture_disabled, whatever the binding says.
+        let granted = RunBinding::granted(store.clone(), ctx("rl-posture"));
+        let mut off = RunHost::new(&mut table, Some(&granted), false);
+        assert!(off.create().await.is_err());
+        assert!(off.create().await.is_err());
+        assert_eq!(
+            logged_for("rl-posture"),
+            vec!["rl-posture|posture_disabled"],
+            "logged once"
+        );
+        // Each refusal reason, with its code.
+        for (project, reason, code) in [
+            ("rl-grant", RunDenyReason::NotGranted, "not_granted"),
+            ("rl-lane", RunDenyReason::WrongLane, "wrong_lane"),
+            ("rl-tenant", RunDenyReason::NoTenantFact, "no_tenant_fact"),
+            (
+                "rl-screen",
+                RunDenyReason::TenantFailedKeyScreen("must not exceed 63 bytes"),
+                "tenant_failed_key_screen:must not exceed 63 bytes",
+            ),
+        ] {
+            let refused = RunBinding::refused(reason, ctx(project));
+            let mut host = RunHost::new(&mut table, Some(&refused), true);
+            assert!(matches!(
+                host.create().await,
+                Err(run_types::RunError::AccessDenied)
+            ));
+            assert!(
+                host.emit("r".into(), run_types::RunEventKind::Progress, vec![])
+                    .await
+                    .is_err()
+            );
+            assert_eq!(logged_for(project), vec![format!("{project}|{code}")]);
+        }
+        // A refused binding that is never called logs nothing.
+        let _quiet = RunBinding::refused(RunDenyReason::NoTenantFact, ctx("rl-quiet"));
+        assert!(logged_for("rl-quiet").is_empty());
+        assert!(store.calls().is_empty(), "no denial reaches the store");
+    }
+
+    /// The reason codes and explanations operators see.
+    #[test]
+    fn denial_reasons_explain_themselves() {
+        assert!(
+            RunDenyReason::PostureDisabled
+                .explanation()
+                .contains("allow_guest_run_streaming")
+        );
+        assert!(
+            RunDenyReason::NotGranted
+                .explanation()
+                .contains("allow_imports")
+        );
+        let screen = RunDenyReason::TenantFailedKeyScreen("must not contain '*'");
+        assert_eq!(
+            screen.code(),
+            "tenant_failed_key_screen:must not contain '*'"
+        );
+        assert!(screen.explanation().contains("must not contain '*'"));
     }
 
     /// Posture-off and ungranted both deny with `access-denied` and NEVER reach the store.

@@ -213,6 +213,20 @@ versions.
 
 ### Fixed
 
+- **A denied `run` call now says why.** A guest's `run.*` call answered `access-denied` with no log
+  in most cases, while a misleading "untenanted" WARN fired on every invocation of a component that
+  merely imported `run` (probes, introspection, consumers that never call it). The reason is now
+  logged only when the guest actually calls `run` — once per project, site, route and reason every
+  10 minutes, under `boatramp::run`, with the route, lane, request id and a reason code:
+  `posture_disabled`, `not_granted`, `wrong_lane`, `no_substrate`, `no_tenant_fact` or
+  `tenant_failed_key_screen:<rule>` (the rule, never the tenant). A deploy whose route or consumer
+  imports `run` on a node with `[security] allow_guest_run_streaming` off is accepted with a warning
+  in the deploy output (a `boatramp-warning` response header on activation). The docs now say that
+  the posture gates every run call — create, emit, attach and cancel — not only streaming.
+  `boatramp-core` gains `run::run_grant_decision` / `RunGrantRefusal`; `boatramp-handlers` gains
+  `RunDenyReason`, `RunCallContext`, `RunBinding::{granted, refused, denial}` and
+  `Bindings::with_run_binding`.
+
 - **No more `502`s while a docker workload starts.** The docker backend reported a container
   healthy as soon as its process was running, so the gateway sent it requests during the seconds
   before the app bound its port (a ~50 s window of `502`s at every (re)start was observed). Its

@@ -184,6 +184,8 @@ pub(super) async fn activate_deployment(
     if let Some(resp) = reject_invalid_name("site", &site) {
         return resp;
     }
+    // Advisories returned to the deploying client on success (`boatramp-warning` headers).
+    let mut warnings: Vec<String> = Vec::new();
     // Activation compile-gate: a deploy whose handlers the
     // site can't satisfy, or whose components don't compile, must not flip.
     match deploy.get_manifest(&id).await {
@@ -198,6 +200,10 @@ pub(super) async fn activate_deployment(
             {
                 tracing::warn!(site, id, reason, "activation refused by handler pre-check");
                 return (StatusCode::UNPROCESSABLE_ENTITY, format!("{reason}\n")).into_response();
+            }
+            warnings = handlers.activation_warnings(&manifest);
+            for warning in &warnings {
+                tracing::warn!(site, id, "activation: {warning}");
             }
             // Two-tier gateway (0.37.0): a project manifest may only DECLARE gateway reach bounded by
             // the site's grants + ceilings. This is the authoritative with-site declare point — count
@@ -260,7 +266,15 @@ pub(super) async fn activate_deployment(
     {
         Ok(()) => {
             srvmetrics::server_metrics().record_activation();
-            StatusCode::NO_CONTENT.into_response()
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            for warning in warnings {
+                if let Ok(value) = axum::http::HeaderValue::from_str(&warning) {
+                    response
+                        .headers_mut()
+                        .append(boatramp_core::deploy::ACTIVATION_WARNING_HEADER, value);
+                }
+            }
+            response
         }
         Err(err) => deploy_error_response(err),
     }

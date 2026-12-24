@@ -2787,6 +2787,45 @@ impl HandlerRuntime {
     ) -> Result<(), String> {
         Ok(())
     }
+
+    /// Advisories for an activation that is allowed to proceed — returned to the deploying client
+    /// (never a refusal: a node-local posture can differ across nodes and change after deploy).
+    /// Today: a handler or consumer that imports `run` while this node's posture
+    /// (`[security] allow_guest_run_streaming`) is off — every `run.*` call it makes will be
+    /// `access-denied`, so the operator learns it now, not from a runtime denial.
+    pub(crate) fn activation_warnings(&self, manifest: &Manifest) -> Vec<String> {
+        #[cfg(all(feature = "handlers", feature = "run-streaming"))]
+        if let Some(inner) = self.inner.as_ref()
+            && !inner.engine.allow_run_streaming()
+        {
+            let handlers = manifest
+                .config
+                .handlers
+                .iter()
+                .filter(|h| h.imports.iter().any(|i| i == "run"))
+                .map(|h| format!("route {:?}", h.route));
+            let consumers = manifest
+                .config
+                .consumers
+                .iter()
+                .filter(|c| c.imports.iter().any(|i| i == "run"))
+                .map(|c| format!("consumer {:?}", c.topic));
+            return handlers
+                .chain(consumers)
+                .map(|who| {
+                    format!(
+                        "{who} imports `run`, but this node's posture has the run capability \
+                         disabled: every run call it makes will be denied. Set [security] \
+                         allow_guest_run_streaming = true on the node (it gates run create, \
+                         emit, attach and cancel, not only streaming)"
+                    )
+                })
+                .collect();
+        }
+        #[cfg(not(all(feature = "handlers", feature = "run-streaming")))]
+        let _ = manifest;
+        Vec::new()
+    }
 }
 
 /// Fallback server cap on a minted dial capability's lifetime (24h) when `[overlay]
@@ -6497,6 +6536,46 @@ mod tests {
             t2.elapsed() >= short,
             "a parked replica is still woken and waited for"
         );
+    }
+
+    /// A deploy whose route or consumer imports `run` on a node whose posture disables it is
+    /// ACCEPTED with an advisory naming each (never refused — posture is node-local); with the
+    /// posture on, or no `run` import, there is none.
+    #[cfg(feature = "run-streaming")]
+    #[tokio::test]
+    async fn activation_warns_when_run_is_imported_but_disabled() {
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "files": {},
+            "config": {
+                "handlers": [
+                    {"route": "/live", "component": "c.wasm", "imports": ["run"]},
+                    {"route": "/plain", "component": "c.wasm", "imports": ["wasi:keyvalue"]}
+                ],
+                "consumers": [{"topic": "jobs", "component": "c.wasm", "imports": ["run"]}]
+            }
+        }))
+        .unwrap();
+        let runtime = |posture: bool| {
+            let engine =
+                boatramp_handlers::HandlerEngine::new(boatramp_handlers::Limits::default(), 16)
+                    .unwrap()
+                    .with_run_streaming(posture);
+            HandlerRuntime::new(
+                engine,
+                Arc::new(MemoryKv::new()),
+                Arc::new(MemStorage::default()),
+                None,
+                None,
+            )
+        };
+        let warnings = runtime(false).activation_warnings(&manifest);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("route \"/live\"")
+                && warnings[0].contains("allow_guest_run_streaming")
+        );
+        assert!(warnings[1].contains("consumer \"jobs\""));
+        assert!(runtime(true).activation_warnings(&manifest).is_empty());
     }
 
     /// N4: one project can hold at most its share of the probe workers — another project's probe
@@ -10923,6 +11002,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    crate::handler_dispatch::InvocationOrigin::route(""),
                 )
                 .await
                 .expect("no secrets → resolves")
@@ -11079,6 +11159,7 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::handler_dispatch::InvocationOrigin::route(""),
             )
             .await;
             (r, fake.calls.load(Ordering::SeqCst))

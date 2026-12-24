@@ -45,8 +45,8 @@ pub use boatramp_types::manifest::{Manifest, sha256_hex};
 // `boatramp_core::deploy::{DeployMeta, …, ScrubReport}` are unchanged. The
 // `DeployStore` plumbing below that produces them stays here.
 pub use boatramp_types::deploy::{
-    BlobMismatch, BlobReadError, DeployMeta, DeployMetaInput, DeploymentList, GcReport,
-    HistoryEntry, ScrubReport,
+    ACTIVATION_WARNING_HEADER, BlobMismatch, BlobReadError, DeployMeta, DeployMetaInput,
+    DeploymentList, GcReport, HistoryEntry, ScrubReport,
 };
 
 /// Tuning for a garbage-collection pass: a safety grace window plus a retention

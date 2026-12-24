@@ -784,6 +784,7 @@ pub(super) async fn dispatch_handler(
         // The buffered request body for a `pre_auth_request` `body`-location route (construens #2);
         // `None` for every route that did not opt into a `body` source.
         preauth_body.as_ref(),
+        InvocationOrigin::route(&handler.route),
     )
     .await
     {
@@ -2616,6 +2617,61 @@ async fn current_incarnation(inner: &HandlerRuntimeInner, project: &str) -> Stri
         .unwrap_or_else(|_| boatramp_core::project::IMPLICIT_INCARNATION.to_string())
 }
 
+/// The run grant for a component that imports `run`: its scope, or WHY it is refused (in gate
+/// order — the site grant, the messaging substrate, then the fail-closed tenancy decision).
+#[cfg(feature = "run-streaming")]
+pub(crate) fn run_access(
+    granted: bool,
+    has_substrate: bool,
+    multi_tenant: bool,
+    resolved_tenant: Option<&str>,
+) -> Result<String, boatramp_handlers::RunDenyReason> {
+    use boatramp_core::run::RunGrantRefusal;
+    use boatramp_handlers::RunDenyReason;
+    if !granted {
+        return Err(RunDenyReason::NotGranted);
+    }
+    if !has_substrate {
+        return Err(RunDenyReason::NoSubstrate);
+    }
+    boatramp_core::run::run_grant_decision(multi_tenant, resolved_tenant).map_err(|r| match r {
+        RunGrantRefusal::TenantFailedKeyScreen(rule) => RunDenyReason::TenantFailedKeyScreen(rule),
+        _ => RunDenyReason::NoTenantFact,
+    })
+}
+
+/// Where an invocation came from: its lane and (on the request lane) its route. Carried on the
+/// operator log line of a denied guest `run` call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InvocationOrigin<'a> {
+    pub(crate) lane: &'static str,
+    pub(crate) route: &'a str,
+}
+
+impl<'a> InvocationOrigin<'a> {
+    /// The request lane, serving `route`.
+    pub(crate) fn route(route: &'a str) -> Self {
+        Self {
+            lane: "route",
+            route,
+        }
+    }
+    /// A bus consumer.
+    pub(crate) fn consumer() -> Self {
+        Self {
+            lane: "consumer",
+            route: "",
+        }
+    }
+    /// A cron firing.
+    pub(crate) fn cron() -> Self {
+        Self {
+            lane: "cron",
+            route: "",
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // host-trusted inputs threaded from dispatch; a params struct would only obscure the plumbing
 pub(super) async fn build_bindings(
     inner: &HandlerRuntimeInner,
@@ -2740,7 +2796,11 @@ pub(super) async fn build_bindings(
     // other route/lane (so the `body` extraction fails closed). The body is never buffered — nor this
     // ever `Some` — for a route that did not opt in (the per-tenant hot-path guarantee).
     preauth_body: Option<&crate::tenant_resolve::PreAuthBody>,
+    // Where the invocation came from (lane + route) — carried on the run-denial log line.
+    origin: InvocationOrigin<'_>,
 ) -> Result<boatramp_handlers::Bindings, BindingsError> {
+    #[cfg(not(feature = "run-streaming"))]
+    let _ = origin;
     let granted = |name: &str| {
         imports.iter().any(|i| i == name) && site_handlers.allow_imports.iter().any(|a| a == name)
     };
@@ -3251,31 +3311,41 @@ pub(super) async fn build_bindings(
     // a capability FUNNEL with a `TargetTenant` but no own `Tenant`, cron/system, empty-tenant) would
     // collapse into the SHARED per-project `u` scope, a cross-tenant reach. On a refusal we do NOT bake
     // the run binding, so every run op fails `access-denied`. Single-tenant / dev keeps `u` (safe).
+    //
+    // Observability: a component that IMPORTS `run` always gets a binding — granted, or refused with
+    // its reason. Nothing is logged here (most invocations — probes, introspection, bearer-less
+    // requests — never call `run`); the reason is logged, rate-limited, only when the guest actually
+    // calls a `run.*` function (`RunHost::admit`).
     #[cfg(feature = "run-streaming")]
-    if granted("run")
-        && let Some(messaging) = &inner.messaging
-    {
+    if imports.iter().any(|i| i == "run") {
+        use boatramp_handlers::{RunBinding, RunCallContext, RunDenyReason};
+        let ctx = RunCallContext::new(project.as_str(), site, origin.lane)
+            .route(origin.route)
+            .request_id(request_id.map(str::to_owned));
         let resolved_tenant =
             super::function_runtime::resolved_tenant_string(&handler_caller_tenant);
-        match boatramp_core::run::run_grant_scope(multi_tenant, resolved_tenant.as_deref()) {
-            Some(run_scope) => {
+        let binding = match (
+            run_access(
+                granted("run"),
+                inner.messaging.is_some(),
+                multi_tenant,
+                resolved_tenant.as_deref(),
+            ),
+            &inner.messaging,
+        ) {
+            (Ok(run_scope), Some(messaging)) => {
                 let engine = crate::RunEngine::new(
                     messaging.clone(),
                     inner.kv.clone(),
                     project.as_str(),
                     run_scope,
                 );
-                bindings = bindings.with_run(std::sync::Arc::new(crate::RunStoreImpl::new(engine)));
+                RunBinding::granted(std::sync::Arc::new(crate::RunStoreImpl::new(engine)), ctx)
             }
-            None => {
-                tracing::warn!(
-                    project = %project.as_str(),
-                    site,
-                    "refusing the run capability for an untenanted invocation under a multi-tenant \
-                     posture (an untenanted run would share the per-project `u` scope across tenants)"
-                );
-            }
-        }
+            (Ok(_), None) => RunBinding::refused(RunDenyReason::NoSubstrate, ctx),
+            (Err(reason), _) => RunBinding::refused(reason, ctx),
+        };
+        bindings = bindings.with_run_binding(binding);
     }
     // The per-tenant sealed-secret capability (task #493): read/write secrets sealed to THIS
     // invocation's resolved OWN-tenant. Two INDEPENDENT rights — `tenant-secrets:read` (get/list)
@@ -4195,6 +4265,7 @@ impl ConsumerRebuild<'_> {
             None,
             // ...and no buffered request body ⇒ no `pre_auth_request` `body` source (fail closed).
             None,
+            InvocationOrigin::consumer(),
         )
         .await
         // The async lane has no HTTP response to 503 — a consumer nacks on any bindings failure
@@ -6095,6 +6166,7 @@ mod consumer_dns_resolve_tests {
             None,
             None,
             None,
+            InvocationOrigin::route(""),
         )
         .await
         .expect("a consumer builds its bindings")
@@ -6130,6 +6202,54 @@ mod consumer_dns_resolve_tests {
             !bindings.egress_allowlist().is_empty(),
             "but it still carries the outbound-TCP allowlist it WAS granted"
         );
+    }
+
+    /// A component that imports `run` always carries a run binding — refused with its reason when it
+    /// may not use it here — so its first `run.*` call explains itself; one that doesn't import `run`
+    /// carries none. (No messaging substrate in this harness ⇒ a granted import is `no_substrate`.)
+    #[cfg(feature = "run-streaming")]
+    #[tokio::test]
+    async fn a_run_importing_component_carries_its_refusal_reason() {
+        use boatramp_handlers::RunDenyReason;
+        let none = consumer_bindings(&["wasi:keyvalue"], &[]).await;
+        assert!(none.run().is_none(), "no import, no binding");
+        let no_substrate = consumer_bindings(&["run"], &[]).await;
+        assert_eq!(
+            no_substrate
+                .run()
+                .and_then(boatramp_handlers::RunBinding::denial),
+            Some(RunDenyReason::NoSubstrate)
+        );
+    }
+
+    /// The run grant's reasons, in gate order.
+    #[cfg(feature = "run-streaming")]
+    #[test]
+    fn run_access_names_each_refusal() {
+        use boatramp_handlers::RunDenyReason;
+        assert_eq!(
+            run_access(false, true, true, Some("acme")),
+            Err(RunDenyReason::NotGranted)
+        );
+        assert_eq!(
+            run_access(true, false, true, Some("acme")),
+            Err(RunDenyReason::NoSubstrate)
+        );
+        assert_eq!(
+            run_access(true, true, true, None),
+            Err(RunDenyReason::NoTenantFact)
+        );
+        assert_eq!(
+            run_access(true, true, true, Some("a/b")),
+            Err(RunDenyReason::TenantFailedKeyScreen(
+                "must not contain a path separator ('/' or '\\')"
+            ))
+        );
+        assert_eq!(
+            run_access(true, true, true, Some("acme")),
+            Ok("t_acme".into())
+        );
+        assert_eq!(run_access(true, true, false, None), Ok("u".into()));
     }
 }
 

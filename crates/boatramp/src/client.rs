@@ -281,6 +281,17 @@ pub fn token(config: &ProjectConfig) -> Option<String> {
 /// encrypted, authenticated channel with no ACME/tunnel/proxy, on day zero. A
 /// malformed pin is ignored (falls back to normal WebPKI TLS) rather than
 /// silently disabling verification.
+/// The advisories a server attached to an accepted activation
+/// ([`ACTIVATION_WARNING_HEADER`](boatramp_core::deploy::ACTIVATION_WARNING_HEADER), one per header).
+pub(crate) fn activation_warnings(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+    headers
+        .get_all(boatramp_core::deploy::ACTIVATION_WARNING_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .collect()
+}
+
 pub fn http_client(token: Option<&str>) -> ApiClient {
     let holder = std::env::var("BOATRAMP_TOKEN_HOLDER_KEY")
         .ok()
@@ -2392,13 +2403,18 @@ impl ControlPlane {
             base: server,
             ..
         } = self;
-        client
+        let response = client
             .post(format!(
                 "{server}/api/{seg}/{site}/deployments/{id}/activate"
             ))
             .send()
             .await?
             .error_for_status()?;
+        // The server's advisories for an activation it accepted (e.g. a route importing `run` on a
+        // node whose posture disables it): surfaced in the deploy output, never fatal.
+        for warning in activation_warnings(response.headers()) {
+            tracing::warn!("{site}: {warning}");
+        }
         Ok(())
     }
 
@@ -3510,6 +3526,23 @@ impl ControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The CLI reads every activation advisory header, in order.
+    #[test]
+    fn activation_warnings_reads_every_header() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert!(activation_warnings(&headers).is_empty());
+        for w in ["route \"/a\" imports `run`", "consumer \"j\" imports `run`"] {
+            headers.append(
+                boatramp_core::deploy::ACTIVATION_WARNING_HEADER,
+                reqwest::header::HeaderValue::from_static(w),
+            );
+        }
+        assert_eq!(
+            activation_warnings(&headers),
+            vec!["route \"/a\" imports `run`", "consumer \"j\" imports `run`"]
+        );
+    }
 
     /// Stage 5 — the CLI's channel-bind identity is **provably the token's `cnf`**:
     /// the Ed25519 TLS client identity built from `BOATRAMP_TOKEN_HOLDER_KEY`'s seed

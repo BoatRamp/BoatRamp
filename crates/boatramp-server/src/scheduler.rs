@@ -1120,6 +1120,7 @@ pub(super) async fn run_scheduler_tick(
                                 None,
                                 // ...and no buffered request body ⇒ no `pre_auth_request` `body` source.
                                 None,
+                                super::handler_dispatch::InvocationOrigin::consumer(),
                             )
                             .await
                             {
@@ -1768,6 +1769,7 @@ async fn fire_cron(
         None,
         // ...and no buffered request body ⇒ no `pre_auth_request` `body` source (fail closed).
         None,
+        super::handler_dispatch::InvocationOrigin::cron(),
     )
     .await
     {

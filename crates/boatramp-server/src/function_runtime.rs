@@ -1145,6 +1145,16 @@ pub(super) async fn build_function_bindings(
     use super::handler_dispatch::BindingsError;
     let granted = |name: &str| config.imports.iter().any(|i| i == name);
     let mut bindings = boatramp_handlers::Bindings::new(scope);
+    // The run capability is never carried on the function lane (a callee, a federated subgraph, a
+    // data-connector call): a function that imports `run` gets a refused binding, so its first
+    // `run.*` call logs WHY (`wrong_lane`) instead of an unexplained `access-denied`.
+    #[cfg(feature = "run-streaming")]
+    if granted("run") {
+        bindings = bindings.with_run_binding(boatramp_handlers::RunBinding::refused(
+            boatramp_handlers::RunDenyReason::WrongLane,
+            boatramp_handlers::RunCallContext::new(project.as_str(), scope, "callee"),
+        ));
+    }
 
     // Migration-step early return (Security S1 binding-split): a migration invocation gets ONLY the
     // owner-role `migrate-ddl` capability plus the non-DB conveniences (kv/blob for staging an

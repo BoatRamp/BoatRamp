@@ -162,14 +162,40 @@ pub fn run_scope_segment(resolved_tenant: Option<&str>) -> String {
 ///   so `u` is safe.
 #[must_use]
 pub fn run_grant_scope(multi_tenant: bool, resolved_tenant: Option<&str>) -> Option<String> {
+    run_grant_decision(multi_tenant, resolved_tenant).ok()
+}
+
+/// Why [`run_grant_decision`] refused a run grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunGrantRefusal {
+    /// No own-tenant resolved for the invocation, under a multi-tenant posture.
+    NoTenantFact,
+    /// A tenant resolved, but it is not a clean key segment (under a multi-tenant posture). The
+    /// rule it broke (e.g. `"must not exceed 63 bytes"`) — never the tenant value itself.
+    TenantFailedKeyScreen(&'static str),
+}
+
+/// [`run_grant_scope`] with the refusal REASON kept (for the operator log): `Ok(scope)` to build the
+/// run engine, `Err` naming why the grant is refused. Same decision, same screening.
+pub fn run_grant_decision(
+    multi_tenant: bool,
+    resolved_tenant: Option<&str>,
+) -> Result<String, RunGrantRefusal> {
     // #5: screen the resolved tenant as a clean key segment; an unscreenable one ⇒ no-resolved-tenant.
-    let screened =
-        resolved_tenant.filter(|t| crate::project::validate_key_segment("tenant", t).is_ok());
+    let screen = resolved_tenant.map(|t| crate::project::validate_key_segment("tenant", t));
+    let screened = match (resolved_tenant, &screen) {
+        (Some(t), Some(Ok(()))) => Some(t),
+        _ => None,
+    };
     // #2: under a multi-tenant posture an untenanted run would share the per-project `u` scope → deny.
     if multi_tenant && screened.is_none() {
-        return None;
+        return Err(match screen {
+            Some(Err(invalid)) => RunGrantRefusal::TenantFailedKeyScreen(invalid.reason),
+            _ => RunGrantRefusal::NoTenantFact,
+        });
     }
-    Some(run_scope_segment(screened))
+    Ok(run_scope_segment(screened))
 }
 
 /// The durable topic for a run — tenancy-fenced and structurally unreachable by any guest producer
@@ -434,6 +460,32 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<RunEnvelope, RunError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refusal reason names WHY (no tenant vs. which key-screen rule), never the tenant itself.
+    #[test]
+    fn run_grant_decision_names_the_refusal() {
+        assert_eq!(
+            run_grant_decision(true, None),
+            Err(RunGrantRefusal::NoTenantFact)
+        );
+        assert_eq!(
+            run_grant_decision(true, Some("acme/evil")),
+            Err(RunGrantRefusal::TenantFailedKeyScreen(
+                "must not contain a path separator ('/' or '\\')"
+            ))
+        );
+        let long = "x".repeat(64);
+        assert_eq!(
+            run_grant_decision(true, Some(&long)),
+            Err(RunGrantRefusal::TenantFailedKeyScreen(
+                "must not exceed 63 bytes"
+            ))
+        );
+        assert_eq!(run_grant_decision(true, Some("acme")), Ok("t_acme".into()));
+        assert_eq!(run_grant_decision(false, None), Ok("u".into()));
+        assert_eq!(run_grant_decision(false, Some("a/b")), Ok("u".into()));
+        assert_eq!(run_grant_scope(true, None), None);
+    }
 
     #[test]
     fn run_topic_is_rooted_under_the_reserved_namespace() {

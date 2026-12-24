@@ -10,6 +10,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Response header carrying one advisory for an ACCEPTED activation (repeated for several): the
+/// server allowed the deploy to go live but has something the deployer should know — e.g. a route
+/// importing `run` on a node whose posture disables it. The CLI prints each in the deploy output.
+pub const ACTIVATION_WARNING_HEADER: &str = "boatramp-warning";
+
 /// Metadata about a deployment, captured at publish time and kept alongside the
 /// (content-addressed, immutable) manifest. It is stored separately from the
 /// manifest precisely *because* it is mutable provenance — putting it inside the

@@ -533,6 +533,14 @@ impl Bindings {
         self
     }
 
+    /// Set the `run` binding outright — granted with its call context, or refused with the reason
+    /// a guest `run.*` call then logs (see [`run::RunBinding::refused`]).
+    #[cfg(feature = "run-streaming")]
+    pub fn with_run_binding(mut self, binding: run::RunBinding) -> Self {
+        self.run = Some(binding);
+        self
+    }
+
     /// Grant the `dns-publish` capability (cap-req #24 WS3), backed by the host-held `provider` writer
     /// authoritative over `zone_root`. `writable_zones` is the per-grant allowlist constraining the
     /// record's OWN name (empty ⇒ deny-all); `ns_targets` is the per-grant NS-target allowlist for a

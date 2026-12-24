@@ -443,6 +443,25 @@ for (const e of run.attach(r.id)) console.log(e.seq, e.kind);
 `seq` is a `u64` in Rust and a `bigint` in TypeScript. `examples/handlers/run-emitter` (and
 `run-emitter-js`) is a complete emitter and watcher over HTTP.
 
+**When a run call is denied.** Every `run` call — `create`, `emit`, `attach` and `cancel`, not only
+attaching to a stream — needs the node posture `[security] allow_guest_run_streaming = true`, the
+`run` import in the site's `allow_imports`, and (on a multi-tenant site) a resolved tenant. A denied
+call returns `access-denied`; the node logs why, once per project, site, route and reason every
+10 minutes, under the `boatramp::run` target. The log line carries the route, the lane (`route`,
+`consumer`, `cron`, `callee`), the request id and one of these reasons:
+
+| Reason | Meaning |
+|---|---|
+| `posture_disabled` | `allow_guest_run_streaming` is off on this node. |
+| `not_granted` | The site's `allow_imports` doesn't include `run`. |
+| `wrong_lane` | The call came from a function callee, a federated subgraph or a data connector, which never carry `run`. |
+| `no_substrate` | The node has no messaging substrate (the run event log lives there). |
+| `no_tenant_fact` | No tenant resolved for the request on a multi-tenant site. |
+| `tenant_failed_key_screen:<rule>` | A tenant resolved, but it isn't a valid key segment (the rule is named, never the tenant). |
+
+Nothing is logged for a request that never calls `run`. And `boatramp deploy` warns when a route or
+consumer imports `run` on a node whose posture has it off, so you find out at deploy time.
+
 ## Resolve and publish DNS
 
 `dns` resolves MX, address and TXT records through the host (gated by the node posture; address
