@@ -73,10 +73,15 @@ So the very first connection to a brand-new domain takes as long as the issuance
   already has a certificate.
 - A renewal sweep (every `renew_check_interval_secs`, default an hour) renews a
   certificate once it is within 30 days of expiry, or within a third of its
-  lifetime for a short-lived one. Renewals go through the same in-flight limit and
-  hourly rate limit as first issuance.
+  lifetime for a short-lived one. Renewals go through the same in-flight limit as
+  first issuance and an hourly rate limit of the same size, kept separately — a
+  burst of new domains can never starve the renewal of existing certificates.
 - The same sweep re-checks authorization: a domain that is no longer attached and
-  verified stops being served, and its certificate is removed from the store.
+  verified stops being served at once, and its certificate is removed from the
+  store once it has stayed that way for `unauthorized_grace_secs` (default a day;
+  `0` removes it at once). A brief misconfiguration therefore costs no
+  re-issuance, and a failed lookup (the store not answering) never counts as
+  unauthorized: the certificate keeps being served and kept.
 
 ## The authorization gate (read this)
 
@@ -111,13 +116,15 @@ serve: (
 
 The full key list — `challenge`, `directory_url`, `contact_email`,
 `max_inflight`, `negative_ttl_secs`, `rate_limit_per_hour`,
-`renew_check_interval_secs`, `handshake_wait_secs`, and the two DNS-01
+`renew_check_interval_secs`, `handshake_wait_secs`, `unauthorized_grace_secs`, and the two DNS-01
 propagation knobs — is in the [config reference](../reference/boatramp-cfg.md#serveon_demand_tls).
 The default challenge is **TLS-ALPN-01**, which validates on the `443` edge with
 no extra port and no per-domain DNS write — ideal for customer-owned domains that
 are simply CNAMEd to you. The edge advertises the `acme-tls/1` protocol for it and
-answers a validation handshake only with the challenge certificate for an
-authorization in flight, never with a serving certificate. To validate over DNS-01 instead (when you control the
+answers a validation handshake — one offering `acme-tls/1` as its only protocol —
+only with the challenge certificate for an authorization in flight, never with a
+serving certificate. A handshake offering `acme-tls/1` alongside other protocols
+is refused. To validate over DNS-01 instead (when you control the
 zone, e.g. for a wildcard), set `challenge: "dns-01"` — a quoted string in RON or
 JSON, or the env var `BOATRAMP_ON_DEMAND_TLS_CHALLENGE=dns-01` (every
 `[serve.on_demand_tls]` scalar has a `BOATRAMP_ON_DEMAND_TLS_*` env parity, so the

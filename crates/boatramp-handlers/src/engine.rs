@@ -5099,7 +5099,16 @@ impl HandlerEngine {
                     // drop at serve-scope end, so a held response still occupies its lane slot.
                     #[cfg(feature = "sql")]
                     if gate_on_commit {
-                        return Ok((commit_gated_response(response, task).await, timing));
+                        let max_wait = std::time::Duration::from_millis(
+                            effective
+                                .timeout_ms
+                                .saturating_mul(2)
+                                .max(CONSUMER_INVOKE_BACKSTOP_FLOOR_MS),
+                        );
+                        return Ok((
+                            commit_gated_response(response, task, max_wait).await,
+                            timing,
+                        ));
                     }
                     Ok((response, timing))
                 }
@@ -5133,12 +5142,44 @@ const COMMIT_GATE_MAX_BUFFER: usize = 4 * 1024 * 1024;
 /// writing it finish — waits for the drive task, which returns only after the commit or rollback has
 /// run, then returns the response with the buffered body. A body over the bound, or one that fails
 /// mid-stream, is passed on as it is, without the hold.
+///
+/// The handler's response stands only if its transaction COMMITTED: a guest that trapped after
+/// responding (its writes rolled back), a drive task that panicked, or a failed commit is answered
+/// `500`. The whole hold is bounded by `max_wait` (a backstop for a guest hung in a host call the
+/// epoch deadline can't interrupt): past it the guest is aborted (its transaction rolls back) and
+/// the request answered `504`.
 #[cfg(feature = "sql")]
-async fn commit_gated_response<T>(
+async fn commit_gated_response<E>(
     response: http::Response<HyperOutgoingBody>,
-    task: tokio::task::JoinHandle<(T, bool)>,
+    mut task: tokio::task::JoinHandle<(Result<(), E>, bool)>,
+    max_wait: std::time::Duration,
 ) -> http::Response<HyperOutgoingBody> {
-    let (parts, mut body) = response.into_parts();
+    let (parts, body) = response.into_parts();
+    match tokio::time::timeout(max_wait, gate_on_commit(parts, body, &mut task)).await {
+        Ok(response) => response,
+        Err(_) => {
+            task.abort();
+            tracing::warn!(
+                target: "boatramp::handler",
+                max_wait_ms = u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX),
+                "handler did not finish within the commit-gate backstop; aborted (its SQL \
+                 transaction rolls back)"
+            );
+            gate_error_response(
+                http::StatusCode::GATEWAY_TIMEOUT,
+                "the handler did not finish; its database writes were not committed\n",
+            )
+        }
+    }
+}
+
+/// The body of [`commit_gated_response`], without its deadline.
+#[cfg(feature = "sql")]
+async fn gate_on_commit<E>(
+    parts: http::response::Parts,
+    mut body: HyperOutgoingBody,
+    task: &mut tokio::task::JoinHandle<(Result<(), E>, bool)>,
+) -> http::Response<HyperOutgoingBody> {
     let mut frames: Vec<Frame<Bytes>> = Vec::new();
     let mut buffered = 0usize;
     loop {
@@ -5168,26 +5209,48 @@ async fn commit_gated_response<T>(
             }
         }
     }
-    // The task ends after `finalize`, which has already logged + metered its outcome. A failed
-    // commit means the writes this response reports were LOST; the response is not on the wire yet,
-    // so answer `500` instead of reporting success.
-    if let Ok((_, true)) = task.await {
-        return commit_failed_response();
+    // The task ends after `finalize`, which has already logged + metered its outcome. The response
+    // is not on the wire yet, so it is sent only if the transaction COMMITTED: a failed commit, a
+    // guest that trapped after responding (finalize rolled its writes back), or a panicked drive task
+    // all mean the writes this response reports were LOST — answer `500` instead of success.
+    match task.await {
+        Ok((Ok(()), false)) => http::Response::from_parts(parts, replay_then(frames, None)),
+        Ok((Ok(()), true)) => commit_failed_response(),
+        Ok((Err(_), _)) => gate_error_response(
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error: the handler failed after responding; its database writes were rolled back\n",
+        ),
+        Err(join) => {
+            tracing::error!(target: "boatramp::handler", error = %join, "handler drive task failed after responding");
+            gate_error_response(
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error: the handler failed after responding; its database writes were not committed\n",
+            )
+        }
     }
-    http::Response::from_parts(parts, replay_then(frames, None))
 }
 
 /// The answer for a request whose SQL transaction failed to commit after the handler responded: its
 /// writes were lost, so the handler's own response (likely a success) must not be sent.
 #[cfg(feature = "sql")]
 fn commit_failed_response() -> http::Response<HyperOutgoingBody> {
-    let body = http_body_util::Full::new(Bytes::from_static(
-        b"internal error: the request's database writes could not be committed\n",
-    ))
-    .map_err(|never| match never {})
-    .boxed_unsync();
+    gate_error_response(
+        http::StatusCode::INTERNAL_SERVER_ERROR,
+        "internal error: the request's database writes could not be committed\n",
+    )
+}
+
+/// A plain-text error response replacing a held handler response.
+#[cfg(feature = "sql")]
+fn gate_error_response(
+    status: http::StatusCode,
+    message: &'static str,
+) -> http::Response<HyperOutgoingBody> {
+    let body = http_body_util::Full::new(Bytes::from_static(message.as_bytes()))
+        .map_err(|never| match never {})
+        .boxed_unsync();
     let mut response = http::Response::new(body);
-    *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
+    *response.status_mut() = status;
     response.headers_mut().insert(
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -5491,6 +5554,89 @@ fn floor_world_limits(requested: Limits) -> Limits {
         max_concurrency: requested.max_concurrency.max(1),
         fuel: requested.fuel.map(|f| f.max(world_limit_floor::FUEL)),
         max_body_bytes: requested.max_body_bytes,
+    }
+}
+
+#[cfg(all(test, feature = "sql"))]
+mod commit_gate_tests {
+    use super::*;
+
+    fn ok_response() -> http::Response<HyperOutgoingBody> {
+        let body: HyperOutgoingBody = http_body_util::Full::new(Bytes::from_static(b"created"))
+            .map_err(
+                |never: std::convert::Infallible| -> wasmtime_wasi_http::Error { match never {} },
+            )
+            .boxed_unsync();
+        let mut response = http::Response::new(body);
+        *response.status_mut() = http::StatusCode::CREATED;
+        response
+    }
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// The held response is sent only when the transaction committed.
+    #[tokio::test]
+    async fn the_held_response_stands_only_on_a_commit() {
+        let committed = tokio::spawn(async { (Ok::<(), ()>(()), false) });
+        assert_eq!(
+            commit_gated_response(ok_response(), committed, WAIT)
+                .await
+                .status(),
+            201
+        );
+        let commit_failed = tokio::spawn(async { (Ok::<(), ()>(()), true) });
+        assert_eq!(
+            commit_gated_response(ok_response(), commit_failed, WAIT)
+                .await
+                .status(),
+            500
+        );
+    }
+
+    /// M4: a guest that trapped AFTER responding had its writes rolled back, and a drive task that
+    /// panicked never committed — neither may report the handler's success.
+    #[tokio::test]
+    async fn a_trap_or_panic_after_the_response_answers_500() {
+        let trapped = tokio::spawn(async { (Err::<(), &str>("trap"), false) });
+        assert_eq!(
+            commit_gated_response(ok_response(), trapped, WAIT)
+                .await
+                .status(),
+            500,
+            "rolled back after a trap"
+        );
+        let panicked = tokio::spawn(async {
+            if std::hint::black_box(true) {
+                panic!("drive task panicked");
+            }
+            (Ok::<(), ()>(()), false)
+        });
+        assert_eq!(
+            commit_gated_response(ok_response(), panicked, WAIT)
+                .await
+                .status(),
+            500,
+            "never committed after a panic"
+        );
+    }
+
+    /// L5: the hold has a wall-clock backstop — a guest that never finishes is aborted and the
+    /// request answered `504`, instead of holding its lane slot forever.
+    #[tokio::test]
+    async fn a_guest_that_never_finishes_is_cut_off() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let hung = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(tx);
+            (Ok::<(), ()>(()), false)
+        });
+        let t0 = std::time::Instant::now();
+        let response =
+            commit_gated_response(ok_response(), hung, std::time::Duration::from_millis(200)).await;
+        assert_eq!(response.status(), 504);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3));
+        // The guest was aborted: its task (and the sender it owned) is gone.
+        assert!(tokio::time::timeout(WAIT, rx).await.unwrap().is_err());
     }
 }
 

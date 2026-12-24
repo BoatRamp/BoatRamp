@@ -17,7 +17,8 @@ versions.
 - **`boatramp-core`:** `compute::reconcile_once` takes a trailing
   `prober: Option<&dyn ReadinessProber>` (pass `None` to keep the old behaviour; a workload that
   declares a readiness probe is then never marked ready by it), and `ReconcileReport` gains
-  `awaiting_readiness`.
+  `awaiting_readiness`. A `ReadinessProber` answers `Option<bool>` (`None`: no verdict yet, keep the
+  stored readiness) and must answer promptly — the reconcile pass is serial across tenants.
 
 - **Guest WIT:** `boatramp:handlers` `0.17.0` adds `tenancy.current-principal-issuer()`. The change
   is append-only: already-deployed guests keep working, and a guest that imports it requires a
@@ -124,18 +125,23 @@ versions.
   `function build` lists the declared triggers and grants; `function routes --function <name>`
   compares them with what is registered. Live-gated per kind and for the lifecycle, Rust and JS.
 
-- **On-demand TLS: first handshakes succeed, and two new keys.** The edge now holds the first
+- **On-demand TLS: first handshakes succeed, and three new keys.** The edge now holds the first
   handshake for an authorized name while it loads the name's stored certificate or issues a new one,
-  so the handshake completes instead of failing for the client to retry.
-  `[serve.on_demand_tls] handshake_wait_secs` (default 10; `0` keeps the old fail-and-retry) bounds
-  the wait; `renew_check_interval_secs` (default 3600) sets how often the new renewal sweep runs (see
-  **Fixed**). Both have `BOATRAMP_ON_DEMAND_TLS_*` env parity.
+  so the handshake completes instead of failing for the client to retry (names the static set or a
+  cert source serves are never held, and the edge's whole TLS handshake now has a 75-second deadline).
+  `[serve.on_demand_tls] handshake_wait_secs` (default 10, at most 60; `0` keeps the old
+  fail-and-retry) bounds the wait; `renew_check_interval_secs` (default 3600) sets how often the new
+  renewal sweep runs, and `unauthorized_grace_secs` (default 86400) how long a name must stay
+  unauthorized before the sweep deletes its stored certificate (see **Fixed**). All three have
+  `BOATRAMP_ON_DEMAND_TLS_*` env parity.
 - **`boatramp-server`: `SniPrepare` and `ReloadableTls::with_sni_prepare`.** An async hook the TLS
   accept loop runs for a connection's SNI after reading its `ClientHello` and before the certificate
   is chosen (skipped for an `acme-tls/1` validation), so a certificate that needs I/O to become
   servable can be ready for that handshake. The on-demand engine is its first user.
 - **`boatramp-core`: `CertStore::delete`**, with a no-op default (so existing implementors still
-  compile); `KvCertStore` removes the record.
+  compile); `KvCertStore` removes the record. Also `DeployStore::host_issuance_authorization` (the
+  issuance check with lookup errors surfaced instead of folded into "not authorized") and
+  `DeployStore::update_replica_state_if` (a compare-and-swap update of one replica's record).
 
 - **Compute readiness probes (`readiness` on a compute spec).** A replica receives gateway traffic
   only once it is ready, and requests that arrive while it starts are **held** instead of answered
@@ -143,7 +149,11 @@ versions.
   `http` for a TCP connect probe; `interval_secs`, `timeout_secs` and `success_threshold` tune it.
   The probe runs from the node against the address the gateway proxies to. A freshly launched or
   woken replica is probed every `interval_secs`, so held requests are released as soon as the app
-  answers; a replica whose probe fails leaves the pool until it passes again. CLI:
+  answers; a replica whose probe fails leaves the pool until it passes again. Probes run concurrently
+  on the node, off the reconcile loop (it reads a cached verdict), so one workload's slow endpoint
+  never delays another's; `timeout_secs` is at most 10. Holding is bounded: at most 256 requests per
+  workload, a replica counts as starting for at most 10 minutes, and after a hold for a starting
+  workload times out its requests get an immediate `502` for 15 seconds. CLI:
   `compute set`/`compute build --readiness-http PATH | --readiness-tcp`, plus
   `--readiness-interval-secs`, `--readiness-timeout-secs` and `--readiness-success-threshold`. The
   field is additive and absent from the spec's content hash when unset.
@@ -215,13 +225,17 @@ versions.
 - **On-demand TLS certificates are renewed.** A certificate the on-demand engine issued was never
   checked again once cached, so it ran out after ~90 days. A renewal sweep now re-checks every
   on-demand certificate: the leader renews one within 30 days of expiry (or a third of its lifetime,
-  for a short-lived cert) through the same in-flight and hourly rate limits as first issuance; a
-  domain that is no longer attached and verified stops being served and its certificate is removed;
-  and every node refreshes its in-memory copy from the shared store (a follower picks up the
-  leader's renewal). The stored expiry is now the certificate's real `notAfter`, read from the
+  for a short-lived cert) through the same in-flight limit as first issuance and a separate hourly
+  rate limit of the same size (so new domains can't starve renewals); a domain that is no longer
+  attached and verified stops being served at once and its certificate is removed once it has stayed
+  that way for `unauthorized_grace_secs` (a failed authorization lookup never counts — the cert is
+  kept and served); and every node refreshes its in-memory copy from the shared store (a follower
+  picks up the leader's renewal). The stored expiry is now the certificate's real `notAfter`, read from the
   certificate, instead of a fixed 60-day guess. The sweep tracks the certificates it owns with
   `ondemand-cert/<domain>` markers, so it never touches the static control-plane certificates; one
-  issued before this release gains its marker the next time it is served.
+  issued before this release gains its marker the next time it is served. The engine's negative
+  cache is now bounded, and a follower records a cross-node issuance request at most once per drain
+  interval.
 - **A restart no longer fails the first handshake for every on-demand domain.** The in-memory
   certificate cache started empty, so each name's first connection after a restart failed while its
   stored certificate was reloaded. `serve` now loads every stored, still-authorized on-demand
@@ -231,7 +245,8 @@ versions.
   validation handshake for every on-demand name and issuance failed. The edge now advertises it
   whenever on-demand uses TLS-ALPN-01, and an `acme-tls/1` handshake is answered only with an
   in-flight challenge certificate — never a serving one (previously a static or explicit-source name
-  could have been served on it). A cluster or Anycast node still refuses TLS-ALPN-01 for on-demand
+  could have been served on it). A handshake offering `acme-tls/1` alongside other protocols is not
+  a validation (RFC 8737) and is refused. A cluster or Anycast node still refuses TLS-ALPN-01 for on-demand
   (the challenge certificate is node-local); use DNS-01 there.
 - **`--tls acme-dns` no longer requires a static `--acme-domain` on a pure on-demand node.** It
   refuses to start only when there is nothing to serve: no `--acme-domain`, on-demand disabled, and no
@@ -242,9 +257,11 @@ versions.
   client could receive `201 Created` and, on its very next request, miss the row it had just
   written (seen intermittently in CI as an order created and then missing). A handler granted SQL is
   now answered once its commit has run: the host holds the response (buffering a body of up to
-  4 MiB) until the guest is done. A commit that fails now turns the handler's response into a `500`
-  instead of reporting success. Streaming handlers and bodies over 4 MiB are passed through as
-  before (a failed commit there is still logged and counted on `commit_failed`).
+  4 MiB) until the guest is done, and sends it only if the transaction committed: a failed commit,
+  or a guest that traps after responding (its writes roll back), turns it into a `500`; a guest that
+  never finishes is aborted after twice the handler timeout (at least 60 s) and answered `504`.
+  Streaming handlers and bodies over 4 MiB are passed through as before (a failed commit there is
+  still logged and counted on `commit_failed`).
 
 - **`function rm` no longer leaks a blob trigger's cloud notification pipeline.** Removing a
   function swept its trigger records without retracting the S3→SQS (or other provider) pipeline

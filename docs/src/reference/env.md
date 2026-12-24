@@ -373,7 +373,8 @@ env-settable. See [`serve.on_demand_tls`](./boatramp-cfg.md#serveon_demand_tls).
 | `BOATRAMP_ON_DEMAND_TLS_PROPAGATION_WAIT_SECS` | DNS-01 only: max seconds to wait for the `_acme-challenge` TXT to become visible (default 45). |
 | `BOATRAMP_ON_DEMAND_TLS_PROPAGATION_POLL_INTERVAL_SECS` | DNS-01 only: how often (seconds) to re-check DNS while waiting (default 2). |
 | `BOATRAMP_ON_DEMAND_TLS_RENEW_CHECK_INTERVAL_SECS` | How often (seconds) the renewal sweep re-checks every issued certificate (default 3600). |
-| `BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS` | How long (seconds) a first handshake may wait for its certificate (default 10; `0` ⇒ never wait). |
+| `BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS` | How long (seconds) a first handshake may wait for its certificate (default 10, at most 60; `0` ⇒ never wait). |
+| `BOATRAMP_ON_DEMAND_TLS_UNAUTHORIZED_GRACE_SECS` | How long (seconds) a name must stay definitely unauthorized before its stored certificate is deleted (default 86400; `0` ⇒ at once). |
 
 The per-control-plane-domain challenge override
 ([`serve.control_plane_tls`](./boatramp-cfg.md#servecontrol_plane_tls), **Concept 1**) is

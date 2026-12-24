@@ -1965,7 +1965,7 @@ Create or update a workload from a rootfs + kernel (blob hash, file, or URL)
 | `--readiness-http <PATH>` | — | — | — | Readiness probe: `GET` this path (e.g. `/healthz`) on the workload's port; a `2xx`/`3xx` answer passes. A replica receives traffic only once it passes, and requests that arrive while it starts are held, not answered `502` |
 | `--readiness-tcp` | — | — | — | Readiness probe: a TCP connect to the workload's port (the app must hold the connection open). See `--readiness-http` |
 | `--readiness-interval-secs <SECS>` | — | — | — | Seconds between probes of a replica that is not ready yet (default 2) |
-| `--readiness-timeout-secs <SECS>` | — | — | — | Seconds one probe may take (default 2) |
+| `--readiness-timeout-secs <SECS>` | — | — | — | Seconds one probe may take (default 2, at most 10) |
 | `--readiness-success-threshold <N>` | — | — | — | Consecutive passing probes needed before a replica is marked ready (default 1) |
 | `--writable-root` | — | — | — | Allow a writable root filesystem (honored only under the single-tenant posture; the hardened read-only root is the default). Prefer a persistent volume for app writes |
 | `--cap-add <CAP_ADD>` | — | — | — | Add back a Linux capability on the shared-kernel backends (docker / native container), without the `CAP_` prefix, e.g. `CHOWN` (repeatable). Honored only under the single-tenant posture. For an image whose entrypoint needs a capability (a stock database that `chown`s its data dir and drops privileges). Prefer `--user` + a persistent volume where the image allows |
@@ -2007,7 +2007,7 @@ Build an ext4 rootfs from an OCI image, upload it, and set the workload. Needs t
 | `--readiness-http <PATH>` | — | — | — | Readiness probe: `GET` this path (e.g. `/healthz`) on the workload's port; a `2xx`/`3xx` answer passes. A replica receives traffic only once it passes, and requests that arrive while it starts are held, not answered `502` |
 | `--readiness-tcp` | — | — | — | Readiness probe: a TCP connect to the workload's port (the app must hold the connection open). See `--readiness-http` |
 | `--readiness-interval-secs <SECS>` | — | — | — | Seconds between probes of a replica that is not ready yet (default 2) |
-| `--readiness-timeout-secs <SECS>` | — | — | — | Seconds one probe may take (default 2) |
+| `--readiness-timeout-secs <SECS>` | — | — | — | Seconds one probe may take (default 2, at most 10) |
 | `--readiness-success-threshold <N>` | — | — | — | Consecutive passing probes needed before a replica is marked ready (default 1) |
 | `--writable-root` | — | — | — | Allow a writable root filesystem (single-tenant posture only; the hardened read-only root is the default). Prefer a persistent volume |
 | `--cap-add <CAP_ADD>` | — | — | — | Add back a Linux capability on the shared-kernel backends, without the `CAP_` prefix, e.g. `CHOWN` (repeatable). Single-tenant posture only |

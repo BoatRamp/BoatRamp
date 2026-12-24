@@ -1490,17 +1490,19 @@ async fn serve_resolved(
                             // An empty pool with a replica parked (scale-to-zero) or STARTING
                             // (launched, its readiness not confirmed yet) is HELD until a replica
                             // is ready — never answered `502` while one is about to serve.
-                            if pool.is_empty()
-                                && has_wakeable_replica(deploy, compute_project, workload).await
-                            {
-                                gateway::wake_reconcile();
-                                pool = await_warm(
-                                    deploy,
-                                    compute_project,
-                                    workload,
-                                    COMPUTE_WAKE_TIMEOUT,
-                                )
-                                .await;
+                            if pool.is_empty() {
+                                let kind = hold_kind(deploy, compute_project, workload).await;
+                                if kind != HoldKind::None {
+                                    gateway::wake_reconcile();
+                                    pool = hold_for_ready(
+                                        deploy,
+                                        compute_project,
+                                        workload,
+                                        kind,
+                                        COMPUTE_WAKE_TIMEOUT,
+                                    )
+                                    .await;
+                                }
                             }
                             let regions =
                                 if upstream.lb == boatramp_core::gateway::LbPolicy::Nearest {

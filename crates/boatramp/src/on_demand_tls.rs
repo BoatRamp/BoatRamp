@@ -63,6 +63,13 @@ const DEFAULT_HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 const PREPARE_CONCURRENCY: usize = 64;
 /// How often a waiting handshake re-checks the cache for its cert.
 const PREPARE_POLL: Duration = Duration::from_millis(100);
+/// Upper bound on [`OnDemandConfig::handshake_wait`] (the edge's TLS handshake deadline covers it).
+pub(crate) const MAX_HANDSHAKE_WAIT: Duration = Duration::from_secs(60);
+/// Default for how long a name must stay DEFINITELY unauthorized before the leader deletes its cert
+/// from the shared store ([`OnDemandConfig::unauthorized_grace`]). It stops being served at once.
+const DEFAULT_UNAUTHORIZED_GRACE: Duration = Duration::from_secs(24 * 3600);
+/// Bound on the negative cache (refused/failed names), so a flood of random SNIs can't grow it.
+const MAX_NEGATIVE_ENTRIES: usize = 65_536;
 
 /// The leaf certificate's real validity window `(notBefore, notAfter)` as Unix seconds, read from the
 /// first certificate of a PEM chain. `None` if the chain does not parse.
@@ -119,8 +126,13 @@ pub struct OnDemandConfig {
     /// How often the renewal sweep re-checks every on-demand cert.
     pub renew_check_interval: Duration,
     /// How long a first handshake may wait at the edge for its cert ([`OnDemandTls::prepare`]);
-    /// zero ⇒ never wait.
+    /// zero ⇒ never wait. Capped at [`MAX_HANDSHAKE_WAIT`].
     pub handshake_wait: Duration,
+    /// How long a name must stay DEFINITELY unauthorized (its domain detached or unverified —
+    /// never a lookup error) before the leader deletes its cert from the shared store. Its cert stops
+    /// being served the moment it is found unauthorized; the grace only protects the stored cert from
+    /// a brief misconfiguration (re-issuing many certs at once would hit the CA's rate limits).
+    pub unauthorized_grace: Duration,
 }
 
 impl Default for OnDemandConfig {
@@ -132,6 +144,7 @@ impl Default for OnDemandConfig {
             renew_before_secs: 30 * 24 * 3600,
             renew_check_interval: DEFAULT_RENEW_CHECK,
             handshake_wait: DEFAULT_HANDSHAKE_WAIT,
+            unauthorized_grace: DEFAULT_UNAUTHORIZED_GRACE,
         }
     }
 }
@@ -140,8 +153,31 @@ impl Default for OnDemandConfig {
 /// implementation is the #02 verified-domain allowlist; a refusal is fail-closed.
 #[async_trait]
 pub trait IssuanceGate: Send + Sync {
-    /// `true` iff `sni` is an attached, ownership-verified domain of some project/site.
+    /// `true` iff `sni` is an attached, ownership-verified domain of some project/site. Fail-closed:
+    /// a lookup error is `false` (never issue or serve for an unconfirmed name).
     async fn is_authorized(&self, sni: &str) -> bool;
+
+    /// The three-way verdict a DESTRUCTIVE decision needs: a lookup error is
+    /// [`GateVerdict::Unknown`], never mistaken for a revoked domain. The default derives it from
+    /// [`is_authorized`](Self::is_authorized) (which cannot tell the two apart).
+    async fn verdict(&self, sni: &str) -> GateVerdict {
+        if self.is_authorized(sni).await {
+            GateVerdict::Authorized
+        } else {
+            GateVerdict::Unauthorized
+        }
+    }
+}
+
+/// [`IssuanceGate::verdict`]: whether a name is authorized, definitely not, or unknown right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateVerdict {
+    /// Attached and ownership-verified.
+    Authorized,
+    /// Definitely not (not routable here, or no verified record covers it).
+    Unauthorized,
+    /// The lookup failed: neither serve nor drop on this answer.
+    Unknown,
 }
 
 /// The #02 verified-domain allowlist: an SNI is authorized iff it resolves to a site AND that site has
@@ -163,6 +199,16 @@ impl IssuanceGate for DeployGate {
         // Delegates to the core authority check: resolvable AND covered by a verified record (exact,
         // or a DNS-verified ancestor zone), fail-closed. See `DeployStore::is_host_issuance_authorized`.
         self.deploy.is_host_issuance_authorized(sni).await
+    }
+    async fn verdict(&self, sni: &str) -> GateVerdict {
+        match self.deploy.host_issuance_authorization(sni).await {
+            Ok(true) => GateVerdict::Authorized,
+            Ok(false) => GateVerdict::Unauthorized,
+            Err(e) => {
+                tracing::warn!(target: "boatramp::acme", %sni, error = %e, "on-demand: could not check a name's authorization; leaving its cert as it is");
+                GateVerdict::Unknown
+            }
+        }
     }
 }
 
@@ -273,7 +319,17 @@ pub struct OnDemandIssuer {
     inflight: Mutex<HashSet<String>>,
     negative: Mutex<HashMap<String, Instant>>,
     sem: Arc<Semaphore>,
+    /// The CA order budget for FIRST issuance (a name with no stored cert).
     limiter: RateLimiter,
+    /// A separate budget for RENEWALS, so a burst of first issuances (say, a tenant cycling
+    /// subdomains of a DNS-verified zone) can never starve the renewal of existing certs.
+    renew_limiter: RateLimiter,
+    /// Names found DEFINITELY unauthorized, and since when — the leader deletes a stored cert only
+    /// after [`OnDemandConfig::unauthorized_grace`].
+    unauthorized_since: Mutex<HashMap<String, Instant>>,
+    /// A follower's recent cross-node request writes, so a name whose issuance keeps failing on the
+    /// leader doesn't cost one replicated write per handshake.
+    certreq_recent: Mutex<HashMap<String, Instant>>,
     /// The replicated control-plane KV for cross-node issuance requests (cap-req 03 #3): a FOLLOWER
     /// that sees an authorized miss records `certreq/<sni>`, and the leader's [`certreq_consumer`]
     /// drains it + issues — so a new SNI that only ever hits a follower still gets a cert.
@@ -292,6 +348,20 @@ impl OnDemandIssuer {
 
     fn deny(&self, sni: &str) {
         if let Ok(mut m) = self.negative.lock() {
+            if m.len() >= MAX_NEGATIVE_ENTRIES && !m.contains_key(sni) {
+                // Bounded: drop the expired entries; if a flood of fresh ones still fills it,
+                // evict the one closest to expiry.
+                let now = Instant::now();
+                m.retain(|_, until| *until > now);
+                if m.len() >= MAX_NEGATIVE_ENTRIES
+                    && let Some(oldest) = m
+                        .iter()
+                        .min_by_key(|(_, until)| **until)
+                        .map(|(k, _)| k.clone())
+                {
+                    m.remove(&oldest);
+                }
+            }
             m.insert(sni.to_string(), Instant::now() + self.cfg.negative_ttl);
         }
     }
@@ -352,21 +422,41 @@ impl OnDemandIssuer {
         names
     }
 
-    /// `sni`'s domain is no longer attached + verified: stop serving its cert on this node and (on the
-    /// leader, the store's single writer) remove the cert and its ownership marker, so it is neither
-    /// renewed nor loaded again.
+    /// `sni`'s domain is DEFINITELY no longer attached + verified: stop serving its cert on this node
+    /// at once. The leader (the store's single writer) deletes the cert and its ownership marker only
+    /// once the name has stayed unauthorized for [`OnDemandConfig::unauthorized_grace`], so a brief
+    /// misconfiguration doesn't throw away certs that would all have to be re-issued.
     async fn drop_unauthorized(&self, sni: &str) {
         self.cache.remove_issued(sni);
-        if (self.is_leader)() {
+        let since = {
+            let Ok(mut m) = self.unauthorized_since.lock() else {
+                return;
+            };
+            *m.entry(sni.to_string()).or_insert_with(Instant::now)
+        };
+        if (self.is_leader)() && since.elapsed() >= self.cfg.unauthorized_grace {
             if let Err(e) = self.cert_store.delete(sni).await {
                 tracing::warn!(target: "boatramp::acme", %sni, error = %e, "could not remove an unauthorized on-demand cert");
+                return;
             }
             let _ = self
                 .certreq_kv
                 .delete(&format!("{OWNED_PREFIX}{sni}"))
                 .await;
+            if let Ok(mut m) = self.unauthorized_since.lock() {
+                m.remove(sni);
+            }
+            tracing::info!(target: "boatramp::acme", %sni, "on-demand cert removed: its domain has stayed detached or unverified");
+        } else {
+            tracing::info!(target: "boatramp::acme", %sni, "on-demand cert no longer served: its domain is detached or unverified");
         }
-        tracing::info!(target: "boatramp::acme", %sni, "on-demand cert dropped: its domain is no longer attached and verified");
+    }
+
+    /// `sni` checked out authorized again: forget any pending drop.
+    fn clear_unauthorized(&self, sni: &str) {
+        if let Ok(mut m) = self.unauthorized_since.lock() {
+            m.remove(sni);
+        }
     }
 
     /// Load every stored, still-valid cert the engine owns into the serving cache (re-checking each
@@ -376,8 +466,9 @@ impl OnDemandIssuer {
         let now = (self.now_unix)();
         let mut loaded = 0;
         for sni in self.owned_names().await {
-            if !self.gate.is_authorized(&sni).await {
-                self.drop_unauthorized(&sni).await;
+            // Load only a name confirmed authorized right now; never delete here (an unanswered
+            // lookup at startup must not cost the stored cert — the sweep decides that).
+            if self.gate.verdict(&sni).await != GateVerdict::Authorized {
                 continue;
             }
             if let Ok(Some(stored)) = self.cert_store.get(&sni).await
@@ -398,10 +489,14 @@ impl OnDemandIssuer {
     async fn sweep_once(self: &Arc<Self>) -> usize {
         let names = self.owned_names().await;
         for sni in &names {
-            if self.gate.is_authorized(sni).await {
-                Arc::clone(self).issue_deduped(sni.clone()).await;
-            } else {
-                self.drop_unauthorized(sni).await;
+            match self.gate.verdict(sni).await {
+                GateVerdict::Authorized => {
+                    self.clear_unauthorized(sni);
+                    Arc::clone(self).issue_deduped(sni.clone()).await;
+                }
+                GateVerdict::Unauthorized => self.drop_unauthorized(sni).await,
+                // A failed lookup decides nothing: keep serving, keep the cert, retry next pass.
+                GateVerdict::Unknown => {}
             }
         }
         names.len()
@@ -433,6 +528,7 @@ impl OnDemandIssuer {
             && stored.not_after_unix > now
             && self.cache_stored(sni, &stored)
         {
+            // Adopted, as in `issue_one` (the hook runs only for names no other tier serves).
             self.mark_owned(sni).await;
             return;
         }
@@ -471,12 +567,17 @@ impl OnDemandIssuer {
         let now = (self.now_unix)();
         let leader = (self.is_leader)();
         // Renew against the stored cert's REAL lifetime (a third of it for a short-lived cert).
-        let window = match self.cert_store.get(sni).await {
-            Ok(Some(existing)) => renew_window(&existing, self.cfg.renew_before_secs),
-            _ => self.cfg.renew_before_secs,
+        let (window, renewal) = match self.cert_store.get(sni).await {
+            Ok(Some(existing)) => (renew_window(&existing, self.cfg.renew_before_secs), true),
+            _ => (self.cfg.renew_before_secs, false),
         };
         let result = ensure_cert(&*self.cert_store, sni, leader, now, window, || async {
-            if !self.limiter.allow() {
+            let budget = if renewal {
+                &self.renew_limiter
+            } else {
+                &self.limiter
+            };
+            if !budget.allow() {
                 return Err("on-demand issuance rate limit exceeded".to_string());
             }
             self.issuer.issue(sni).await
@@ -484,6 +585,12 @@ impl OnDemandIssuer {
         .await;
         match result {
             Ok(Some(stored)) => {
+                // Claimed for the sweep. A cert found in the store (not issued just now) is adopted
+                // too — that is how a cert issued before ownership markers existed gets renewed. This
+                // path is reached only for a name no other edge tier serves (the resolver consults
+                // on-demand after the static and explicit tiers; the pre-handshake hook skips their
+                // names — see `EdgePrepare`), so a static control-plane cert sharing the cluster's
+                // `cert/` keyspace is never claimed.
                 if self.cache_stored(sni, &stored) {
                     self.mark_owned(sni).await;
                 }
@@ -493,8 +600,26 @@ impl OnDemandIssuer {
             // only ever hits a follower would otherwise never get a cert. Idempotent (re-write is a
             // no-op). The client retries once the leader has issued + replicated. No CA call here.
             Ok(None) => {
+                // One write per name per drain interval at most, and only if no request is pending:
+                // a name whose issuance keeps failing on the leader must not cost one replicated
+                // write per handshake.
+                let recent = self.certreq_recent.lock().ok().is_some_and(|mut m| {
+                    let now_i = Instant::now();
+                    m.retain(|_, at| now_i.duration_since(*at) < CERTREQ_INTERVAL);
+                    if m.contains_key(sni) {
+                        true
+                    } else {
+                        if m.len() < MAX_NEGATIVE_ENTRIES {
+                            m.insert(sni.to_string(), now_i);
+                        }
+                        false
+                    }
+                });
                 let key = format!("{CERTREQ_PREFIX}{sni}");
-                if let Err(e) = self.certreq_kv.put(&key, now.to_le_bytes().to_vec()).await {
+                if !recent
+                    && !matches!(self.certreq_kv.get(&key).await, Ok(Some(_)))
+                    && let Err(e) = self.certreq_kv.put(&key, now.to_le_bytes().to_vec()).await
+                {
                     tracing::debug!(target: "boatramp::acme", %sni, error = %e, "could not record a cross-node certreq");
                 }
             }
@@ -614,6 +739,7 @@ impl OnDemandTls {
         let (tx, rx) = mpsc::channel(TRIGGER_QUEUE);
         let sem = Arc::new(Semaphore::new(cfg.max_inflight.max(1)));
         let limiter = RateLimiter::new(cfg.rate_limit_per_hour);
+        let renew_limiter = RateLimiter::new(cfg.rate_limit_per_hour);
         let engine = Arc::new(OnDemandIssuer {
             gate,
             issuer,
@@ -626,6 +752,9 @@ impl OnDemandTls {
             negative: Mutex::new(HashMap::new()),
             sem,
             limiter,
+            renew_limiter,
+            unauthorized_since: Mutex::new(HashMap::new()),
+            certreq_recent: Mutex::new(HashMap::new()),
             certreq_kv,
         });
         tokio::spawn(Arc::clone(&engine).run(rx));
@@ -707,11 +836,40 @@ impl OnDemandTls {
 /// The edge's pre-handshake hook (see [`boatramp_server::SniPrepare`]): an authorized name's stored
 /// cert — or a freshly issued one, within `handshake_wait` — is in the cache before the resolver runs,
 /// so the FIRST handshake succeeds instead of failing for the client to retry.
+///
+/// It runs only for names the edge's OTHER tiers don't already serve: a static control-plane name
+/// (`--acme-domain`) or an explicit `[serve.cert_sources]` name is answered from its own source, so
+/// the on-demand engine never loads (let alone claims) such a cert, and the handshake isn't held.
+pub(crate) struct EdgePrepare {
+    engine: Arc<OnDemandTls>,
+    served_elsewhere: Vec<crate::acme_dns::NodeCertSource>,
+}
+
+impl EdgePrepare {
+    /// The hook for `engine`, skipping every name one of `served_elsewhere` resolves (hot-swapped
+    /// sources: a renewed static set is seen live).
+    pub(crate) fn new(
+        engine: Arc<OnDemandTls>,
+        served_elsewhere: Vec<crate::acme_dns::NodeCertSource>,
+    ) -> Self {
+        Self {
+            engine,
+            served_elsewhere,
+        }
+    }
+}
+
 #[async_trait]
-impl boatramp_server::SniPrepare for OnDemandTls {
+impl boatramp_server::SniPrepare for EdgePrepare {
     async fn prepare(&self, sni: &str) {
-        // The inherent method (not this trait method): inherent methods win name resolution.
-        Self::prepare(self, sni).await;
+        if self
+            .served_elsewhere
+            .iter()
+            .any(|source| source.resolve_sni(sni).is_some())
+        {
+            return;
+        }
+        self.engine.prepare(sni).await;
     }
 }
 
@@ -808,7 +966,12 @@ pub fn from_serve_config(
         handshake_wait: cfg
             .handshake_wait_secs
             .map(Duration::from_secs)
-            .unwrap_or(defaults.handshake_wait),
+            .unwrap_or(defaults.handshake_wait)
+            .min(MAX_HANDSHAKE_WAIT),
+        unauthorized_grace: cfg
+            .unauthorized_grace_secs
+            .map(Duration::from_secs)
+            .unwrap_or(defaults.unauthorized_grace),
     };
     if !envelope_wrapped {
         tracing::warn!(
@@ -993,18 +1156,45 @@ impl OnDemandResolver {
     }
 }
 
-/// Whether a `ClientHello` carries the `acme-tls/1` ALPN (a TLS-ALPN-01 validation handshake).
-pub fn is_acme_tls_alpn(hello: &ClientHello<'_>) -> bool {
-    hello
-        .alpn()
-        .is_some_and(|mut p| p.any(|proto| proto == ACME_TLS_ALPN))
+/// How a `ClientHello` offers the `acme-tls/1` ALPN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcmeAlpn {
+    /// Not offered: an ordinary handshake.
+    None,
+    /// Offered as the ONLY protocol: a TLS-ALPN-01 validation handshake (RFC 8737 §3).
+    Validation,
+    /// Offered alongside other protocols — not a valid validation handshake, and never answered
+    /// with a challenge cert (which an `h2` client would then speak HTTP over).
+    Mixed,
+}
+
+/// Classify the hello's `acme-tls/1` offer (see [`AcmeAlpn`]).
+pub fn acme_alpn(hello: &ClientHello<'_>) -> AcmeAlpn {
+    let Some(protos) = hello.alpn() else {
+        return AcmeAlpn::None;
+    };
+    let (mut acme, mut other) = (false, false);
+    for proto in protos {
+        if proto == ACME_TLS_ALPN {
+            acme = true;
+        } else {
+            other = true;
+        }
+    }
+    match (acme, other) {
+        (false, _) => AcmeAlpn::None,
+        (true, false) => AcmeAlpn::Validation,
+        (true, true) => AcmeAlpn::Mixed,
+    }
 }
 
 impl ResolvesServerCert for OnDemandResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let sni = hello.server_name()?;
-        let is_acme_alpn = is_acme_tls_alpn(&hello);
-        self.resolve_sni(sni, is_acme_alpn)
+        match acme_alpn(&hello) {
+            AcmeAlpn::Mixed => None,
+            offer => self.resolve_sni(sni, offer == AcmeAlpn::Validation),
+        }
     }
 }
 
@@ -1593,21 +1783,43 @@ mod tests {
         cert_store: Arc<dyn CertStore>,
         certreq_kv: Arc<dyn boatramp_core::kv::KvStore>,
     ) -> Arc<OnDemandIssuer> {
-        Arc::new(OnDemandIssuer {
-            gate: Arc::new(StubGate {
+        engine_parts(
+            Arc::new(StubGate {
                 allowed: allowed.iter().copied().map(String::from).collect(),
                 lookups,
             }),
+            orders,
+            is_leader,
+            cert_store,
+            certreq_kv,
+            OnDemandConfig::default(),
+        )
+    }
+
+    /// The most general test engine: any gate, any config.
+    fn engine_parts(
+        gate: Arc<dyn IssuanceGate>,
+        orders: Arc<AtomicUsize>,
+        is_leader: bool,
+        cert_store: Arc<dyn CertStore>,
+        certreq_kv: Arc<dyn boatramp_core::kv::KvStore>,
+        cfg: OnDemandConfig,
+    ) -> Arc<OnDemandIssuer> {
+        Arc::new(OnDemandIssuer {
+            gate,
             issuer: Arc::new(StubIssuer { orders }),
             cert_store,
             is_leader: Arc::new(move || is_leader),
             now_unix: Arc::new(|| 1_000_000),
             cache: Arc::new(CertCache::default()),
-            cfg: OnDemandConfig::default(),
+            cfg,
             inflight: Mutex::new(HashSet::new()),
             negative: Mutex::new(HashMap::new()),
             sem: Arc::new(Semaphore::new(4)),
             limiter: RateLimiter::new(0),
+            renew_limiter: RateLimiter::new(0),
+            unauthorized_since: Mutex::new(HashMap::new()),
+            certreq_recent: Mutex::new(HashMap::new()),
             certreq_kv,
         })
     }
@@ -1681,6 +1893,153 @@ mod tests {
         assert!(owned(&eng, "app.example.com").await);
     }
 
+    /// A cert found in the store for an authorized name no other tier serves is ADOPTED (claimed for
+    /// the sweep) — how a cert issued before ownership markers existed keeps being renewed after an
+    /// upgrade — by the issue path and by the pre-handshake hook, without a new order.
+    #[tokio::test]
+    async fn a_legacy_on_demand_cert_is_adopted_for_renewal() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let store = mem_store();
+        let (c, k) = self_signed("legacy.example.com");
+        store
+            .put(
+                "legacy.example.com",
+                &StoredCert::new(c, k, 1_000_000 + 60 * 86_400),
+            )
+            .await
+            .unwrap();
+        let eng = engine_full(
+            &["legacy.example.com"],
+            orders.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            true,
+            Arc::clone(&store),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+        );
+        eng.prepare_one("legacy.example.com").await;
+        assert_eq!(orders.load(Ordering::SeqCst), 0, "fresh: not re-issued");
+        assert!(eng.cache.get_issued("legacy.example.com").is_some());
+        assert!(
+            owned(&eng, "legacy.example.com").await,
+            "adopted by the hook"
+        );
+    }
+
+    /// M1 at the edge: the pre-handshake hook skips a name the static set serves, so the on-demand
+    /// engine never even loads that cert; other names still go through it.
+    #[tokio::test]
+    async fn the_edge_hook_skips_names_the_static_set_serves() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        use boatramp_server::SniPrepare as _;
+        let orders = Arc::new(AtomicUsize::new(0));
+        let tls = Arc::new(started(
+            &["static.example.test", "od.example.test"],
+            orders.clone(),
+            true,
+            mem_store(),
+            Duration::from_secs(10),
+        ));
+        let (sc, sk) = self_signed("static.example.test");
+        let node = crate::acme_dns::NodeCertSource::new(
+            crate::acme_dns::sni_resolver(vec![(
+                "static.example.test".to_string(),
+                boatramp_acme::acme::IssuedCert {
+                    certificate_pem: sc,
+                    private_key_pem: sk,
+                },
+            )])
+            .unwrap(),
+        );
+        let hook = EdgePrepare::new(Arc::clone(&tls), vec![node]);
+        hook.prepare("static.example.test").await;
+        assert_eq!(
+            orders.load(Ordering::SeqCst),
+            0,
+            "a static name is not ordered"
+        );
+        assert!(tls.cache.get_issued("static.example.test").is_none());
+        hook.prepare("od.example.test").await;
+        assert_eq!(orders.load(Ordering::SeqCst), 1, "an on-demand name is");
+    }
+
+    /// L3: a follower records a cross-node issuance request at most once per drain interval — a
+    /// name whose issuance keeps failing on the leader doesn't cost a replicated write per handshake.
+    #[tokio::test]
+    async fn a_follower_writes_a_certreq_at_most_once_per_interval() {
+        let kv: Arc<dyn boatramp_core::kv::KvStore> = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let follower = engine_full(
+            &["new.example.com"],
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            false,
+            mem_store(),
+            Arc::clone(&kv),
+        );
+        let key = format!("{CERTREQ_PREFIX}new.example.com");
+        follower.issue_one("new.example.com").await;
+        assert!(
+            kv.get(&key).await.unwrap().is_some(),
+            "the first handshake records it"
+        );
+        // The leader drains (deletes) it, its issuance fails; the next handshakes must not rewrite.
+        kv.delete(&key).await.unwrap();
+        follower.issue_one("new.example.com").await;
+        assert!(
+            kv.get(&key).await.unwrap().is_none(),
+            "not rewritten within the interval"
+        );
+    }
+
+    /// L4: renewals have their own CA budget — first issuances exhausting theirs never block the
+    /// renewal of an existing cert.
+    #[tokio::test]
+    async fn renewals_are_not_starved_by_first_issuances() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = Arc::new(OnDemandIssuer {
+            limiter: RateLimiter::new(1),
+            renew_limiter: RateLimiter::new(1),
+            ..Arc::into_inner(engine(
+                &["a.example.com", "b.example.com", "old.example.com"],
+                orders.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            ))
+            .unwrap()
+        });
+        eng.issue_one("a.example.com").await;
+        eng.issue_one("b.example.com").await;
+        assert_eq!(
+            orders.load(Ordering::SeqCst),
+            1,
+            "the first-issuance budget is spent"
+        );
+        seed_owned(&eng, "old.example.com", 1_000_000 + 86_400).await;
+        eng.issue_one("old.example.com").await;
+        assert_eq!(
+            orders.load(Ordering::SeqCst),
+            2,
+            "the renewal still goes through"
+        );
+    }
+
+    /// M5: the negative cache is bounded — a flood of distinct refused names can't grow it forever.
+    #[tokio::test]
+    async fn the_negative_cache_is_bounded() {
+        let eng = engine(
+            &[],
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        for i in 0..(MAX_NEGATIVE_ENTRIES + 100) {
+            eng.deny(&format!("n{i}.example.com"));
+        }
+        let negative = eng.negative.lock().unwrap();
+        assert!(negative.len() <= MAX_NEGATIVE_ENTRIES);
+        assert!(
+            negative.contains_key(&format!("n{}.example.com", MAX_NEGATIVE_ENTRIES + 99)),
+            "the newest refusal is remembered"
+        );
+    }
+
     /// Item 1: a cached on-demand cert nearing expiry is RENEWED by the sweep on the leader (it was
     /// never re-checked once cached), and the fresh cert replaces the cached one.
     #[tokio::test]
@@ -1732,13 +2091,142 @@ mod tests {
         );
     }
 
-    /// A cert whose domain is no longer attached + verified stops being served on every node; the
-    /// leader also removes it and its marker, so it is neither renewed nor loaded again.
+    /// The engine of [`engine_as`] with a zero unauthorized grace (a definite refusal drops at once).
+    fn engine_no_grace(
+        allowed: &[&str],
+        orders: Arc<AtomicUsize>,
+        is_leader: bool,
+    ) -> Arc<OnDemandIssuer> {
+        engine_parts(
+            Arc::new(StubGate {
+                allowed: allowed.iter().copied().map(String::from).collect(),
+                lookups: Arc::new(AtomicUsize::new(0)),
+            }),
+            orders,
+            is_leader,
+            mem_store(),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+            OnDemandConfig {
+                unauthorized_grace: Duration::ZERO,
+                ..OnDemandConfig::default()
+            },
+        )
+    }
+
+    /// A gate whose store lookups fail: `is_authorized` fails closed, `verdict` is `Unknown`.
+    struct FailingGate;
+    #[async_trait]
+    impl IssuanceGate for FailingGate {
+        async fn is_authorized(&self, _sni: &str) -> bool {
+            false
+        }
+        async fn verdict(&self, _sni: &str) -> GateVerdict {
+            GateVerdict::Unknown
+        }
+    }
+
+    /// H1: a FAILED authorization lookup (a store hiccup) decides nothing — the sweep keeps serving
+    /// the cert and the store keeps it, and the pre-warm never deletes. Only a definite refusal drops.
+    #[tokio::test]
+    async fn a_failed_authorization_lookup_never_drops_a_cert() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = engine_parts(
+            Arc::new(FailingGate),
+            orders.clone(),
+            true,
+            mem_store(),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+            OnDemandConfig {
+                unauthorized_grace: Duration::ZERO,
+                ..OnDemandConfig::default()
+            },
+        );
+        seed_owned(&eng, "app.example.com", 1_000_000 + 86_400).await;
+        let (c, k) = self_signed("app.example.com");
+        eng.cache.insert_issued(
+            "app.example.com",
+            Arc::new(crate::acme_dns::certified_key_from_pem(&c, &k).unwrap()),
+        );
+        eng.sweep_once().await;
+        assert!(
+            eng.cache.get_issued("app.example.com").is_some(),
+            "still served"
+        );
+        assert!(
+            eng.cert_store
+                .get("app.example.com")
+                .await
+                .unwrap()
+                .is_some(),
+            "still stored"
+        );
+        assert!(owned(&eng, "app.example.com").await, "still owned");
+        assert_eq!(orders.load(Ordering::SeqCst), 0, "and nothing ordered");
+        assert_eq!(eng.prewarm().await, 0, "an unconfirmed name is not loaded");
+        assert!(
+            eng.cert_store
+                .get("app.example.com")
+                .await
+                .unwrap()
+                .is_some(),
+            "and the pre-warm never deletes"
+        );
+    }
+
+    /// The pre-warm never deletes, even for a DEFINITELY unauthorized name (that is the sweep's call,
+    /// after the grace).
+    #[tokio::test]
+    async fn prewarm_never_deletes() {
+        let eng = engine_no_grace(&[], Arc::new(AtomicUsize::new(0)), true);
+        seed_owned(&eng, "gone.example.com", 1_000_000 + 40 * 86_400).await;
+        assert_eq!(eng.prewarm().await, 0);
+        assert!(
+            eng.cert_store
+                .get("gone.example.com")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(owned(&eng, "gone.example.com").await);
+    }
+
+    /// Within the unauthorized grace, a definitely-unauthorized name stops being served but its
+    /// stored cert survives (a brief misconfiguration costs no re-issuance); it is dropped only once
+    /// the grace has passed, and an authorization that comes back resets the clock.
+    #[tokio::test]
+    async fn a_refused_name_keeps_its_stored_cert_within_the_grace() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = engine(&[], orders.clone(), Arc::new(AtomicUsize::new(0)));
+        seed_owned(&eng, "gone.example.com", 1_000_000 + 86_400).await;
+        let (c, k) = self_signed("gone.example.com");
+        eng.cache.insert_issued(
+            "gone.example.com",
+            Arc::new(crate::acme_dns::certified_key_from_pem(&c, &k).unwrap()),
+        );
+        eng.sweep_once().await;
+        assert!(
+            eng.cache.get_issued("gone.example.com").is_none(),
+            "no longer served"
+        );
+        assert!(
+            eng.cert_store
+                .get("gone.example.com")
+                .await
+                .unwrap()
+                .is_some(),
+            "kept in the store within the grace"
+        );
+        assert!(owned(&eng, "gone.example.com").await);
+        assert_eq!(orders.load(Ordering::SeqCst), 0, "and not renewed");
+    }
+
+    /// A cert whose domain is no longer attached + verified stops being served on every node; past
+    /// the grace the leader also removes it and its marker, so it is neither renewed nor loaded again.
     #[tokio::test]
     async fn sweep_drops_a_cert_whose_domain_lost_authorization() {
         let orders = Arc::new(AtomicUsize::new(0));
         // The gate allows nothing any more.
-        let eng = engine(&[], orders.clone(), Arc::new(AtomicUsize::new(0)));
+        let eng = engine_no_grace(&[], orders.clone(), true);
         seed_owned(&eng, "gone.example.com", 1_000_000 + 86_400).await;
         let (c, k) = self_signed("gone.example.com");
         eng.cache.insert_issued(
@@ -1762,7 +2250,7 @@ mod tests {
         assert_eq!(orders.load(Ordering::SeqCst), 0, "and never renews it");
 
         // A follower stops serving it but leaves the shared store to the leader.
-        let follower = engine_as(&[], orders.clone(), Arc::new(AtomicUsize::new(0)), false);
+        let follower = engine_no_grace(&[], orders.clone(), false);
         seed_owned(&follower, "gone.example.com", 1_000_000 + 86_400).await;
         follower.cache.insert_issued(
             "gone.example.com",
@@ -2078,9 +2566,19 @@ mod tests {
             Arc::new(crate::acme_dns::certified_key_from_pem(&cc, &ck).unwrap()),
         );
         assert_eq!(
-            handshake_leaf(config, "od.example.test", &[b"acme-tls/1"]),
+            handshake_leaf(config.clone(), "od.example.test", &[b"acme-tls/1"]),
             Some(leaf_der_of(&cc)),
             "the CA's acme-tls/1 handshake completes with the challenge cert"
+        );
+        // L1: `acme-tls/1` offered ALONGSIDE `h2` is no validation (RFC 8737): never the challenge
+        // cert (an h2 client would speak HTTP over it), nor a serving cert.
+        assert!(
+            handshake_leaf(config.clone(), "od.example.test", &[b"h2", b"acme-tls/1"]).is_none(),
+            "a mixed offer never gets the challenge cert"
+        );
+        assert!(
+            handshake_leaf(config, "static.example.test", &[b"acme-tls/1", b"h2"]).is_none(),
+            "nor a serving cert"
         );
 
         // A DNS-01 on-demand engine: the edge ALPN is unchanged.
@@ -2488,6 +2986,9 @@ mod tests {
             negative: Mutex::new(HashMap::new()),
             sem: Arc::new(Semaphore::new(4)),
             limiter: RateLimiter::new(0),
+            renew_limiter: RateLimiter::new(0),
+            unauthorized_since: Mutex::new(HashMap::new()),
+            certreq_recent: Mutex::new(HashMap::new()),
             certreq_kv: Arc::new(boatramp_core::kv::MemoryKv::new()),
         });
 
@@ -3528,6 +4029,8 @@ mod tests {
             rate_limit_per_hour: Some(0),
             renew_check_interval_secs: Some(sweep),
             handshake_wait_secs: Some(wait),
+            // Drop a detached name's cert on the first sweep (the default keeps it for a day).
+            unauthorized_grace_secs: Some(0),
             ..Default::default()
         };
         let engine = Arc::new(
@@ -3559,7 +4062,8 @@ mod tests {
                 .iter()
                 .any(|p| p == b"acme-tls/1")
         );
-        let tls = boatramp_server::ReloadableTls::new(edge_config).with_sni_prepare(engine.clone());
+        let tls = boatramp_server::ReloadableTls::new(edge_config)
+            .with_sni_prepare(Arc::new(EdgePrepare::new(engine.clone(), Vec::new())));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", TLS_ALPN_PORT))
             .await
             .expect("bind the edge on the Pebble tlsPort");

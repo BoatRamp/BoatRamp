@@ -4253,6 +4253,9 @@ pub struct AwaitingReadiness {
     pub endpoint: Endpoint,
     /// The probe to run.
     pub probe: ReadinessProbe,
+    /// The node the replica runs on — a watcher probes only replicas on its OWN node (a loopback or
+    /// node-local endpoint means nothing from another node).
+    pub node: u64,
     /// Unix time after which the watch is dropped (its startup grace has run out; the reconcile then
     /// treats a still-unready replica as a broken launch).
     pub deadline_unix: u64,
@@ -4261,24 +4264,38 @@ pub struct AwaitingReadiness {
 /// Runs a [`ReadinessProbe`] against a replica's endpoint (the address the gateway proxies to).
 /// `boatramp-core` is runtime-agnostic, so the serving layer supplies the network implementation
 /// (`boatramp-server`'s tokio prober) to [`reconcile_once`] and to its fast readiness watch.
+///
+/// The reconcile pass is SERIAL across every tenant's workloads, so the prober handed to
+/// [`reconcile_once`] must answer PROMPTLY — never wait out a probe timeout inline (one tenant's
+/// slow or black-holed endpoint would stall every other workload's convergence). The serving layer
+/// answers from a cache its own background task refreshes concurrently, and says `None` while it has
+/// no verdict yet.
 #[async_trait]
 pub trait ReadinessProber: Send + Sync {
-    /// Whether `endpoint` passes `probe` right now.
-    async fn probe(&self, endpoint: &Endpoint, probe: &ReadinessProbe) -> bool;
+    /// Whether `endpoint` passes `probe`: `Some(verdict)`, or `None` when no verdict is available
+    /// yet (the caller then keeps the replica's stored readiness).
+    async fn probe(&self, endpoint: &Endpoint, probe: &ReadinessProbe) -> Option<bool>;
 }
+
+/// The longest a request is held for a STARTING replica (see the serving layer's hold), whatever a
+/// spec's `startup_grace_secs` says: a generous grace for a slow-booting database must not turn into
+/// requests parked for an hour against a workload that never comes up.
+pub const MAX_STARTING_HOLD_SECS: u64 = 600;
 
 /// A replica's health for routing: the backend reports it running AND (when the spec declares a
 /// [`ReadinessProbe`]) the probe passes against `endpoint`. `None` when the backend could not be
 /// asked (the caller keeps the stored value).
 ///
 /// With a probe declared but no `prober` wired (an embedding without a network layer), the replica
-/// is never marked ready by the probe — fail closed, rather than routing to an unprobed replica.
+/// is never marked ready by the probe — fail closed, rather than routing to an unprobed replica. A
+/// prober with no verdict yet keeps the stored `current` value.
 async fn observe_healthy(
     backend: &dyn ComputeBackend,
     prober: Option<&dyn ReadinessProber>,
     handle: &InstanceHandle,
     endpoint: &Endpoint,
     spec: &ComputeSpec,
+    current: bool,
 ) -> Option<bool> {
     let up = matches!(backend.health(handle).await.ok()?, Health::Healthy);
     if !up {
@@ -4286,7 +4303,7 @@ async fn observe_healthy(
     }
     Some(match (&spec.readiness, prober) {
         (None, _) => true,
-        (Some(probe), Some(prober)) => prober.probe(endpoint, probe).await,
+        (Some(probe), Some(prober)) => prober.probe(endpoint, probe).await.unwrap_or(current),
         (Some(_), None) => false,
     })
 }
@@ -4314,34 +4331,37 @@ pub fn awaiting_readiness_for(
         backend: state.backend.clone(),
         endpoint: state.endpoint.clone(),
         probe,
+        node: state.node,
         deadline_unix: started.saturating_add(u64::from(spec.startup_grace_secs)),
     })
 }
 
 /// Mark a watched replica ready (its probe passed `success_threshold` times in a row): re-read its
 /// stored state and set `healthy` — only if it is still the SAME running instance and still not
-/// ready, so a replaced or stopped replica is never resurrected. Returns whether it was written.
+/// ready, so a replaced or stopped replica is never resurrected. The write is a compare-and-swap on
+/// the exact record read, so a reconcile pass that replaced or stopped the replica in between wins
+/// and the mark is dropped. Returns whether it was written.
 pub async fn mark_replica_ready(
     deploy: &DeployStore,
     awaiting: &AwaitingReadiness,
 ) -> Result<bool, crate::error::DeployError> {
-    let project = ProjectRef::new(&awaiting.project);
-    let Some(mut state) = deploy
-        .list_replica_states(project, &awaiting.workload)
-        .await?
-        .into_iter()
-        .find(|s| {
-            s.handle.replica == awaiting.replica && s.handle.backend_ref == awaiting.backend_ref
-        })
-    else {
-        return Ok(false);
-    };
-    if state.healthy || state.phase != ReplicaPhase::Running {
-        return Ok(false);
-    }
-    state.healthy = true;
-    deploy.set_replica_state(project, &state).await?;
-    Ok(true)
+    deploy
+        .update_replica_state_if(
+            ProjectRef::new(&awaiting.project),
+            &awaiting.workload,
+            awaiting.replica,
+            |state| {
+                if state.handle.backend_ref != awaiting.backend_ref
+                    || state.healthy
+                    || state.phase != ReplicaPhase::Running
+                {
+                    return false;
+                }
+                state.healthy = true;
+                true
+            },
+        )
+        .await
 }
 
 /// The cooldown (seconds) before a **failed/timed-out image pull** is re-attempted by the
@@ -6035,6 +6055,7 @@ pub async fn reconcile_once(
                     &state.handle,
                     &state.endpoint,
                     &spec,
+                    state.healthy,
                 )
                 .await
                 {
@@ -11184,8 +11205,8 @@ mod tests {
     struct SwitchProber(std::sync::atomic::AtomicBool);
     #[async_trait]
     impl ReadinessProber for SwitchProber {
-        async fn probe(&self, _endpoint: &Endpoint, _probe: &ReadinessProbe) -> bool {
-            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        async fn probe(&self, _endpoint: &Endpoint, _probe: &ReadinessProbe) -> Option<bool> {
+            Some(self.0.load(std::sync::atomic::Ordering::SeqCst))
         }
     }
 
@@ -11312,6 +11333,108 @@ mod tests {
         pass(&deploy, &backends, &nodes, None).await;
         pass(&deploy, &backends, &nodes, None).await;
         assert!(!healthy_of(&deploy).await);
+    }
+
+    /// A prober with no verdict yet (`None` — the serving layer's cache before its first background
+    /// probe) leaves the stored readiness as it is: a ready replica is not dropped, an unready one
+    /// is not marked.
+    #[tokio::test]
+    async fn no_verdict_keeps_the_stored_readiness() {
+        struct NoVerdict;
+        #[async_trait]
+        impl ReadinessProber for NoVerdict {
+            async fn probe(&self, _: &Endpoint, _: &ReadinessProbe) -> Option<bool> {
+                None
+            }
+        }
+        let (deploy, backends, nodes) = probed_workload(ReadinessProbe::tcp()).await;
+        pass(&deploy, &backends, &nodes, Some(&NoVerdict)).await;
+        assert!(!healthy_of(&deploy).await, "unready stays unready");
+        let ok = SwitchProber(std::sync::atomic::AtomicBool::new(true));
+        pass(&deploy, &backends, &nodes, Some(&ok)).await;
+        assert!(healthy_of(&deploy).await);
+        pass(&deploy, &backends, &nodes, Some(&NoVerdict)).await;
+        assert!(healthy_of(&deploy).await, "ready stays ready");
+    }
+
+    /// M6: the watch's mark is a compare-and-swap on the record it read — a reconcile write that
+    /// lands in between (here: the replica parked) wins, and the mark is dropped instead of
+    /// resurrecting the stale record.
+    #[tokio::test]
+    async fn mark_replica_ready_loses_to_a_concurrent_write() {
+        use crate::kv::{KvError, KvStore, MemoryKv, WriteOp};
+        /// A KV that, right after the first read of the replica record, lands a concurrent write.
+        struct Racing {
+            inner: MemoryKv,
+            raced: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl KvStore for Racing {
+            async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+                let v = self.inner.get(key).await?;
+                if key.contains("/compute_state/")
+                    && let Some(bytes) = &v
+                    && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let mut state: ObservedInstance = serde_json::from_slice(bytes).unwrap();
+                    state.phase = ReplicaPhase::Zero;
+                    self.inner
+                        .put(key, serde_json::to_vec(&state).unwrap())
+                        .await?;
+                }
+                Ok(v)
+            }
+            async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), KvError> {
+                self.inner.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), KvError> {
+                self.inner.delete(key).await
+            }
+            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, KvError> {
+                self.inner.list_prefix(prefix).await
+            }
+            async fn compare_and_swap(
+                &self,
+                key: &str,
+                expected: Option<&[u8]>,
+                new: Vec<u8>,
+            ) -> Result<bool, KvError> {
+                self.inner.compare_and_swap(key, expected, new).await
+            }
+            async fn write_batch(&self, ops: Vec<WriteOp>) -> Result<(), KvError> {
+                self.inner.write_batch(ops).await
+            }
+        }
+        let (seed, backends, nodes) = probed_workload(ReadinessProbe::tcp()).await;
+        let r = pass(&seed, &backends, &nodes, None).await;
+        let watch = r.awaiting_readiness[0].clone();
+        let key = replica_state_key("default", "w", 0);
+        let racing = Arc::new(Racing {
+            inner: MemoryKv::new(),
+            raced: std::sync::atomic::AtomicBool::new(false),
+        });
+        let stored = seed
+            .list_replica_states(crate::project::ProjectRef::DEFAULT, "w")
+            .await
+            .unwrap();
+        racing
+            .inner
+            .put(&key, serde_json::to_vec(&stored[0]).unwrap())
+            .await
+            .unwrap();
+        let deploy = DeployStore::new(Arc::new(NullStorage), racing.clone());
+        assert!(
+            !mark_replica_ready(&deploy, &watch).await.unwrap(),
+            "the concurrent write wins"
+        );
+        let after: ObservedInstance =
+            serde_json::from_slice(&racing.inner.get(&key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            after.phase,
+            ReplicaPhase::Zero,
+            "the reconcile's write stands"
+        );
+        assert!(!after.healthy);
     }
 
     /// The watch's write: it marks the SAME running instance ready, and never a replaced one.

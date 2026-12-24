@@ -1216,7 +1216,13 @@ impl ResolvesServerCert for CompositeResolver {
             // No SNI: serve the listener's own cert if it has one (else refuse, as the edge does).
             return self.default_cert.clone();
         };
-        let is_acme_alpn = crate::on_demand_tls::is_acme_tls_alpn(&hello);
+        // A mixed `acme-tls/1` offer (alongside `h2`/`http/1.1`) is no valid TLS-ALPN-01 validation
+        // (RFC 8737) and would get a challenge cert an `h2` client then speaks HTTP over: refuse it.
+        let offer = crate::on_demand_tls::acme_alpn(&hello);
+        if offer == crate::on_demand_tls::AcmeAlpn::Mixed {
+            return None;
+        }
+        let is_acme_alpn = offer == crate::on_demand_tls::AcmeAlpn::Validation;
         // TIER 0 — an `acme-tls/1` (TLS-ALPN-01) validation handshake is answered ONLY with an
         // ephemeral challenge cert for an authorization in flight — the control-plane solver's
         // (Concept 1, checked first so a RENEWAL handshake gets the challenge cert even though the
@@ -1547,9 +1553,9 @@ impl ExplicitThenFallback {
 impl ResolvesServerCert for ExplicitThenFallback {
     fn resolve(&self, client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
         // An explicit-source name is served its own cert; everything else falls through unchanged.
-        // An `acme-tls/1` validation handshake always falls through: only the fallback's challenge
-        // tier may answer it, never a serving cert.
-        if !crate::on_demand_tls::is_acme_tls_alpn(&client_hello)
+        // Any `acme-tls/1` offer always falls through: only the fallback's challenge tier may answer a
+        // validation (and it refuses a mixed offer), never with a serving cert.
+        if crate::on_demand_tls::acme_alpn(&client_hello) == crate::on_demand_tls::AcmeAlpn::None
             && let Some(sni) = client_hello.server_name()
             && let Some(ck) = self.explicit.resolve_sni(sni)
         {

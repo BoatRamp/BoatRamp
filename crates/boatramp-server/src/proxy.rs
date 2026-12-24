@@ -1604,25 +1604,30 @@ pub(super) async fn compute_endpoint_regions(
 /// cold start stays invisible to the client.
 pub(super) const COMPUTE_WAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Whether a request that finds the pool EMPTY should be held rather than answered `502`: a replica
-/// is parked in the [`Zero`] phase (something to wake), or one is STARTING — launched, inside its
-/// startup grace, its readiness not confirmed yet (it binds its port, or its readiness probe passes,
-/// shortly). A workload that is genuinely down (no replica, a failed launch, or a replica past its
-/// grace) is not held, so it still `502`s at once.
-///
-/// [`Zero`]: boatramp_core::compute::ReplicaPhase::Zero
-pub(super) async fn has_wakeable_replica(
-    deploy: &DeployStore,
-    project: &str,
-    workload: &str,
-) -> bool {
+/// Why a request that finds a compute pool EMPTY may be held rather than answered `502`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoldKind {
+    /// Nothing is about to serve: answer at once.
+    None,
+    /// A replica is parked in the [`Zero`](boatramp_core::compute::ReplicaPhase::Zero) phase — wake it.
+    Parked,
+    /// A replica is STARTING — launched, inside its startup grace (capped at
+    /// [`MAX_STARTING_HOLD_SECS`](boatramp_core::compute::MAX_STARTING_HOLD_SECS)), its readiness not
+    /// confirmed yet (it binds its port, or its readiness probe passes, shortly).
+    Starting,
+}
+
+/// Whether (and why) a request that finds the pool EMPTY should be held. A workload that is genuinely
+/// down (no replica, a failed launch, or a replica past its grace) is not held, so it still `502`s at
+/// once.
+pub(super) async fn hold_kind(deploy: &DeployStore, project: &str, workload: &str) -> HoldKind {
     use boatramp_core::compute::{Readiness, ReplicaPhase};
     let states = deploy
         .list_replica_states(ProjectRef::new(project), workload)
         .await
         .unwrap_or_default();
     if states.iter().any(|s| s.phase == ReplicaPhase::Zero) {
-        return true;
+        return HoldKind::Parked;
     }
     let starting: Vec<u64> = states
         .iter()
@@ -1634,11 +1639,17 @@ pub(super) async fn has_wakeable_replica(
         .filter_map(|s| s.started_at)
         .collect();
     if starting.is_empty() {
-        return false;
+        return HoldKind::None;
     }
-    let grace = startup_grace_secs(deploy, project, workload).await;
+    let grace = startup_grace_secs(deploy, project, workload)
+        .await
+        .min(boatramp_core::compute::MAX_STARTING_HOLD_SECS);
     let now = boatramp_core::time::now_unix();
-    starting.iter().any(|&t| now < t.saturating_add(grace))
+    if starting.iter().any(|&t| now < t.saturating_add(grace)) {
+        HoldKind::Starting
+    } else {
+        HoldKind::None
+    }
 }
 
 /// The workload's active spec's startup grace (seconds), or the generic default if unreadable.
@@ -1676,6 +1687,105 @@ pub(super) async fn await_warm(
     }
 }
 
+/// The most requests held at once for one workload; beyond it a request is answered at once.
+pub(super) const MAX_HELD_PER_WORKLOAD: usize = 256;
+
+/// After a hold for a STARTING workload ends with no replica ready, further requests for it are
+/// answered at once for this long instead of each being held again — a crash-looping workload (it
+/// keeps relaunching, so it keeps looking "starting") must not park every request for the full
+/// wake timeout.
+pub(super) const FAILED_HOLD_BACKOFF: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// One workload's in-progress hold: a single shared poll of its pool, however many requests wait on
+/// it, and the count of those waiting.
+struct HoldGroup {
+    pool: futures::future::Shared<futures::future::BoxFuture<'static, Vec<String>>>,
+    waiters: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn holds() -> &'static std::sync::Mutex<std::collections::HashMap<String, HoldGroup>> {
+    static HOLDS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, HoldGroup>>,
+    > = std::sync::OnceLock::new();
+    HOLDS.get_or_init(Default::default)
+}
+
+fn failed_holds() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>
+{
+    static FAILED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    FAILED.get_or_init(Default::default)
+}
+
+/// Hold a request whose compute pool is empty until a replica is ready or `timeout` elapses, and
+/// return the pool (empty ⇒ the caller answers `502`). Every request waiting on one workload shares
+/// ONE poll of its replica state; at most [`MAX_HELD_PER_WORKLOAD`] wait at once; and a STARTING
+/// workload whose last hold timed out is not held again for [`FAILED_HOLD_BACKOFF`].
+pub(super) async fn hold_for_ready(
+    deploy: &DeployStore,
+    project: &str,
+    workload: &str,
+    kind: HoldKind,
+    timeout: std::time::Duration,
+) -> Vec<String> {
+    use futures::FutureExt as _;
+    use std::sync::atomic::Ordering;
+    if kind == HoldKind::None {
+        return Vec::new();
+    }
+    let key = format!("{project}/{workload}");
+    if kind == HoldKind::Starting
+        && failed_holds()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).copied())
+            .is_some_and(|at| at.elapsed() < FAILED_HOLD_BACKOFF)
+    {
+        return Vec::new();
+    }
+    let (pool, waiters) = {
+        let Ok(mut groups) = holds().lock() else {
+            return Vec::new();
+        };
+        // A finished group belongs to an earlier hold: start a fresh poll.
+        if groups.get(&key).is_some_and(|g| g.pool.peek().is_some()) {
+            groups.remove(&key);
+        }
+        let group = groups.entry(key.clone()).or_insert_with(|| {
+            let (deploy, project, workload) =
+                (deploy.clone(), project.to_string(), workload.to_string());
+            HoldGroup {
+                pool: async move { await_warm(&deploy, &project, &workload, timeout).await }
+                    .boxed()
+                    .shared(),
+                waiters: std::sync::Arc::default(),
+            }
+        });
+        (group.pool.clone(), std::sync::Arc::clone(&group.waiters))
+    };
+    if waiters.fetch_add(1, Ordering::SeqCst) >= MAX_HELD_PER_WORKLOAD {
+        waiters.fetch_sub(1, Ordering::SeqCst);
+        return Vec::new();
+    }
+    let ready = pool.await;
+    waiters.fetch_sub(1, Ordering::SeqCst);
+    if let Ok(mut groups) = holds().lock()
+        && groups.get(&key).is_some_and(|g| g.pool.peek().is_some())
+    {
+        groups.remove(&key);
+    }
+    if let Ok(mut failed) = failed_holds().lock() {
+        if ready.is_empty() && kind == HoldKind::Starting {
+            failed.retain(|_, at| at.elapsed() < FAILED_HOLD_BACKOFF);
+            failed.insert(key, std::time::Instant::now());
+        } else {
+            failed.remove(&key);
+        }
+    }
+    ready
+}
+
 /// How long the TCP readiness probe waits for the peer to drop a freshly accepted connection: a
 /// proxy in front of a port nothing listens on (docker's userland proxy) accepts and then closes at
 /// once, while a real server holds the connection open waiting for a request.
@@ -1687,15 +1797,46 @@ const TCP_PROBE_HOLD: std::time::Duration = std::time::Duration::from_millis(300
 /// (or speaks first). An HTTPS endpoint is probed at the TCP level (the probe speaks no TLS).
 pub(crate) struct TokioReadinessProber;
 
+// Run-time ceilings on a stored probe — the same limits the API validates on write, re-applied here
+// so a record written by another build, or straight into the store, can't stretch a probe.
+
+/// A probe's timeout, clamped to `1..=`[`MAX_PROBE_TIMEOUT_SECS`](boatramp_core::compute::MAX_PROBE_TIMEOUT_SECS).
+fn probe_timeout(probe: &boatramp_core::compute::ReadinessProbe) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from(
+        probe
+            .timeout_secs
+            .clamp(1, boatramp_core::compute::MAX_PROBE_TIMEOUT_SECS),
+    ))
+}
+
+/// A probe's interval, clamped to `1..=`[`MAX_PROBE_INTERVAL_SECS`](boatramp_core::compute::MAX_PROBE_INTERVAL_SECS).
+fn probe_interval(probe: &boatramp_core::compute::ReadinessProbe) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from(
+        probe
+            .interval_secs
+            .clamp(1, boatramp_core::compute::MAX_PROBE_INTERVAL_SECS),
+    ))
+}
+
+/// A probe's success threshold, clamped to `1..=`[`MAX_PROBE_SUCCESS_THRESHOLD`](boatramp_core::compute::MAX_PROBE_SUCCESS_THRESHOLD).
+fn probe_threshold(probe: &boatramp_core::compute::ReadinessProbe) -> u32 {
+    probe
+        .success_threshold
+        .clamp(1, boatramp_core::compute::MAX_PROBE_SUCCESS_THRESHOLD)
+}
+
+/// How many readiness probes run at once on a node (the watch and the cache each).
+const PROBE_CONCURRENCY: usize = 64;
+
 #[async_trait::async_trait]
 impl boatramp_core::compute::ReadinessProber for TokioReadinessProber {
     async fn probe(
         &self,
         endpoint: &boatramp_core::compute::Endpoint,
         probe: &boatramp_core::compute::ReadinessProbe,
-    ) -> bool {
+    ) -> Option<bool> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let timeout = std::time::Duration::from_secs(u64::from(probe.timeout_secs.max(1)));
+        let timeout = probe_timeout(probe);
         let attempt = async {
             let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
                 .await
@@ -1736,7 +1877,130 @@ impl boatramp_core::compute::ReadinessProber for TokioReadinessProber {
                 }
             }
         };
-        matches!(tokio::time::timeout(timeout, attempt).await, Ok(Some(true)))
+        Some(matches!(
+            tokio::time::timeout(timeout, attempt).await,
+            Ok(Some(true))
+        ))
+    }
+}
+
+/// A cached probe verdict (see [`ProbeCache`]).
+struct CachedProbe {
+    endpoint: boatramp_core::compute::Endpoint,
+    probe: boatramp_core::compute::ReadinessProbe,
+    verdict: Option<bool>,
+    due: std::time::Instant,
+    in_flight: bool,
+    used: std::time::Instant,
+}
+
+/// How long a cached probe target survives without the reconcile asking for it.
+const PROBE_CACHE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+/// Bound on the number of cached probe targets.
+const MAX_PROBE_CACHE: usize = 16_384;
+
+/// The [`ReadinessProber`](boatramp_core::compute::ReadinessProber) the reconcile pass uses: it
+/// answers from a cache at once — `None` for a target it has no verdict for yet — and
+/// [`refresh`](Self::refresh) re-probes the cached targets concurrently, each at its own interval,
+/// on a background task. The reconcile is serial across every tenant's workloads, so it must never
+/// wait out a probe inline: one tenant's black-holed endpoint would stall everyone's convergence.
+#[derive(Clone)]
+pub(crate) struct ProbeCache {
+    entries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, CachedProbe>>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for ProbeCache {
+    fn default() -> Self {
+        Self {
+            entries: std::sync::Arc::default(),
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY)),
+        }
+    }
+}
+
+impl ProbeCache {
+    fn key(
+        endpoint: &boatramp_core::compute::Endpoint,
+        probe: &boatramp_core::compute::ReadinessProbe,
+    ) -> String {
+        format!("{}|{probe:?}", endpoint.url())
+    }
+
+    /// Start a probe, on its own task, for every cached target that is due; drop targets the
+    /// reconcile stopped asking about. Returns the spawned tasks (the loop ignores them).
+    pub(crate) fn refresh(
+        &self,
+        prober: std::sync::Arc<dyn boatramp_core::compute::ReadinessProber>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let now = std::time::Instant::now();
+        let due: Vec<_> = {
+            let Ok(mut entries) = self.entries.lock() else {
+                return Vec::new();
+            };
+            entries.retain(|_, e| e.in_flight || now.duration_since(e.used) < PROBE_CACHE_IDLE);
+            entries
+                .iter_mut()
+                .filter(|(_, e)| !e.in_flight && e.due <= now)
+                .map(|(k, e)| {
+                    e.in_flight = true;
+                    (k.clone(), e.endpoint.clone(), e.probe.clone())
+                })
+                .collect()
+        };
+        due.into_iter()
+            .map(|(key, endpoint, probe)| {
+                let (entries, permits, prober) = (
+                    std::sync::Arc::clone(&self.entries),
+                    std::sync::Arc::clone(&self.permits),
+                    std::sync::Arc::clone(&prober),
+                );
+                tokio::spawn(async move {
+                    let _permit = permits.acquire_owned().await;
+                    let verdict = prober.probe(&endpoint, &probe).await;
+                    if let Ok(mut entries) = entries.lock()
+                        && let Some(e) = entries.get_mut(&key)
+                    {
+                        e.verdict = verdict.or(e.verdict);
+                        e.in_flight = false;
+                        e.due = std::time::Instant::now() + probe_interval(&probe);
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl boatramp_core::compute::ReadinessProber for ProbeCache {
+    async fn probe(
+        &self,
+        endpoint: &boatramp_core::compute::Endpoint,
+        probe: &boatramp_core::compute::ReadinessProbe,
+    ) -> Option<bool> {
+        let now = std::time::Instant::now();
+        let Ok(mut entries) = self.entries.lock() else {
+            return None;
+        };
+        let key = Self::key(endpoint, probe);
+        if let Some(e) = entries.get_mut(&key) {
+            e.used = now;
+            return e.verdict;
+        }
+        if entries.len() < MAX_PROBE_CACHE {
+            entries.insert(
+                key,
+                CachedProbe {
+                    endpoint: endpoint.clone(),
+                    probe: probe.clone(),
+                    verdict: None,
+                    due: now,
+                    in_flight: false,
+                    used: now,
+                },
+            );
+        }
+        None
     }
 }
 
@@ -1745,6 +2009,7 @@ struct Watched {
     replica: boatramp_core::compute::AwaitingReadiness,
     passes: u32,
     next: std::time::Instant,
+    in_flight: bool,
 }
 
 /// The fast readiness watch (item 5): replicas the reconcile reported as launched-but-not-ready
@@ -1753,13 +2018,25 @@ struct Watched {
 /// ready ([`mark_replica_ready`](boatramp_core::compute::mark_replica_ready)) after
 /// `success_threshold` consecutive passes, so a request the gateway is holding is released as soon as
 /// the app answers. A watch ends when the replica is marked ready, replaced, or its startup grace runs
-/// out (the reconcile then treats it as a broken launch).
-#[derive(Clone, Default)]
+/// out (the reconcile then treats it as a broken launch). Each probe runs on its own task (bounded),
+/// so one replica's slow endpoint never delays another's; only replicas on this node are probed.
+#[derive(Clone)]
 pub(crate) struct ReadinessWatch {
     watched: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Watched>>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    local_nodes: std::sync::Arc<[u64]>,
 }
 
 impl ReadinessWatch {
+    /// A watch probing the replicas placed on `local_nodes` (this node's ids).
+    pub(crate) fn new(local_nodes: Vec<u64>) -> Self {
+        Self {
+            watched: std::sync::Arc::default(),
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY)),
+            local_nodes: local_nodes.into(),
+        }
+    }
+
     fn key(r: &boatramp_core::compute::AwaitingReadiness) -> String {
         format!(
             "{}/{}/{}/{}",
@@ -1767,70 +2044,96 @@ impl ReadinessWatch {
         )
     }
 
-    /// Start watching the replicas a reconcile pass reported (already-watched ones keep their count).
+    /// Start watching the replicas a reconcile pass reported (already-watched ones keep their count;
+    /// a replica on another node is not watched — its endpoint means nothing from here).
     pub(crate) fn track(&self, replicas: Vec<boatramp_core::compute::AwaitingReadiness>) {
         let Ok(mut watched) = self.watched.lock() else {
             return;
         };
         for replica in replicas {
+            if !self.local_nodes.contains(&replica.node) {
+                continue;
+            }
             watched.entry(Self::key(&replica)).or_insert(Watched {
                 replica,
                 passes: 0,
                 next: std::time::Instant::now(),
+                in_flight: false,
             });
         }
     }
 
-    /// Probe every due replica once; mark the ones that reached their threshold ready.
-    pub(crate) async fn poll(
+    /// Start a probe, on its own task, for every due replica; a task that sees its replica reach
+    /// the threshold marks it ready. Returns the spawned tasks (the loop ignores them).
+    pub(crate) fn poll(
         &self,
         deploy: &DeployStore,
-        prober: &dyn boatramp_core::compute::ReadinessProber,
-    ) {
+        prober: std::sync::Arc<dyn boatramp_core::compute::ReadinessProber>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
         let now = std::time::Instant::now();
         let now_unix = boatramp_core::time::now_unix();
         let due: Vec<(String, boatramp_core::compute::AwaitingReadiness)> = {
             let Ok(mut watched) = self.watched.lock() else {
-                return;
+                return Vec::new();
             };
             watched.retain(|_, w| w.replica.deadline_unix > now_unix);
             watched
-                .iter()
-                .filter(|(_, w)| w.next <= now)
-                .map(|(k, w)| (k.clone(), w.replica.clone()))
+                .iter_mut()
+                .filter(|(_, w)| !w.in_flight && w.next <= now)
+                .map(|(k, w)| {
+                    w.in_flight = true;
+                    (k.clone(), w.replica.clone())
+                })
                 .collect()
         };
-        for (key, replica) in due {
-            let passed = prober.probe(&replica.endpoint, &replica.probe).await;
-            let ready = {
-                let Ok(mut watched) = self.watched.lock() else {
-                    return;
-                };
-                let Some(w) = watched.get_mut(&key) else {
-                    continue;
-                };
-                w.passes = if passed { w.passes + 1 } else { 0 };
-                w.next = std::time::Instant::now()
-                    + std::time::Duration::from_secs(u64::from(replica.probe.interval_secs.max(1)));
-                w.passes >= replica.probe.success_threshold.max(1)
-            };
-            if ready {
-                match boatramp_core::compute::mark_replica_ready(deploy, &replica).await {
-                    Ok(_) => {
-                        if let Ok(mut watched) = self.watched.lock() {
-                            watched.remove(&key);
+        due.into_iter()
+            .map(|(key, replica)| {
+                let (watched, permits, prober, deploy) = (
+                    std::sync::Arc::clone(&self.watched),
+                    std::sync::Arc::clone(&self.permits),
+                    std::sync::Arc::clone(&prober),
+                    deploy.clone(),
+                );
+                tokio::spawn(async move {
+                    let passed = {
+                        let _permit = permits.acquire_owned().await;
+                        prober
+                            .probe(&replica.endpoint, &replica.probe)
+                            .await
+                            .unwrap_or(false)
+                    };
+                    let ready = {
+                        let Ok(mut watched) = watched.lock() else {
+                            return;
+                        };
+                        let Some(w) = watched.get_mut(&key) else {
+                            return;
+                        };
+                        w.in_flight = false;
+                        w.passes = if passed { w.passes + 1 } else { 0 };
+                        w.next = std::time::Instant::now() + probe_interval(&replica.probe);
+                        w.passes >= probe_threshold(&replica.probe)
+                    };
+                    if !ready {
+                        return;
+                    }
+                    match boatramp_core::compute::mark_replica_ready(&deploy, &replica).await {
+                        Ok(_) => {
+                            if let Ok(mut watched) = watched.lock() {
+                                watched.remove(&key);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                workload = %replica.workload,
+                                "readiness watch: could not mark a replica ready"
+                            );
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(
-                            %err,
-                            workload = %replica.workload,
-                            "readiness watch: could not mark a replica ready"
-                        );
-                    }
-                }
-            }
-        }
+                })
+            })
+            .collect()
     }
 }
 
@@ -1887,22 +2190,32 @@ pub fn spawn_compute_reconcile(
         // reconcile of every other workload on the node.
         let pull =
             boatramp_core::compute::PullCoordinator::new(std::sync::Arc::new(TokioPullSpawner));
-        // Readiness probes (item 5): the reconcile probes each replica with a declared probe on
-        // every tick, and hands the launched-but-not-ready ones to the fast watch below.
-        let prober: &dyn boatramp_core::compute::ReadinessProber = &TokioReadinessProber;
-        let watch = ReadinessWatch::default();
+        // Readiness probes (item 5): the reconcile reads each probed replica's verdict from a
+        // cache (never probing inline — the pass is serial across tenants), and hands the
+        // launched-but-not-ready ones to the fast watch. Both probe concurrently on the task below.
+        let cache = ProbeCache::default();
+        let watch = ReadinessWatch::new(nodes.iter().map(|n| n.id).collect());
         {
-            let (watch, deploy, is_leader) = (watch.clone(), deploy.clone(), is_leader.clone());
+            let (cache, watch, deploy, is_leader) = (
+                cache.clone(),
+                watch.clone(),
+                deploy.clone(),
+                is_leader.clone(),
+            );
             tokio::spawn(async move {
+                let network: std::sync::Arc<dyn boatramp_core::compute::ReadinessProber> =
+                    std::sync::Arc::new(TokioReadinessProber);
                 let mut every = tokio::time::interval(std::time::Duration::from_millis(250));
                 loop {
                     every.tick().await;
                     if is_leader() {
-                        watch.poll(&deploy, &TokioReadinessProber).await;
+                        drop(watch.poll(&deploy, std::sync::Arc::clone(&network)));
+                        drop(cache.refresh(std::sync::Arc::clone(&network)));
                     }
                 }
             });
         }
+        let prober: &dyn boatramp_core::compute::ReadinessProber = &cache;
         let mut interval = tokio::time::interval(tick);
         loop {
             // Periodic convergence, or an immediate wake-from-zero nudge from the

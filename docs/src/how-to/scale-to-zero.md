@@ -29,7 +29,8 @@ off rather than re-initializing.
 
 The waking request is held until the replica serves (up to 30 seconds). With a
 [readiness probe](./compute.md#expose-an-http-port-readiness) declared, it is held until the
-restored replica passes the probe, so it never reaches an app that isn't answering yet.
+restored replica passes the probe, so it never reaches an app that isn't answering yet. At most
+256 requests wait on one workload at a time; the rest get an immediate `502`.
 
 ## Waking on another node
 

@@ -3352,33 +3352,41 @@ impl DeployStore {
     /// which this refuses (Security review Finding A: otherwise a tenant could churn the shared CA
     /// rate-limit budget with bogus self-attached names).
     pub async fn is_host_issuance_authorized(&self, host: &str) -> bool {
-        // Not routable here ⇒ not ours ⇒ refuse (fail closed on any resolution error too).
-        let Ok(Some(owner)) = self.resolve_site_by_host(host).await else {
-            return false;
+        // Fail closed on any lookup error: issuing or serving for an unconfirmed name is refused.
+        self.host_issuance_authorization(host)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// [`is_host_issuance_authorized`](Self::is_host_issuance_authorized) with lookup errors
+    /// SURFACED instead of folded into `false`: `Ok(true)` authorized, `Ok(false)` definitely not
+    /// (the host is not routable, or no verified record covers it), `Err` the store could not
+    /// answer. A destructive decision (dropping a cert) must act only on a definite `Ok(false)` —
+    /// a transient store error must never look like a revoked domain.
+    pub async fn host_issuance_authorization(&self, host: &str) -> Result<bool, DeployError> {
+        // Not routable here ⇒ not ours.
+        let Some(owner) = self.resolve_site_by_host(host).await? else {
+            return Ok(false);
         };
         let project = ProjectRef::new(&owner.project);
         let site = SiteName::new(owner.site.clone());
         let host = canon_host(host);
         // (a) exact verified record for this host.
-        if self
-            .is_domain_verified(project, &site, &host)
-            .await
-            .unwrap_or(false)
-        {
-            return true;
+        if self.is_domain_verified(project, &site, &host).await? {
+            return Ok(true);
         }
         // (b) a DNS-verified ancestor (zone control ⇒ subtree coverage). Walk the parent suffixes.
         let mut rest = host.as_str();
         while let Some((_, parent)) = rest.split_once('.') {
-            if let Ok(Some(v)) = self.get_domain_verification(project, &site, parent).await
+            if let Some(v) = self.get_domain_verification(project, &site, parent).await?
                 && v.verified
                 && v.method == VerificationMethod::Dns
             {
-                return true;
+                return Ok(true);
             }
             rest = parent;
         }
-        false
+        Ok(false)
     }
 
     /// Mark `(site, host)`'s challenge verified and persist it. Errors if no
@@ -4172,6 +4180,35 @@ impl DeployStore {
             )
             .await?;
         Ok(())
+    }
+
+    /// Atomically update one replica's stored state: read it, let `update` change it (returning
+    /// `false` leaves it untouched), and write it back with a compare-and-swap on the exact bytes
+    /// read — so a concurrent writer (a reconcile pass replacing or stopping the replica) wins, and
+    /// this update is dropped rather than resurrecting a stale record. Returns whether it was written.
+    pub async fn update_replica_state_if(
+        &self,
+        project: ProjectRef<'_>,
+        workload: &str,
+        replica: u32,
+        update: impl FnOnce(&mut crate::compute::ObservedInstance) -> bool,
+    ) -> Result<bool, DeployError> {
+        let key = crate::compute::replica_state_key(project.as_str(), workload, replica);
+        let Some(prior) = self.kv.get(&key).await? else {
+            return Ok(false);
+        };
+        let Ok(mut state) = serde_json::from_slice::<crate::compute::ObservedInstance>(&prior)
+        else {
+            return Ok(false);
+        };
+        backfill_replica_project(&mut state, project.as_str());
+        if !update(&mut state) {
+            return Ok(false);
+        }
+        Ok(self
+            .kv
+            .compare_and_swap(&key, Some(&prior), serde_json::to_vec(&state)?)
+            .await?)
     }
 
     /// List a workload's observed replica states. Backfills each record's

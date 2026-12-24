@@ -3672,9 +3672,16 @@ pub struct OnDemandTlsConfig {
     pub renew_check_interval_secs: Option<u64>,
     /// How long (seconds) the FIRST handshake for an authorized name may wait at the edge for its
     /// certificate — loaded from the store, or issued — before it fails and the client retries.
-    /// Absent ⇒ 10; `0` ⇒ never wait (a miss fails the handshake at once, as before).
+    /// Absent ⇒ 10; `0` ⇒ never wait (a miss fails the handshake at once, as before). Capped at 60.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handshake_wait_secs: Option<u64>,
+    /// How long (seconds) a name must stay DEFINITELY unauthorized — its domain detached or no longer
+    /// verified; a failed lookup never counts — before the leader deletes its stored certificate. The
+    /// cert stops being served as soon as the sweep finds the name unauthorized; the grace only keeps a
+    /// brief misconfiguration from throwing away certs that would all have to be re-issued (and hit the
+    /// CA's rate limits). Absent ⇒ 86400 (a day); `0` ⇒ delete on the first definite refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unauthorized_grace_secs: Option<u64>,
 }
 
 /// How [`OnDemandTlsConfig`] proves control of a name to the CA — **Concept 2: the ON-DEMAND engine's
@@ -8021,6 +8028,10 @@ pub(crate) mod figment_resolve {
             "BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS",
             &["serve", "on_demand_tls", "handshake_wait_secs"],
         ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_UNAUTHORIZED_GRACE_SECS",
+            &["serve", "on_demand_tls", "unauthorized_grace_secs"],
+        ),
     ];
 
     /// Insert `value` at the nested `path`, creating intermediate dicts as needed.
@@ -8859,6 +8870,7 @@ pub(crate) mod figment_resolve {
                 ("BOATRAMP_ON_DEMAND_TLS_PROPAGATION_POLL_INTERVAL_SECS", "3"),
                 ("BOATRAMP_ON_DEMAND_TLS_RENEW_CHECK_INTERVAL_SECS", "600"),
                 ("BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS", "0"),
+                ("BOATRAMP_ON_DEMAND_TLS_UNAUTHORIZED_GRACE_SECS", "0"),
             ]))
             .expect("extract");
             let od = cfg
@@ -8884,6 +8896,7 @@ pub(crate) mod figment_resolve {
             assert_eq!(od.propagation_poll_interval_secs, Some(3));
             assert_eq!(od.renew_check_interval_secs, Some(600));
             assert_eq!(od.handshake_wait_secs, Some(0));
+            assert_eq!(od.unauthorized_grace_secs, Some(0));
         }
 
         /// Forgot-a-knob guard (the v0.4.18 shape, for `serve.on_demand_tls`): every scalar field on
@@ -8905,6 +8918,7 @@ pub(crate) mod figment_resolve {
                 propagation_poll_interval_secs: _,
                 renew_check_interval_secs: _,
                 handshake_wait_secs: _,
+                unauthorized_grace_secs: _,
             } = super::super::OnDemandTlsConfig::default();
             for field in [
                 "enabled",
@@ -8918,6 +8932,7 @@ pub(crate) mod figment_resolve {
                 "propagation_poll_interval_secs",
                 "renew_check_interval_secs",
                 "handshake_wait_secs",
+                "unauthorized_grace_secs",
             ] {
                 let var = format!("BOATRAMP_ON_DEMAND_TLS_{}", field.to_uppercase());
                 assert!(

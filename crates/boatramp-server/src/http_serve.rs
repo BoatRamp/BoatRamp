@@ -259,6 +259,10 @@ async fn serve_tls_stream(
     }
 }
 
+/// The deadline for a whole server-side TLS handshake, including an [`SniPrepare`] hook (whose own
+/// wait is bounded well below this — the on-demand engine caps it at 60 s).
+pub(crate) const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+
 /// An asynchronous step the TLS accept loop runs for a connection's SNI after reading its
 /// `ClientHello` and BEFORE the certificate is chosen — so a certificate that needs I/O to become
 /// servable (on-demand TLS: loaded from a shared store, or issued) can be made ready for THIS
@@ -333,6 +337,20 @@ impl ReloadableTls {
             prepare.prepare(&sni).await;
         }
         start.into_stream(self.current()).await
+    }
+
+    /// [`accept`](Self::accept) under a deadline covering the whole handshake (an elapsed deadline is
+    /// a `TimedOut` error).
+    pub(crate) async fn accept_within(
+        &self,
+        tcp: TcpStream,
+        deadline: std::time::Duration,
+    ) -> std::io::Result<tokio_rustls::server::TlsStream<TcpStream>> {
+        tokio::time::timeout(deadline, self.accept(tcp))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timed out")
+            })?
     }
 }
 
@@ -420,7 +438,10 @@ where
                 let inflight = inflight.clone();
                 inflight.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
-                    match tls.accept(tcp).await {
+                    // A deadline on the WHOLE handshake (ClientHello read, any pre-handshake hook,
+                    // and the TLS exchange), so a client that stalls mid-handshake can't hold the
+                    // connection open indefinitely.
+                    match tls.accept_within(tcp, TLS_HANDSHAKE_TIMEOUT).await {
                         Ok(stream) => serve_tls_stream(stream, peer, serve).await,
                         Err(err) => tracing::debug!(%peer, %err, "TLS handshake failed"),
                     }
@@ -2063,5 +2084,88 @@ mod control_unix_tests {
     fn m2_control_drain_is_strictly_inside_the_outer_drain_cap() {
         assert!(super::CONTROL_DRAIN_DEADLINE < crate::DRAIN_DEADLINE);
         assert!(super::CONTROL_DRAIN_DEADLINE < super::DRAIN_DEADLINE);
+    }
+}
+
+#[cfg(test)]
+mod handshake_deadline_tests {
+    use super::*;
+
+    fn self_signed_config() -> ServerConfig {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap()
+    }
+
+    /// A hook that never returns (a stuck pre-handshake step).
+    struct Hang;
+    #[async_trait::async_trait]
+    impl SniPrepare for Hang {
+        async fn prepare(&self, _sni: &str) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// A rustls client's raw ClientHello bytes for `sni`.
+    fn client_hello(sni: &str) -> Vec<u8> {
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut conn = rustls::ClientConnection::new(
+            Arc::new(config),
+            rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap(),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        while conn.wants_write() {
+            conn.write_tls(&mut out).unwrap();
+        }
+        out
+    }
+
+    /// L2: the whole handshake is under a deadline — a client that connects and never speaks, and a
+    /// pre-handshake hook that never finishes, both end in `TimedOut` instead of holding the task.
+    #[tokio::test]
+    async fn a_stalled_handshake_times_out() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deadline = std::time::Duration::from_millis(300);
+
+        // A silent client, no hook.
+        let plain = ReloadableTls::new(self_signed_config());
+        let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            plain.accept_within(tcp, deadline),
+        )
+        .await
+        .expect("the deadline must end a silent handshake");
+        assert_eq!(
+            res.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+
+        // A client that sends its hello, with a hook that hangs.
+        let hooked = ReloadableTls::new(self_signed_config()).with_sni_prepare(Arc::new(Hang));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(&client_hello("localhost")).await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            hooked.accept_within(tcp, deadline),
+        )
+        .await
+        .expect("the deadline must cover a stuck hook");
+        assert_eq!(
+            res.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut)
+        );
     }
 }

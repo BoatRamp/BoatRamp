@@ -2271,7 +2271,7 @@ pub struct ReadinessArgs {
     /// Seconds between probes of a replica that is not ready yet (default 2).
     #[arg(long = "readiness-interval-secs", value_name = "SECS")]
     readiness_interval_secs: Option<u32>,
-    /// Seconds one probe may take (default 2).
+    /// Seconds one probe may take (default 2, at most 10).
     #[arg(long = "readiness-timeout-secs", value_name = "SECS")]
     readiness_timeout_secs: Option<u32>,
     /// Consecutive passing probes needed before a replica is marked ready (default 1).

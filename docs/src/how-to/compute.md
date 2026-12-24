@@ -685,6 +685,10 @@ The probe runs from the node, against the same address the gateway proxies to.
   launched and inside its startup grace (or is waking from [scale to zero](./scale-to-zero.md)),
   is **held** until a replica is ready — up to 30 seconds — instead of failing. A freshly launched
   replica is probed every `interval_secs`, so held requests are released as soon as the app answers.
+  Holding is bounded: a replica counts as starting for at most 10 minutes of its startup grace, at
+  most 256 requests wait on one workload at a time (the rest get an immediate `502`), and once a
+  hold for a starting workload has timed out, its requests are answered at once for the next 15
+  seconds — a crash-looping workload does not park every request.
 - **A replica that stops answering leaves the pool.** When its probe fails, the gateway stops
   sending it requests; it returns once the probe passes again. A replica that stays unready past
   its [startup grace](#startup-grace-slow-starting-images) is restarted, like any unhealthy
@@ -692,7 +696,9 @@ The probe runs from the node, against the same address the gateway proxies to.
 
 A workload that is genuinely down (no replica, or a failed launch) is not held: requests to it
 still get an immediate `502`. Validation: a probe needs a non-zero `port`; the `http` path starts
-with `/`; `interval_secs` is 1–300, `timeout_secs` 1–60, `success_threshold` 1–20. (This probe is
+with `/`; `interval_secs` is 1–300, `timeout_secs` 1–10, `success_threshold` 1–20. Probes run
+concurrently from the node, off the reconcile loop, so a slow or unreachable endpoint of one
+workload never delays another's. (This probe is
 unrelated to a managed database's `readiness_gate`, which sets how far a database must be
 provisioned before each surface uses it.)
 

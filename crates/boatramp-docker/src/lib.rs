@@ -234,7 +234,17 @@ pub struct DockerBackend {
     /// (System·Admin config) by [`Self::with_per_project_redaction_override`]. Composed with
     /// the node default + the per-project preference in [`boatramp_guestlog::should_redact`].
     allow_per_project_redaction_override: bool,
+    /// Containers whose port has been confirmed accepting, keyed by container name, with the
+    /// run (`State.StartedAt` + probe target) it was confirmed for. Once a run's port has accepted,
+    /// [`health`](ComputeBackend::health) trusts the run state for it and skips the port probe, so a
+    /// steady-state health refresh costs no network round trip (the serial reconcile pass would
+    /// otherwise pay the probe's hold for every replica, every tick). A restart (new `StartedAt`) or
+    /// a moved port re-arms the probe.
+    port_confirmed: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
+
+/// Bound on [`DockerBackend::port_confirmed`] (cleared when exceeded — the cache only saves probes).
+const MAX_PORT_CONFIRMED: usize = 16_384;
 
 impl DockerBackend {
     /// The address the gateway dials for `handle` right now — the probe target of
@@ -271,6 +281,7 @@ impl DockerBackend {
             ephemeral_timeout: EPHEMERAL_RUN_TIMEOUT,
             redact_guest_log_secrets: true,
             allow_per_project_redaction_override: false,
+            port_confirmed: std::sync::Mutex::default(),
         })
     }
 
@@ -287,6 +298,7 @@ impl DockerBackend {
             ephemeral_timeout: EPHEMERAL_RUN_TIMEOUT,
             redact_guest_log_secrets: true,
             allow_per_project_redaction_override: false,
+            port_confirmed: std::sync::Mutex::default(),
         }
     }
 
@@ -1535,7 +1547,32 @@ impl ComputeBackend for DockerBackend {
         let Some((host, port)) = self.live_target(handle, &info) else {
             return Ok(Health::Healthy);
         };
-        Ok(port_accepts(&host, port).await)
+        // Once this run's port has accepted, trust the run state (no probe per tick).
+        let run = format!(
+            "{}|{host}:{port}",
+            info.state
+                .as_ref()
+                .and_then(|s| s.started_at.as_deref())
+                .unwrap_or_default()
+        );
+        if self
+            .port_confirmed
+            .lock()
+            .ok()
+            .is_some_and(|m| m.get(&name) == Some(&run))
+        {
+            return Ok(Health::Healthy);
+        }
+        let health = port_accepts(&host, port).await;
+        if health == Health::Healthy
+            && let Ok(mut m) = self.port_confirmed.lock()
+        {
+            if m.len() >= MAX_PORT_CONFIRMED {
+                m.clear();
+            }
+            m.insert(name, run);
+        }
+        Ok(health)
     }
 
     async fn needs_redeploy(&self, handle: &InstanceHandle, _spec: &ComputeSpec) -> bool {

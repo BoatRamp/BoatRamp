@@ -291,8 +291,8 @@ pub(crate) use bus_webhook::{bus_sink_delete, bus_sink_put};
 mod proxy;
 pub use proxy::spawn_compute_reconcile;
 pub(crate) use proxy::{
-    COMPUTE_WAKE_TIMEOUT, await_warm, compute_endpoint_regions, compute_endpoints,
-    dispatch_gateway, has_wakeable_replica, proxy,
+    COMPUTE_WAKE_TIMEOUT, HoldKind, compute_endpoint_regions, compute_endpoints, dispatch_gateway,
+    hold_for_ready, hold_kind, proxy,
 };
 mod splice;
 // The unified serving front door: TLS + plaintext accept loops that drive every
@@ -6063,7 +6063,7 @@ mod tests {
     /// not ready yet, inside its startup grace — item 5) is held for; a serving, a long-unready, or a
     /// launch-failed replica is not (a genuinely down workload still `502`s at once).
     #[tokio::test]
-    async fn has_wakeable_replica_holds_for_a_parked_or_starting_replica_only() {
+    async fn hold_kind_holds_for_a_parked_or_starting_replica_only() {
         use boatramp_core::compute::{Readiness, ReplicaPhase};
         let storage = Arc::new(MemStorage::default());
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
@@ -6079,31 +6079,72 @@ mod tests {
         };
 
         // Nothing → false.
-        assert!(!has_wakeable_replica(&deploy, "default", "w").await);
+        assert_eq!(hold_kind(&deploy, "default", "w").await, HoldKind::None);
         // A serving replica → false (nothing to wait for).
         set(observed_state("w", true, ReplicaPhase::Running)).await;
-        assert!(!has_wakeable_replica(&deploy, "default", "w").await);
+        assert_eq!(hold_kind(&deploy, "default", "w").await, HoldKind::None);
         // Launched just now, not ready yet → true (it is about to serve).
         let now = boatramp_core::time::now_unix();
         let mut starting = observed_state("w", false, ReplicaPhase::Running);
         starting.started_at = Some(now);
         set(starting.clone()).await;
-        assert!(has_wakeable_replica(&deploy, "default", "w").await);
+        assert_ne!(hold_kind(&deploy, "default", "w").await, HoldKind::None);
         // Unready long past the (default 30 s) grace → false (down, not starting).
         let mut stuck = starting.clone();
         stuck.started_at = Some(now - 3_600);
         set(stuck).await;
-        assert!(!has_wakeable_replica(&deploy, "default", "w").await);
+        assert_eq!(hold_kind(&deploy, "default", "w").await, HoldKind::None);
         // A failed launch → false.
         let mut failed = starting;
         failed.readiness = Readiness::LaunchFailed {
             reason: "boom".into(),
         };
         set(failed).await;
-        assert!(!has_wakeable_replica(&deploy, "default", "w").await);
+        assert_eq!(hold_kind(&deploy, "default", "w").await, HoldKind::None);
         // A parked (Zero) replica → true (wakeable).
         set(observed_state("w", false, ReplicaPhase::Zero)).await;
-        assert!(has_wakeable_replica(&deploy, "default", "w").await);
+        assert_eq!(hold_kind(&deploy, "default", "w").await, HoldKind::Parked);
+
+        // M2: a huge startup grace never holds requests past MAX_STARTING_HOLD_SECS.
+        let mut spec = boatramp_core::compute::ComputeSpec::builder(
+            boatramp_core::compute::RootSource::Image("x".into()),
+            1,
+            64,
+            80,
+        )
+        .build();
+        spec.startup_grace_secs = 3_600;
+        let hash = deploy.put_compute_spec(&spec).await.unwrap();
+        deploy
+            .set_compute_workload(
+                ProjectRef::DEFAULT,
+                &boatramp_core::compute::ComputeWorkload {
+                    version: 1,
+                    name: "slowboot".into(),
+                    active: hash,
+                    replicas: 1,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let cap = boatramp_core::compute::MAX_STARTING_HOLD_SECS;
+        let mut slow = observed_state("slowboot", false, ReplicaPhase::Running);
+        slow.started_at = Some(now - (cap - 60));
+        set(slow.clone()).await;
+        assert_eq!(
+            hold_kind(&deploy, "default", "slowboot").await,
+            HoldKind::Starting,
+            "inside the cap: held"
+        );
+        slow.started_at = Some(now - (cap + 60));
+        set(slow).await;
+        assert_eq!(
+            hold_kind(&deploy, "default", "slowboot").await,
+            HoldKind::None,
+            "past the cap, though inside its grace: not held"
+        );
     }
 
     /// The production readiness prober against real sockets: an HTTP probe passes on `200` and
@@ -6138,14 +6179,16 @@ mod tests {
             prober
                 .probe(&ep(ok), &ReadinessProbe::http("/healthz"))
                 .await
+                == Some(true)
         );
         assert!(
-            !prober
+            prober
                 .probe(&ep(down), &ReadinessProbe::http("/healthz"))
                 .await
+                == Some(false)
         );
         // TCP: a server holding the connection open passes.
-        assert!(prober.probe(&ep(ok), &ReadinessProbe::tcp()).await);
+        assert!(prober.probe(&ep(ok), &ReadinessProbe::tcp()).await == Some(true));
         // TCP: accepted then dropped at once (a proxy with nothing behind it) fails.
         let dropper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let drop_port = dropper.local_addr().unwrap().port();
@@ -6154,17 +6197,18 @@ mod tests {
                 drop(s);
             }
         });
-        assert!(!prober.probe(&ep(drop_port), &ReadinessProbe::tcp()).await);
+        assert!(prober.probe(&ep(drop_port), &ReadinessProbe::tcp()).await == Some(false));
         // Nothing listening fails.
         let unused = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        assert!(!prober.probe(&ep(unused), &ReadinessProbe::tcp()).await);
+        assert!(prober.probe(&ep(unused), &ReadinessProbe::tcp()).await == Some(false));
         assert!(
-            !prober
+            prober
                 .probe(&ep(unused), &ReadinessProbe::http("/healthz"))
                 .await
+                == Some(false)
         );
     }
 
@@ -6177,8 +6221,8 @@ mod tests {
         struct Flip(AtomicBool);
         #[async_trait::async_trait]
         impl ReadinessProber for Flip {
-            async fn probe(&self, _: &Endpoint, _: &ReadinessProbe) -> bool {
-                self.0.load(Ordering::SeqCst)
+            async fn probe(&self, _: &Endpoint, _: &ReadinessProbe) -> Option<bool> {
+                Some(self.0.load(Ordering::SeqCst))
             }
         }
         let storage = Arc::new(MemStorage::default());
@@ -6211,24 +6255,233 @@ mod tests {
                     .healthy
             }
         };
-        let watch = crate::proxy::ReadinessWatch::default();
+        let watch = crate::proxy::ReadinessWatch::new(vec![state.node]);
         watch.track(vec![watch_entry]);
-        let prober = Flip(AtomicBool::new(true));
-        watch.poll(&deploy, &prober).await; // pass 1
+        let flip = Arc::new(Flip(AtomicBool::new(true)));
+        let prober: Arc<dyn ReadinessProber> = flip.clone();
+        let poll = |watch: &crate::proxy::ReadinessWatch| {
+            let tasks = watch.poll(&deploy, Arc::clone(&prober));
+            async move {
+                for t in tasks {
+                    t.await.unwrap();
+                }
+            }
+        };
+        poll(&watch).await; // pass 1
         assert!(!healthy().await, "one pass is not two in a row");
         // Not due again until its interval: an early poll changes nothing.
-        watch.poll(&deploy, &prober).await;
+        poll(&watch).await;
         assert!(!healthy().await);
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        prober.0.store(false, Ordering::SeqCst);
-        watch.poll(&deploy, &prober).await; // a failure resets the count
+        flip.0.store(false, Ordering::SeqCst);
+        poll(&watch).await; // a failure resets the count
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        prober.0.store(true, Ordering::SeqCst);
-        watch.poll(&deploy, &prober).await; // pass 1 again
+        flip.0.store(true, Ordering::SeqCst);
+        poll(&watch).await; // pass 1 again
         assert!(!healthy().await);
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        watch.poll(&deploy, &prober).await; // pass 2
+        poll(&watch).await; // pass 2
         assert!(healthy().await, "two consecutive passes mark it ready");
+    }
+
+    /// H2: one replica's probe that hangs never delays another's — each probe runs on its own task,
+    /// and a poll returns at once. A replica on another node is not watched at all (L7).
+    #[tokio::test]
+    async fn a_hung_probe_never_delays_the_watch() {
+        use boatramp_core::compute::{Endpoint, ReadinessProbe, ReadinessProber, ReplicaPhase};
+        struct HangOn(u16);
+        #[async_trait::async_trait]
+        impl ReadinessProber for HangOn {
+            async fn probe(&self, ep: &Endpoint, _: &ReadinessProbe) -> Option<bool> {
+                if ep.port == self.0 {
+                    std::future::pending::<()>().await;
+                }
+                Some(true)
+            }
+        }
+        let deploy = DeployStore::new(Arc::new(MemStorage::default()), Arc::new(MemoryKv::new()));
+        let spec = boatramp_core::compute::ComputeSpec::builder(
+            boatramp_core::compute::RootSource::Image("x".into()),
+            1,
+            64,
+            80,
+        )
+        .readiness(ReadinessProbe::tcp())
+        .build();
+        let mut entries = Vec::new();
+        for (name, port, node) in [("slow", 1u16, 7u64), ("fast", 2, 7), ("remote", 3, 8)] {
+            let mut state = observed_state(name, false, ReplicaPhase::Running);
+            state.started_at = Some(boatramp_core::time::now_unix());
+            state.endpoint.port = port;
+            state.node = node;
+            deploy
+                .set_replica_state(ProjectRef::DEFAULT, &state)
+                .await
+                .unwrap();
+            entries.push(
+                boatramp_core::compute::awaiting_readiness_for("default", &state, &spec).unwrap(),
+            );
+        }
+        let watch = crate::proxy::ReadinessWatch::new(vec![7]);
+        watch.track(entries);
+        let t0 = std::time::Instant::now();
+        let tasks = watch.poll(&deploy, Arc::new(HangOn(1)));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "poll never waits"
+        );
+        assert_eq!(tasks.len(), 2, "the remote replica is not probed");
+        let ready = |w: &'static str| {
+            let deploy = deploy.clone();
+            async move {
+                deploy
+                    .list_replica_states(ProjectRef::DEFAULT, w)
+                    .await
+                    .unwrap()[0]
+                    .healthy
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !ready("fast").await {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the fast replica is marked ready while the slow probe hangs");
+        assert!(!ready("slow").await);
+        assert!(!ready("remote").await);
+        // The hung probe is still in flight: the next poll doesn't stack another on it.
+        assert!(watch.poll(&deploy, Arc::new(HangOn(1))).is_empty());
+    }
+
+    /// H2: the reconcile's prober answers from the cache at once — `None` until a background
+    /// refresh has a verdict — and a target whose probe hangs never blocks it.
+    #[tokio::test]
+    async fn the_probe_cache_answers_at_once() {
+        use boatramp_core::compute::{Endpoint, ReadinessProbe, ReadinessProber};
+        struct HangOn(u16);
+        #[async_trait::async_trait]
+        impl ReadinessProber for HangOn {
+            async fn probe(&self, ep: &Endpoint, _: &ReadinessProbe) -> Option<bool> {
+                if ep.port == self.0 {
+                    std::future::pending::<()>().await;
+                }
+                Some(true)
+            }
+        }
+        let cache = crate::proxy::ProbeCache::default();
+        let probe = ReadinessProbe::tcp();
+        let mut slow =
+            observed_state("x", false, boatramp_core::compute::ReplicaPhase::Running).endpoint;
+        slow.port = 1;
+        let mut fast = slow.clone();
+        fast.port = 2;
+        assert_eq!(cache.probe(&slow, &probe).await, None, "no verdict yet");
+        assert_eq!(cache.probe(&fast, &probe).await, None);
+        let tasks = cache.refresh(Arc::new(HangOn(1)));
+        assert_eq!(tasks.len(), 2);
+        let mut tasks = tasks.into_iter();
+        let _slow_task = tasks.next();
+        for t in tasks {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), t).await;
+        }
+        let t0 = std::time::Instant::now();
+        let fast_v = cache.probe(&fast, &probe).await;
+        let slow_v = cache.probe(&slow, &probe).await;
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "answers at once"
+        );
+        assert!(
+            fast_v == Some(true) || slow_v == Some(true),
+            "the target that answered has its verdict"
+        );
+        assert!(
+            fast_v.is_none() || slow_v.is_none(),
+            "the hung one still has none"
+        );
+    }
+
+    /// M2: a STARTING workload whose hold timed out is not held again for the backoff (a
+    /// crash-looping workload doesn't park every request), and a parked one still is.
+    #[tokio::test]
+    async fn a_failed_starting_hold_is_not_repeated() {
+        let deploy = DeployStore::new(Arc::new(MemStorage::default()), Arc::new(MemoryKv::new()));
+        let short = std::time::Duration::from_millis(200);
+        let t0 = std::time::Instant::now();
+        let pool = crate::hold_for_ready(
+            &deploy,
+            "default",
+            "crashloop-m2",
+            crate::HoldKind::Starting,
+            short,
+        )
+        .await;
+        assert!(pool.is_empty());
+        assert!(t0.elapsed() >= short, "the first request is held");
+        let t1 = std::time::Instant::now();
+        let pool = crate::hold_for_ready(
+            &deploy,
+            "default",
+            "crashloop-m2",
+            crate::HoldKind::Starting,
+            short,
+        )
+        .await;
+        assert!(pool.is_empty());
+        assert!(t1.elapsed() < short, "the next is answered at once");
+        let t2 = std::time::Instant::now();
+        let _ = crate::hold_for_ready(
+            &deploy,
+            "default",
+            "crashloop-m2",
+            crate::HoldKind::Parked,
+            short,
+        )
+        .await;
+        assert!(
+            t2.elapsed() >= short,
+            "a parked replica is still woken and waited for"
+        );
+    }
+
+    /// M2: at most `MAX_HELD_PER_WORKLOAD` requests wait on one workload; the rest are answered at
+    /// once, and all waiters share one poll.
+    #[tokio::test]
+    async fn holds_per_workload_are_bounded() {
+        let deploy = DeployStore::new(Arc::new(MemStorage::default()), Arc::new(MemoryKv::new()));
+        let wait = std::time::Duration::from_millis(1500);
+        let mut held = Vec::new();
+        for _ in 0..crate::proxy::MAX_HELD_PER_WORKLOAD {
+            let deploy = deploy.clone();
+            held.push(tokio::spawn(async move {
+                crate::hold_for_ready(
+                    &deploy,
+                    "default",
+                    "bounded-m2",
+                    crate::HoldKind::Parked,
+                    wait,
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let t0 = std::time::Instant::now();
+        let _ = crate::hold_for_ready(
+            &deploy,
+            "default",
+            "bounded-m2",
+            crate::HoldKind::Parked,
+            wait,
+        )
+        .await;
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "one too many is answered at once"
+        );
+        for h in held {
+            h.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -6239,7 +6492,7 @@ mod tests {
         let deploy = DeployStore::new(storage, kv);
 
         // No healthy replica → times out with an empty pool (short timeout).
-        let empty = await_warm(
+        let empty = crate::proxy::await_warm(
             &deploy,
             "default",
             "w",
@@ -6256,13 +6509,15 @@ mod tests {
             )
             .await
             .unwrap();
-        let warm = await_warm(&deploy, "default", "w", std::time::Duration::from_secs(5)).await;
+        let warm =
+            crate::proxy::await_warm(&deploy, "default", "w", std::time::Duration::from_secs(5))
+                .await;
         assert_eq!(warm, vec!["http://10.0.0.2:80".to_string()]);
     }
 
     /// The project-scoped compute upstream resolution (v0.3.12): a workload named
     /// `web` exists in BOTH the `acme` project and `default`, on different endpoints.
-    /// `compute_endpoints`/`has_wakeable_replica` must resolve against the project they
+    /// `compute_endpoints`/`hold_kind` must resolve against the project they
     /// are asked for — a non-default tenant no longer resolves against `default` (the
     /// project-blind bug that 502'd it / never woke it).
     #[tokio::test]

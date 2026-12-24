@@ -454,10 +454,13 @@ impl ReadinessProbe {
     }
 }
 
-/// Upper bounds for a [`ReadinessProbe`] (validation).
-const MAX_PROBE_INTERVAL_SECS: u32 = 300;
-const MAX_PROBE_TIMEOUT_SECS: u32 = 60;
-const MAX_PROBE_SUCCESS_THRESHOLD: u32 = 20;
+/// The longest [`ReadinessProbe::interval_secs`] (validated on write, and clamped at run time).
+pub const MAX_PROBE_INTERVAL_SECS: u32 = 300;
+/// The longest [`ReadinessProbe::timeout_secs`] (validated on write, and clamped at run time — the
+/// probes of every tenant share the node's probe workers, so one probe can't hold one for long).
+pub const MAX_PROBE_TIMEOUT_SECS: u32 = 10;
+/// The largest [`ReadinessProbe::success_threshold`] (validated on write, and clamped at run time).
+pub const MAX_PROBE_SUCCESS_THRESHOLD: u32 = 20;
 const MAX_PROBE_PATH_LEN: usize = 1024;
 
 /// An immutable, content-addressed compute workload version (the analogue of a
@@ -2169,7 +2172,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            with(ReadinessProbe::tcp().timeout_secs(61))
+            with(ReadinessProbe::tcp().timeout_secs(11))
                 .validate_readiness()
                 .is_err()
         );

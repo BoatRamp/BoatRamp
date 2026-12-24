@@ -5698,7 +5698,16 @@ async fn serve_acme_dns(
     // The on-demand pre-handshake hook: an authorized name's stored cert (or one issued within
     // `handshake_wait_secs`) is ready before the resolver runs, so the FIRST handshake succeeds.
     if let Some(engine) = &on_demand_engine {
-        tls = tls.with_sni_prepare(engine.clone());
+        // Skipped for a name the static set or an explicit cert source serves (they answer it from
+        // their own source; the on-demand engine must never touch those certs).
+        let served_elsewhere: Vec<crate::acme_dns::NodeCertSource> =
+            std::iter::once(node_certs.clone())
+                .chain(explicit_node.clone())
+                .collect();
+        tls = tls.with_sni_prepare(Arc::new(crate::on_demand_tls::EdgePrepare::new(
+            engine.clone(),
+            served_elsewhere,
+        )));
     }
 
     // Background cert task: (1) a DEFERRED initial pass that obtains the TLS-ALPN-01 control-plane
