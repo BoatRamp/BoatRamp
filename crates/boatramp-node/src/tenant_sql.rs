@@ -4799,6 +4799,7 @@ impl NodeTenantSqlResolver {
                     user: names.owner_role,
                     password,
                     database: names.database,
+                    require_auth: true,
                 });
             }
         }
@@ -4904,6 +4905,7 @@ impl NodeTenantSqlResolver {
             user,
             password,
             database: names.database,
+            require_auth: true,
         })
     }
 }
@@ -4946,21 +4948,33 @@ pub(crate) struct SqlConnParts {
     pub password: String,
     /// The physical database to connect to.
     pub database: String,
+    /// Postgres only: append `require_auth=scram-sha-256` (the client refuses a server that does
+    /// not prove it knows the password — a spoofed server never collects it). ON by default; a
+    /// binding opts out for a legacy client.
+    pub require_auth: bool,
 }
+
+/// The query a managed Postgres DSN carries unless the binding opts out.
+pub(crate) const PG_REQUIRE_AUTH: &str = "require_auth=scram-sha-256";
 
 impl SqlConnParts {
     /// The full `postgres://user:pass@host:port/db` (or `mysql://…`) DSN, user/password
     /// percent-encoded. The one place a DSN string is assembled — reuses the handler
     /// runtime's [`build_url`](boatramp_storage::sql_compute::build_url).
     pub(crate) fn dsn(&self) -> String {
-        boatramp_storage::sql_compute::build_url(
+        let url = boatramp_storage::sql_compute::build_url(
             self.kind,
             &self.user,
             &self.password,
             &self.host,
             self.port,
             &self.database,
-        )
+        );
+        if self.require_auth && matches!(self.kind, ExternalSqlKind::Postgres) {
+            format!("{url}?{PG_REQUIRE_AUTH}")
+        } else {
+            url
+        }
     }
 }
 
@@ -5630,7 +5644,11 @@ mod tests {
         );
         // The DSN is a real postgres:// URL (scheme + host/port/db present).
         assert!(parts.dsn().starts_with("postgres://app:"));
-        assert!(parts.dsn().ends_with("@pg:5432/appdb"));
+        assert!(
+            parts
+                .dsn()
+                .ends_with("@pg:5432/appdb?require_auth=scram-sha-256")
+        );
         // The password round-trips the sealed credential (RevEnvelope reverses).
         let sealed = kv
             .get("managed-sql-cred/default/pg")

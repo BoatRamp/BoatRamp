@@ -1697,13 +1697,13 @@ impl ManagedDbEnv {
     ///
     /// `project` is the project the workload is REGISTERED under (what the reconcile
     /// passes): for `Single` that is the declaration's own project (bare `default`, or the
-    /// tenant project for a non-default install); a `Shared` server registered under the
-    /// reserved `default` project only resolves here when its declaration is ALSO under
-    /// `default` (a `Shared` db declared in a non-default project registers its server
-    /// under `default` while its record lives under that other project — it is not
-    /// resolvable from the server's project alone, and so FAILS CLOSED: the empty env
-    /// makes the image refuse to init, surfacing the misconfiguration rather than
-    /// launching with a blank/default password).
+    /// tenant project for a non-default install). A `Shared` db declared in a non-default
+    /// project registers its server under the reserved `default` project while its record
+    /// lives under the declaring project, so a `default`-registered derived server that no
+    /// `default` declaration owns is resolved from the declaring project's records: the
+    /// derived name is an injective digest of `(project, name)`, so exactly one `Shared`
+    /// declaration anywhere can own it. None ⇒ FAIL CLOSED (the empty env makes the image
+    /// refuse to init rather than launch with a blank/default password).
     async fn resolve_applied(&self, project: &str, workload: &str) -> Option<ManagedDbSpec> {
         use boatramp_storage::tenant_provision::DERIVED_MANAGED_DB_PREFIX;
         // Only a derived server workload can be an applied managed db — skip the store
@@ -1716,17 +1716,58 @@ impl ManagedDbEnv {
             .list_project_databases(ProjectRef::new(project))
             .await
             .ok()?;
-        for apply_db in &declarations {
-            let derived = crate::managed_db_declare::derived_workload(project, &apply_db.name);
-            let lowered = crate::managed_db_declare::lower(project, apply_db);
+        if let Some(found) = Self::match_declaration(project, &declarations, workload, false) {
+            return found;
+        }
+        // A `Shared` server registered under `default` for a declaration in another project.
+        if project != boatramp_core::project::DEFAULT_PROJECT {
+            return None;
+        }
+        for owner in self.deploy.list_projects().await.ok()? {
+            if owner.name == boatramp_core::project::DEFAULT_PROJECT {
+                continue;
+            }
+            let Ok(declarations) = self
+                .deploy
+                .list_project_databases(ProjectRef::new(&owner.name))
+                .await
+            else {
+                continue;
+            };
+            if let Some(found) = Self::match_declaration(&owner.name, &declarations, workload, true)
+            {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// The declaration among `declarations` (all in `declaring`) that owns `workload`:
+    /// `Some(Some(spec))` matched, `Some(None)` matched but cannot be lowered to a complete spec
+    /// (fail closed), `None` no match. `shared_only` restricts the match to an exact `Shared`
+    /// derived server (the only kind registered under `default` for another project).
+    fn match_declaration(
+        declaring: &str,
+        declarations: &[boatramp_core::compute::ApplyDatabase],
+        workload: &str,
+        shared_only: bool,
+    ) -> Option<Option<ManagedDbSpec>> {
+        for apply_db in declarations {
+            let derived = crate::managed_db_declare::derived_workload(declaring, &apply_db.name);
+            let lowered = crate::managed_db_declare::lower(declaring, apply_db);
+            let shared = matches!(lowered.tenant, crate::config::TenantIsolation::Shared);
             // Exact (Shared / default Single) or a non-default `Single` per-tenant
             // `<derived>-<ident>` (gate the prefix match on `Single`, like `resolve_static`
             // — a `Shared` server never spawns a `-suffixed` per-tenant workload).
-            let is_match = workload == derived
-                || (matches!(lowered.tenant, crate::config::TenantIsolation::Single)
-                    && workload
-                        .strip_prefix(derived.as_str())
-                        .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1));
+            let is_match = if shared_only {
+                shared && workload == derived
+            } else {
+                workload == derived
+                    || (matches!(lowered.tenant, crate::config::TenantIsolation::Single)
+                        && workload
+                            .strip_prefix(derived.as_str())
+                            .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1))
+            };
             if !is_match {
                 continue;
             }
@@ -1737,9 +1778,9 @@ impl ManagedDbEnv {
             ) else {
                 // A declaration we can't lower to a complete spec — fail closed (empty env),
                 // never a partial/blank credential launch.
-                return None;
+                return Some(None);
             };
-            return Some(ManagedDbSpec {
+            return Some(Some(ManagedDbSpec {
                 kind,
                 database,
                 user,
@@ -1748,7 +1789,7 @@ impl ManagedDbEnv {
                 // can create the allowlisted ones (cap-req #28 B3).
                 extensions: apply_db.extensions.clone(),
                 rls_session: lowered.rls_session,
-            });
+            }));
         }
         None
     }
@@ -5775,6 +5816,49 @@ mod tests {
         );
 
         println!("APPLIED-DB SERVER-INIT ENV RESOLVED");
+    }
+
+    /// A `Shared` db declared in a NON-default project registers its server under the reserved
+    /// `default` project; its server-init env must still resolve (from the declaring project's
+    /// record) — before, the lookup searched only `default`'s declarations, so the server got an
+    /// EMPTY env and never initialized. A `Single` declaration's bare derived name under `default`
+    /// must NOT match (only a `Shared` server is registered there for another project).
+    #[tokio::test]
+    async fn managed_db_env_resolves_a_shared_db_declared_in_another_project() {
+        use boatramp_core::compute::ApplyDatabaseTenant;
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, crate::managed_sql::TEST_PROJECTS).await;
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let creds = ManagedSqlCredentials::new(kv.clone(), Arc::new(ReverseEnvelope));
+        deploy
+            .set_project_database(
+                ProjectRef::new("acme"),
+                &applied_pg("shareddb").with_tenant(ApplyDatabaseTenant::Shared),
+            )
+            .await
+            .unwrap();
+        deploy
+            .set_project_database(ProjectRef::new("acme"), &applied_pg("singledb"))
+            .await
+            .unwrap();
+        let env = ManagedDbEnv::from_config(
+            &BTreeMap::new(),
+            creds,
+            ManagedDbPrivilege::default(),
+            deploy.clone(),
+            std::collections::BTreeSet::new(),
+        );
+        let server = crate::managed_db_declare::derived_workload("acme", "shareddb");
+        let e = env.managed_db_env("default", &server).await;
+        assert!(
+            e.contains(&("POSTGRES_USER".into(), "shareddb".into()))
+                && e.iter()
+                    .any(|(k, v)| k == "POSTGRES_PASSWORD" && v.len() == 64),
+            "a Shared server declared in another project gets its init env: {e:?}"
+        );
+        // A Single declaration's bare derived name is never a `default`-registered server.
+        let single = crate::managed_db_declare::derived_workload("acme", "singledb");
+        assert!(env.managed_db_env("default", &single).await.is_empty());
     }
 
     /// L3: when one `Single` compute base (`pg`) is a `-`-prefix of another
