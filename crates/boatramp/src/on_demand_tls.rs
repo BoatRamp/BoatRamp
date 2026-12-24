@@ -562,8 +562,10 @@ impl OnDemandIssuer {
             // on a name the leader serves statically means the nodes' `--acme-domain` sets differ.
             if self.is_excluded(sni) {
                 self.cache.remove_issued(sni);
+                // Every node says so (a follower excluding it while the leader serves it on demand
+                // means the leader keeps renewing over this node's static cert).
+                tracing::warn!(target: "boatramp::acme", %sni, leader = (self.is_leader)(), "found an on-demand claim on a name this node serves from its static set or a cert source; keep `--acme-domain` and `[serve.cert_sources]` identical on every cluster node");
                 if (self.is_leader)() {
-                    tracing::warn!(target: "boatramp::acme", %sni, "dropping an on-demand claim on a name this node serves from its static set or a cert source; keep `--acme-domain` and `[serve.cert_sources]` identical on every cluster node");
                     let _ = self
                         .certreq_kv
                         .delete(&format!("{OWNED_PREFIX}{sni}"))
