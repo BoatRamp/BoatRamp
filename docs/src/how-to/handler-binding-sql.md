@@ -384,10 +384,15 @@ redelivers.
 lost — boatramp never hides this. The failure is logged at `ERROR`, counted on the component's
 `commit_failed` stat (watch it: every nonzero value is a lost write), and for a consumer / session /
 tcp handler the invocation is **failed** so the message redelivers rather than being acked as done.
-The one case it cannot fully recover is a `wasi:http` handler whose response head is already on the
-wire when the commit fails — there the `200` cannot be un-sent, so the failure is logged and metered
-but the client may have seen success. Keep commit-critical work on the consumer path when you need
-that guarantee.
+
+A **`wasi:http` handler that was granted SQL** is answered only **after** its transaction has
+committed: the host holds the response (buffering a body of up to 4 MiB) until the guest is done and
+the commit has run. So a client that received the response — say a `201 Created` — always reads its
+own write on the next request, and a commit that fails turns the response into a `500` instead of the
+handler's success. The one case it cannot recover is a response that is already on the wire when
+the commit runs: a streaming handler, or a body larger than 4 MiB. There the failure is logged and
+metered, but the client may have seen success. Keep commit-critical work off those paths (or on the
+consumer path) when you need that guarantee.
 
 > **At-least-once on a commit failure — it can double-apply.** The rollback-on-`Err` path above
 > leaves no rows behind, but a redelivery caused by a *commit failure* is **at-least-once** and can

@@ -533,8 +533,9 @@ pub enum HandlerError {
     /// 500-class, so an operator can tell a lost write apart from a crash: on the consumer / session /
     /// tcp lanes this fails the invocation (the message / inbound work redelivers), and on every lane
     /// the per-component `commit_failed` stat + an `ERROR` log fire. The carried string is the
-    /// host-formatted commit error (never guest text). (The `wasi:http` lane cannot surface this as a
-    /// status — its response head is already produced via the out-param — so it logs + meters only.)
+    /// host-formatted commit error (never guest text). (The `wasi:http` lane answers a held response
+    /// with a `500` instead; a response already on the wire — the streaming lane, or a body over the
+    /// commit-gate buffer — can only be logged + metered.)
     #[error("sql commit failed after a clean handler return (writes were not persisted): {0}")]
     CommitFailed(String),
     /// An internal engine error.
@@ -2771,8 +2772,8 @@ impl HandlerEngine {
     /// logged every commit/rollback error at `ERROR` with context); this only decides the invocation
     /// OUTCOME and bumps the per-component `commit_failed` data-integrity metric. Shared by every
     /// commit-on-success lane so a lost write is handled identically on all of them (the `wasi:http`
-    /// lane is the one exception — its response is already produced via the out-param, so it meters
-    /// the failure inline instead of returning it). A rollback outcome is never passed here: a failed
+    /// lane is the one exception — it meters the failure inline and, for a response it is still
+    /// holding, answers `500`; see `commit_gated_response`). A rollback outcome is never passed here: a failed
     /// rollback is logged inside `finalize` and cannot change an already-failing invocation.
     #[cfg(feature = "sql")]
     fn commit_outcome(
@@ -5022,6 +5023,11 @@ impl HandlerEngine {
         // The `Store` moves into the drive task below, so grab a clone of the OOM flag now to read
         // back after a trap (the moved store is otherwise unreachable from here).
         let oom_flag = store.data().oom_flag();
+        // Read-after-write (`commit_gated_response`): an invocation granted SQL commits its
+        // transaction only once the guest is done, AFTER the response head exists. Hold its response
+        // until that commit has run, so a client never sees its `201` before the write is visible.
+        #[cfg(feature = "sql")]
+        let gate_on_commit = store.data().sql.has_backends();
 
         // A post-response COMMIT failure (below) can't un-send the already-produced response, so it
         // is metered rather than returned — clone the per-component stat handle + hash INTO the task.
@@ -5041,21 +5047,27 @@ impl HandlerEngine {
             // body): commit when the guest did not trap, roll back otherwise. The outcome is NEVER
             // swallowed — `finalize` logs every commit/rollback failure at ERROR with context.
             //
-            // KNOWN LIMITATION (documented): unlike the consumer/session/tcp lanes, the `wasi:http`
-            // lane cannot turn a commit failure into a `500`. The response head is produced via the
-            // out-param DURING `call_handle` and has already been handed to the caller (see
-            // `receiver.await` below) — often already on the wire — by the time this runs. So a
-            // commit failure after a successful handler is logged (in `finalize`) AND recorded on the
-            // per-component `commit_failed` data-integrity metric (the alertable signal for a silent
-            // lost write); it is never silently reported as a clean `200`-with-lost-write beyond that.
+            // A failed commit is always logged (in `finalize`) AND recorded on the per-component
+            // `commit_failed` data-integrity metric (the alertable signal for a lost write). Only a
+            // response that has already been handed on — the streaming lane, or a body larger than
+            // the commit-gate buffer — cannot be turned into a `500` any more: its head was produced
+            // via the out-param DURING `call_handle` and may already be on the wire.
+            //
+            // A response held by `commit_gated_response` (an invocation granted SQL, non-streaming)
+            // is NOT on the wire yet, so there the failed commit becomes a `500` instead (the task
+            // reports it as its second value).
             #[cfg(feature = "sql")]
-            {
+            let commit_failed = {
                 let committing = result.is_ok();
-                if store.data_mut().sql.finalize(committing).await.is_err() && committing {
+                let failed = store.data_mut().sql.finalize(committing).await.is_err() && committing;
+                if failed {
                     commit_stats.record_commit_failed(&commit_hash);
                 }
-            }
-            result
+                failed
+            };
+            #[cfg(not(feature = "sql"))]
+            let commit_failed = false;
+            (result, commit_failed)
         });
 
         match receiver.await {
@@ -5081,8 +5093,14 @@ impl HandlerEngine {
                     );
                     Ok((response, timing))
                 } else {
-                    // Non-streaming lanes: any (short) body keeps streaming on the detached `task`;
-                    // the borrowed permit + `_cguard` drop at serve-scope end as before.
+                    // Non-streaming lanes: an invocation that may have written SQL is answered only
+                    // once its transaction has committed (read-after-write). Otherwise any (short)
+                    // body keeps streaming on the detached `task`. The borrowed permit + `_cguard`
+                    // drop at serve-scope end, so a held response still occupies its lane slot.
+                    #[cfg(feature = "sql")]
+                    if gate_on_commit {
+                        return Ok((commit_gated_response(response, task).await, timing));
+                    }
                     Ok((response, timing))
                 }
             }
@@ -5090,11 +5108,110 @@ impl HandlerEngine {
             Ok(Err(code)) => Err(HandlerError::Trap(format!("{code:?}"))),
             // Sender dropped before a response — the guest trapped/returned first.
             Err(_) => match task.await {
-                Ok(Ok(())) => Err(HandlerError::NoResponse),
-                Ok(Err(trap)) => Err(classify(&trap, oom_flag.load(Ordering::Relaxed))),
+                Ok((Ok(()), _)) => Err(HandlerError::NoResponse),
+                Ok((Err(trap), _)) => Err(classify(&trap, oom_flag.load(Ordering::Relaxed))),
                 Err(join) => Err(HandlerError::Internal(join.to_string())),
             },
         }
+    }
+}
+
+/// How much of a non-streaming response body [`commit_gated_response`] buffers while it waits for the
+/// guest's SQL commit. A body that outgrows it is streamed on without the hold (the guest may be
+/// blocked writing it, so waiting would deadlock); such a response is large by nature, not the
+/// write-then-read shape the hold exists for.
+#[cfg(feature = "sql")]
+const COMMIT_GATE_MAX_BUFFER: usize = 4 * 1024 * 1024;
+
+/// Read-after-write for the `wasi:http` lane. The guest produces its response head (and usually its
+/// whole body) BEFORE it returns, and the invocation's SQL transaction commits only after it returns
+/// (`finalize` in the drive task). Handing the response straight back would let a client that got
+/// `201 Created` issue its next request before that write was committed, and read stale data (a
+/// nightly CI run caught exactly that: an order created, then intermittently missing).
+///
+/// So this drains the body (bounded by [`COMMIT_GATE_MAX_BUFFER`]) — which lets a guest blocked on
+/// writing it finish — waits for the drive task, which returns only after the commit or rollback has
+/// run, then returns the response with the buffered body. A body over the bound, or one that fails
+/// mid-stream, is passed on as it is, without the hold.
+#[cfg(feature = "sql")]
+async fn commit_gated_response<T>(
+    response: http::Response<HyperOutgoingBody>,
+    task: tokio::task::JoinHandle<(T, bool)>,
+) -> http::Response<HyperOutgoingBody> {
+    let (parts, mut body) = response.into_parts();
+    let mut frames: Vec<Frame<Bytes>> = Vec::new();
+    let mut buffered = 0usize;
+    loop {
+        match body.frame().await {
+            // The body is complete: wait for the guest (and so its commit), then answer.
+            None => break,
+            Some(Ok(frame)) => {
+                buffered = buffered.saturating_add(frame.data_ref().map_or(0, Bytes::len));
+                frames.push(frame);
+                if buffered > COMMIT_GATE_MAX_BUFFER {
+                    tracing::debug!(
+                        target: "boatramp::handler",
+                        buffered,
+                        "response body exceeds the commit-gate buffer; streaming it without waiting \
+                         for the SQL commit"
+                    );
+                    return http::Response::from_parts(parts, replay_then(frames, Some(body)));
+                }
+            }
+            Some(Err(e)) => {
+                let mut out = replay(frames);
+                out.push(Err(e));
+                return http::Response::from_parts(
+                    parts,
+                    http_body_util::StreamBody::new(futures::stream::iter(out)).boxed_unsync(),
+                );
+            }
+        }
+    }
+    // The task ends after `finalize`, which has already logged + metered its outcome. A failed
+    // commit means the writes this response reports were LOST; the response is not on the wire yet,
+    // so answer `500` instead of reporting success.
+    if let Ok((_, true)) = task.await {
+        return commit_failed_response();
+    }
+    http::Response::from_parts(parts, replay_then(frames, None))
+}
+
+/// The answer for a request whose SQL transaction failed to commit after the handler responded: its
+/// writes were lost, so the handler's own response (likely a success) must not be sent.
+#[cfg(feature = "sql")]
+fn commit_failed_response() -> http::Response<HyperOutgoingBody> {
+    let body = http_body_util::Full::new(Bytes::from_static(
+        b"internal error: the request's database writes could not be committed\n",
+    ))
+    .map_err(|never| match never {})
+    .boxed_unsync();
+    let mut response = http::Response::new(body);
+    *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+/// The buffered frames as body items.
+#[cfg(feature = "sql")]
+fn replay(frames: Vec<Frame<Bytes>>) -> Vec<Result<Frame<Bytes>, wasmtime_wasi_http::Error>> {
+    frames.into_iter().map(Ok).collect()
+}
+
+/// A body that replays `frames`, then (if given) continues with the rest of `rest`.
+#[cfg(feature = "sql")]
+fn replay_then(frames: Vec<Frame<Bytes>>, rest: Option<HyperOutgoingBody>) -> HyperOutgoingBody {
+    use futures::StreamExt;
+    let head = futures::stream::iter(replay(frames));
+    match rest {
+        Some(rest) => {
+            http_body_util::StreamBody::new(head.chain(http_body_util::BodyStream::new(rest)))
+                .boxed_unsync()
+        }
+        None => http_body_util::StreamBody::new(head).boxed_unsync(),
     }
 }
 

@@ -1300,11 +1300,11 @@ async fn warm_floor_pins_against_capacity_pressure() {
     );
 }
 
-/// The HTTP lane's post-response commit-failure path: a handler writes a row and responds `200`,
-/// but the COMMIT then fails. The lane cannot un-send the `200` (its response head is produced via
-/// the out-param before finalize — the documented known limitation), but it must NOT swallow the
-/// lost write: `finalize` logs it at ERROR and the per-component `commit_failed` data-integrity
-/// metric fires, so an operator can alert on silent lost writes.
+/// The HTTP lane's commit path for an invocation granted SQL: the guest produces its response
+/// before it returns, and its transaction commits only after it returns. The lane holds the response
+/// until that commit has run, so (a) a client never sees the response before its write is visible,
+/// and (b) a commit that fails turns the handler's `200` into a `500` (and still logs at ERROR +
+/// bumps the per-component `commit_failed` data-integrity metric).
 #[cfg(feature = "sql")]
 mod sql_commit_failure {
     use super::*;
@@ -1347,7 +1347,7 @@ mod sql_commit_failure {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn http_lane_meters_a_post_response_commit_failure() {
+    async fn http_lane_answers_500_when_the_commit_fails() {
         let engine = engine();
         let hash = "sql-counter-commitfail";
         let backend: Arc<dyn SqlBackend> = Arc::new(FailingCommitBackend);
@@ -1356,9 +1356,12 @@ mod sql_commit_failure {
             .serve(hash, SQL_COUNTER, request(), granted)
             .await
             .expect("the handler serves a response");
-        // The response head is already produced (the known limitation): the handler returned 200.
-        assert_eq!(response.status(), 200);
-        // Drain the body so the detached drive task completes `call_handle` and runs its finalize.
+        // The handler answered 200, but its write was lost: the held response becomes a 500.
+        assert_eq!(
+            response.status(),
+            500,
+            "a failed commit must never be reported as the handler's success"
+        );
         let _ = response.into_body().collect().await;
         // The finalize runs on the detached drive task; poll the metric until it lands.
         let mut failures = 0;
@@ -1378,6 +1381,73 @@ mod sql_commit_failure {
         assert_eq!(
             failures, 1,
             "the lost commit is recorded on the component's commit_failed metric"
+        );
+    }
+
+    /// A backend whose commit takes a while, recording when it has landed.
+    struct SlowCommitBackend {
+        committed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    struct SlowCommitTx {
+        committed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl SqlBackend for SlowCommitBackend {
+        async fn begin(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
+            Ok(Box::new(SlowCommitTx {
+                committed: self.committed.clone(),
+            }))
+        }
+    }
+    #[async_trait]
+    impl SqlTransaction for SlowCommitTx {
+        async fn query(&mut self, _sql: &str, _p: &[SqlValue]) -> Result<SqlRows, SqlError> {
+            Ok(SqlRows {
+                columns: vec!["count".into()],
+                rows: vec![vec![SqlValue::Integer(1)]],
+            })
+        }
+        async fn execute(&mut self, _sql: &str, _p: &[SqlValue]) -> Result<u64, SqlError> {
+            Ok(1)
+        }
+        async fn commit(self: Box<Self>) -> Result<(), SqlError> {
+            // Long enough that a response handed back before the commit is caught every time.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            self.committed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn rollback(self: Box<Self>) -> Result<(), SqlError> {
+            Ok(())
+        }
+    }
+
+    /// Read-after-write: by the time `serve` hands back the response of an invocation that wrote
+    /// SQL, its transaction has committed — a client can never see `201 Created` and then miss its
+    /// own write on the next request (the race a nightly run caught as an intermittently missing
+    /// order). Deterministic: the commit takes 300 ms, so an early hand-back is always observed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_lane_responds_only_after_the_commit_has_landed() {
+        let engine = engine();
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend: Arc<dyn SqlBackend> = Arc::new(SlowCommitBackend {
+            committed: committed.clone(),
+        });
+        let granted = Bindings::new("blog").with_sql("", backend);
+        let response = engine
+            .serve("sql-counter-slowcommit", SQL_COUNTER, request(), granted)
+            .await
+            .expect("the handler serves a response");
+        assert!(
+            committed.load(std::sync::atomic::Ordering::SeqCst),
+            "the response was handed back before the invocation's SQL commit had run"
+        );
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            !body.is_empty(),
+            "the buffered body is passed through intact"
         );
     }
 }

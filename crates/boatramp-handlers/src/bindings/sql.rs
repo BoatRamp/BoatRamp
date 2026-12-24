@@ -79,6 +79,13 @@ impl SqlSession {
         }
     }
 
+    /// Whether this invocation was granted any SQL database (so it may open a transaction that only
+    /// commits when the guest is done). The `wasi:http` lane holds such an invocation's response until
+    /// that commit has run, so a client never reads before its own write is visible.
+    pub fn has_backends(&self) -> bool {
+        !self.backends.is_empty()
+    }
+
     /// Set the host-resolved tenancy for this invocation (see [`crate::tenant::HostTenancy`]).
     #[must_use]
     pub fn with_tenancy(mut self, tenancy: Option<crate::tenant::HostTenancy>) -> Self {
@@ -358,8 +365,9 @@ impl SqlSession {
     /// failure never leaves a sibling transaction dangling). A failed **commit** (`commit == true`)
     /// means the invocation's SQL writes were **LOST**: the caller MUST turn it into a failed
     /// invocation — a consumer NACKs / redelivers (eventually dead-letters), a session / tcp handler
-    /// fails, the world lane returns [`HandlerError::CommitFailed`]; only the `wasi:http` lane cannot
-    /// (its response head is already produced via the out-param — it logs + meters instead). A failed
+    /// fails, the world lane returns [`HandlerError::CommitFailed`]; the `wasi:http` lane answers the
+    /// response it is holding with a `500` (only a response already on the wire — streaming, or a
+    /// body over the commit-gate buffer — is logged + metered alone). A failed
     /// **rollback** (`commit == false`) is logged for the operator, but the invocation is already
     /// failing, so there is nothing further to decide.
     ///
