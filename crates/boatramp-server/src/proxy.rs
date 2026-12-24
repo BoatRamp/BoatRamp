@@ -1822,7 +1822,11 @@ impl ReadinessWatch {
                         }
                     }
                     Err(err) => {
-                        tracing::warn!(%err, workload = %replica.workload, "readiness watch: could not mark a replica ready")
+                        tracing::warn!(
+                            %err,
+                            workload = %replica.workload,
+                            "readiness watch: could not mark a replica ready"
+                        );
                     }
                 }
             }
