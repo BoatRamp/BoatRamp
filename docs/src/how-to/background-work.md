@@ -144,18 +144,24 @@ onto the bus without writing a consumer, deploy a function whose webhook
 bus and returns `202` — no code runs — and consumer groups process it like any
 other event:
 
-```sh
-BOATRAMP_STRIPE_SECRET=… boatramp function deploy stripe-events \
+```console
+$ boatramp secrets set stripe-secret --stdin < stripe-secret.txt   # sealed in the project
+$ boatramp function deploy stripe-events \
     --component ./noop.wasm \
-    --webhook-secret-env BOATRAMP_STRIPE_SECRET \
+    --webhook-secret-env boatramp:stripe-secret \
+    --webhook-timestamp-tolerance-secs 300 \
     --webhook-publish payments.event
 ```
 
-Callers `POST /_webhooks/stripe-events` with the signature header, and a verified
-event lands on `bus:payments.event`. It stays **deny-by-default** — no secret ⇒
-`503`, a missing or wrong signature ⇒ `401`, an oversize body ⇒ `413` — so a
-spoofed post never reaches the bus. (The `--component` is still required today but
-is never run for a publishing webhook.) For the signature scheme, see
+The secret is a **reference** to a project secret (`boatramp:<name>`), never the value,
+and it is resolved on the server; a host environment variable would read the operator's
+environment and is refused on a multi-tenant node. Callers `POST /_webhooks/stripe-events`
+with the signature and timestamp headers, and a verified event lands on
+`bus:payments.event`. It stays **deny-by-default**: a missing or wrong signature, a
+timestamp outside the 300-second window, or a secret that is unset or not permitted all
+answer the same `401`, and an oversize body answers `413`, so a spoofed or replayed post
+never reaches the bus. (The `--component` is still required today but is never run for
+a publishing webhook.) For the signature scheme and replay protection, see
 [signed webhooks](./functions.md#signed-webhooks).
 
 ## Declare a cron

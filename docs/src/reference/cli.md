@@ -460,7 +460,7 @@ sub-actions also read `--site`.
 | --- | --- |
 | `ls [--site <s>]` | List functions (optionally for one site). |
 | `get <site>/<name>` | Show one function by its `<site>/<name>`. |
-| `deploy <name> <wasm> [--substrate wasm\|microvm\|container] [--webhook-secret-env <var>] [--webhook-ingress-topic <t>]` | Deploy a version of a function from a component `.wasm` (uploaded as a blob). |
+| `deploy <name> --component <wasm> [--runtime wasm\|microvm\|container] [--webhook-secret-env <ref>] [--webhook-timestamp-tolerance-secs <n>] [--webhook-publish <topic>] [--grant-trigger <kind[:target]>]…` | Deploy a version of a function from a component `.wasm` (uploaded as a blob). `<ref>` names the webhook secret, never its value: `boatramp:<name>` (a project secret; the multi-tenant-safe form). See [signed webhooks](../how-to/functions.md#signed-webhooks). |
 | `rollback <name> --to <version>` | Roll a function's active version back to a specific version. |
 | `alias <name> <label> <version>` | Point an alias label (e.g. `prod`, `staging`) at a version. |
 | `rm <name>` | Remove a top-level function. |

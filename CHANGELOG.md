@@ -18,6 +18,22 @@ versions.
   is append-only: already-deployed guests keep working, and a guest that imports it requires a
   0.17-capable host.
 
+- **Guest WIT:** the vendored WASI dependency in the published `boatramp:handlers` WIT moves from
+  `wasi:io@0.2.3` to `wasi:io@0.2.10`, and the vendored `wasi:blobstore` interfaces that use its
+  streams follow. The versions are semver-compatible, so linking is unchanged and existing guests
+  are unaffected; a guest built against the new WIT names `@0.2.10`.
+
+### Breaking changes (operators)
+
+- **The `decl-` trigger-id prefix is reserved for deploy-managed (declared) triggers.** An
+  operator `PUT` or `DELETE` of a trigger whose id starts with `decl-` (`function trigger add` /
+  `rm`, or `/api/functions/<name>/triggers/<id>`) is refused (`400`); rename any such trigger
+  before upgrading.
+
+- **A site route's component that declares triggers is refused at activation.** A site route's
+  triggers are its site config; build the component without `triggers`, or deploy it as a
+  top-level function.
+
 ### Added
 
 - **Handler SDKs (P1): `boatramp-sdk` (Rust) and `@boatramp/sdk` (TypeScript).**
