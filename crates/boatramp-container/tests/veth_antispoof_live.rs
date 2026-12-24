@@ -14,8 +14,8 @@
 //! port instead of a `tap-*`. The frame builders below are copied from that test.
 //!
 //! `#[ignore]`d by default — it needs **root**, `nftables`, `iproute2`, and `CAP_NET_RAW`
-//! (an `AF_PACKET` injector). Wired as a HARD success-marker gate on the KVM/sudo capability
-//! lane (`.github/workflows/capability.yml`). No KVM, no snapshot — only host L2 plumbing.
+//! (an `AF_PACKET` injector). Wired as a HARD success-marker merge gate in the
+//! `native-container-live` NixOS VM check (flake.nix). No KVM, no snapshot — only host L2 plumbing.
 //!
 //! Run locally on a Linux box:
 //! ```text
@@ -192,7 +192,7 @@ fn wait_forwarding(port: &str, budget: Duration) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs root + nftables + CAP_NET_RAW (CI KVM/sudo capability lane)"]
+#[ignore = "needs root + nftables + CAP_NET_RAW (CI native-container-live VM)"]
 async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
     pre_clean();
 
@@ -491,7 +491,7 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
     must("ip", &["link", "del", HOST_VETH]);
     must("ip", &["link", "del", BRIDGE]);
 
-    // SUCCESS MARKER — printed ONLY after every assertion passed. The capability lane greps
+    // SUCCESS MARKER — printed ONLY after every assertion passed. The CI VM gate greps
     // for this exact line to defeat a silent skip (0 tests run / cfg'd out).
     println!(
         "VETH-ANTISPOOF-LIVE-OK: accept==2, all spoof shapes dropped, production filtered \

@@ -459,7 +459,8 @@ jobs:
           # prints `test result: ok`, so require the exact passed-count AND every one of the file's
           # success markers below. (The libsql true-delta + its CHAIN gate are
           # `#[cfg(feature = "sql-delta-libsql")]`, NOT compiled in this `--features project-export`
-          # build, so they are NOT in this count — they gate in capability.yml.)
+          # build, so they are NOT in this count — they gate in ci.yml's `export-import-live` VM
+          # check, which builds the suite with `sql-delta-libsql` and asserts 43 + their markers.)
           grep -qE 'test result: ok\. 41 passed' project-export-live.log \
             || { echo "::error::project export/import live suite did not pass all 41 tests (silent skip or failure?)" >&2; exit 1; }
 

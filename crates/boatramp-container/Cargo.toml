@@ -79,6 +79,10 @@ boatramp-firecracker = { workspace = true, features = ["build"] }
 
 [dev-dependencies]
 serde_json.workspace = true
+# The shared offline-image feed (`boatramp-node/tests/support/offline_images.rs`, included by
+# `container_live`) keys the pre-staged image cache by sha256(ref), hex-encoded.
+sha2.workspace = true
+hex.workspace = true
 # Build an in-memory rootfs blob stream for the `materialize` staging test.
 bytes.workspace = true
 # A temp rootfs dir for the resolv.conf-writer test (`resolvconf`).

@@ -1471,10 +1471,14 @@
           # #7 (project export/import) — the live round-trip test binary, shipped into the
           # `export-import-live` gate VM below (which stands up the DBs + a docker daemon
           # it drives for the ephemeral pg_dump/pg_restore/mysqldump client containers).
+          # `sql-delta-libsql` compiles in the two in-process libsql changeset true-delta gates
+          # (single delta + multi-delta chain, each with its ≥2-site crafted-escape refusal), so
+          # the merge gate runs them too — they are `#[cfg(feature = "sql-delta-libsql")]` and
+          # previously ran only in the disabled capability workflow.
           projectExportTestBin = mkWorkspaceTestBin {
             pname = "boatramp-node-project-export-test";
             package = "boatramp-node";
-            features = "project-export";
+            features = "project-export,sql-delta-libsql";
             testName = "project_export_roundtrip";
           };
 
@@ -1529,6 +1533,38 @@
                 "single_volume_live"
                 "single_reconcile_live"
               ];
+
+          # The native container backend's OWN live seam (boatramp-container `container_live`):
+          # the one-shot `run_ephemeral` engine behind project export/import, the co-located
+          # managed pgvector in both id-mapping modes, and the co-located managed-DB volume
+          # isolation + legacy-adoption + F4 turnkey gates. Shipped into the same
+          # `native-container-live` gate VM (root, a bridge, offline-fed images).
+          containerLiveTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-container-live-test";
+            package = "boatramp-container";
+            features = "";
+            depsName = "boatramp-container-live-test-deps";
+            testName = "container_live";
+          };
+          # Per-port L2/L3 anti-spoof (tenant network isolation on the shared bridge), on a real
+          # kernel with real nftables: the native container backend's veth twin and the VMM
+          # backend's tap twin install the SAME production ruleset and must drop every spoof
+          # shape while accepting exactly the two legitimate frames. Root + nftables + an
+          # AF_PACKET injector (+ /dev/net/tun for the tap) — no KVM, no microVM boot. Shipped
+          # into the same `native-container-live` gate VM.
+          vethAntispoofTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-container-veth-antispoof-test";
+            package = "boatramp-container";
+            features = "";
+            depsName = "boatramp-container-live-test-deps";
+            testName = "veth_antispoof_live";
+          };
+          tapAntispoofTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-firecracker-tap-antispoof-test";
+            package = "boatramp-firecracker";
+            features = "embedded,backend";
+            testName = "antispoof_live";
+          };
 
           # The project-sync blob-transfer robustness gate (a mid-stream 503 ridden past), against a
           # real S3 store — shipped into the `sync-blob-robustness-live` gate VM below.
@@ -2839,7 +2875,8 @@
                 # docker usable for the ephemeral client containers) — a self-skip still prints
                 # `ok`, so require the exact passed count AND every success marker, exactly like
                 # the host-runner job's grep gate.
-                assert re.search(r"test result: ok\. 41 passed", out), "not all 41 tests ran (silent skip?)"
+                # 43 = the 41 `project-export` tests + the 2 `sql-delta-libsql` libsql true-delta gates.
+                assert re.search(r"test result: ok\. 43 passed", out), "not all 43 tests ran (silent skip?)"
                 for marker in [
                     "PROJECT EXPORT ROUNDTRIP OK",
                     "PROJECT EXPORT PG CHUNKED SHADOW OK",
@@ -2857,6 +2894,9 @@
                     "PROJECT EXPORT MYSQL TRUE-DELTA CHAIN OK",
                     "PROJECT EXPORT LIBSQL ROUNDTRIP OK",
                     "PROJECT EXPORT LIBSQL CHUNKED ATOMIC OK",
+                    "PROJECT EXPORT LIBSQL TRUE-DELTA OK",
+                    "PROJECT EXPORT LIBSQL TRUE-DELTA CHAIN OK",
+                    "PROJECT EXPORT CLONE SELF-PROVISION SHARED TENANT OK",
                     "PROJECT EXPORT CROSS-TENANT LEAK GATE OK",
                     "PROJECT SYNC MANAGED PG SHADOW LAND OK",
                     "PROJECT SYNC MANAGED MYSQL SHARED SHADOW LAND OK",
@@ -2938,20 +2978,29 @@
             # network, so the pinned image tarballs are unpacked once at boot (`umoci`, as root, so
             # ownership is the image's) and the tests pre-stage them into the backend's image cache
             # exactly as a completed pull leaves it (`tests/support/offline_images.rs`). kind = "gate":
-            # exact passed counts + every success marker (a self-skip prints `ok` too).
+            # exact passed counts + every success marker (a self-skip prints `ok` too). Also runs
+            # the backend's own `container_live` seam (run_ephemeral, co-located pgvector, managed-DB
+            # volume isolation) and the veth + tap per-port anti-spoof gates — moved here from the
+            # disabled capability workflow.
             native-container-live = vmtest.mkBoatrampVmTest {
               name = "boatramp-native-container-live";
               kind = "gate";
-              # Five serial gates, each allowed 30 min under load: room beyond the 1 h default.
-              globalTimeout = 7200;
+              # Five serial node gates (30 min each under load) + the six-test container_live
+              # battery (60 min): generous hang guards, never a pass/fail bar.
+              globalTimeout = 14400;
               cores = 2;
               memoryMB = 6144;
               services = {
                 services.boatramp.enable = false;
                 # The gates' own bridge + the container traffic on it; nothing else listens.
                 networking.firewall.enable = false;
+                # /dev/net/tun for the tap anti-spoof gate.
+                boot.kernelModules = [ "tun" ];
                 virtualisation.diskSize = 16000;
                 environment.systemPackages = nativeContainerTestBins ++ [
+                  containerLiveTestBin
+                  vethAntispoofTestBin
+                  tapAntispoofTestBin
                   pkgs.postgresql
                   pkgs.iproute2
                   pkgs.nftables
@@ -2993,6 +3042,8 @@
                     }
                     unpack pgvector ${exportImportImages.pgvector} pgvector/pgvector:pg16
                     unpack mysql ${exportImportImages.mysql} mysql:8.0
+                    # container_live's run_ephemeral client image (CONTAINER_EPHEMERAL_IMAGE).
+                    unpack alpine ${exportImportImages.alpine} alpine:3.20
                     rm -rf "$layout"
                   '';
                 };
@@ -3019,30 +3070,53 @@
                     "BOATRAMP_TEST_OFFLINE_IMAGES=/var/lib/offline-images "
                     "RUST_BACKTRACE=1"
                 )
-                gates = {
-                    "tenant_isolation_live": [
+                # (binary, extra args, exact passed count, success markers, timeout seconds)
+                gates = [
+                    # Per-port L2/L3 anti-spoof on the shared bridge (veth = native container
+                    # backend, tap = VMM backend; the SAME production ruleset).
+                    ("veth_antispoof_live", "", 1, ["VETH-ANTISPOOF-LIVE-OK:"], 900),
+                    ("antispoof_live", "", 1, ["ANTISPOOF-LIVE-OK:"], 900),
+                    ("tenant_isolation_live", "", 1, [
                         "TENANT ISOLATION OK: acme reaches acme, acme denied globex",
                         "ADOPTION GUARD OK: a re-created project is refused the previous owner",
                         "INCARNATION GUARD OK: soft-delete re-create, DSN mint and planted credential all refused",
                         "STALE INCARNATION OK: a name re-created by a 0.77 node is refused and resolved without adoption",
-                    ],
-                    "rls_session_live": ["RLS SESSION GUARD OK"],
-                    "rls_session_mysql_live": ["RLS SESSION GUARD OK (mysql)"],
-                    "single_volume_live": ["SINGLE VOLUME ISOLATION OK"],
-                    "single_reconcile_live": ["SINGLE RECONCILE OK:", "SINGLE REPROVISION OK:"],
-                }
+                    ], 1800),
+                    ("rls_session_live", "", 1, ["RLS SESSION GUARD OK"], 1800),
+                    ("rls_session_mysql_live", "", 1, ["RLS SESSION GUARD OK (mysql)"], 1800),
+                    ("single_volume_live", "", 1, ["SINGLE VOLUME ISOLATION OK"], 1800),
+                    ("single_reconcile_live", "", 1, ["SINGLE RECONCILE OK:", "SINGLE REPROVISION OK:"], 1800),
+                    # The backend's own live seam: run_ephemeral (the export/import engine), the
+                    # co-located pgvector in both id-mapping modes, and the co-located managed-DB
+                    # volume isolation / legacy single-claimant adoption / F4 turnkey gates.
+                    ("container_live",
+                     "--exact container_live_run_ephemeral "
+                     "container_live_postgres_from_oci_image container_live_postgres_host_root "
+                     "container_colocated_managed_dbs_get_isolated_volumes "
+                     "container_legacy_data_volume_adopted_only_by_the_claimant "
+                     "container_f4_node_default_pg_adopts_data_colocated_control_fresh",
+                     6, [
+                        "native run_ephemeral OK: streamed stdout + stdin round-trip + non-zero exit code",
+                        "co-located pgvector from an OCI image (rootless):",
+                        "co-located pgvector from an OCI image (host-root):",
+                        "colocated isolation OK:",
+                        "legacy single-claimant adoption + refuse-on-unproven OK",
+                        "F4 turnkey OK:",
+                    ], 3600),
+                ]
                 # Run EVERY gate before asserting (no fail-fast): one failing gate never hides
                 # another's result.
                 failures = []
-                for binary, markers in gates.items():
+                for binary, args, count, markers, budget in gates:
                     status, out = machine.execute(
-                        f"{env} {binary} --ignored --test-threads=1 --nocapture 2>&1",
-                        timeout=1800,
+                        f"{env} CONTAINER_EPHEMERAL_IMAGE=alpine:3.20 "
+                        f"{binary} --ignored --test-threads=1 --nocapture {args} 2>&1",
+                        timeout=budget,
                     )
                     print(f"===== {binary} (exit {status}) =====")
                     print(out)
-                    if status != 0 or not re.search(r"test result: ok\. 1 passed", out):
-                        failures.append(f"{binary}: did not pass its one test (exit {status}; silent skip?)")
+                    if status != 0 or not re.search(rf"test result: ok\. {count} passed", out):
+                        failures.append(f"{binary}: did not pass all {count} test(s) (exit {status}; silent skip?)")
                     for marker in markers:
                         if marker not in out:
                             failures.append(f"{binary}: missing success marker: {marker}")
