@@ -3707,7 +3707,11 @@
                   dockerComputeNetTestBin
                   dockerSingleReconcileTestBin
                   pkgs.skopeo
+                  # The inter-network guard gate installs and flushes nftables tables.
+                  pkgs.nftables
                 ];
+                # The guard gate's stand-in binding shim on the host (a container must reach it).
+                networking.firewall.allowedTCPPorts = [ 18093 ];
                 systemd.services.seed-registry = {
                   wantedBy = [ "multi-user.target" ];
                   after = [ "docker-registry.service" ];
@@ -3806,6 +3810,22 @@
                 )
                 assert "DOCKER SINGLE REPROVISION OK:" in out, (
                     "docker managed-DB drop/re-provision never reached its marker"
+                )
+
+                # 7) LAST (it flushes the host's whole nftables ruleset, Docker's own rules
+                # included): boatramp's inter-network guard keeps two projects apart after the
+                # flush, back within one tick, same-project and container->host reach unaffected.
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER_GUARD=1 BOATRAMP_TEST_SHIM_PORT=18093 docker_live "
+                    "docker_network_guard --ignored --test-threads=1 --nocapture 2>&1",
+                    timeout=600,
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 1 passed", out), (
+                    "docker inter-network guard gate did not pass (a failure or silent skip)"
+                )
+                assert "DOCKER NETWORK GUARD OK" in out, (
+                    "docker inter-network guard never reached its marker"
                 )
               '';
             };

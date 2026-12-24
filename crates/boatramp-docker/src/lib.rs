@@ -234,6 +234,28 @@ pub struct DockerBackend {
     /// (System·Admin config) by [`Self::with_per_project_redaction_override`]. Composed with
     /// the node default + the per-project preference in [`boatramp_guestlog::should_redact`].
     allow_per_project_redaction_override: bool,
+    /// Whether the inter-network guard ([`NETWORK_GUARD_TABLE`]) is REQUIRED (the
+    /// `multi-tenant` posture): a launch is refused while it cannot be installed. Otherwise a
+    /// failure is only warned about.
+    network_guard_required: bool,
+    /// The guard script last applied (an unchanged guard is only re-verified, not re-created);
+    /// also serializes render + apply.
+    network_guard: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
+}
+
+/// The boatramp-owned nftables table on the docker host that keeps boatramp's docker networks
+/// apart even when Docker's own isolation rules are gone (a firewall reload or `nft flush
+/// ruleset` removes them until dockerd restarts): no new connection is forwarded from one
+/// boatramp network's bridge to another's. See [`network_guard_ruleset`].
+pub const NETWORK_GUARD_TABLE: &str = "boatramp_dkr_guard";
+
+/// Why the inter-network guard is not in force.
+#[derive(Debug)]
+enum GuardError {
+    /// The daemon's bridges are not interfaces on this host (a remote daemon).
+    Remote,
+    /// It could not be listed or installed (no `nft`, no `CAP_NET_ADMIN`, …).
+    Failed(String),
 }
 
 impl DockerBackend {
@@ -253,6 +275,8 @@ impl DockerBackend {
             ephemeral_timeout: EPHEMERAL_RUN_TIMEOUT,
             redact_guest_log_secrets: true,
             allow_per_project_redaction_override: false,
+            network_guard_required: false,
+            network_guard: std::sync::Arc::default(),
         })
     }
 
@@ -269,6 +293,120 @@ impl DockerBackend {
             ephemeral_timeout: EPHEMERAL_RUN_TIMEOUT,
             redact_guest_log_secrets: true,
             allow_per_project_redaction_override: false,
+            network_guard_required: false,
+            network_guard: std::sync::Arc::default(),
+        }
+    }
+
+    /// Require the inter-network guard (the `multi-tenant` posture): refuse a launch while it
+    /// cannot be installed on the docker host (no `nft` / `CAP_NET_ADMIN`, or a remote daemon
+    /// whose bridges are not local interfaces). Without it, a failure is warned about.
+    #[must_use]
+    pub fn with_network_guard_required(mut self, required: bool) -> Self {
+        self.network_guard_required = required;
+        self
+    }
+
+    /// The Linux bridge interface of every docker network boatramp owns (labelled
+    /// `boatramp.managed=true`): its scoped bridge name, or docker's `br-<id12>` for a network
+    /// created without one.
+    async fn owned_bridges(&self) -> Result<std::collections::BTreeSet<String>, String> {
+        let nets = self
+            .docker
+            .list_networks(Some(bollard::network::ListNetworksOptions::<String> {
+                filters: HashMap::from([(
+                    "label".to_string(),
+                    vec!["boatramp.managed=true".to_string()],
+                )]),
+            }))
+            .await
+            .map_err(|e| format!("list boatramp networks: {e}"))?;
+        Ok(nets
+            .iter()
+            .filter(|n| n.driver.as_deref().is_none_or(|d| d == "bridge"))
+            .filter_map(network_bridge_name)
+            .collect())
+    }
+
+    /// Install (or re-verify) the inter-network guard for the networks boatramp owns now.
+    async fn refresh_network_guard(&self) -> Result<(), GuardError> {
+        let mut applied = self.network_guard.lock().await;
+        let bridges = self.owned_bridges().await.map_err(GuardError::Failed)?;
+        if bridges.is_empty() {
+            return Ok(()); // no boatramp network yet: nothing to keep apart
+        }
+        if !cfg!(target_os = "linux") {
+            return Err(GuardError::Remote);
+        }
+        let local = |b: &String| Path::new("/sys/class/net").join(b).exists();
+        if !bridges.iter().any(local) {
+            return Err(GuardError::Remote);
+        }
+        if let Some(b) = bridges.iter().find(|b| !local(b)) {
+            return Err(GuardError::Failed(format!(
+                "bridge {b} of a boatramp network is not an interface on this host"
+            )));
+        }
+        let script = network_guard_ruleset(&bridges);
+        if applied.as_deref() == Some(script.as_str()) {
+            if nft_in_force(&script).await {
+                return Ok(());
+            }
+            boatramp_core::compute::isolation_metrics::inc(
+                &boatramp_core::compute::isolation_metrics::REAPPLIED_AFTER_WIPE,
+            );
+            tracing::error!(
+                "docker: the inter-network guard is no longer in force (a firewall reload or \
+                 `nft flush ruleset`?); re-applying"
+            );
+        }
+        let result = run_nft_script(script.clone()).await;
+        *applied = result.is_ok().then_some(script);
+        if result.is_err() {
+            boatramp_core::compute::isolation_metrics::inc(
+                &boatramp_core::compute::isolation_metrics::APPLY_FAILURES,
+            );
+        }
+        result.map_err(GuardError::Failed)
+    }
+
+    /// Bring the inter-network guard into force. Under the required posture a failure is an
+    /// error (the caller refuses the launch); otherwise it is logged and the launch proceeds.
+    async fn enforce_network_guard(&self) -> Result<(), BackendError> {
+        match self.refresh_network_guard().await {
+            Ok(()) => Ok(()),
+            // A daemon on another host (or Docker Desktop's VM): its bridges are not ours to
+            // firewall — that host's firewall is the operator's. Said once, never refused.
+            Err(GuardError::Remote) => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        "docker: the daemon is not on this host, so boatramp cannot install the \
+                         inter-network guard there; keep that host's firewall from flushing \
+                         Docker's rules"
+                    );
+                }
+                Ok(())
+            }
+            Err(GuardError::Failed(e)) if self.network_guard_required => {
+                Err(BackendError::Launch(format!(
+                    "the inter-network guard is required under the multi-tenant posture but \
+                     cannot be installed (nft and CAP_NET_ADMIN on the docker host): {e}"
+                )))
+            }
+            Err(GuardError::Failed(e)) => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        %e,
+                        "docker: running without the inter-network guard (single-tenant); \
+                         projects' networks stay apart only while Docker's own rules are in place"
+                    );
+                }
+                Ok(())
+            }
         }
     }
 
@@ -626,6 +764,114 @@ fn classify_project_network(net: &Network, expected: &str) -> ProjectNetworkBrid
         Some(containers) if containers.is_empty() => ProjectNetworkBridge::UnscopedEmpty,
         Some(_) => ProjectNetworkBridge::UnscopedOccupied,
     }
+}
+
+/// The Linux bridge interface of docker network `net`: its [`BRIDGE_NAME_OPT`], or docker's
+/// auto-generated `br-<first 12 hex of the id>`.
+fn network_bridge_name(net: &Network) -> Option<String> {
+    if let Some(name) = net
+        .options
+        .as_ref()
+        .and_then(|o| o.get(BRIDGE_NAME_OPT))
+        .filter(|n| !n.is_empty())
+    {
+        return Some(name.clone());
+    }
+    let id = net.id.as_deref()?;
+    (id.len() >= 12).then(|| format!("br-{}", &id[..12]))
+}
+
+/// The inter-network guard for boatramp's network `bridges` ([`NETWORK_GUARD_TABLE`], swapped
+/// atomically): a forwarded packet from one of these bridges to ANOTHER of them is dropped unless
+/// it belongs to an established connection. Traffic within one bridge (seen here when
+/// `br_netfilter` passes bridged frames to the IP hooks), to the host itself (the binding shims —
+/// input, not forward), and to or from any other interface (egress, docker's own networks) is not
+/// touched.
+fn network_guard_ruleset(bridges: &std::collections::BTreeSet<String>) -> String {
+    let clean = |b: &str| -> String {
+        b.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect()
+    };
+    let names: Vec<String> = bridges
+        .iter()
+        .map(|b| format!("\"{}\"", clean(b)))
+        .collect();
+    let set = if names.is_empty() {
+        "    set nets { type ifname; }\n".to_string()
+    } else {
+        format!(
+            "    set nets {{ type ifname; elements = {{ {} }}; }}\n",
+            names.join(", ")
+        )
+    };
+    let mut chain = String::from("        type filter hook forward priority -1; policy accept;\n");
+    for name in &names {
+        chain.push_str(&format!("        iifname {name} oifname {name} accept\n"));
+    }
+    chain.push_str("        iifname @nets oifname @nets ct state established,related accept\n");
+    chain.push_str("        iifname @nets oifname @nets counter drop\n");
+    let script = format!(
+        "table inet {NETWORK_GUARD_TABLE}\n\
+         delete table inet {NETWORK_GUARD_TABLE}\n\
+         table inet {NETWORK_GUARD_TABLE} {{\n{set}    chain guard_forward {{\n{chain}    }}\n}}\n"
+    );
+    boatramp_core::compute::nft_generation::stamp_generation(&script, NETWORK_GUARD_TABLE, "inet")
+}
+
+/// Whether the guard `script` is installed as applied (marker + every rule).
+async fn nft_in_force(script: &str) -> bool {
+    let script = script.to_string();
+    tokio::task::spawn_blocking(move || {
+        boatramp_core::compute::nft_generation::in_force(
+            &script,
+            "inet",
+            NETWORK_GUARD_TABLE,
+            |args| {
+                std::process::Command::new("nft")
+                    .args(args)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            },
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Apply `script` with `nft -f -` (one atomic transaction).
+async fn run_nft_script(script: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut child = std::process::Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("run nft: {e}"))?;
+        child
+            .stdin
+            .take()
+            .ok_or("nft stdin")?
+            .write_all(script.as_bytes())
+            .map_err(|e| format!("write the nft script: {e}"))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait for nft: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "nft: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    })
+    .await
+    .map_err(|e| format!("nft task: {e}"))?
 }
 
 /// Container name for a workload replica (`boatramp-<id>`), where the id is
@@ -1383,6 +1629,11 @@ impl ComputeBackend for DockerBackend {
             )
             .await
             .map_err(|e| BackendError::Launch(format!("create {name}: {e}")))?;
+        // Its network may be new: the guard covers it before the container runs.
+        if let Err(e) = self.enforce_network_guard().await {
+            self.force_remove_container(&name).await;
+            return Err(e);
+        }
         self.docker
             .start_container::<String>(&created.id, None)
             .await
@@ -1463,6 +1714,15 @@ impl ComputeBackend for DockerBackend {
             Err(_) => return Ok(Health::Unhealthy),
         };
         Ok(health_from_state(info.state.as_ref()))
+    }
+
+    /// Re-assert the inter-network guard every tick, so a firewall reload that removed it (and
+    /// Docker's own isolation with it) is repaired within one tick.
+    async fn sync_isolation(
+        &self,
+        _view: &boatramp_core::compute::IsolationView,
+    ) -> Result<(), BackendError> {
+        self.enforce_network_guard().await
     }
 
     async fn needs_redeploy(&self, handle: &InstanceHandle, _spec: &ComputeSpec) -> bool {
@@ -1945,6 +2205,10 @@ impl ComputeBackend for DockerBackend {
                 .wait_container(&created.id, None::<WaitContainerOptions<String>>),
         );
 
+        if let Err(e) = self.enforce_network_guard().await {
+            self.force_remove_container(&name).await;
+            return Err(e);
+        }
         if let Err(e) = self
             .docker
             .start_container::<String>(&created.id, None)
@@ -3443,6 +3707,67 @@ mod tests {
             classify_project_network(&net_with(Some(&beta_scoped), Some(0)), &scoped),
             ProjectNetworkBridge::UnscopedEmpty,
             "another project's scoped bridge is not THIS project's scoped bridge"
+        );
+    }
+
+    #[test]
+    fn the_network_guard_drops_new_flows_between_distinct_boatramp_bridges_only() {
+        let bridges = std::collections::BTreeSet::from([
+            "boatramp-aaaaaa".to_string(),
+            "br-0123456789ab".to_string(),
+        ]);
+        let s = network_guard_ruleset(&bridges);
+        assert!(s.starts_with(
+            "table inet boatramp_dkr_guard\ndelete table inet boatramp_dkr_guard\ntable inet boatramp_dkr_guard {"
+        ));
+        assert!(s.contains("elements = { \"boatramp-aaaaaa\", \"br-0123456789ab\" }"));
+        // Within one bridge: untouched. Established flows: untouched. New ones across: dropped.
+        assert!(s.contains("iifname \"boatramp-aaaaaa\" oifname \"boatramp-aaaaaa\" accept"));
+        assert!(s.contains("iifname \"br-0123456789ab\" oifname \"br-0123456789ab\" accept"));
+        let est = s.find("ct state established,related accept").unwrap();
+        let drop = s.find("iifname @nets oifname @nets counter drop").unwrap();
+        assert!(est < drop);
+        // Only the forward hook: the host's own services (input) are never touched.
+        assert!(s.contains("hook forward"));
+        assert!(!s.contains("hook input"));
+        // Stamped, and its rule count is what the in-force check expects.
+        let marker = boatramp_core::compute::nft_generation::generation_of(&s).unwrap();
+        assert_eq!(
+            boatramp_core::compute::nft_generation::rule_counts(&s)
+                [&("inet".to_string(), NETWORK_GUARD_TABLE.to_string())],
+            4
+        );
+        // A new network changes the generation; no network still installs a valid table.
+        let mut more = bridges.clone();
+        more.insert("boatramp-bbbbbb".into());
+        assert_ne!(
+            boatramp_core::compute::nft_generation::generation_of(&network_guard_ruleset(&more)),
+            Some(marker)
+        );
+        assert!(network_guard_ruleset(&Default::default()).contains("set nets { type ifname; }"));
+    }
+
+    #[test]
+    fn a_network_s_bridge_is_its_scoped_name_or_dockers_default() {
+        let scoped = Network {
+            id: Some("0123456789abcdef".into()),
+            options: Some(HashMap::from([(
+                BRIDGE_NAME_OPT.to_string(),
+                "boatramp-abc123".to_string(),
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            network_bridge_name(&scoped).as_deref(),
+            Some("boatramp-abc123")
+        );
+        let legacy = Network {
+            id: Some("0123456789abcdef".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            network_bridge_name(&legacy).as_deref(),
+            Some("br-0123456789ab")
         );
     }
 

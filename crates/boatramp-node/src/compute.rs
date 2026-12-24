@@ -506,6 +506,9 @@ pub async fn build_compute(
                     .with_writable_root_allowed(!strict)
                     .with_cap_add_allowed(!strict)
                     .with_local_image_reuse_allowed(!strict)
+                    // Multi-tenant: refuse a launch while the inter-network guard (projects'
+                    // networks kept apart even after a firewall reload) cannot be installed.
+                    .with_network_guard_required(strict)
                     // Node-global guest-log secret redaction (System·Admin opt-out; on by
                     // default). Never a tenant knob. The admission gate (tier 2) decides whether
                     // a per-project opt-out is honored — default off.
