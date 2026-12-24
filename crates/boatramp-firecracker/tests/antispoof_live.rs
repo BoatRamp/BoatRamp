@@ -7,8 +7,8 @@
 //! through.
 //!
 //! `#[ignore]`d by default — it needs **root**, `nftables`, `iproute2`, and
-//! `/dev/net/tun`. Wired as a HARD success-marker gate on the KVM/sudo capability
-//! lane (`.github/workflows/capability.yml`), alongside the other live seams. It needs
+//! `/dev/net/tun`. Wired as a HARD success-marker merge gate in the
+//! `native-container-live` NixOS VM check (flake.nix). It needs
 //! no KVM and no snapshot — only the host L2 plumbing.
 //!
 //! Run locally on a Linux box:
@@ -135,7 +135,7 @@ fn pre_clean() {
 }
 
 #[test]
-#[ignore = "needs root + nftables + /dev/net/tun (CI KVM/sudo capability lane)"]
+#[ignore = "needs root + nftables + /dev/net/tun (CI native-container-live VM)"]
 fn tap_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
     pre_clean();
 
@@ -423,7 +423,7 @@ fn tap_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
     must("ip", &["link", "del", TAP]);
     must("ip", &["link", "del", BRIDGE]);
 
-    // SUCCESS MARKER — printed ONLY after every assertion passed. The capability lane
+    // SUCCESS MARKER — printed ONLY after every assertion passed. The CI VM gate
     // greps for this exact line to defeat a silent skip (0 tests run / cfg'd out).
     println!("ANTISPOOF-LIVE-OK: accept==2, all spoof shapes dropped, production ruleset accepted");
 }

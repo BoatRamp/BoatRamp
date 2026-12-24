@@ -2091,7 +2091,8 @@ jobs:
   # guards, the rls_session guard on Postgres and MySQL, Single-mode volume isolation and
   # reconcile stability — plus the backend's own `container_live` seam (run_ephemeral, the
   # project export/import engine; co-located pgvector rootless + host-root; co-located managed-DB
-  # volume isolation + legacy adoption + F4 turnkey) — root + the NATIVE container backend inside
+  # volume isolation + legacy adoption + F4 turnkey) and the veth + tap per-port L2/L3 anti-spoof
+  # gates (tenant network isolation on the shared bridge) — root + the NATIVE container backend inside
   # a NixOS VM (no host sudo), images fed offline from the pinned tarballs. Every gate runs before
   # any is asserted; exact passed counts + every success marker.
   test-native-container-live:

@@ -1543,7 +1543,27 @@
             pname = "boatramp-container-live-test";
             package = "boatramp-container";
             features = "";
+            depsName = "boatramp-container-live-test-deps";
             testName = "container_live";
+          };
+          # Per-port L2/L3 anti-spoof (tenant network isolation on the shared bridge), on a real
+          # kernel with real nftables: the native container backend's veth twin and the VMM
+          # backend's tap twin install the SAME production ruleset and must drop every spoof
+          # shape while accepting exactly the two legitimate frames. Root + nftables + an
+          # AF_PACKET injector (+ /dev/net/tun for the tap) — no KVM, no microVM boot. Shipped
+          # into the same `native-container-live` gate VM.
+          vethAntispoofTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-container-veth-antispoof-test";
+            package = "boatramp-container";
+            features = "";
+            depsName = "boatramp-container-live-test-deps";
+            testName = "veth_antispoof_live";
+          };
+          tapAntispoofTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-firecracker-tap-antispoof-test";
+            package = "boatramp-firecracker";
+            features = "embedded,backend";
+            testName = "antispoof_live";
           };
 
           # The project-sync blob-transfer robustness gate (a mid-stream 503 ridden past), against a
@@ -2953,7 +2973,8 @@
             # exactly as a completed pull leaves it (`tests/support/offline_images.rs`). kind = "gate":
             # exact passed counts + every success marker (a self-skip prints `ok` too). Also runs
             # the backend's own `container_live` seam (run_ephemeral, co-located pgvector, managed-DB
-            # volume isolation) — moved here from the disabled capability workflow.
+            # volume isolation) and the veth + tap per-port anti-spoof gates — moved here from the
+            # disabled capability workflow.
             native-container-live = vmtest.mkBoatrampVmTest {
               name = "boatramp-native-container-live";
               kind = "gate";
@@ -2966,9 +2987,13 @@
                 services.boatramp.enable = false;
                 # The gates' own bridge + the container traffic on it; nothing else listens.
                 networking.firewall.enable = false;
+                # /dev/net/tun for the tap anti-spoof gate.
+                boot.kernelModules = [ "tun" ];
                 virtualisation.diskSize = 16000;
                 environment.systemPackages = nativeContainerTestBins ++ [
                   containerLiveTestBin
+                  vethAntispoofTestBin
+                  tapAntispoofTestBin
                   pkgs.postgresql
                   pkgs.iproute2
                   pkgs.nftables
@@ -3040,6 +3065,10 @@
                 )
                 # (binary, extra args, exact passed count, success markers, timeout seconds)
                 gates = [
+                    # Per-port L2/L3 anti-spoof on the shared bridge (veth = native container
+                    # backend, tap = VMM backend; the SAME production ruleset).
+                    ("veth_antispoof_live", "", 1, ["VETH-ANTISPOOF-LIVE-OK:"], 900),
+                    ("antispoof_live", "", 1, ["ANTISPOOF-LIVE-OK:"], 900),
                     ("tenant_isolation_live", "", 1, [
                         "TENANT ISOLATION OK: acme reaches acme, acme denied globex",
                         "ADOPTION GUARD OK: a re-created project is refused the previous owner",
