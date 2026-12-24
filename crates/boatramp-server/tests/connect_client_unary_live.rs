@@ -46,9 +46,10 @@ const CONNECT_GREETER: &[u8] = include_bytes!("fixtures/connect-greeter.wasm");
 const CONNECT_GREETER_SDK: &[u8] = include_bytes!("fixtures/connect-greeter-sdk.wasm");
 
 /// How long one exchange may take. Generous on purpose: the first request compiles the component
-/// (a ~15 MB StarlingMonkey build for the JS twin, seconds on a contended runner) — a slow host is
-/// fine, a timed-out gate is not.
-const IO_TIMEOUT: Duration = Duration::from_secs(120);
+/// (a ~15 MB StarlingMonkey build for the JS twin), which on a heavily loaded shared runner took
+/// over 120 s (CI run 51531287202, where each JS test took 100-235 s). A slow host is fine, a
+/// timed-out gate is not; the gate asserts what comes back, never how fast.
+const IO_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[path = "../../boatramp-handlers/tests/common/js_fixture.rs"]
 mod js_fixture;

@@ -54,6 +54,11 @@ use boatramp_storage::FsStorage;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+/// How long one read may take. The routes here are host-side (no guest compile), but the gate runs
+/// on a shared, loaded runner: a slow host is fine, a timed-out gate is not; the gate asserts the
+/// frames and their order, never their latency.
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
+
 const SITE: &str = "tickersite";
 /// The broadcast Connect server-stream RPC: `/{package}.{Service}/{Method}`.
 const TICKER_ROUTE: &str = "/pms.v1.Ticker/Subscribe";
@@ -320,10 +325,9 @@ async fn read_stream_frames(
     wr.flush().await.ok();
 
     let mut reader = BufReader::new(rd);
-    let (status, headers) =
-        tokio::time::timeout(Duration::from_secs(15), read_http_head(&mut reader))
-            .await
-            .expect("head within 15s");
+    let (status, headers) = tokio::time::timeout(IO_TIMEOUT, read_http_head(&mut reader))
+        .await
+        .unwrap_or_else(|_| panic!("no response head within {IO_TIMEOUT:?}"));
     assert_eq!(
         status, 200,
         "server-stream head is 200; headers: {headers:?}"
@@ -331,9 +335,9 @@ async fn read_stream_frames(
 
     let mut last_seq = i64::MIN;
     for i in 0..want {
-        let chunk = tokio::time::timeout(Duration::from_secs(15), read_one_chunk(&mut reader))
+        let chunk = tokio::time::timeout(IO_TIMEOUT, read_one_chunk(&mut reader))
             .await
-            .expect("frame within 15s")
+            .unwrap_or_else(|_| panic!("no frame within {IO_TIMEOUT:?}"))
             .unwrap_or_else(|| panic!("stream ended before frame {i}"));
         let (flags, payload) = decode_envelope(&chunk);
         assert_eq!(flags, 0, "frame {i} is an envelope DATA frame (flags=0)");
@@ -371,9 +375,9 @@ async fn connect_status_no_bearer(addr: SocketAddr, route: &str, content_type: &
     stream.write_all(&req).await.expect("write request");
     stream.flush().await.ok();
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut raw))
+    tokio::time::timeout(IO_TIMEOUT, stream.read_to_end(&mut raw))
         .await
-        .expect("response within 15s")
+        .unwrap_or_else(|_| panic!("no response within {IO_TIMEOUT:?}"))
         .expect("read response");
     let head = String::from_utf8_lossy(&raw);
     let status_line = head.lines().next().unwrap_or("");

@@ -143,9 +143,15 @@ async fn post(app: &App, uri: &str, body: &'static [u8]) -> (StatusCode, String)
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Open the SSE stream and collect its bytes for `dur` (the stream is otherwise unending), then
-/// drop it (releasing the connection permits). Returns the decoded event-stream text.
-async fn get_sse(app: &App, uri: &str, last_event_id: Option<&str>) -> String {
+/// How long an SSE read may wait for its expected event. Generous: on a loaded, shared runner the
+/// guest (a JS component compiles on first use; each JS test took 100-235 s in CI run 51531287202)
+/// can be slow, which must never fail the gate. Event-driven, so a fast host returns at once.
+const SSE_WAIT: Duration = Duration::from_secs(600);
+
+/// Open the SSE stream and collect its bytes until they contain `until` (the stream is otherwise
+/// unending), then drop it (releasing the connection permits). Returns the decoded event-stream
+/// text; reaching [`SSE_WAIT`] first returns what arrived, so the caller's assertion names it.
+async fn get_sse(app: &App, uri: &str, last_event_id: Option<&str>, until: &str) -> String {
     let mut builder = Request::builder().method("GET").uri(uri);
     if let Some(id) = last_event_id {
         builder = builder.header("last-event-id", id);
@@ -157,9 +163,12 @@ async fn get_sse(app: &App, uri: &str, last_event_id: Option<&str>) -> String {
     assert_eq!(resp.status(), StatusCode::OK, "SSE open should be 200");
     let mut stream = resp.into_body().into_data_stream();
     let mut acc: Vec<u8> = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+    let _ = tokio::time::timeout(SSE_WAIT, async {
         while let Some(Ok(chunk)) = stream.next().await {
             acc.extend_from_slice(&chunk);
+            if String::from_utf8_lossy(&acc).contains(until) {
+                break;
+            }
         }
     })
     .await;
@@ -223,7 +232,7 @@ async fn session_gate(component: &[u8], label: &str) {
     );
 
     // ---- SSE delivers the buffered frame: base64(echo#1:hello) with id: 1 ----
-    let sse = get_sse(&app, &s1, None).await;
+    let sse = get_sse(&app, &s1, None, &b64("echo#1:hello")).await;
     assert!(
         sse.contains("event: frame"),
         "sse had no frame event: {sse}"
@@ -256,7 +265,7 @@ async fn session_gate(component: &[u8], label: &str) {
     );
 
     // ---- 3. Resume from cursor: reconnect with Last-Event-ID: 1 → only cursor 2 ----
-    let sse = get_sse(&app, &s1, Some("1")).await;
+    let sse = get_sse(&app, &s1, Some("1"), &b64("echo#2:world")).await;
     assert!(sse.contains("id: 2"), "resume missing cursor 2: {sse}");
     assert!(
         sse.contains(&b64("echo#2:world")),
@@ -289,7 +298,7 @@ async fn session_gate(component: &[u8], label: &str) {
 
     // ---- 5. Guest-initiated close: `cancel` closes; SSE emits close; further POST is 410 ----
     assert_eq!(post(&app, &s1, b"cancel").await.0, StatusCode::ACCEPTED);
-    let sse = get_sse(&app, &s1, None).await;
+    let sse = get_sse(&app, &s1, None, "client cancel").await;
     assert!(
         sse.contains("event: close"),
         "no close event after cancel: {sse}"

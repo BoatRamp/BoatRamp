@@ -55,8 +55,10 @@ const TOLERANCE: u64 = 300;
 const SECRET_ENV: &str = "BR_TRIGGERS_WEBHOOK_SECRET";
 const SECRET: &[u8] = b"declared-trigger-gate-secret";
 const NAME: &str = "trig";
-/// Generous on purpose (a cold component compile + the scheduler's tick + an FS watcher warm-up).
-const WAIT: Duration = Duration::from_secs(120);
+/// Generous on purpose: a cold component compile (the ~15 MB JS twin's first delivery; each JS test
+/// took 100-235 s on a heavily loaded shared runner in CI run 51531287202) + the scheduler's tick +
+/// an FS watcher warm-up. Polled, so a fast host still finishes in seconds.
+const WAIT: Duration = Duration::from_secs(600);
 
 /// A pass-through key envelope (the secret store's at-rest sealing is not under test here).
 struct Clear;
