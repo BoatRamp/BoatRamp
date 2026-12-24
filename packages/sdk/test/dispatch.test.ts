@@ -100,6 +100,21 @@ describe("declared triggers", () => {
     expect(() => http(() => "", { authorize: "trigger", triggers: [trigger.queue("jobs")] })).not.toThrow();
   });
 
+  test("declaring triggers requires a trigger criterion (never an ordinary route)", () => {
+    for (const authorize of ["public", "authenticated", "role(staff)", "triggers", "trigger_x"]) {
+      resetRegistry();
+      expect(() => handler({ route: "POST /", authorize, triggers: [trigger.cron("* * * * *")] }, () => "")).toThrow(
+        /must use authorize: "trigger" or "trigger\(<kind>\)"/,
+      );
+      expect(() => http(() => "", { authorize, triggers: [trigger.queue("jobs")] })).toThrow(/must use authorize: "trigger"/);
+    }
+    resetRegistry();
+    expect(() => handler({ route: "POST /", authorize: "trigger(queue)", triggers: [trigger.queue("jobs")] }, () => "")).not.toThrow();
+    resetRegistry();
+    // Without triggers, any criterion is fine.
+    expect(() => handler({ route: "POST /", authorize: "public" }, () => "")).not.toThrow();
+  });
+
   test("trigger / trigger(kind) admit only host-fired requests", async () => {
     handler({ route: "POST /", authorize: "trigger(cron)", triggers: [trigger.cron("* * * * *")] }, () => "fired");
     expect(await (await dispatch(fired("cron"))).text()).toBe("fired");

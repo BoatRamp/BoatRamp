@@ -264,7 +264,7 @@ export function handler(opts: HandlerOptions, fn: HandlerFn): HandlerDef {
   const { path, methods } = parseRoute(opts);
   const pattern = Pattern.compile(path);
   checkAuthorize(`handler ${JSON.stringify(opts.route)}`, (opts as { authorize?: unknown }).authorize);
-  const triggers = checkTriggers(`handler ${JSON.stringify(opts.route)}`, opts.triggers);
+  const triggers = checkTriggers(`handler ${JSON.stringify(opts.route)}`, opts.triggers, opts.authorize);
   if (triggers.length > 0 && (path !== "/" || (methods.length > 0 && !methods.some((m) => m === "*" || m.toUpperCase() === "POST")))) {
     throw new Error(
       `handler ${JSON.stringify(opts.route)}: the host delivers a declared trigger as POST / — put \`triggers\` on route: "POST /" (or http(fn))`,
@@ -310,13 +310,22 @@ function checkAuthorize(what: string, authorize: unknown): void {
   }
 }
 
-/** Validate a handler's declared triggers (a frozen copy). */
-function checkTriggers(what: string, triggers: readonly DeclaredTrigger[] | undefined): readonly DeclaredTrigger[] {
+/**
+ * Validate a handler's declared triggers (a frozen copy). A handler that declares any must admit
+ * only host-fired requests (`authorize: "trigger"` / `"trigger(<kind>)"`): any other criterion
+ * would leave its `POST /` callable by ordinary requests too.
+ */
+function checkTriggers(what: string, triggers: readonly DeclaredTrigger[] | undefined, authorize: string): readonly DeclaredTrigger[] {
   if (triggers === undefined) return Object.freeze([]);
   if (!Array.isArray(triggers)) throw new Error(`${what}: triggers is an array of trigger.cron / queue / blob / webhook`);
   for (const t of triggers) {
     const why = triggerError(t);
     if (why) throw new Error(`${what}: ${why}`);
+  }
+  if (triggers.length > 0 && triggerCriterion(authorize) === undefined) {
+    throw new Error(
+      `${what}: a handler that declares triggers must use authorize: "trigger" or "trigger(<kind>)", not ${JSON.stringify(authorize)} — any other criterion would leave the trigger route callable by ordinary requests too`,
+    );
   }
   return Object.freeze(triggers.map((t) => Object.freeze({ ...t })));
 }
@@ -327,7 +336,7 @@ function checkTriggers(what: string, triggers: readonly DeclaredTrigger[] | unde
  */
 export function http(fn: HandlerFn, opts: Omit<HandlerOptions, "route" | "methods">): HandlerDef {
   checkAuthorize("http()", (opts as { authorize?: unknown } | undefined)?.authorize);
-  const triggers = checkTriggers("http()", opts.triggers);
+  const triggers = checkTriggers("http()", opts.triggers, opts.authorize);
   return register({
     route: "",
     methods: [],

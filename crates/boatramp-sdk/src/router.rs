@@ -137,6 +137,37 @@ pub enum Entry {
 /// }
 /// ```
 ///
+/// Declaring triggers requires a trigger criterion — any other `authorize` would leave the trigger
+/// route callable by ordinary requests too — while `"trigger(<kind>)"` is accepted:
+///
+/// ```
+/// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger(cron)", triggers = [cron("* * * * *")])]
+/// fn tick(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[boatramp_sdk::handler(route = "POST /", authorize = "public", triggers = [cron("* * * * *")])]
+/// fn tick(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[boatramp_sdk::handler(route = "POST /", authorize = "role(staff)", triggers = [queue("jobs")])]
+/// fn on_job(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[boatramp_sdk::http(authorize = "authenticated", triggers = [cron("* * * * *")])]
+/// fn all(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {
+///     boatramp_sdk::Response::text("x")
+/// }
+/// ```
+///
 /// ```compile_fail
 /// #[boatramp_sdk::handler(route = "POST /", authorize = "trigger(ftp)")]
 /// fn tick(_ctx: boatramp_sdk::Ctx) -> boatramp_sdk::Response {

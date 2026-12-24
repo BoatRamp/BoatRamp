@@ -130,7 +130,8 @@ fn webhook_secret_ref_ok(r: &str) -> bool {
 }
 
 /// One `triggers = [...]` entry: `cron("<schedule>")`, `queue("<topic>")`,
-/// `queue("<topic>", group = "<group>")`, `blob("<prefix>")`, `webhook("<SECRET_ENV>")` — the
+/// `queue("<topic>", group = "<group>")`, `blob("<prefix>")`,
+/// `webhook("boatramp:<name>"[, tolerance_secs = N])` — the
 /// manifest's declared-trigger object (`{"on": "<kind>", …}`).
 fn parse_trigger(input: ParseStream<'_>) -> syn::Result<serde_json::Value> {
     let kind: Ident = input.parse()?;
@@ -293,6 +294,14 @@ fn trigger_criterion_error(s: &str) -> Option<String> {
     (!matches!(arg, "cron" | "queue" | "blob" | "webhook")).then(|| {
         format!("`trigger({arg})`: the kind is cron, queue, blob or webhook (or `trigger` for any)")
     })
+}
+
+/// `trigger` or `trigger(<kind>)` (the kind itself is checked by [`trigger_criterion_error`]).
+fn is_trigger_criterion(s: &str) -> bool {
+    let s = s.trim();
+    s == "trigger"
+        || s.split_once('(')
+            .is_some_and(|(name, _)| name.trim() == "trigger")
 }
 
 /// The SDK's criterion grammar (`boatramp_sdk::Criterion::parse`): `name` or `name(arg, …)`.
@@ -501,6 +510,22 @@ fn expand_handler(args: HandlerArgs, func: ItemFn, catch_all: bool) -> syn::Resu
             ),
         ));
     };
+    // A handler that receives declared triggers admits only host-fired requests: any other
+    // criterion would leave its `POST /` callable by ordinary requests as well.
+    if !args.triggers.is_empty() && !is_trigger_criterion(&authorize) {
+        let span = args
+            .authorize
+            .as_ref()
+            .map_or_else(Span::call_site, |(_, s)| *s);
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "a handler that declares `triggers` must use `authorize = \"trigger\"` or \
+                 `\"trigger(<kind>)\"`, not `{authorize}`: any other criterion would leave the \
+                 trigger route callable by ordinary requests too"
+            ),
+        ));
+    }
 
     let site = ident.span().unwrap();
     let file = site.file();
@@ -753,7 +778,11 @@ fn validate_pattern(p: &str) -> Result<(), String> {
 ///   manifest (configure the host route with `streaming = true`);
 /// - `subgraph` — the component is a GraphQL federation subgraph (the manifest's `subgraph`
 ///   marker: the host introspects `{ _service { sdl } }` and registers it on deploy). Serve the
-///   route with `boatramp_sdk::subgraph::Subgraph`.
+///   route with `boatramp_sdk::subgraph::Subgraph`;
+/// - `triggers = [cron(…), queue(…), blob(…), webhook(…)]` — the triggers the handler receives
+///   (registered at deploy only when granted). Only on `POST /` (or `#[http]`), and only with
+///   `authorize = "trigger"` / `"trigger(<kind>)"`: any other criterion would leave the trigger
+///   route callable by ordinary requests too, so it is a compile error.
 ///
 /// The handler returns anything implementing `IntoResponse` (e.g. `Result<Response>`); an error
 /// becomes its HTTP status or a sanitized `500`. Each handler also emits its manifest line (the

@@ -107,7 +107,11 @@ versions.
   operator's `function trigger add/rm` cannot touch them. Every trigger delivery (cron, queue,
   blob, webhook) now carries the host-sealed `x-boatramp-trigger: <kind>` provenance, and the new
   `authorize = "trigger"` / `"trigger(<kind>)"` criteria admit exactly those requests (never an
-  `invoke` call). A site route's component that declares triggers is refused at activation.
+  `invoke` call). A handler that declares `triggers` must use one of them (any other `authorize`
+  is a compile error in Rust and a registration-time throw in TypeScript), so a trigger route is
+  never also an ordinary route. A trigger proves the host delivered the event, not who produced
+  it: a queue trigger's body is whatever a publisher sent, so validate it. A site route's
+  component that declares triggers is refused at activation.
   `function build` lists the declared triggers and grants; `function routes --function <name>`
   compares them with what is registered. Live-gated per kind and for the lifecycle, Rust and JS.
 

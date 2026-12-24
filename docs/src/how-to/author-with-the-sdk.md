@@ -597,9 +597,16 @@ handler({
 `authorize = "trigger"` admits only a request the host fired for one of its
 triggers; `"trigger(cron)"` (or `queue` / `blob` / `webhook`) admits only that kind.
 The host marks each delivery in a host-only header no client, `invoke` caller or
-guest can set, so such a handler is never reachable any other way. A trigger on
-any route other than `POST /`, an unknown kind, or a malformed schedule / topic /
-env var name is a compile error (Rust) or a registration error (TypeScript).
+guest can set, so such a handler is never reachable any other way. Declaring
+`triggers` therefore requires `authorize = "trigger"` or `"trigger(<kind>)"`: any
+other `authorize` would leave the trigger route callable by ordinary requests too.
+That, a trigger on any route other than `POST /`, an unknown kind, or a malformed
+schedule / topic / secret reference is a compile error (Rust) or a registration error
+(TypeScript).
+
+`trigger(queue)` proves the **host** delivered the message, not who produced it:
+anything allowed to publish to that queue or bus topic chooses the body. Treat a
+queue-trigger payload as untrusted input and validate it like a request body.
 `function build` prints the declared triggers and the exact `--grant-trigger`
 arguments; see [Declared triggers](./functions.md#declared-triggers-deploy-granted)
 for the deploy side (removal, rollback, `function routes --function`).
