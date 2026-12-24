@@ -86,8 +86,10 @@ name: CI
 # The self-hosted pool's in-VM Nix cache is xilo. The runner VM's SYSTEM nix.conf carries
 # its substituter (http://127.0.0.1:8080/c/boatramp/ci) + signing key with `fallback = true`,
 # so jobs do NO per-job cache wiring: a down or cold cache just builds from source. Jobs
-# only PUSH (`xilo push boatramp/ci -`, using the runner's pre-seeded login), always
-# bounded and non-fatal — the cache is an optimization, never a source of truth.
+# only PUSH, through the shared `.github/actions/xilo-push` (`xilo push boatramp/ci -`, using
+# the runner's pre-seeded login): always bounded and non-fatal — the cache is an optimization,
+# never a source of truth — but never SILENT: a missing CLI or a failed/timed-out push is a
+# `::warning::` annotation, and a good push logs how many store paths it sent.
 #
 # Pool-job `timeout-minutes` (a cold cache must DEGRADE to slow, never be cancelled): each job
 # that builds crane/VM checks gets ~3x its WORST observed duration (2026-12 runs, including the
@@ -361,17 +363,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -423,17 +415,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
 
       # NOT YET a dedicated crane check (no pool-check exists for this exact scope) --
       # kept as a direct step on the pool runner so this piece of the job's original
@@ -506,15 +488,9 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          for link in result-*; do
-            [ -e "$link" ] || continue
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- fail it OPEN,
-            # bounded above a normal incremental push and well below a hang.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          done
+        uses: ./.github/actions/xilo-push
+        with:
+          links: result-*
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -1915,17 +1891,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -1945,17 +1911,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -1975,17 +1931,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2005,17 +1951,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2039,18 +1975,9 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          for link in result-*; do
-            [ -e "$link" ] || continue
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          done
+        uses: ./.github/actions/xilo-push
+        with:
+          links: result-*
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2074,18 +2001,9 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          for link in result-*; do
-            [ -e "$link" ] || continue
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          done
+        uses: ./.github/actions/xilo-push
+        with:
+          links: result-*
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2105,17 +2023,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2135,17 +2043,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2161,17 +2059,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2193,13 +2081,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2221,13 +2103,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2246,13 +2122,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2270,13 +2140,7 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          if [ -e ./result ]; then
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver ./result)" | grep -v '\.drv$' || true)"
-            # A CACHE OPTIMIZATION, not correctness: bounded, and fails open.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          fi
+        uses: ./.github/actions/xilo-push
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2300,18 +2164,9 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          for link in result-*; do
-            [ -e "$link" ] || continue
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- a slow/failed push
-            # just means the next build re-fetches/recompiles instead of substituting. It was
-            # previously unbounded, so a stalled push (control-8a, 2026-12-04: an 84-min
-            # cold-closure hang) could hold a merge-gate lane indefinitely. Bound it well
-            # above a normal incremental push, well below a hang, and fail it OPEN.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          done
+        uses: ./.github/actions/xilo-push
+        with:
+          links: result-*
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health
@@ -2386,15 +2241,9 @@ jobs:
       - name: Push build outputs to the in-VM cache (xilo)
         if: always()
         continue-on-error: true
-        run: |
-          for link in result-*; do
-            [ -e "$link" ] || continue
-            paths="$(nix-store --query --requisites --include-outputs \
-              "$(nix-store --query --deriver "$link")" | grep -v '\.drv$' || true)"
-            # The xilo push is a CACHE OPTIMIZATION, not correctness -- fail it OPEN,
-            # bounded above a normal incremental push and well below a hang.
-            [ -n "$paths" ] && printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci - || true
-          done
+        uses: ./.github/actions/xilo-push
+        with:
+          links: result-*
       - name: Host health (on failure — infra self-diagnosis)
         if: failure()
         uses: ./.github/actions/host-health

@@ -1,0 +1,77 @@
+name: Push build outputs to the in-VM cache (xilo)
+description: >-
+  Pushes the full closure of each nix build result link to the pool's in-VM xilo cache
+  (`xilo push boatramp/ci -`, using the runner's pre-seeded login). The cache is an
+  OPTIMIZATION, never a source of truth, so this never fails the job: it always exits 0 and
+  callers keep `if: always()` + `continue-on-error: true`. But a cache that silently caches
+  nothing is a bug too (the first xilo run pushed NOTHING while every push step showed green:
+  `xilo` was not on the job PATH and `|| true` hid it), so every miss is VISIBLE as an
+  annotation: a missing CLI, a failed or timed-out push (with its exit status), and on success
+  the number of store paths pushed.
+inputs:
+  links:
+    description: >-
+      Whitespace-separated result links or globs to push (e.g. `result` or `result-*`). Links
+      that do not exist are skipped (a build that failed before creating its link).
+    required: false
+    default: result
+runs:
+  using: composite
+  steps:
+    - name: Push the result closures to xilo (fail-open, visible)
+      shell: bash
+      env:
+        LINKS: ${{ inputs.links }}
+      run: |
+        # Fail-open by construction: no errexit, and every outcome ends in `exit 0`.
+        set +e
+        if ! command -v xilo >/dev/null 2>&1; then
+          echo "::warning::xilo CLI not on PATH; build outputs not cached"
+          exit 0
+        fi
+        found=0
+        pushed=0
+        failed=0
+        # Unquoted on purpose: word-split the input and expand its globs.
+        for link in $LINKS; do
+          [ -e "$link" ] || continue
+          found=$((found + 1))
+          # The build closure (deps + outputs) via the deriver, so the next build substitutes its
+          # dependencies too. An output that was itself SUBSTITUTED can record a deriver that is
+          # not valid in this store; fall back to its runtime closure rather than push nothing.
+          drv="$(nix-store --query --deriver "$link" 2>/dev/null)"
+          paths=""
+          if [ -n "$drv" ] && [ -e "$drv" ]; then
+            paths="$(nix-store --query --requisites --include-outputs "$drv" | grep -v '\.drv$')"
+          fi
+          if [ -z "$paths" ]; then
+            echo "::notice::xilo push: $link's deriver is not in this store; pushing its runtime closure only"
+            paths="$(nix-store --query --requisites "$link" | grep -v '\.drv$')"
+          fi
+          if [ -z "$paths" ]; then
+            echo "::warning::xilo push skipped for $link: no store paths resolved"
+            failed=$((failed + 1))
+            continue
+          fi
+          n=$(printf '%s\n' "$paths" | wc -l | tr -d ' ')
+          # Bounded well above a normal incremental push and well below a hang (control-8a,
+          # 2026-12-04: an unbounded push hung 84 min on a cold closure and held a lane).
+          printf '%s\n' "$paths" | timeout 900 xilo push boatramp/ci -
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            pushed=$((pushed + n))
+            echo "xilo push: $n store paths from $link"
+          elif [ "$rc" -eq 124 ]; then
+            echo "::warning::xilo push failed (rc=124: timed out after 900s) for $link; $n store paths not cached"
+            failed=$((failed + 1))
+          else
+            echo "::warning::xilo push failed (rc=$rc) for $link; $n store paths not cached"
+            failed=$((failed + 1))
+          fi
+        done
+        if [ "$found" -eq 0 ]; then
+          echo "xilo push: no build outputs to push (none of: $LINKS)"
+        else
+          echo "xilo push: pushed $pushed store paths from $((found - failed)) of $found result link(s)"
+        fi
+        exit 0
