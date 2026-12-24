@@ -395,8 +395,10 @@ handler's timeout (at least 60 seconds): it is aborted, its transaction rolls ba
 gets a `504`. A commit already running at that point is never cut off: its outcome is awaited (up to
 30 seconds more), and only if it still has none does the request get a `504` saying the writes may or
 may not have been committed. The one case it cannot recover is a response that is already on the wire when
-the commit runs: a streaming handler, or a body larger than 4 MiB. There the failure is logged and
-metered, but the client may have seen success. Keep commit-critical work off those paths (or on the
+the commit runs: a streaming handler, or a body larger than 4 MiB. Such a response — a `2xx`
+included — is sent BEFORE the transaction commits, so a client can see success for writes that are
+then rolled back (the guest trapped later) or fail to commit. The failure is logged and metered on
+`commit_failed`, but the client is not told. Keep commit-critical work off those paths (or on the
 consumer path) when you need that guarantee.
 
 > **At-least-once on a commit failure — it can double-apply.** The rollback-on-`Err` path above

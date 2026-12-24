@@ -33,7 +33,7 @@ pub use boatramp_types::cert::CertStatus;
 
 /// A stored certificate: the PEM chain + private key, plus the expiry used to
 /// decide renewal. Pinned `v1` like every boatramp schema.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCert {
     /// Pinned schema discriminant (`v1`).
     #[serde(default = "crate::schema_version")]
@@ -44,6 +44,18 @@ pub struct StoredCert {
     pub key_pem: String,
     /// `notAfter` as a Unix timestamp (seconds), for renewal decisions.
     pub not_after_unix: u64,
+}
+
+/// `Debug` never prints the private key (a logged or panicked `StoredCert` must not leak it).
+impl std::fmt::Debug for StoredCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredCert")
+            .field("version", &self.version)
+            .field("chain_pem", &self.chain_pem)
+            .field("key_pem", &"<redacted>")
+            .field("not_after_unix", &self.not_after_unix)
+            .finish()
+    }
 }
 
 impl StoredCert {
@@ -255,6 +267,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Debug` redacts the private key.
+    #[test]
+    fn debug_never_prints_the_private_key() {
+        let cert = StoredCert::new("CHAIN", "-----BEGIN PRIVATE KEY----- SECRET", 1);
+        let shown = format!("{cert:?}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(
+            shown.contains("<redacted>") && shown.contains("CHAIN"),
+            "{shown}"
+        );
+    }
     use crate::envelope::EnvelopeError;
     use crate::kv::MemoryKv;
     use std::sync::atomic::{AtomicUsize, Ordering};

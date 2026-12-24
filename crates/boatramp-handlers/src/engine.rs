@@ -5043,10 +5043,21 @@ impl HandlerEngine {
         #[cfg(feature = "sql")]
         let drive_gate = commit_gate.clone();
         let task = tokio::spawn(async move {
-            let result = proxy
+            let call = proxy
                 .wasi_http_incoming_handler()
-                .call_handle(&mut store, req, out)
-                .await;
+                .call_handle(&mut store, req, out);
+            // The commit-gate backstop may STOP a hung guest: the guest call is dropped here (at its
+            // current await point) and the transaction is then rolled back EXPLICITLY below — never
+            // left to a dropped connection.
+            #[cfg(feature = "sql")]
+            let result = tokio::select! {
+                r = call => r,
+                () = drive_gate.stopped() => Err(wasmtime::Error::msg(
+                    "stopped by the commit-gate backstop",
+                )),
+            };
+            #[cfg(not(feature = "sql"))]
+            let result = call.await;
             // Close the per-invocation SQL transaction once the guest is done (after any streamed
             // body): commit when the guest did not trap, roll back otherwise. The outcome is NEVER
             // swallowed — `finalize` logs every commit/rollback failure at ERROR with context.
@@ -5201,9 +5212,16 @@ async fn commit_gated_response<E>(
     let outcome = match tokio::time::timeout_at(deadline, &mut task).await {
         Ok(outcome) => outcome,
         Err(_) if gate.try_abort() => {
-            // The guest had not begun committing, and now never will: stop it (its transaction
-            // rolls back).
-            task.abort();
+            // The guest had not begun committing, and now never will: stop it, and let the drive
+            // task roll its transaction back explicitly (bounded); only a task that does not wind
+            // down in time is aborted outright.
+            gate.stop();
+            if tokio::time::timeout(ROLLBACK_WAIT.min(max_wait), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
             tracing::warn!(
                 target: "boatramp::handler",
                 max_wait_ms = u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX),
@@ -5257,6 +5275,10 @@ fn commit_decision(guest_ok: bool, gate: &CommitGate) -> bool {
     guest_ok && gate.begin_commit()
 }
 
+/// How long [`commit_gated_response`] gives a stopped drive task to roll back before aborting it.
+#[cfg(feature = "sql")]
+const ROLLBACK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How much longer [`commit_gated_response`] waits for a commit that was already running when its
 /// backstop fired (a commit is never cut off midway).
 #[cfg(feature = "sql")]
@@ -5268,7 +5290,14 @@ const COMMIT_OUTCOME_GRACE: std::time::Duration = std::time::Duration::from_secs
 /// committed, and a committing one is never aborted.
 #[cfg(feature = "sql")]
 #[derive(Clone, Default)]
-pub(crate) struct CommitGate(Arc<std::sync::atomic::AtomicU8>);
+pub(crate) struct CommitGate(Arc<CommitGateInner>);
+
+#[cfg(feature = "sql")]
+#[derive(Default)]
+pub(crate) struct CommitGateInner {
+    state: std::sync::atomic::AtomicU8,
+    stop: tokio::sync::Notify,
+}
 
 #[cfg(feature = "sql")]
 impl CommitGate {
@@ -5280,6 +5309,7 @@ impl CommitGate {
     /// roll back instead).
     fn begin_commit(&self) -> bool {
         self.0
+            .state
             .compare_exchange(
                 Self::RUNNING,
                 Self::COMMITTING,
@@ -5292,6 +5322,7 @@ impl CommitGate {
     /// The backstop fired: `true` if the task had not begun committing (and now never will).
     fn try_abort(&self) -> bool {
         self.0
+            .state
             .compare_exchange(
                 Self::RUNNING,
                 Self::ABORTED,
@@ -5299,6 +5330,16 @@ impl CommitGate {
                 Ordering::SeqCst,
             )
             .is_ok()
+    }
+
+    /// Tell the drive task to stop (after a successful [`try_abort`](Self::try_abort)).
+    fn stop(&self) {
+        self.0.stop.notify_one();
+    }
+
+    /// Resolves once the backstop has stopped the invocation.
+    async fn stopped(&self) {
+        self.0.stop.notified().await;
     }
 }
 
@@ -5737,6 +5778,38 @@ mod commit_gate_tests {
         assert!(
             !ok.try_abort(),
             "a commit in flight can no longer be aborted"
+        );
+    }
+
+    /// L1: a stopped invocation rolls back EXPLICITLY on its own task (it is told to stop and given
+    /// time), rather than being aborted with its transaction left to a dropped connection.
+    #[tokio::test]
+    async fn a_stopped_guest_rolls_back_explicitly() {
+        let gate = CommitGate::default();
+        let drive = gate.clone();
+        let rolled_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = rolled_back.clone();
+        let task = tokio::spawn(async move {
+            let result: Result<(), &str> = tokio::select! {
+                () = std::future::pending::<()>() => Ok(()),
+                () = drive.stopped() => Err("stopped"),
+            };
+            // The drive task's finalize: commit only if not stopped — here it rolls back.
+            assert!(!commit_decision(result.is_ok(), &drive));
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            (result, false)
+        });
+        let response = commit_gated_response(
+            ok_response(),
+            task,
+            gate,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(response.status(), 504);
+        assert!(
+            rolled_back.load(std::sync::atomic::Ordering::SeqCst),
+            "the drive task ran its rollback before the response"
         );
     }
 
