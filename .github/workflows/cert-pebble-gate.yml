@@ -76,6 +76,28 @@ jobs:
           }
           echo "pebble dns01 + BYOCert + isolation live gate: GREEN"
 
+      - name: On-demand TLS lifecycle + issuance e2e against Pebble
+        env:
+          CARGO_TARGET_DIR: ${{ steps.disk.outputs.base }}/target
+          CARGO_HOME: ${{ steps.disk.outputs.base }}/cargo-home
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -o pipefail
+          # The on-demand (Concept 2) gates, serially (each self-spawns its own Pebble + challtestsrv on
+          # fixed ports): the v0.79.0 LIFECYCLE gate (first handshake served via TLS-ALPN-01 on a real
+          # edge with zero static names, real notAfter, sweep renewal, pre-warm after a restart, drop on
+          # detach), plus the DNS-01 issuance, single-node and DNS-01-from-config gates.
+          nix develop -c bash -c 'cargo test -p boatramp --features acme-dns --lib -- --ignored --nocapture --test-threads=1 on_demand_lifecycle_against_pebble on_demand_issuance_against_pebble single_node_on_demand_against_pebble on_demand_dns01_from_config_against_pebble' 2>&1 | tee ondemand.log
+          grep -qE 'test result: ok\. 4 passed' ondemand.log \
+            || { echo "::error::the on-demand Pebble gates did not all pass" >&2; exit 1; }
+          for marker in 'ON-DEMAND LIFECYCLE OK' 'ON-DEMAND PEBBLE E2E OK' 'SINGLE-NODE ON-DEMAND TLS OK' 'ON-DEMAND DNS-01 FROM CONFIG OK'; do
+            grep -qF "$marker" ondemand.log \
+              || { echo "::error::on-demand gate marker absent: $marker (skipped, or did not pass)" >&2; exit 1; }
+          done
+          echo "on-demand TLS Pebble gates: GREEN"
+
       - name: Clean the disk-backed cargo base
         if: always()
         run: rm -rf "${{ steps.disk.outputs.base }}" 2>/dev/null || true

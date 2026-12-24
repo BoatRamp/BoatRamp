@@ -653,6 +653,14 @@ scalar below, including `challenge`, is env-settable; see
 | `rate_limit_per_hour` | int | `50` | Max CA orders per rolling hour (the account rate-limit floor). `0` ⇒ unlimited. |
 | `propagation_wait_secs` | int | `45` | DNS-01 only: **max** seconds to wait for the `_acme-challenge` TXT to become visible before telling the CA to validate — a real readiness poll against the zone's **authoritative** nameservers (resolve the record, confirm the value), not a blind sleep. Issuance proceeds as soon as the record resolves; if this elapses first it proceeds anyway (the CA retries). Ignored for `tls-alpn-01`. |
 | `propagation_poll_interval_secs` | int | `2` | DNS-01 only: how often to re-check DNS while waiting for the TXT to propagate. |
+| `renew_check_interval_secs` | int | `3600` | How often the renewal sweep re-checks every certificate the engine issued: it renews one within 30 days of expiry (or a third of its lifetime, for a short-lived cert) on the leader, drops one whose domain is no longer attached and verified, and refreshes every node's in-memory copy from the store. |
+| `handshake_wait_secs` | int | `10` | How long the FIRST handshake for an authorized name may wait at the edge for its certificate — loaded from the store, or issued — before it fails and the client retries. `0` ⇒ never wait (a miss fails the handshake at once). |
+
+Issued certificates are loaded from the store into memory when `serve` starts, before the edge
+accepts connections. With on-demand enabled, `--acme-domain` is optional: a node can serve purely
+on-demand. With the default `tls-alpn-01` challenge the edge advertises `acme-tls/1` and answers a
+validation handshake only with an in-flight challenge certificate. A cluster (or an Anycast posture)
+refuses `tls-alpn-01` here: set `challenge: "dns-01"`.
 
 ### `serve.control_plane_tls`
 

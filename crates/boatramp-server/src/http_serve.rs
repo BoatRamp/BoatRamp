@@ -259,27 +259,80 @@ async fn serve_tls_stream(
     }
 }
 
+/// An asynchronous step the TLS accept loop runs for a connection's SNI after reading its
+/// `ClientHello` and BEFORE the certificate is chosen — so a certificate that needs I/O to become
+/// servable (on-demand TLS: loaded from a shared store, or issued) can be made ready for THIS
+/// handshake instead of failing it. A rustls cert resolver is synchronous and must never block; this
+/// runs on the connection's own task, so waiting here holds only that connection.
+///
+/// Implementations bound their own work (a deadline, a concurrency cap) and return without doing
+/// anything when there is nothing to prepare; the handshake then proceeds exactly as without the
+/// hook. It is skipped for an ACME `acme-tls/1` validation handshake.
+#[async_trait::async_trait]
+pub trait SniPrepare: Send + Sync {
+    /// Try to make a certificate for `sni` servable before the handshake picks one.
+    async fn prepare(&self, sni: &str);
+}
+
 /// A rustls [`ServerConfig`] the accept loop reads afresh per connection, so a
 /// background task (ACME renewal) can hot-swap the served certificate without a
 /// restart — the same capability `axum_server`'s `RustlsConfig` gave us. Reads are
-/// a single lock-free atomic load ([`ArcSwap`]).
+/// a single lock-free atomic load ([`ArcSwap`]). An optional [`SniPrepare`] hook
+/// ([`with_sni_prepare`](Self::with_sni_prepare)) runs per connection between the
+/// `ClientHello` and the certificate choice.
 #[derive(Clone)]
-pub struct ReloadableTls(Arc<ArcSwap<ServerConfig>>);
+pub struct ReloadableTls {
+    config: Arc<ArcSwap<ServerConfig>>,
+    prepare: Option<Arc<dyn SniPrepare>>,
+}
 
 impl ReloadableTls {
     /// Wrap a config that will be served (and may later be [`reload`](Self::reload)ed).
     pub fn new(config: ServerConfig) -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(config)))
+        Self {
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            prepare: None,
+        }
+    }
+
+    /// Run `prepare` for every connection's SNI after its `ClientHello` and before the certificate
+    /// is chosen (see [`SniPrepare`]). Kept across [`reload`](Self::reload)s.
+    #[must_use]
+    pub fn with_sni_prepare(mut self, prepare: Arc<dyn SniPrepare>) -> Self {
+        self.prepare = Some(prepare);
+        self
     }
 
     /// Atomically replace the served config; connections accepted after this use it,
     /// in-flight ones are unaffected.
     pub fn reload(&self, config: ServerConfig) {
-        self.0.store(Arc::new(config));
+        self.config.store(Arc::new(config));
     }
 
     fn current(&self) -> Arc<ServerConfig> {
-        self.0.load_full()
+        self.config.load_full()
+    }
+
+    /// Complete the server handshake on `tcp`: read the `ClientHello`, run the [`SniPrepare`] hook
+    /// (when set, and not for an `acme-tls/1` validation), then finish with the CURRENT config — so a
+    /// certificate the hook made servable is the one the resolver finds.
+    async fn accept(
+        &self,
+        tcp: TcpStream,
+    ) -> std::io::Result<tokio_rustls::server::TlsStream<TcpStream>> {
+        let Some(prepare) = self.prepare.as_ref() else {
+            return TlsAcceptor::from(self.current()).accept(tcp).await;
+        };
+        let start =
+            tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp).await?;
+        let hello = start.client_hello();
+        let acme = hello
+            .alpn()
+            .is_some_and(|mut protos| protos.any(|p| p == ACME_TLS_ALPN));
+        if !acme && let Some(sni) = hello.server_name().map(str::to_owned) {
+            prepare.prepare(&sni).await;
+        }
+        start.into_stream(self.current()).await
     }
 }
 
@@ -362,12 +415,12 @@ where
                     }
                 };
                 crate::disable_nagle(&mut tcp);
-                let acceptor = TlsAcceptor::from(tls.current());
+                let tls = tls.clone();
                 let serve = serve.clone();
                 let inflight = inflight.clone();
                 inflight.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
-                    match acceptor.accept(tcp).await {
+                    match tls.accept(tcp).await {
                         Ok(stream) => serve_tls_stream(stream, peer, serve).await,
                         Err(err) => tracing::debug!(%peer, %err, "TLS handshake failed"),
                     }

@@ -106,6 +106,14 @@ pub trait CertStore: Send + Sync {
     async fn get(&self, domain: &str) -> Result<Option<StoredCert>, CertError>;
     /// Store (replacing) the cert for `domain`.
     async fn put(&self, domain: &str, cert: &StoredCert) -> Result<(), CertError>;
+    /// Remove the stored cert for `domain` (removing a missing one is not an error) — used when a
+    /// domain stops being authorized, so its key no longer sits in the shared store. The default does
+    /// nothing: a store that cannot delete keeps the record, which is never served once its domain is
+    /// unauthorized (every serving path re-checks authorization first).
+    async fn delete(&self, domain: &str) -> Result<(), CertError> {
+        let _ = domain;
+        Ok(())
+    }
 }
 
 /// A [`CertStore`] over any [`KvStore`] — back it with `RaftKv` for a cluster
@@ -174,6 +182,11 @@ impl CertStore for KvCertStore {
         };
         let json = serde_json::to_vec(&to_store).map_err(|e| CertError::Decode(e.to_string()))?;
         self.kv.put(&cert_key(domain), json).await?;
+        Ok(())
+    }
+
+    async fn delete(&self, domain: &str) -> Result<(), CertError> {
+        self.kv.delete(&cert_key(domain)).await?;
         Ok(())
     }
 }
@@ -290,6 +303,19 @@ mod tests {
         // A read unwraps back to the original cert.
         let got = s.get("blog").await.unwrap().unwrap();
         assert_eq!(got, cert);
+    }
+
+    /// `delete` removes the record (so an unauthorized domain's key leaves the shared store), and
+    /// deleting a missing one is fine.
+    #[tokio::test]
+    async fn delete_removes_the_record_and_tolerates_a_missing_one() {
+        let s = store();
+        s.put("blog", &StoredCert::new("CHAIN", "KEY", 9999))
+            .await
+            .unwrap();
+        s.delete("blog").await.unwrap();
+        assert!(s.get("blog").await.unwrap().is_none());
+        s.delete("blog").await.unwrap();
     }
 
     /// A store with the wrong/no envelope can't read a wrapped record (fail-closed).

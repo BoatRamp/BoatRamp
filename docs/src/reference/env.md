@@ -372,6 +372,8 @@ env-settable. See [`serve.on_demand_tls`](./boatramp-cfg.md#serveon_demand_tls).
 | `BOATRAMP_ON_DEMAND_TLS_RATE_LIMIT_PER_HOUR` | Max CA orders per rolling hour (default 50; `0` ⇒ unlimited). |
 | `BOATRAMP_ON_DEMAND_TLS_PROPAGATION_WAIT_SECS` | DNS-01 only: max seconds to wait for the `_acme-challenge` TXT to become visible (default 45). |
 | `BOATRAMP_ON_DEMAND_TLS_PROPAGATION_POLL_INTERVAL_SECS` | DNS-01 only: how often (seconds) to re-check DNS while waiting (default 2). |
+| `BOATRAMP_ON_DEMAND_TLS_RENEW_CHECK_INTERVAL_SECS` | How often (seconds) the renewal sweep re-checks every issued certificate (default 3600). |
+| `BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS` | How long (seconds) a first handshake may wait for its certificate (default 10; `0` ⇒ never wait). |
 
 The per-control-plane-domain challenge override
 ([`serve.control_plane_tls`](./boatramp-cfg.md#servecontrol_plane_tls), **Concept 1**) is

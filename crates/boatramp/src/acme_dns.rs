@@ -1217,19 +1217,26 @@ impl ResolvesServerCert for CompositeResolver {
             return self.default_cert.clone();
         };
         let is_acme_alpn = crate::on_demand_tls::is_acme_tls_alpn(&hello);
-        // TIER 0 — control-plane TLS-ALPN-01 challenge (Concept 1, CHANGE 2): on an `acme-tls/1`
-        // validation handshake, serve the ephemeral challenge cert the control-plane solver installed for
-        // this name, if any. Checked BEFORE the static tier so a RENEWAL handshake gets the challenge cert
-        // even though the domain's REAL cert is already in `static_resolver` (serving the real cert would
-        // fail TLS-ALPN-01 validation). ALPN-gated, so normal serving is untouched; `None` (the common
-        // DNS-01 edge + every listener) skips this entirely.
-        if is_acme_alpn
-            && let Some(key) = self
+        // TIER 0 — an `acme-tls/1` (TLS-ALPN-01) validation handshake is answered ONLY with an
+        // ephemeral challenge cert for an authorization in flight — the control-plane solver's
+        // (Concept 1, checked first so a RENEWAL handshake gets the challenge cert even though the
+        // domain's REAL cert is in `static_resolver`), else the on-demand engine's (Concept 2, at a
+        // catch-all edge). It is NEVER answered with a serving cert: RFC 8737 forbids it, the CA
+        // would fail the validation anyway, and once the edge advertises `acme-tls/1` a serving cert
+        // here would complete a handshake that must carry no application data. No challenge in
+        // flight ⇒ refuse.
+        if is_acme_alpn {
+            if let Some(key) = self
                 .node_challenge
                 .as_ref()
                 .and_then(|cache| cache.get_challenge(sni))
-        {
-            return Some(key);
+            {
+                return Some(key);
+            }
+            if self.catch_all_on_demand {
+                return self.on_demand.resolve_sni(sni, true);
+            }
+            return None;
         }
         // TIER 1 — managed_names (Concept 1): a listener-declared NODE control-plane name is served the
         // node's OWN cert (the SAME `--acme-domain` cert the `:443` edge serves) straight from
@@ -1415,11 +1422,17 @@ pub(crate) fn build_server_config_maybe_from_resolver(
         // a composite. With no engine, the Concept-2 slot is the inert `dead()` resolver + the catch-all
         // is OFF (so a non-managed SNI fails closed exactly as the static-only edge did).
         (on_demand, node_challenge) => {
+            // The edge must advertise `acme-tls/1` whenever SOME tier answers TLS-ALPN-01 validations:
+            // a control-plane TLS-ALPN-01 domain, or an on-demand engine using TLS-ALPN-01. Without it
+            // rustls refuses the CA's `acme-tls/1`-only handshake and every such issuance fails.
+            let serves_alpn_challenge = node_challenge.is_some()
+                || on_demand
+                    .as_ref()
+                    .is_some_and(|r| r.serves_alpn_challenge());
             let (od, catch_all) = match on_demand {
                 Some(r) => (r, true),
                 None => (crate::on_demand_tls::OnDemandResolver::dead(), false),
             };
-            let serves_alpn_challenge = node_challenge.is_some();
             let composite: Arc<dyn ResolvesServerCert> = Arc::new(CompositeResolver {
                 static_resolver: resolver,
                 on_demand: od,
@@ -1430,9 +1443,9 @@ pub(crate) fn build_server_config_maybe_from_resolver(
                 node_challenge,
             });
             let mut config = server_config_from(wrap_explicit(composite, explicit));
-            // The CA validates a control-plane TLS-ALPN-01 challenge with an `acme-tls/1` handshake; rustls
-            // only NEGOTIATES that ALPN if the config advertises it. Add it ONLY when a control-plane
-            // TLS-ALPN-01 tier is wired (so the common DNS-01 / on-demand edge ALPN is unchanged).
+            // The CA validates a TLS-ALPN-01 challenge with an `acme-tls/1` handshake; rustls only
+            // NEGOTIATES that ALPN if the config advertises it. Add it ONLY when a TLS-ALPN-01 tier is
+            // wired (so a DNS-01-only edge's ALPN is unchanged).
             if serves_alpn_challenge {
                 config.alpn_protocols.push(b"acme-tls/1".to_vec());
             }
@@ -1466,7 +1479,12 @@ pub(crate) fn build_server_configs_maybe_from_resolver(
     // cert-acquisition P2: the explicit per-name source resolver, layered in front of BOTH legs.
     explicit: Option<&NodeCertSource>,
 ) -> (rustls::ServerConfig, rustls::ServerConfig) {
-    let serves_alpn_challenge = node_challenge.is_some();
+    // As in the TCP-only builder: advertise `acme-tls/1` for a control-plane OR on-demand TLS-ALPN-01
+    // tier.
+    let serves_alpn_challenge = node_challenge.is_some()
+        || on_demand
+            .as_ref()
+            .is_some_and(|r| r.serves_alpn_challenge());
     let base: Arc<dyn ResolvesServerCert> = match (on_demand, node_challenge) {
         (None, None) => resolver,
         (on_demand, node_challenge) => {
@@ -1529,7 +1547,10 @@ impl ExplicitThenFallback {
 impl ResolvesServerCert for ExplicitThenFallback {
     fn resolve(&self, client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
         // An explicit-source name is served its own cert; everything else falls through unchanged.
-        if let Some(sni) = client_hello.server_name()
+        // An `acme-tls/1` validation handshake always falls through: only the fallback's challenge
+        // tier may answer it, never a serving cert.
+        if !crate::on_demand_tls::is_acme_tls_alpn(&client_hello)
+            && let Some(sni) = client_hello.server_name()
             && let Some(ck) = self.explicit.resolve_sni(sni)
         {
             return Some(ck);

@@ -300,10 +300,10 @@ mod splice;
 mod http_serve;
 pub use http_serve::{
     BoundControlListener, ControlListenTarget, ControlListenerTask, PreboundControlListener,
-    ReloadableTls, ServeInput, alpn_h1_h2, bind_control_listener, run_with_control_listener,
-    serve_bound_control_listener, serve_plaintext, serve_plaintext_listener, serve_router_conn,
-    serve_tls, serve_tls_listener, shutdown_when_any, shutdown_when_fired, spawn_control_listener,
-    take_or_bind_control_listener,
+    ReloadableTls, ServeInput, SniPrepare, alpn_h1_h2, bind_control_listener,
+    run_with_control_listener, serve_bound_control_listener, serve_plaintext,
+    serve_plaintext_listener, serve_router_conn, serve_tls, serve_tls_listener, shutdown_when_any,
+    shutdown_when_fired, spawn_control_listener, take_or_bind_control_listener,
 };
 #[cfg(unix)]
 pub use http_serve::{BoundControlSocket, bind_control_unix, serve_plaintext_unix};

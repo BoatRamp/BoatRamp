@@ -32,8 +32,8 @@ Compare the three ways to get certificates:
 - **Static `--acme-domain` list** ([Get an automatic
   certificate](./acme-cert.md)). Best for a small, fixed set of names known at
   startup — your apex, your control-plane host. You pass each one on the command
-  line. (At least one static `--acme-domain` is still required under `--tls
-  acme-dns`; see below.)
+  line. (Optional under `--tls acme-dns` when on-demand is enabled: a node can
+  serve purely on-demand, with no static name; see below.)
 - **A `*.base` wildcard via DNS-01** ([Wildcard certs with
   DNS-01](./wildcard-dns01.md)). Best when every site is a **subdomain of one
   zone you control** (`<tenant>.apps.example.com`): a single certificate covers
@@ -55,15 +55,28 @@ TLS edge:
 
 1. A client opens a TLS connection for `app.customer.com` (SNI).
 2. If a certificate is already issued and cached, it is served immediately.
-3. On a miss, the resolver **checks the authorization gate** (below) and, for an
-   authorized name, triggers issuance in the background and **fails this one
-   handshake**. The client retries; by then the certificate is warm and the
-   connection succeeds.
+3. On a miss, the edge **checks the authorization gate** (below) and, for an
+   authorized name, holds the handshake briefly while it loads the name's stored
+   certificate or, for a brand-new name, issues one. The handshake then completes
+   with that certificate.
+4. If the certificate isn't ready within `handshake_wait_secs` (default 10), the
+   handshake fails and the client retries; by then the certificate is warm.
 
-So the very first connection to a brand-new domain may take a moment (or a
-client-side retry) while the certificate is obtained; every connection after
-that is instant. Issued certificates are cached and persisted in the
-control-plane store and renewed before expiry, exactly like the static set.
+So the very first connection to a brand-new domain takes as long as the issuance
+(a few seconds with TLS-ALPN-01); every connection after that is instant.
+
+**Certificates are stored, renewed, and survive restarts:**
+
+- Each issued certificate is persisted in the control-plane store with its real
+  expiry, and loaded back into memory when `serve` starts, before the edge
+  accepts connections — a restart never fails a first handshake for a domain that
+  already has a certificate.
+- A renewal sweep (every `renew_check_interval_secs`, default an hour) renews a
+  certificate once it is within 30 days of expiry, or within a third of its
+  lifetime for a short-lived one. Renewals go through the same in-flight limit and
+  hourly rate limit as first issuance.
+- The same sweep re-checks authorization: a domain that is no longer attached and
+  verified stops being served, and its certificate is removed from the store.
 
 ## The authorization gate (read this)
 
@@ -97,11 +110,14 @@ serve: (
 ```
 
 The full key list — `challenge`, `directory_url`, `contact_email`,
-`max_inflight`, `negative_ttl_secs`, `rate_limit_per_hour`, and the two DNS-01
+`max_inflight`, `negative_ttl_secs`, `rate_limit_per_hour`,
+`renew_check_interval_secs`, `handshake_wait_secs`, and the two DNS-01
 propagation knobs — is in the [config reference](../reference/boatramp-cfg.md#serveon_demand_tls).
 The default challenge is **TLS-ALPN-01**, which validates on the `443` edge with
 no extra port and no per-domain DNS write — ideal for customer-owned domains that
-are simply CNAMEd to you. To validate over DNS-01 instead (when you control the
+are simply CNAMEd to you. The edge advertises the `acme-tls/1` protocol for it and
+answers a validation handshake only with the challenge certificate for an
+authorization in flight, never with a serving certificate. To validate over DNS-01 instead (when you control the
 zone, e.g. for a wildcard), set `challenge: "dns-01"` — a quoted string in RON or
 JSON, or the env var `BOATRAMP_ON_DEMAND_TLS_CHALLENGE=dns-01` (every
 `[serve.on_demand_tls]` scalar has a `BOATRAMP_ON_DEMAND_TLS_*` env parity, so the
@@ -126,11 +142,13 @@ on-demand per-SNI TLS issuance ENABLED (allowlist = verified custom domains)
 serving https://0.0.0.0:8080
 ```
 
-`--acme-domain` still names your **static** set — at least one is required (your
-apex or control-plane host), and it is issued up front just as in [Get an
-automatic certificate](./acme-cert.md). The on-demand engine then handles every
-*other* verified domain on top, without any of them appearing on the command
-line. For the provider names and their credential variables see [DNS providers &
+`--acme-domain` names your **static** set (your apex or control-plane host),
+issued up front just as in [Get an automatic certificate](./acme-cert.md). It is
+**optional** when on-demand is enabled: leave it out and the node serves purely
+on-demand. The on-demand engine handles every *other* verified domain on top,
+without any of them appearing on the command line. `serve` refuses to start only
+when it would have nothing to serve: no `--acme-domain`, on-demand off, and no
+`[serve.cert_sources]`. For the provider names and their credential variables see [DNS providers &
 credentials](../reference/dns-providers.md).
 
 > **Customer domains in different zones?** On-demand per-SNI issuance uses the node's ACME
@@ -177,7 +195,13 @@ cluster; only the issuer plumbing differs, and it is handled for you:
 - **Cluster.** The leader places the CA order; followers serve the replicated
   certificate. A brand-new domain whose first handshake lands on a *follower* is
   relayed to the leader to issue, then replicated — the operator does nothing
-  differently. See [Manage certificates in a cluster](./cluster-certs.md).
+  differently. The leader also runs the renewals; every node's sweep refreshes its
+  in-memory copy from the replicated store. See [Manage certificates in a
+  cluster](./cluster-certs.md).
+- **A cluster must use DNS-01.** `serve` refuses TLS-ALPN-01 for on-demand in a
+  cluster or behind an Anycast address: the CA's validation connection can land on
+  a different node from the one holding the short-lived challenge certificate
+  (it is never replicated), so validation would fail. Set `challenge: "dns-01"`.
 
 A host-owned inbound-TCP listener can also opt into the shared engine with
 `on_demand = true` in its `tls` block, issuing per-SNI for its own project's

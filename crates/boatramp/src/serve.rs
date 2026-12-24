@@ -107,9 +107,14 @@ pub enum Error {
     #[cfg(feature = "tls")]
     #[error("at least one --acme-domain is required for --tls acme")]
     NoAcmeDomain,
-    /// `--tls acme-dns` with no `--acme-domain`.
+    /// `--tls acme-dns` with nothing to serve: no `--acme-domain`, no enabled
+    /// `[serve.on_demand_tls]`, and no `[serve.cert_sources]`.
     #[cfg(feature = "acme-dns")]
-    #[error("at least one --acme-domain is required for --tls acme-dns")]
+    #[error(
+        "--tls acme-dns has nothing to serve: give at least one --acme-domain, enable \
+         [serve.on_demand_tls] (a pure on-demand node needs no static name), or configure \
+         [serve.cert_sources]"
+    )]
     NoAcmeDomainDns,
     /// An unrecognised `--acme-dns-provider` value.
     #[cfg(feature = "acme-dns")]
@@ -5241,13 +5246,26 @@ fn single_node_on_demand_enabled(
     matches!(tls, TlsMode::AcmeDns) && cfg.is_some_and(|c| c.enabled)
 }
 
-/// Whether an empty STATIC cert set is fatal for the AcmeDns serve arm: it is, UNLESS an on-demand
-/// engine is serving per-SNI issuance (then the empty static set is served purely on-demand). This
-/// preserves the cluster follower-awaiting-leader semantics (no on-demand ⇒ bail with `NoCertsYet`)
-/// while allowing a serve-purely-on-demand node.
+/// Whether an empty STATIC cert set is fatal for the AcmeDns serve arm: it is, UNLESS something else
+/// serves certificates — an on-demand engine issuing per SNI, or explicit `[serve.cert_sources]`.
+/// This preserves the cluster follower-awaiting-leader semantics (nothing else to serve ⇒ bail with
+/// `NoCertsYet`) while allowing a node served purely on-demand or by its cert sources.
 #[cfg(feature = "acme-dns")]
-fn no_static_certs_is_fatal(entries_empty: bool, has_on_demand: bool) -> bool {
-    entries_empty && !has_on_demand
+fn no_static_certs_is_fatal(entries_empty: bool, has_other_source: bool) -> bool {
+    entries_empty && !has_other_source
+}
+
+/// Whether `--tls acme-dns` must refuse to start for want of static names. The ONE rule the up-front
+/// check shares with [`no_static_certs_is_fatal`]: static `--acme-domain` names are optional when an
+/// on-demand engine (`[serve.on_demand_tls]` enabled) or explicit `[serve.cert_sources]` serve
+/// certificates — a pure on-demand node has zero static names.
+#[cfg(feature = "acme-dns")]
+fn acme_dns_needs_static_names(
+    no_static_names: bool,
+    on_demand_enabled: bool,
+    has_cert_sources: bool,
+) -> bool {
+    no_static_names && !on_demand_enabled && !has_cert_sources
 }
 
 /// The ingredients the unified AcmeDns serve arm needs to build the on-demand per-SNI engine (cap-req
@@ -5484,7 +5502,11 @@ async fn serve_acme_dns(
     use boatramp_acme::acme::CertRequest;
     use std::time::Duration;
 
-    if args.acme_domain.is_empty() {
+    if acme_dns_needs_static_names(
+        args.acme_domain.is_empty(),
+        on_demand.as_ref().is_some_and(|od| od.cfg.enabled),
+        !cert_sources.is_empty(),
+    ) {
         return Err(Error::NoAcmeDomainDns);
     }
     boatramp_node::tls::install_crypto_provider();
@@ -5523,6 +5545,17 @@ async fn serve_acme_dns(
             )
         })
         .map(Arc::new);
+    // Pre-warm (v0.79.0): load every stored, still-authorized on-demand cert into the serving cache
+    // BEFORE the edge accepts a connection, so a restart never fails the first handshake for a name
+    // that already has a cert.
+    if let Some(engine) = &on_demand_engine {
+        let loaded = engine.prewarm().await;
+        tracing::info!(
+            target: "boatramp::acme",
+            loaded,
+            "on-demand TLS: pre-warmed the stored certs into the serving cache"
+        );
+    }
     // The public EDGE resolver (unscoped — fronts every verified domain). Listeners mint their own
     // PROJECT-SCOPED resolvers from the shared engine inside `spawn_listeners` (Finding B).
     let on_demand_resolver = on_demand_engine.as_ref().map(|e| e.resolver());
@@ -5598,7 +5631,7 @@ async fn serve_acme_dns(
     // plane domain is likewise not-yet-fatal: the deferred pass fills it in once the edge is up.
     if no_static_certs_is_fatal(
         entries.is_empty() && !control_plane.any_tls_alpn(),
-        on_demand_engine.is_some(),
+        on_demand_engine.is_some() || explicit_node.is_some(),
     ) {
         return Err(Error::NoCertsYet);
     }
@@ -5661,7 +5694,12 @@ async fn serve_acme_dns(
         node_challenge.clone(),
         explicit_node.as_ref(),
     );
-    let tls = boatramp_server::ReloadableTls::new(config);
+    let mut tls = boatramp_server::ReloadableTls::new(config);
+    // The on-demand pre-handshake hook: an authorized name's stored cert (or one issued within
+    // `handshake_wait_secs`) is ready before the resolver runs, so the FIRST handshake succeeds.
+    if let Some(engine) = &on_demand_engine {
+        tls = tls.with_sni_prepare(engine.clone());
+    }
 
     // Background cert task: (1) a DEFERRED initial pass that obtains the TLS-ALPN-01 control-plane
     // domains once the `:443` edge is accepting (CHANGE 2 — they can't validate before the edge is up),
@@ -6699,7 +6737,8 @@ mod tests {
     #[cfg(feature = "acme-dns")]
     mod consolidation {
         use super::super::{
-            CertRefresh, TlsMode, no_static_certs_is_fatal, single_node_on_demand_enabled,
+            CertRefresh, TlsMode, acme_dns_needs_static_names, no_static_certs_is_fatal,
+            single_node_on_demand_enabled,
         };
         use boatramp_node::config::OnDemandTlsConfig;
 
@@ -6749,6 +6788,26 @@ mod tests {
             );
             assert!(!no_static_certs_is_fatal(false, false));
             assert!(!no_static_certs_is_fatal(false, true));
+        }
+
+        /// Item 4 (v0.79.0): `--tls acme-dns` needs a static `--acme-domain` ONLY when nothing else
+        /// serves certificates. A pure on-demand node (zero static names) and a node served by its
+        /// `[serve.cert_sources]` both start; a node with none of the three refuses.
+        #[test]
+        fn acme_dns_static_names_are_optional_with_another_cert_source() {
+            assert!(
+                acme_dns_needs_static_names(true, false, false),
+                "no static name, no on-demand, no cert sources ⇒ nothing to serve ⇒ refused"
+            );
+            assert!(
+                !acme_dns_needs_static_names(true, true, false),
+                "a pure on-demand node starts with zero static names"
+            );
+            assert!(
+                !acme_dns_needs_static_names(true, false, true),
+                "a node served by its cert sources starts with zero static names"
+            );
+            assert!(!acme_dns_needs_static_names(false, false, false));
         }
 
         /// `CertRefresh::Local` (single-node) is always the sole writer, so its DNS-reconcile gate is

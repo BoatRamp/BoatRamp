@@ -3665,6 +3665,16 @@ pub struct OnDemandTlsConfig {
     /// ⇒ 2.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub propagation_poll_interval_secs: Option<u64>,
+    /// How often (seconds) the renewal sweep re-checks every certificate the on-demand engine issued:
+    /// it renews one nearing expiry (on the leader), drops one whose domain is no longer attached and
+    /// verified, and refreshes each node's in-memory copy from the shared store. Absent ⇒ 3600.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renew_check_interval_secs: Option<u64>,
+    /// How long (seconds) the FIRST handshake for an authorized name may wait at the edge for its
+    /// certificate — loaded from the store, or issued — before it fails and the client retries.
+    /// Absent ⇒ 10; `0` ⇒ never wait (a miss fails the handshake at once, as before).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handshake_wait_secs: Option<u64>,
 }
 
 /// How [`OnDemandTlsConfig`] proves control of a name to the CA — **Concept 2: the ON-DEMAND engine's
@@ -8003,6 +8013,14 @@ pub(crate) mod figment_resolve {
             "BOATRAMP_ON_DEMAND_TLS_PROPAGATION_POLL_INTERVAL_SECS",
             &["serve", "on_demand_tls", "propagation_poll_interval_secs"],
         ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_RENEW_CHECK_INTERVAL_SECS",
+            &["serve", "on_demand_tls", "renew_check_interval_secs"],
+        ),
+        (
+            "BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS",
+            &["serve", "on_demand_tls", "handshake_wait_secs"],
+        ),
     ];
 
     /// Insert `value` at the nested `path`, creating intermediate dicts as needed.
@@ -8839,6 +8857,8 @@ pub(crate) mod figment_resolve {
                 ("BOATRAMP_ON_DEMAND_TLS_RATE_LIMIT_PER_HOUR", "0"),
                 ("BOATRAMP_ON_DEMAND_TLS_PROPAGATION_WAIT_SECS", "30"),
                 ("BOATRAMP_ON_DEMAND_TLS_PROPAGATION_POLL_INTERVAL_SECS", "3"),
+                ("BOATRAMP_ON_DEMAND_TLS_RENEW_CHECK_INTERVAL_SECS", "600"),
+                ("BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS", "0"),
             ]))
             .expect("extract");
             let od = cfg
@@ -8862,6 +8882,8 @@ pub(crate) mod figment_resolve {
             assert_eq!(od.rate_limit_per_hour, Some(0));
             assert_eq!(od.propagation_wait_secs, Some(30));
             assert_eq!(od.propagation_poll_interval_secs, Some(3));
+            assert_eq!(od.renew_check_interval_secs, Some(600));
+            assert_eq!(od.handshake_wait_secs, Some(0));
         }
 
         /// Forgot-a-knob guard (the v0.4.18 shape, for `serve.on_demand_tls`): every scalar field on
@@ -8881,6 +8903,8 @@ pub(crate) mod figment_resolve {
                 rate_limit_per_hour: _,
                 propagation_wait_secs: _,
                 propagation_poll_interval_secs: _,
+                renew_check_interval_secs: _,
+                handshake_wait_secs: _,
             } = super::super::OnDemandTlsConfig::default();
             for field in [
                 "enabled",
@@ -8892,6 +8916,8 @@ pub(crate) mod figment_resolve {
                 "rate_limit_per_hour",
                 "propagation_wait_secs",
                 "propagation_poll_interval_secs",
+                "renew_check_interval_secs",
+                "handshake_wait_secs",
             ] {
                 let var = format!("BOATRAMP_ON_DEMAND_TLS_{}", field.to_uppercase());
                 assert!(

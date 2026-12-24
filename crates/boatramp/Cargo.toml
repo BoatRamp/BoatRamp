@@ -210,6 +210,8 @@ acme-dns = [
   "dep:boatramp-acme",
   # The shared, hot-swappable node control-plane cert handle (`acme_dns::NodeCertSource`).
   "dep:arc-swap",
+  # The on-demand engine reads an issued cert's REAL validity (renewal timing).
+  "dep:x509-parser",
   "boatramp-acme/acme",
   "boatramp-acme/cloudflare",
   "boatramp-acme/route53",
@@ -491,6 +493,8 @@ flate2.workspace = true
 rustls-acme = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
+# Reads an issued certificate's real notBefore/notAfter for on-demand renewal timing (`acme-dns`).
+x509-parser = { version = "0.18", optional = true }
 # The node control-plane cert source ([`acme_dns::NodeCertSource`]) is a live, hot-swappable handle the
 # `:443` edge and `use_node_cert` listeners share — a lock-free atomic `Arc` swap, the same primitive
 # `ReloadableTls` uses. Only needed with the `acme-dns` cert-serving machinery.

@@ -41,10 +41,53 @@ const CERTREQ_INTERVAL: Duration = Duration::from_secs(30);
 /// Max certreq markers the leader processes per tick (bounds a flood of follower requests).
 const CERTREQ_BATCH: usize = 64;
 
-/// Stamped `notAfter` for an issued cert, as a conservative renewal heuristic (the issuer doesn't
-/// parse the real `notAfter`): 60 days ≤ a Let's Encrypt ~90-day cert, so `ensure_cert` renews well
-/// before true expiry (never after). Mirrors the cluster-TLS path's assumed-lifetime approach.
+/// Fallback `notAfter` horizon for an issued cert whose real validity cannot be parsed (never the
+/// case for a well-formed CA chain): 60 days ≤ a Let's Encrypt ~90-day cert, so renewal still lands
+/// before true expiry. The real `notAfter` ([`leaf_validity`]) is used whenever it parses.
 const ASSUMED_CERT_LIFETIME_SECS: u64 = 60 * 24 * 3600;
+
+/// Replicated-KV marker prefix for a cert the on-demand engine OWNS (`ondemand-cert/<domain>`):
+/// written whenever the engine serves a cert it issued or loaded for an authorized name. The renewal
+/// sweep and the startup pre-warm walk ONLY these markers, so they never touch the static
+/// control-plane certs that share the `cert/` keyspace on a cluster. Self-migrating: a cert issued
+/// before markers existed gains one the first time it is served.
+const OWNED_PREFIX: &str = "ondemand-cert/";
+/// Markers read per page by the sweep and the pre-warm.
+const OWNED_BATCH: usize = 64;
+/// How often the renewal sweep runs by default (`renew_check_interval_secs`).
+const DEFAULT_RENEW_CHECK: Duration = Duration::from_secs(3600);
+/// How long a first handshake may wait at the edge for its cert by default (`handshake_wait_secs`).
+const DEFAULT_HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
+/// Max handshakes concurrently waiting in [`OnDemandTls::prepare`]; past it a miss fails at once (the
+/// pre-hook behaviour), so a burst of new names can't pin an unbounded number of connections.
+const PREPARE_CONCURRENCY: usize = 64;
+/// How often a waiting handshake re-checks the cache for its cert.
+const PREPARE_POLL: Duration = Duration::from_millis(100);
+
+/// The leaf certificate's real validity window `(notBefore, notAfter)` as Unix seconds, read from the
+/// first certificate of a PEM chain. `None` if the chain does not parse.
+pub(crate) fn leaf_validity(chain_pem: &str) -> Option<(u64, u64)> {
+    let der = rustls_pemfile::certs(&mut chain_pem.as_bytes())
+        .next()?
+        .ok()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+    let validity = cert.validity();
+    let not_before = u64::try_from(validity.not_before.timestamp()).ok()?;
+    let not_after = u64::try_from(validity.not_after.timestamp()).ok()?;
+    Some((not_before, not_after))
+}
+
+/// How long before `notAfter` to renew `cert`: the configured window, shortened to a third of the
+/// cert's real lifetime for a short-lived cert — so a CA issuing (say) 6-day certs is renewed with a
+/// third of its life left instead of on every pass (a 30-day window would always be "due").
+fn renew_window(cert: &StoredCert, configured_secs: u64) -> u64 {
+    match leaf_validity(&cert.chain_pem) {
+        Some((not_before, not_after)) if not_after > not_before => {
+            configured_secs.min((not_after - not_before) / 3)
+        }
+        _ => configured_secs,
+    }
+}
 
 /// Anti-hollow mutation seam for the abuse gate (`BOATRAMP_ONDEMAND_MUTATION`). Armed only under
 /// `cfg(test)` or the `ondemand-gate-mutation` feature (a CI gate lane) — NEVER in a shipped build,
@@ -70,8 +113,14 @@ pub struct OnDemandConfig {
     pub max_inflight: usize,
     /// Max CA orders placed per rolling hour (the account rate-limit floor). `0` ⇒ unlimited.
     pub rate_limit_per_hour: u32,
-    /// Renew a stored cert this many seconds before `notAfter` (passed to [`ensure_cert`]).
+    /// Renew a stored cert this many seconds before `notAfter` (passed to [`ensure_cert`]), shortened
+    /// to a third of a short-lived cert's lifetime ([`renew_window`]).
     pub renew_before_secs: u64,
+    /// How often the renewal sweep re-checks every on-demand cert.
+    pub renew_check_interval: Duration,
+    /// How long a first handshake may wait at the edge for its cert ([`OnDemandTls::prepare`]);
+    /// zero ⇒ never wait.
+    pub handshake_wait: Duration,
 }
 
 impl Default for OnDemandConfig {
@@ -81,6 +130,8 @@ impl Default for OnDemandConfig {
             max_inflight: 4,
             rate_limit_per_hour: 50,
             renew_before_secs: 30 * 24 * 3600,
+            renew_check_interval: DEFAULT_RENEW_CHECK,
+            handshake_wait: DEFAULT_HANDSHAKE_WAIT,
         }
     }
 }
@@ -150,6 +201,12 @@ impl CertCache {
     pub fn insert_issued(&self, sni: &str, key: Arc<CertifiedKey>) {
         if let Ok(mut m) = self.exact.lock() {
             m.insert(sni.to_string(), key);
+        }
+    }
+    /// Stop serving `sni`'s issued cert (its domain is no longer authorized).
+    pub fn remove_issued(&self, sni: &str) {
+        if let Ok(mut m) = self.exact.lock() {
+            m.remove(sni);
         }
     }
     /// The TLS-ALPN-01 challenge cert for `sni`, if a solver installed one.
@@ -239,6 +296,156 @@ impl OnDemandIssuer {
         }
     }
 
+    /// Parse a stored cert into the serving cache. `false` (and a warning) if it does not parse.
+    fn cache_stored(&self, sni: &str, stored: &StoredCert) -> bool {
+        match crate::acme_dns::certified_key_from_pem(&stored.chain_pem, &stored.key_pem) {
+            Ok(ck) => {
+                self.cache.insert_issued(sni, Arc::new(ck));
+                true
+            }
+            Err(e) => {
+                tracing::warn!(target: "boatramp::acme", %sni, error = %e, "on-demand cert parse failed");
+                false
+            }
+        }
+    }
+
+    /// Record that the engine owns `sni`'s cert ([`OWNED_PREFIX`]), so the sweep renews it and the
+    /// pre-warm loads it after a restart. Idempotent; best-effort (a missed marker only defers both
+    /// until the name is next served).
+    async fn mark_owned(&self, sni: &str) {
+        let key = format!("{OWNED_PREFIX}{sni}");
+        if matches!(self.certreq_kv.get(&key).await, Ok(Some(_))) {
+            return;
+        }
+        if let Err(e) = self.certreq_kv.put(&key, Vec::new()).await {
+            tracing::debug!(target: "boatramp::acme", %sni, error = %e, "could not record on-demand cert ownership");
+        }
+    }
+
+    /// Every name the engine owns, in key order (paged).
+    async fn owned_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut after = String::new();
+        loop {
+            let keys = match self
+                .certreq_kv
+                .list_from(OWNED_PREFIX, &after, OWNED_BATCH)
+                .await
+            {
+                Ok(k) => k,
+                Err(e) => {
+                    tracing::warn!(target: "boatramp::acme", error = %e, "could not list on-demand certs");
+                    break;
+                }
+            };
+            let full_page = keys.len() == OWNED_BATCH;
+            for key in keys {
+                let name = key.strip_prefix(OWNED_PREFIX).unwrap_or(&key).to_string();
+                after.clone_from(&name);
+                names.push(name);
+            }
+            if !full_page {
+                break;
+            }
+        }
+        names
+    }
+
+    /// `sni`'s domain is no longer attached + verified: stop serving its cert on this node and (on the
+    /// leader, the store's single writer) remove the cert and its ownership marker, so it is neither
+    /// renewed nor loaded again.
+    async fn drop_unauthorized(&self, sni: &str) {
+        self.cache.remove_issued(sni);
+        if (self.is_leader)() {
+            if let Err(e) = self.cert_store.delete(sni).await {
+                tracing::warn!(target: "boatramp::acme", %sni, error = %e, "could not remove an unauthorized on-demand cert");
+            }
+            let _ = self
+                .certreq_kv
+                .delete(&format!("{OWNED_PREFIX}{sni}"))
+                .await;
+        }
+        tracing::info!(target: "boatramp::acme", %sni, "on-demand cert dropped: its domain is no longer attached and verified");
+    }
+
+    /// Load every stored, still-valid cert the engine owns into the serving cache (re-checking each
+    /// name's authorization first), so a restarted node serves them on the very first handshake.
+    /// Issues nothing. Returns how many were loaded.
+    async fn prewarm(&self) -> usize {
+        let now = (self.now_unix)();
+        let mut loaded = 0;
+        for sni in self.owned_names().await {
+            if !self.gate.is_authorized(&sni).await {
+                self.drop_unauthorized(&sni).await;
+                continue;
+            }
+            if let Ok(Some(stored)) = self.cert_store.get(&sni).await
+                && stored.not_after_unix > now
+                && self.cache_stored(&sni, &stored)
+            {
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
+    /// One renewal pass over every owned cert: a name no longer authorized is dropped; every other
+    /// goes through the normal single-flight issuance path, where [`ensure_cert`] renews it on the
+    /// leader once it is within its renew window (bounded by the in-flight cap and the hourly rate
+    /// limit) and every node refreshes its cache from the shared store (a follower picks up the
+    /// leader's renewal). Returns how many names were checked.
+    async fn sweep_once(self: &Arc<Self>) -> usize {
+        let names = self.owned_names().await;
+        for sni in &names {
+            if self.gate.is_authorized(sni).await {
+                Arc::clone(self).issue_deduped(sni.clone()).await;
+            } else {
+                self.drop_unauthorized(sni).await;
+            }
+        }
+        names.len()
+    }
+
+    /// The periodic renewal sweep.
+    async fn renewal_sweep(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(self.cfg.renew_check_interval).await;
+            let checked = self.sweep_once().await;
+            tracing::debug!(target: "boatramp::acme", checked, "on-demand renewal sweep done");
+        }
+    }
+
+    /// Make `sni`'s cert servable for a handshake that is waiting on it ([`OnDemandTls::prepare`]):
+    /// load a stored cert for an authorized name, else start (or join) its issuance and wait for the
+    /// cache to fill. The caller bounds the wait. A follower with no stored cert records the
+    /// cross-node request and returns at once — only the leader can issue, so waiting is pointless.
+    async fn prepare_one(self: &Arc<Self>, sni: &str) {
+        if self.negative_cached(sni) {
+            return;
+        }
+        if !self.gate.is_authorized(sni).await {
+            self.deny(sni);
+            return;
+        }
+        let now = (self.now_unix)();
+        if let Ok(Some(stored)) = self.cert_store.get(sni).await
+            && stored.not_after_unix > now
+            && self.cache_stored(sni, &stored)
+        {
+            self.mark_owned(sni).await;
+            return;
+        }
+        // Issue on its own task, so the issuance survives this handshake giving up.
+        tokio::spawn(Arc::clone(self).issue_deduped(sni.to_string()));
+        if !(self.is_leader)() {
+            return;
+        }
+        while self.cache.get_issued(sni).is_none() && !self.negative_cached(sni) {
+            tokio::time::sleep(PREPARE_POLL).await;
+        }
+    }
+
     /// Issue (or load) a cert for one SNI — the security spine. Returns without a CA call when the SNI
     /// is negatively cached, unauthorized (→ negative cache), already fresh in the store (→ cache it),
     /// or this node is not the leader (→ serve the leader's replicated cert when present). Only an
@@ -263,27 +470,22 @@ impl OnDemandIssuer {
         }
         let now = (self.now_unix)();
         let leader = (self.is_leader)();
-        let result = ensure_cert(
-            &*self.cert_store,
-            sni,
-            leader,
-            now,
-            self.cfg.renew_before_secs,
-            || async {
-                if !self.limiter.allow() {
-                    return Err("on-demand issuance rate limit exceeded".to_string());
-                }
-                self.issuer.issue(sni).await
-            },
-        )
+        // Renew against the stored cert's REAL lifetime (a third of it for a short-lived cert).
+        let window = match self.cert_store.get(sni).await {
+            Ok(Some(existing)) => renew_window(&existing, self.cfg.renew_before_secs),
+            _ => self.cfg.renew_before_secs,
+        };
+        let result = ensure_cert(&*self.cert_store, sni, leader, now, window, || async {
+            if !self.limiter.allow() {
+                return Err("on-demand issuance rate limit exceeded".to_string());
+            }
+            self.issuer.issue(sni).await
+        })
         .await;
         match result {
             Ok(Some(stored)) => {
-                match crate::acme_dns::certified_key_from_pem(&stored.chain_pem, &stored.key_pem) {
-                    Ok(ck) => self.cache.insert_issued(sni, Arc::new(ck)),
-                    Err(e) => {
-                        tracing::warn!(target: "boatramp::acme", %sni, error = %e, "on-demand cert parse failed");
-                    }
+                if self.cache_stored(sni, &stored) {
+                    self.mark_owned(sni).await;
                 }
             }
             // Follower with no stored cert for an AUTHORIZED name (we passed the gate above): record a
@@ -388,6 +590,12 @@ impl OnDemandIssuer {
 pub struct OnDemandTls {
     cache: Arc<CertCache>,
     trigger: mpsc::Sender<String>,
+    issuer: Arc<OnDemandIssuer>,
+    /// Bounds the handshakes concurrently waiting in [`prepare`](Self::prepare).
+    prepare_slots: Arc<Semaphore>,
+    /// The engine validates names with TLS-ALPN-01 on the edge, so the edge must advertise
+    /// `acme-tls/1` (see [`OnDemandResolver::serves_alpn_challenge`]).
+    alpn_challenge: bool,
 }
 
 impl OnDemandTls {
@@ -422,8 +630,47 @@ impl OnDemandTls {
         });
         tokio::spawn(Arc::clone(&engine).run(rx));
         // Leader-gated cross-node issuance-request drain (cap-req 03 #3).
-        tokio::spawn(engine.certreq_consumer());
-        Self { cache, trigger: tx }
+        tokio::spawn(Arc::clone(&engine).certreq_consumer());
+        // Renewal + authorization re-check + cache coherence for every cert the engine owns.
+        tokio::spawn(Arc::clone(&engine).renewal_sweep());
+        Self {
+            cache,
+            trigger: tx,
+            issuer: engine,
+            prepare_slots: Arc::new(Semaphore::new(PREPARE_CONCURRENCY)),
+            alpn_challenge: false,
+        }
+    }
+
+    /// Mark the engine as validating with TLS-ALPN-01 on the edge (so its resolvers ask the edge to
+    /// advertise `acme-tls/1`).
+    #[must_use]
+    pub(crate) fn with_alpn_challenge(mut self, on: bool) -> Self {
+        self.alpn_challenge = on;
+        self
+    }
+
+    /// Load every stored, still-valid, still-authorized on-demand cert into the serving cache. The
+    /// serve path awaits this BEFORE the edge accepts connections, so a restart never fails the first
+    /// handshake for a name that already has a cert. Returns how many were loaded.
+    pub async fn prewarm(&self) -> usize {
+        self.issuer.prewarm().await
+    }
+
+    /// Make a cert for `sni` servable for a handshake that is about to choose one: a stored cert for
+    /// an authorized name is loaded into the cache, and a name without one starts (or joins) its
+    /// issuance and waits for it — all within `handshake_wait`, with at most [`PREPARE_CONCURRENCY`]
+    /// handshakes waiting at once. On a refusal, a timeout, or a full wait queue it returns and the
+    /// handshake proceeds as before (a miss fails it; the client retries).
+    pub async fn prepare(&self, sni: &str) {
+        let wait = self.issuer.cfg.handshake_wait;
+        if wait.is_zero() || self.cache.get_issued(sni).is_some() {
+            return;
+        }
+        let Ok(_slot) = self.prepare_slots.try_acquire() else {
+            return;
+        };
+        let _ = tokio::time::timeout(wait, self.issuer.prepare_one(sni)).await;
     }
 
     /// A `rustls` cert resolver that serves cached certs + triggers on-demand issuance for an
@@ -434,6 +681,7 @@ impl OnDemandTls {
             cache: Arc::clone(&self.cache),
             trigger: self.trigger.clone(),
             scope: None,
+            alpn_challenge: self.alpn_challenge,
         })
     }
 
@@ -450,7 +698,20 @@ impl OnDemandTls {
             cache: Arc::clone(&self.cache),
             trigger: self.trigger.clone(),
             scope: Some(ListenerScope { project, deploy }),
+            // A listener never answers a TLS-ALPN-01 validation (the CA connects to the edge).
+            alpn_challenge: false,
         })
+    }
+}
+
+/// The edge's pre-handshake hook (see [`boatramp_server::SniPrepare`]): an authorized name's stored
+/// cert — or a freshly issued one, within `handshake_wait` — is in the cache before the resolver runs,
+/// so the FIRST handshake succeeds instead of failing for the client to retry.
+#[async_trait]
+impl boatramp_server::SniPrepare for OnDemandTls {
+    async fn prepare(&self, sni: &str) {
+        // The inherent method (not this trait method): inherent methods win name resolution.
+        Self::prepare(self, sni).await;
     }
 }
 
@@ -540,6 +801,14 @@ pub fn from_serve_config(
             .rate_limit_per_hour
             .unwrap_or(defaults.rate_limit_per_hour),
         renew_before_secs: defaults.renew_before_secs,
+        renew_check_interval: cfg
+            .renew_check_interval_secs
+            .map(|s| Duration::from_secs(s.max(1)))
+            .unwrap_or(defaults.renew_check_interval),
+        handshake_wait: cfg
+            .handshake_wait_secs
+            .map(Duration::from_secs)
+            .unwrap_or(defaults.handshake_wait),
     };
     if !envelope_wrapped {
         tracing::warn!(
@@ -553,9 +822,16 @@ pub fn from_serve_config(
         target: "boatramp::acme",
         "on-demand per-SNI TLS issuance ENABLED (allowlist = verified custom domains)"
     );
-    Some(OnDemandTls::start(
-        gate, issuer, cert_store, is_leader, now_unix, cache, runtime, certreq_kv,
-    ))
+    let alpn_challenge = matches!(
+        cfg.challenge,
+        boatramp_node::config::OnDemandChallenge::TlsAlpn01
+    );
+    Some(
+        OnDemandTls::start(
+            gate, issuer, cert_store, is_leader, now_unix, cache, runtime, certreq_kv,
+        )
+        .with_alpn_challenge(alpn_challenge),
+    )
 }
 
 /// Restricts a listener's on-demand resolver to the domains of ONE project (cap-req 03 #4 / Security
@@ -582,6 +858,9 @@ pub struct OnDemandResolver {
     /// `None` at the public edge (serves every verified domain). `Some` on a host-owned listener,
     /// restricting the issued-cert serve path to the scope's project (Finding B).
     scope: Option<ListenerScope>,
+    /// Its engine validates with TLS-ALPN-01, so an edge config built around it must advertise
+    /// `acme-tls/1` or the CA's validation handshake is refused.
+    alpn_challenge: bool,
 }
 
 impl std::fmt::Debug for OnDemandResolver {
@@ -595,6 +874,12 @@ impl OnDemandResolver {
     /// factored out of [`resolve`](Self::resolve) so a composite resolver can call it after the static
     /// resolver misses — `ResolvesServerCert::resolve` consumes the `ClientHello` by value, so a
     /// composite must extract `sni`/ALPN once and dispatch via this method.
+    /// Whether the edge must advertise `acme-tls/1` for this resolver's engine (it validates names
+    /// with TLS-ALPN-01). Without it rustls refuses the CA's validation handshake outright.
+    pub fn serves_alpn_challenge(&self) -> bool {
+        self.alpn_challenge
+    }
+
     pub fn resolve_sni(&self, sni: &str, is_acme_alpn: bool) -> Option<Arc<CertifiedKey>> {
         // A TLS-ALPN-01 validation handshake: serve the challenge cert if a solver installed one.
         // (Challenge certs are ephemeral + ALPN-gated and are validated at the 443 edge, so they are
@@ -654,6 +939,7 @@ impl OnDemandResolver {
             cache: Arc::new(CertCache::default()),
             trigger: tx,
             scope: None,
+            alpn_challenge: false,
         })
     }
 
@@ -667,6 +953,7 @@ impl OnDemandResolver {
             cache,
             trigger: tx,
             scope: None,
+            alpn_challenge: false,
         }
     }
 
@@ -683,6 +970,7 @@ impl OnDemandResolver {
             cache,
             trigger: tx,
             scope: Some(ListenerScope { project, deploy }),
+            alpn_challenge: false,
         }
     }
 
@@ -700,6 +988,7 @@ impl OnDemandResolver {
             cache,
             trigger,
             scope: Some(ListenerScope { project, deploy }),
+            alpn_challenge: false,
         }
     }
 }
@@ -914,7 +1203,12 @@ impl CertIssuer for AcmeIssuer {
             }
         }
         .map_err(|e| e.to_string())?;
-        let not_after = (self.now_unix)().saturating_add(ASSUMED_CERT_LIFETIME_SECS);
+        // The cert's REAL `notAfter` drives renewal; the assumed horizon is only a fallback for a
+        // chain that does not parse.
+        let not_after = leaf_validity(&issued.certificate_pem).map_or_else(
+            || (self.now_unix)().saturating_add(ASSUMED_CERT_LIFETIME_SECS),
+            |(_, not_after)| not_after,
+        );
         Ok(StoredCert::new(
             issued.certificate_pem,
             issued.private_key_pem,
@@ -1316,6 +1610,494 @@ mod tests {
             limiter: RateLimiter::new(0),
             certreq_kv,
         })
+    }
+
+    // ---- v0.79.0: renewal sweep, pre-warm, first-handshake prepare, real validity --------------
+
+    /// A self-signed cert for `sni` valid over `[from, to]` (rcgen dates), as a PEM chain + key.
+    fn self_signed_valid(sni: &str, from: (i32, u8, u8), to: (i32, u8, u8)) -> (String, String) {
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![sni.to_string()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
+        params.not_after = rcgen::date_time_ymd(to.0, to.1, to.2);
+        let cert = params.self_signed(&kp).unwrap();
+        (cert.pem(), kp.serialize_pem())
+    }
+
+    /// Seed `sni` as an owned on-demand cert: stored with `not_after_unix`, a 90-day leaf, plus the
+    /// ownership marker.
+    async fn seed_owned(eng: &OnDemandIssuer, sni: &str, not_after_unix: u64) {
+        let (chain_pem, key_pem) = self_signed_valid(sni, (2026, 1, 1), (2026, 4, 1));
+        eng.cert_store
+            .put(sni, &StoredCert::new(chain_pem, key_pem, not_after_unix))
+            .await
+            .unwrap();
+        eng.certreq_kv
+            .put(&format!("{OWNED_PREFIX}{sni}"), Vec::new())
+            .await
+            .unwrap();
+    }
+
+    async fn owned(eng: &OnDemandIssuer, sni: &str) -> bool {
+        matches!(
+            eng.certreq_kv.get(&format!("{OWNED_PREFIX}{sni}")).await,
+            Ok(Some(_))
+        )
+    }
+
+    /// The REAL validity is read from the leaf, and a short-lived cert renews with a third of its
+    /// life left rather than on every pass.
+    #[test]
+    fn leaf_validity_reads_the_real_window_and_short_certs_renew_at_a_third() {
+        let (chain, key) = self_signed_valid("short.example.test", (2026, 1, 1), (2026, 1, 7));
+        let (nb, na) = leaf_validity(&chain).expect("a well-formed chain parses");
+        assert_eq!(nb, 1_767_225_600, "2026-01-01T00:00:00Z");
+        assert_eq!(na, 1_767_744_000, "2026-01-07T00:00:00Z");
+        let short = StoredCert::new(chain, key, na);
+        assert_eq!(
+            renew_window(&short, 30 * 86_400),
+            2 * 86_400,
+            "a 6-day cert renews with 2 days (a third) left, not 30"
+        );
+        let (chain, key) = self_signed_valid("long.example.test", (2026, 1, 1), (2026, 4, 1));
+        let long = StoredCert::new(chain, key, 0);
+        assert_eq!(
+            renew_window(&long, 30 * 86_400),
+            30 * 86_400,
+            "a 90-day cert keeps the configured 30-day window"
+        );
+        assert!(leaf_validity("not a pem").is_none());
+    }
+
+    /// Serving a cert records ownership, so the sweep and the pre-warm find it.
+    #[tokio::test]
+    async fn issuing_records_ownership() {
+        let eng = engine(
+            &["app.example.com"],
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        eng.issue_one("app.example.com").await;
+        assert!(owned(&eng, "app.example.com").await);
+    }
+
+    /// Item 1: a cached on-demand cert nearing expiry is RENEWED by the sweep on the leader (it was
+    /// never re-checked once cached), and the fresh cert replaces the cached one.
+    #[tokio::test]
+    async fn sweep_renews_a_cert_nearing_expiry_on_the_leader() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = engine(
+            &["app.example.com"],
+            orders.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        // Expires in a day: inside the 30-day window.
+        seed_owned(&eng, "app.example.com", 1_000_000 + 86_400).await;
+        assert_eq!(eng.sweep_once().await, 1);
+        assert_eq!(orders.load(Ordering::SeqCst), 1, "the leader renews it");
+        let stored = eng
+            .cert_store
+            .get("app.example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.not_after_unix,
+            u64::MAX,
+            "the renewed cert is stored"
+        );
+        assert!(eng.cache.get_issued("app.example.com").is_some());
+        // Fresh now: a second sweep places no order.
+        eng.sweep_once().await;
+        assert_eq!(orders.load(Ordering::SeqCst), 1);
+    }
+
+    /// A follower never renews (no CA contact), but its sweep refreshes its cache from the shared
+    /// store, so it picks up the leader's renewal.
+    #[tokio::test]
+    async fn sweep_on_a_follower_refreshes_the_cache_and_places_no_order() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = engine_as(
+            &["app.example.com"],
+            orders.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            false,
+        );
+        seed_owned(&eng, "app.example.com", 1_000_000 + 86_400).await;
+        eng.sweep_once().await;
+        assert_eq!(orders.load(Ordering::SeqCst), 0, "a follower never orders");
+        assert!(
+            eng.cache.get_issued("app.example.com").is_some(),
+            "the follower serves the stored (replicated) cert"
+        );
+    }
+
+    /// A cert whose domain is no longer attached + verified stops being served on every node; the
+    /// leader also removes it and its marker, so it is neither renewed nor loaded again.
+    #[tokio::test]
+    async fn sweep_drops_a_cert_whose_domain_lost_authorization() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        // The gate allows nothing any more.
+        let eng = engine(&[], orders.clone(), Arc::new(AtomicUsize::new(0)));
+        seed_owned(&eng, "gone.example.com", 1_000_000 + 86_400).await;
+        let (c, k) = self_signed("gone.example.com");
+        eng.cache.insert_issued(
+            "gone.example.com",
+            Arc::new(crate::acme_dns::certified_key_from_pem(&c, &k).unwrap()),
+        );
+        eng.sweep_once().await;
+        assert!(
+            eng.cache.get_issued("gone.example.com").is_none(),
+            "no longer served"
+        );
+        assert!(
+            eng.cert_store
+                .get("gone.example.com")
+                .await
+                .unwrap()
+                .is_none(),
+            "the leader removes the cert"
+        );
+        assert!(!owned(&eng, "gone.example.com").await, "and its marker");
+        assert_eq!(orders.load(Ordering::SeqCst), 0, "and never renews it");
+
+        // A follower stops serving it but leaves the shared store to the leader.
+        let follower = engine_as(&[], orders.clone(), Arc::new(AtomicUsize::new(0)), false);
+        seed_owned(&follower, "gone.example.com", 1_000_000 + 86_400).await;
+        follower.cache.insert_issued(
+            "gone.example.com",
+            Arc::new(crate::acme_dns::certified_key_from_pem(&c, &k).unwrap()),
+        );
+        follower.sweep_once().await;
+        assert!(follower.cache.get_issued("gone.example.com").is_none());
+        assert!(
+            follower
+                .cert_store
+                .get("gone.example.com")
+                .await
+                .unwrap()
+                .is_some(),
+            "only the leader writes the shared store"
+        );
+    }
+
+    /// Item 2: after a restart the pre-warm loads every stored, still-valid, still-authorized
+    /// on-demand cert BEFORE the first handshake; it skips an expired one and drops an unauthorized
+    /// one, and issues nothing.
+    #[tokio::test]
+    async fn prewarm_loads_stored_authorized_certs_and_nothing_else() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = engine(
+            &["live.example.com", "stale.example.com"],
+            orders.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        seed_owned(&eng, "live.example.com", 1_000_000 + 40 * 86_400).await;
+        seed_owned(&eng, "stale.example.com", 1_000_000 - 1).await;
+        seed_owned(&eng, "gone.example.com", 1_000_000 + 40 * 86_400).await;
+        assert_eq!(eng.prewarm().await, 1);
+        assert!(eng.cache.get_issued("live.example.com").is_some());
+        assert!(
+            eng.cache.get_issued("stale.example.com").is_none(),
+            "an expired cert is not served"
+        );
+        assert!(
+            eng.cache.get_issued("gone.example.com").is_none(),
+            "an unauthorized name is not served"
+        );
+        assert_eq!(
+            orders.load(Ordering::SeqCst),
+            0,
+            "the pre-warm issues nothing"
+        );
+    }
+
+    /// A started engine over the stubs (for the edge-facing [`OnDemandTls`] API).
+    fn started(
+        allowed: &[&str],
+        orders: Arc<AtomicUsize>,
+        is_leader: bool,
+        cert_store: Arc<dyn CertStore>,
+        handshake_wait: Duration,
+    ) -> OnDemandTls {
+        OnDemandTls::start(
+            Arc::new(StubGate {
+                allowed: allowed.iter().copied().map(String::from).collect(),
+                lookups: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(StubIssuer { orders }),
+            cert_store,
+            Arc::new(move || is_leader),
+            Arc::new(|| 1_000_000),
+            Arc::new(CertCache::default()),
+            OnDemandConfig {
+                handshake_wait,
+                ..OnDemandConfig::default()
+            },
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+        )
+    }
+
+    /// Item 2: the edge's pre-handshake hook makes the FIRST handshake succeed — a stored cert is
+    /// loaded (no order), and a new authorized name is issued — while an unauthorized name gets
+    /// nothing and returns at once.
+    #[tokio::test]
+    async fn prepare_makes_the_first_handshake_succeed() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let store = mem_store();
+        let (c, k) = self_signed("stored.example.com");
+        store
+            .put(
+                "stored.example.com",
+                &StoredCert::new(c, k, 1_000_000 + 40 * 86_400),
+            )
+            .await
+            .unwrap();
+        let tls = started(
+            &["stored.example.com", "new.example.com"],
+            orders.clone(),
+            true,
+            store,
+            Duration::from_secs(10),
+        );
+        let edge = tls.resolver();
+        tls.prepare("stored.example.com").await;
+        assert!(
+            edge.resolve_sni("stored.example.com", false).is_some(),
+            "a stored cert serves on the first handshake"
+        );
+        assert_eq!(orders.load(Ordering::SeqCst), 0, "loaded, not re-issued");
+        tls.prepare("new.example.com").await;
+        assert!(
+            edge.resolve_sni("new.example.com", false).is_some(),
+            "a new authorized name is issued within the wait and serves on the first handshake"
+        );
+        assert_eq!(orders.load(Ordering::SeqCst), 1);
+        let t0 = Instant::now();
+        tls.prepare("evil.example.com").await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "a refusal returns at once"
+        );
+        assert_eq!(orders.load(Ordering::SeqCst), 1, "and orders nothing");
+    }
+
+    /// `handshake_wait_secs = 0` keeps the old behaviour: the hook does nothing.
+    #[tokio::test]
+    async fn prepare_with_a_zero_wait_does_nothing() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let tls = started(
+            &["new.example.com"],
+            orders.clone(),
+            true,
+            mem_store(),
+            Duration::ZERO,
+        );
+        tls.prepare("new.example.com").await;
+        assert!(
+            tls.resolver()
+                .resolve_sni("new.example.com", false)
+                .is_none()
+        );
+    }
+
+    /// Item 3: an `acme-tls/1` handshake is answered ONLY with an in-flight challenge cert, never a
+    /// serving cert — even for a name whose real cert is cached — and refused when no challenge is
+    /// in flight.
+    #[test]
+    fn an_acme_alpn_handshake_never_gets_a_serving_cert() {
+        let cache = Arc::new(CertCache::default());
+        let (c, k) = self_signed("app.example.com");
+        cache.insert_issued(
+            "app.example.com",
+            Arc::new(crate::acme_dns::certified_key_from_pem(&c, &k).unwrap()),
+        );
+        let edge = OnDemandResolver::from_cache(Arc::clone(&cache));
+        assert!(edge.resolve_sni("app.example.com", false).is_some());
+        assert!(
+            edge.resolve_sni("app.example.com", true).is_none(),
+            "no challenge in flight ⇒ the validation handshake is refused, not served the real cert"
+        );
+        let (cc, ck) = self_signed("app.example.com");
+        let challenge = Arc::new(crate::acme_dns::certified_key_from_pem(&cc, &ck).unwrap());
+        cache.install_challenge("app.example.com", challenge.clone());
+        let got = edge
+            .resolve_sni("app.example.com", true)
+            .expect("challenge served");
+        assert!(
+            Arc::ptr_eq(&got, &challenge),
+            "the challenge cert, not the serving cert"
+        );
+    }
+
+    /// A client handshake against `config` for `sni` offering `alpn`; the served leaf DER, or `None`
+    /// if the handshake fails.
+    fn handshake_leaf(
+        config: Arc<rustls::ServerConfig>,
+        sni: &str,
+        alpn: &[&[u8]],
+    ) -> Option<Vec<u8>> {
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{ClientConnection, DigitallySignedStruct, ServerConnection, SignatureScheme};
+        #[derive(Debug)]
+        struct AcceptAny;
+        impl ServerCertVerifier for AcceptAny {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                rustls::crypto::aws_lc_rs::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+        let mut client_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny))
+            .with_no_client_auth();
+        client_config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        let name = ServerName::try_from(sni.to_string()).ok()?;
+        let mut client = ClientConnection::new(Arc::new(client_config), name).ok()?;
+        let mut server = ServerConnection::new(config).ok()?;
+        for _ in 0..32 {
+            let mut c2s = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut c2s).ok()?;
+            }
+            let mut rd: &[u8] = &c2s;
+            while !rd.is_empty() {
+                server.read_tls(&mut rd).ok()?;
+            }
+            server.process_new_packets().ok()?;
+            let mut s2c = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut s2c).ok()?;
+            }
+            let mut rd: &[u8] = &s2c;
+            while !rd.is_empty() {
+                client.read_tls(&mut rd).ok()?;
+            }
+            client.process_new_packets().ok()?;
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return client
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                    .map(|c| c.as_ref().to_vec());
+            }
+        }
+        None
+    }
+
+    fn leaf_der_of(pem: &str) -> Vec<u8> {
+        rustls_pemfile::certs(&mut pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap()
+            .as_ref()
+            .to_vec()
+    }
+
+    /// Item 3 at the EDGE: with an on-demand engine using TLS-ALPN-01, the edge config advertises
+    /// `acme-tls/1` (without it rustls refuses the CA's validation handshake, so every on-demand
+    /// issuance failed); the CA's handshake gets the in-flight challenge cert; and an `acme-tls/1`
+    /// client is never served a serving cert — not even a STATIC one. A DNS-01 engine's edge does not
+    /// advertise it.
+    #[tokio::test]
+    async fn the_edge_answers_on_demand_tls_alpn_01_and_only_with_challenge_certs() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (sc, sk) = self_signed("static.example.test");
+        let static_entry = || {
+            (
+                "static.example.test".to_string(),
+                boatramp_acme::acme::IssuedCert {
+                    certificate_pem: sc.clone(),
+                    private_key_pem: sk.clone(),
+                },
+            )
+        };
+        let alpn = started(
+            &["od.example.test"],
+            Arc::new(AtomicUsize::new(0)),
+            true,
+            mem_store(),
+            Duration::ZERO,
+        )
+        .with_alpn_challenge(true);
+        let config = Arc::new(crate::acme_dns::build_server_config_maybe_from_resolver(
+            crate::acme_dns::sni_resolver(vec![static_entry()]).unwrap(),
+            Some(alpn.resolver()),
+            None,
+            None,
+        ));
+        assert!(
+            config.alpn_protocols.iter().any(|p| p == b"acme-tls/1"),
+            "an on-demand TLS-ALPN-01 edge advertises acme-tls/1"
+        );
+        // No challenge in flight: the validation handshake is refused, for the on-demand name and
+        // for a static one (which a normal client is served).
+        assert!(handshake_leaf(config.clone(), "od.example.test", &[b"acme-tls/1"]).is_none());
+        assert!(
+            handshake_leaf(config.clone(), "static.example.test", &[b"acme-tls/1"]).is_none(),
+            "an acme-tls/1 client is never served a serving (static) cert"
+        );
+        assert_eq!(
+            handshake_leaf(config.clone(), "static.example.test", &[b"h2"]),
+            Some(leaf_der_of(&sc)),
+            "a normal client is served the static cert"
+        );
+        // The solver installs a challenge cert: the CA's handshake now completes with it.
+        let (cc, ck) = self_signed("od.example.test");
+        alpn.cache.install_challenge(
+            "od.example.test",
+            Arc::new(crate::acme_dns::certified_key_from_pem(&cc, &ck).unwrap()),
+        );
+        assert_eq!(
+            handshake_leaf(config, "od.example.test", &[b"acme-tls/1"]),
+            Some(leaf_der_of(&cc)),
+            "the CA's acme-tls/1 handshake completes with the challenge cert"
+        );
+
+        // A DNS-01 on-demand engine: the edge ALPN is unchanged.
+        let dns = started(
+            &["od.example.test"],
+            Arc::new(AtomicUsize::new(0)),
+            true,
+            mem_store(),
+            Duration::ZERO,
+        );
+        let dns_config = crate::acme_dns::build_server_config_maybe_from_resolver(
+            crate::acme_dns::sni_resolver(vec![static_entry()]).unwrap(),
+            Some(dns.resolver()),
+            None,
+            None,
+        );
+        assert!(!dns_config.alpn_protocols.iter().any(|p| p == b"acme-tls/1"));
     }
 
     #[tokio::test]
@@ -2575,6 +3357,407 @@ mod tests {
             "LISTENER NODE-CERT LIVE GATE OK: use_node_cert listener (no static cert) served the \
              Pebble-issued node CONTROL-PLANE cert for a PURE control-plane server_name (NOT \
              tenant-verified/attached), out-of-allowlist + SNI-less refused fail-closed"
+        );
+    }
+
+    /// v0.79.0 LIVE GATE — the on-demand cert LIFECYCLE through a REAL edge listener against a local
+    /// Pebble CA, with ZERO static names and the default TLS-ALPN-01 challenge:
+    ///
+    /// 1. Item 3 + item 2: a client's FIRST handshake for a verified name succeeds. The edge advertises
+    ///    `acme-tls/1`, so Pebble's TLS-ALPN-01 validation — which connects back to this same edge —
+    ///    is answered with the challenge cert, while the client's handshake waits in the pre-handshake
+    ///    hook for the issuance (before, the edge refused `acme-tls/1` and every on-demand TLS-ALPN-01
+    ///    issuance failed; and a first handshake always failed).
+    /// 2. Item 1: the stored `notAfter` is the cert's REAL expiry (Pebble issues 90-second certs here),
+    ///    and the sweep RENEWS the cert before it expires, the edge then serving the renewed cert.
+    /// 3. Item 2: a restarted engine (fresh cache, same store) serves the stored cert straight after
+    ///    its pre-warm, with no issuance.
+    /// 4. A domain detached from its site is dropped: no longer served, its cert removed.
+    ///
+    /// `#[ignore]`d — needs `pebble` + `pebble-challtestsrv` on PATH (nix dev shell) + binds local
+    /// ports: `cargo test -p boatramp --features acme-dns on_demand_lifecycle_against_pebble -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs pebble + pebble-challtestsrv on PATH (nix dev shell); binds local ports"]
+    async fn on_demand_lifecycle_against_pebble() {
+        use boatramp_core::deploy::DeployStore;
+        use boatramp_core::project::ProjectRef;
+        use boatramp_core::site::SiteName;
+
+        const CHALLTESTSRV_MGMT: &str = "http://127.0.0.1:8455";
+        const DIRECTORY_URL: &str = "https://localhost:14400/dir";
+        const TLS_ALPN_PORT: u16 = 5401;
+        const NAME: &str = "app.od.test";
+
+        struct Child(tokio::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.start_kill();
+            }
+        }
+        fn on_path(bin: &str) -> bool {
+            std::process::Command::new(bin)
+                .arg("-help")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+        }
+        if !on_path("pebble") || !on_path("pebble-challtestsrv") {
+            eprintln!(
+                "skipping: pebble / pebble-challtestsrv not on PATH (run inside `nix develop`)"
+            );
+            return;
+        }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("br-od-lifecycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Pebble's own HTTPS cert (localhost) under a local CA the ACME client trusts.
+        let ca_path = {
+            use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+            let ca_key = KeyPair::generate().unwrap();
+            let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+            let leaf_key = KeyPair::generate().unwrap();
+            let leaf = CertificateParams::new(vec!["localhost".to_string()])
+                .unwrap()
+                .signed_by(&leaf_key, &ca_cert, &ca_key)
+                .unwrap();
+            std::fs::write(dir.join("cert.pem"), leaf.pem()).unwrap();
+            std::fs::write(dir.join("key.pem"), leaf_key.serialize_pem()).unwrap();
+            let p = dir.join("ca.pem");
+            std::fs::write(&p, ca_cert.pem()).unwrap();
+            p
+        };
+        let config = serde_json::json!({ "pebble": {
+            "listenAddress": "[::]:14400", "managementListenAddress": "[::]:15400",
+            "certificate": dir.join("cert.pem"), "privateKey": dir.join("key.pem"),
+            "httpPort": 5402, "tlsPort": TLS_ALPN_PORT, "ocspResponderURL": "",
+            // 90-second certs: renewal is due a third of the way from expiry (~30 s left).
+            "profiles": { "default": { "description": "short-lived", "validityPeriod": 90 } } } });
+        let config_path = dir.join("pebble.json");
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let _challtestsrv = Child(
+            tokio::process::Command::new("pebble-challtestsrv")
+                .args([
+                    "-dnsserver",
+                    "127.0.0.1:8453",
+                    "-management",
+                    "127.0.0.1:8455",
+                ])
+                // The edge answers TLS-ALPN-01; challtestsrv only resolves the name to the loopback.
+                .args(["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""])
+                .args(["-defaultIPv4", "127.0.0.1", "-defaultIPv6", ""])
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble-challtestsrv"),
+        );
+        let _pebble = Child(
+            tokio::process::Command::new("pebble")
+                .args(["-config", config_path.to_str().unwrap()])
+                .args(["-dnsserver", "127.0.0.1:8453"])
+                .env("PEBBLE_VA_NOSLEEP", "1")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn pebble"),
+        );
+        let probe = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .user_agent("boatramp-od-lifecycle-test")
+            .build()
+            .unwrap();
+        let mut last = String::new();
+        let mut ready = false;
+        for _ in 0..100 {
+            match probe.get(DIRECTORY_URL).send().await {
+                Ok(r) if r.status().is_success() => {
+                    if probe.get(CHALLTESTSRV_MGMT).send().await.is_ok() {
+                        ready = true;
+                        break;
+                    }
+                    last = "challtestsrv management not answering".into();
+                }
+                Ok(r) => last = format!("directory status {}", r.status()),
+                Err(e) => last = format!("directory: {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!(ready, "Pebble + challtestsrv did not become ready: {last}");
+
+        // The #02 allowlist: NAME attached + ownership-VERIFIED.
+        let deploy = DeployStore::new(
+            Arc::new(NullStorage),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+        );
+        let proj = ProjectRef::new("shop");
+        let site = SiteName::new("storefront");
+        deploy
+            .set_site_config(
+                proj,
+                "storefront",
+                &boatramp_core::config::SiteConfig::default(),
+            )
+            .await
+            .unwrap();
+        deploy
+            .start_domain_verification(
+                proj,
+                &site,
+                NAME,
+                boatramp_core::domain_verify::VerificationMethod::Dns,
+                100,
+            )
+            .await
+            .unwrap();
+        deploy
+            .mark_domain_verified(proj, &site, NAME)
+            .await
+            .unwrap();
+        deploy
+            .attach_verified_domain(proj, &site, NAME)
+            .await
+            .unwrap();
+
+        let kv: Arc<dyn boatramp_core::kv::KvStore> = Arc::new(boatramp_core::kv::MemoryKv::new());
+        let cert_store: Arc<dyn CertStore> =
+            Arc::new(boatramp_core::cert::KvCertStore::new(kv.clone()));
+        let od_cfg = |wait: u64, sweep: u64| boatramp_node::config::OnDemandTlsConfig {
+            enabled: true,
+            // The DEFAULT challenge: TLS-ALPN-01 on the edge.
+            directory_url: Some(DIRECTORY_URL.to_string()),
+            rate_limit_per_hour: Some(0),
+            renew_check_interval_secs: Some(sweep),
+            handshake_wait_secs: Some(wait),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            from_serve_config(
+                &od_cfg(60, 1),
+                deploy.clone(),
+                cert_store.clone(),
+                Arc::new(|| true),
+                None,
+                kv.clone(),
+                None,
+                Some(ca_path.clone()),
+            )
+            .expect("on-demand engine builds"),
+        );
+        assert_eq!(engine.prewarm().await, 0, "nothing stored yet");
+
+        // The edge: ZERO static names, the on-demand resolver, the pre-handshake hook — served by the
+        // production accept loop on Pebble's tlsPort (where the VA validates TLS-ALPN-01).
+        let edge_config = crate::acme_dns::build_server_config_maybe_from_resolver(
+            crate::acme_dns::sni_resolver(Vec::new()).unwrap(),
+            Some(engine.resolver()),
+            None,
+            None,
+        );
+        assert!(
+            edge_config
+                .alpn_protocols
+                .iter()
+                .any(|p| p == b"acme-tls/1")
+        );
+        let tls = boatramp_server::ReloadableTls::new(edge_config).with_sni_prepare(engine.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", TLS_ALPN_PORT))
+            .await
+            .expect("bind the edge on the Pebble tlsPort");
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "edge ok" }));
+        tokio::spawn(boatramp_server::serve_tls_listener(
+            listener,
+            tls,
+            app,
+            std::future::pending::<()>(),
+        ));
+
+        // One client handshake + `GET /`; the served leaf DER on success. A blocking rustls client on
+        // a std socket (run off the runtime), with a generous timeout for a first handshake that waits
+        // on issuance.
+        async fn fetch(sni: &str) -> Option<Vec<u8>> {
+            let sni = sni.to_string();
+            tokio::task::spawn_blocking(move || fetch_blocking(&sni))
+                .await
+                .ok()
+                .flatten()
+        }
+        fn fetch_blocking(sni: &str) -> Option<Vec<u8>> {
+            use rustls::client::danger::{
+                HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+            };
+            use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+            use rustls::{DigitallySignedStruct, SignatureScheme};
+            use std::io::{Read, Write};
+            #[derive(Debug)]
+            struct AcceptAny;
+            impl ServerCertVerifier for AcceptAny {
+                fn verify_server_cert(
+                    &self,
+                    _: &CertificateDer<'_>,
+                    _: &[CertificateDer<'_>],
+                    _: &ServerName<'_>,
+                    _: &[u8],
+                    _: UnixTime,
+                ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+                    Ok(ServerCertVerified::assertion())
+                }
+                fn verify_tls12_signature(
+                    &self,
+                    _: &[u8],
+                    _: &CertificateDer<'_>,
+                    _: &DigitallySignedStruct,
+                ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                    Ok(HandshakeSignatureValid::assertion())
+                }
+                fn verify_tls13_signature(
+                    &self,
+                    _: &[u8],
+                    _: &CertificateDer<'_>,
+                    _: &DigitallySignedStruct,
+                ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                    Ok(HandshakeSignatureValid::assertion())
+                }
+                fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                    rustls::crypto::aws_lc_rs::default_provider()
+                        .signature_verification_algorithms
+                        .supported_schemes()
+                }
+            }
+            let mut client = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAny))
+                .with_no_client_auth();
+            client.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", TLS_ALPN_PORT)).ok()?;
+            tcp.set_read_timeout(Some(Duration::from_secs(120))).ok()?;
+            let conn = rustls::ClientConnection::new(
+                Arc::new(client),
+                ServerName::try_from(sni.to_string()).ok()?,
+            )
+            .ok()?;
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            stream
+                .write_all(
+                    format!("GET / HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .ok()?;
+            let mut body = Vec::new();
+            let _ = stream.read_to_end(&mut body);
+            let leaf = stream
+                .conn
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|c| c.as_ref().to_vec())?;
+            String::from_utf8_lossy(&body)
+                .contains("edge ok")
+                .then_some(leaf)
+        }
+        fn is_ca_issued(der: &[u8]) -> bool {
+            let (_, cert) = x509_parser::parse_x509_certificate(der).unwrap();
+            cert.issuer() != cert.subject()
+        }
+
+        // 1. The FIRST handshake succeeds, served a CA-issued cert obtained via TLS-ALPN-01 on this
+        //    very edge.
+        let first = fetch(NAME)
+            .await
+            .expect("the first handshake for a verified name succeeds (item 2 + item 3)");
+        assert!(
+            is_ca_issued(&first),
+            "served the Pebble-issued cert, not a challenge cert"
+        );
+
+        // 2. The REAL notAfter is stored (a 90 s cert, not a stamped 60-day guess)...
+        let stored = cert_store.get(NAME).await.unwrap().expect("stored");
+        let (_, real_not_after) = leaf_validity(&stored.chain_pem).unwrap();
+        assert_eq!(
+            stored.not_after_unix, real_not_after,
+            "the stored expiry is the cert's own"
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            stored.not_after_unix <= now + 120,
+            "a 90-second cert: {}",
+            stored.not_after_unix - now
+        );
+        // ...and the sweep renews it before it expires; the edge then serves the renewed cert.
+        let mut renewed = None;
+        for _ in 0..240 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Ok(Some(c)) = cert_store.get(NAME).await
+                && c.chain_pem != stored.chain_pem
+            {
+                renewed = Some(c);
+                break;
+            }
+        }
+        let renewed =
+            renewed.expect("the sweep renewed the on-demand cert before it expired (item 1)");
+        assert!(renewed.not_after_unix > stored.not_after_unix);
+        let renewed_leaf = rustls_pemfile::certs(&mut renewed.chain_pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        assert_eq!(
+            fetch(NAME).await,
+            Some(renewed_leaf.clone()),
+            "the edge serves the renewed cert"
+        );
+
+        // 3. A restarted engine (fresh cache, same store) serves the stored cert right after its
+        //    pre-warm — no issuance, no failed first handshake.
+        let restarted = from_serve_config(
+            &od_cfg(0, 3600),
+            deploy.clone(),
+            cert_store.clone(),
+            Arc::new(|| true),
+            None,
+            kv.clone(),
+            None,
+            Some(ca_path),
+        )
+        .unwrap();
+        let fresh = restarted.resolver();
+        assert!(
+            fresh.resolve_sni(NAME, false).is_none(),
+            "a fresh cache starts empty"
+        );
+        assert_eq!(restarted.prewarm().await, 1);
+        assert!(
+            fresh.resolve_sni(NAME, false).is_some(),
+            "the restarted engine serves the stored cert straight after the pre-warm (item 2)"
+        );
+
+        // 4. Detach the domain: the sweep drops it — not served, its cert removed.
+        deploy.detach_domain(proj, &site, NAME).await.unwrap();
+        let mut dropped = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if matches!(cert_store.get(NAME).await, Ok(None)) {
+                dropped = true;
+                break;
+            }
+        }
+        assert!(
+            dropped,
+            "the leader's sweep removes a detached domain's cert"
+        );
+        assert!(
+            fetch(NAME).await.is_none(),
+            "a detached domain is no longer served"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        println!(
+            "ON-DEMAND LIFECYCLE OK: first handshake served via TLS-ALPN-01 on the edge (zero static \
+             names), real notAfter stored, renewed by the sweep and served, pre-warmed after a \
+             restart, dropped when detached"
         );
     }
 

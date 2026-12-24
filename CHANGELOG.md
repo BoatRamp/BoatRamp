@@ -119,6 +119,19 @@ versions.
   `function build` lists the declared triggers and grants; `function routes --function <name>`
   compares them with what is registered. Live-gated per kind and for the lifecycle, Rust and JS.
 
+- **On-demand TLS: first handshakes succeed, and two new keys.** The edge now holds the first
+  handshake for an authorized name while it loads the name's stored certificate or issues a new one,
+  so the handshake completes instead of failing for the client to retry.
+  `[serve.on_demand_tls] handshake_wait_secs` (default 10; `0` keeps the old fail-and-retry) bounds
+  the wait; `renew_check_interval_secs` (default 3600) sets how often the new renewal sweep runs (see
+  **Fixed**). Both have `BOATRAMP_ON_DEMAND_TLS_*` env parity.
+- **`boatramp-server`: `SniPrepare` and `ReloadableTls::with_sni_prepare`.** An async hook the TLS
+  accept loop runs for a connection's SNI after reading its `ClientHello` and before the certificate
+  is chosen (skipped for an `acme-tls/1` validation), so a certificate that needs I/O to become
+  servable can be ready for that handshake. The on-demand engine is its first user.
+- **`boatramp-core`: `CertStore::delete`**, with a no-op default (so existing implementors still
+  compile); `KvCertStore` removes the record.
+
 ### Changed
 
 - **`function init --lang rust|js` scaffolds an SDK project** (`boatramp-sdk` / `@boatramp/sdk`
@@ -173,6 +186,31 @@ versions.
   exist yet is fine: the publish claims it).
 
 ### Fixed
+
+- **On-demand TLS certificates are renewed.** A certificate the on-demand engine issued was never
+  checked again once cached, so it ran out after ~90 days. A renewal sweep now re-checks every
+  on-demand certificate: the leader renews one within 30 days of expiry (or a third of its lifetime,
+  for a short-lived cert) through the same in-flight and hourly rate limits as first issuance; a
+  domain that is no longer attached and verified stops being served and its certificate is removed;
+  and every node refreshes its in-memory copy from the shared store (a follower picks up the
+  leader's renewal). The stored expiry is now the certificate's real `notAfter`, read from the
+  certificate, instead of a fixed 60-day guess. The sweep tracks the certificates it owns with
+  `ondemand-cert/<domain>` markers, so it never touches the static control-plane certificates; one
+  issued before this release gains its marker the next time it is served.
+- **A restart no longer fails the first handshake for every on-demand domain.** The in-memory
+  certificate cache started empty, so each name's first connection after a restart failed while its
+  stored certificate was reloaded. `serve` now loads every stored, still-authorized on-demand
+  certificate before the edge accepts connections.
+- **On-demand issuance with the default TLS-ALPN-01 challenge works.** The edge advertised the
+  `acme-tls/1` protocol only when a control-plane domain used TLS-ALPN-01, so rustls refused the CA's
+  validation handshake for every on-demand name and issuance failed. The edge now advertises it
+  whenever on-demand uses TLS-ALPN-01, and an `acme-tls/1` handshake is answered only with an
+  in-flight challenge certificate — never a serving one (previously a static or explicit-source name
+  could have been served on it). A cluster or Anycast node still refuses TLS-ALPN-01 for on-demand
+  (the challenge certificate is node-local); use DNS-01 there.
+- **`--tls acme-dns` no longer requires a static `--acme-domain` on a pure on-demand node.** It
+  refuses to start only when there is nothing to serve: no `--acme-domain`, on-demand disabled, and no
+  `[serve.cert_sources]` (a node served by its cert sources alone also starts now).
 
 - **A `wasi:http` handler that writes SQL answers only after its write is committed.** The handler
   produces its response before it returns, and its transaction commits only after it returns, so a
