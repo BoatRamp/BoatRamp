@@ -16,9 +16,11 @@
 //! # Use it from `build.rs`
 //!
 //! ```sh
-//! cargo add boatramp-sdk prost@0.14 pbjson@0.9 serde serde_json
+//! cargo add boatramp-sdk prost@0.14 serde serde_json
 //! cargo add --build boatramp-sdk-build
-//! # and `cargo add pbjson-types@0.9` if your protos import google.protobuf well-known types
+//! # and `cargo add pbjson@0.9` if a message has a numeric or `bytes` field (the generated serde
+//! # code uses it only then), `cargo add pbjson-types@0.9` if your protos import google.protobuf
+//! # well-known types
 //! ```
 //!
 //! ```no_run
@@ -275,6 +277,9 @@ impl Builder {
             .collect();
         written.sort();
         written.dedup();
+        for path in &written {
+            allow_generated_lints(path)?;
+        }
         if self.rustfmt && self.services {
             let status = std::process::Command::new("rustfmt")
                 .args(["--edition", "2021"])
@@ -332,6 +337,37 @@ impl Builder {
         }
         Ok(())
     }
+}
+
+/// The lints generated code must never trip in the user's crate, whatever it denies: `include!`d
+/// files cannot carry an inner `#![allow]`, so every generated top-level item gets this outer one
+/// (and each `serve_*!` expansion carries it too). Groups, not single lints, so a lint a newer
+/// toolchain adds is covered without naming it (and an older toolchain never sees an unknown one).
+const GENERATED_ALLOW: &str = "#[allow(warnings, unused, nonstandard_style, rust_2018_idioms, \
+deprecated, missing_docs, missing_debug_implementations, unreachable_pub, unused_qualifications, \
+unused_results, clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction, clippy::cargo)]";
+
+/// Put [`GENERATED_ALLOW`] in front of every top-level item of a generated file (prost's messages
+/// and modules, pbjson's serde impls, the SDK's traits, macros, `Message` impls and clients).
+fn allow_generated_lints(path: &Path) -> Result<(), Error> {
+    let text = std::fs::read_to_string(path).map_err(io(path))?;
+    let file =
+        syn::parse_file(&text).map_err(|e| Error::Codegen(format!("{}: {e}", path.display())))?;
+    // The 1-based line each item starts on (its first outer attribute or doc comment included).
+    let starts: std::collections::BTreeSet<usize> = file
+        .items
+        .iter()
+        .map(|item| syn::spanned::Spanned::span(item).start().line)
+        .collect();
+    let mut out = String::with_capacity(text.len() + starts.len() * (GENERATED_ALLOW.len() + 1));
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        if starts.contains(&(i + 1)) {
+            out.push_str(GENERATED_ALLOW);
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    std::fs::write(path, out).map_err(io(path))
 }
 
 /// One-call form of [`Builder`]: services for `protos` resolved under `includes`, into `OUT_DIR`.
@@ -504,6 +540,7 @@ impl ServiceGenerator for SdkServiceGenerator {
              #[macro_export]\n\
              macro_rules! {macro_name} {{\n\
              \x20   ($service:expr, authorize = $authorize:literal $(, $key:ident = $value:tt)* $(,)?) => {{\n\
+             \x20       {GENERATED_ALLOW}\n\
              \x20       const _: () = {{\n"
         ));
         for m in &service.methods {
@@ -719,6 +756,58 @@ service Echo {
         assert!(!rs.contains("Message for ping::TagsEntry"), "{rs}");
         // No client unless asked.
         assert!(!rs.contains("pub struct EchoClient"), "{rs}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Generated code never fails a user's lints: every top-level item of every generated file
+    /// (prost, pbjson, the SDK's own emitters; services and clients) carries the allow, and so
+    /// does each `serve_*!` expansion.
+    #[test]
+    fn every_generated_item_carries_the_lint_allow() {
+        let root = tmp("allow");
+        let proto = write(&root, "p/demo.proto", SVC);
+        for (dir, services) in [("both", true), ("clients", false)] {
+            let written = Builder::new()
+                .include(root.join("p"))
+                .proto(&proto)
+                .out_dir(root.join(dir))
+                .services(services)
+                .clients(true)
+                .compile()
+                .unwrap();
+            assert!(!written.is_empty());
+            for path in &written {
+                let text = std::fs::read_to_string(path).unwrap();
+                let file = syn::parse_file(&text).unwrap();
+                assert!(!file.items.is_empty(), "{}", path.display());
+                for item in &file.items {
+                    let attrs = match item {
+                        syn::Item::Struct(i) => &i.attrs,
+                        syn::Item::Enum(i) => &i.attrs,
+                        syn::Item::Impl(i) => &i.attrs,
+                        syn::Item::Mod(i) => &i.attrs,
+                        syn::Item::Trait(i) => &i.attrs,
+                        syn::Item::Macro(i) => &i.attrs,
+                        syn::Item::Const(i) => &i.attrs,
+                        syn::Item::Fn(i) => &i.attrs,
+                        syn::Item::Use(i) => &i.attrs,
+                        _ => panic!("{}: an unexpected kind of generated item", path.display()),
+                    };
+                    let allowed = attrs.iter().any(|a| {
+                        a.path().is_ident("allow") && {
+                            let t = a.meta.require_list().unwrap().tokens.to_string();
+                            t.contains("clippy :: all") && t.contains("warnings")
+                        }
+                    });
+                    assert!(allowed, "{}: an item without the allow", path.display());
+                }
+            }
+        }
+        let rs = std::fs::read_to_string(root.join("both/demo.v1.rs")).unwrap();
+        assert!(
+            rs.contains(&format!("{GENERATED_ALLOW}\n        const _: () = {{")),
+            "{rs}"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -2158,10 +2158,12 @@ name = "boatramp-sdk-build"
 version = "0.78.1"
 dependencies = [
  "pbjson-build",
+ "proc-macro2",
  "prost 0.14.1",
  "prost-build",
  "prost-types 0.14.1",
  "protox",
+ "syn 2.0.117",
 ]
 
 [[package]]

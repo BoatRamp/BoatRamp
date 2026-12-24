@@ -28,8 +28,6 @@
 //! boatramp_connect_services::serve_connect_greeter_v1_greeter!(S); // error: `authorize` is required
 //! ```
 
-#![allow(clippy::all)]
-
 /// `connect.*` packages.
 pub mod connect {
     /// `connect.greeter.*`.

@@ -192,7 +192,6 @@ boatramp-connect-client = { path = "crates/boatramp-connect-client", version = "
 # `boatramp-connect-frame` in the justfile `crate_order` (macros first).
 boatramp-sdk-macros = { path = "crates/boatramp-sdk-macros", version = "0.78.1" }
 boatramp-sdk = { path = "crates/boatramp-sdk", version = "0.78.1" }
-boatramp-sdk-build = { path = "crates/boatramp-sdk-build", version = "0.78.1" }
 # Protobuf runtime for the Connect/gRPC-web message types (the client shim + generated code). PINNED
 # EXACT to match the `boatramp-connect` serving shim + the Nix-pinned `prost-build` codegen, so the
 # generated message bytes are reproducible across both repos (PLAN-connect-grpc §11.3).

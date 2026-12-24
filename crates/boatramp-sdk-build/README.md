@@ -14,9 +14,11 @@ From your `.proto` files it generates, per proto package:
 Pure Rust: `.proto` files are parsed with `protox`, so there is no `protoc` to install.
 
 ```sh
-cargo add boatramp-sdk prost@0.14 pbjson@0.9 serde serde_json
+cargo add boatramp-sdk prost@0.14 serde serde_json
 cargo add --build boatramp-sdk-build
-# and `cargo add pbjson-types@0.9` if your protos import google.protobuf well-known types
+# and `cargo add pbjson@0.9` if a message has a numeric or `bytes` field (the generated serde
+# code uses it only then), `cargo add pbjson-types@0.9` if your protos import google.protobuf
+# well-known types
 ```
 
 ```rust

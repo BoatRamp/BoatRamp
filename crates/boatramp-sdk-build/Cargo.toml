@@ -36,6 +36,10 @@ prost-types = "0.14"
 # Pure-Rust `.proto` compiler (no system `protoc`): yields the FileDescriptorSet prost-build and
 # pbjson-build generate from.
 protox = "0.10"
+# Locates each generated top-level item (line numbers: `span-locations`) so every one carries an
+# `#[allow(...)]` for the lints generated code must never trip in a user's build.
+syn = { version = "2", features = ["full"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [lints]
 workspace = true
