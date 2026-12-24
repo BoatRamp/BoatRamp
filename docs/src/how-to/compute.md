@@ -891,7 +891,7 @@ workload receives two env vars:
 
 | Env var | What it holds |
 | --- | --- |
-| `BOATRAMP_SQL_URL` (or the binding's `url_env`) | the full **runtime** DSN — `postgres://<user>:<pass>@<host>:<port>/<db>?require_auth=scram-sha-256` |
+| `BOATRAMP_SQL_URL` (or the binding's `url_env`) | the full **runtime** DSN — `postgres://<user>:<pass>@<host>:<port>/<db>` |
 | the binding's `migration_url_env`, **only when you set it** | the **migration/DDL** DSN (the owner-role identity) |
 
 The migration DSN is opt-in: a long-running replica does not carry the owner login unless
@@ -917,21 +917,36 @@ the binding names a `migration_url_env` (an app with a separate migration step).
 The workload's env then carries (password redacted):
 
 ```text
-BOATRAMP_SQL_URL=postgres://app:***@pg-acme_3f9c…:5432/appdb?require_auth=scram-sha-256
+BOATRAMP_SQL_URL=postgres://app:***@pg-acme_3f9c…:5432/appdb
 ```
 
-Every managed **Postgres** DSN — the runtime DSN, the migration DSN, `{{sql.dsn}}` and
-`{{sql.migration_dsn}}` — carries `require_auth=scram-sha-256`: the client refuses any server
-that does not prove it knows the password, so a server impersonating the database never
-collects it. The discrete parts (`{{sql.host}}`, `{{sql.user}}`, …) are unchanged. A client
-that rejects the parameter (libpq older than 16, or a driver that passes unknown parameters
-to the server) needs the binding's opt-out, `require_auth: false`; see the driver table in
-[Upgrade boatramp](upgrade-boatramp.md#managed-postgres-dsns-require-scram-authentication).
-A MySQL DSN is unchanged.
+#### Require SCRAM from the client (opt-in)
+
+Set `require_auth: true` on a binding to append `?require_auth=scram-sha-256` to every
+managed **Postgres** DSN it gets — the runtime DSN, the migration DSN, `{{sql.dsn}}` and
+`{{sql.migration_dsn}}`. A client that enforces it then refuses a server that does not prove it
+knows the password, so a server impersonating the database never collects it. It is off by
+default because several common drivers reject the parameter. The managed servers themselves
+already accept only SCRAM on network connections; this is a client-side check. Protection
+against impersonation for every client, whatever its driver, comes from the network side (the
+node-side relay planned for the next release).
 
 ```ron
-bindings: [ ( kind: sql, name: "app", require_auth: false ) ]  // a legacy client only
+bindings: [ ( kind: sql, name: "app", require_auth: true ) ]
 ```
+
+Tested in December 2026 with the then-current release of each, against a SCRAM server and a
+server that asks for no password:
+
+| Client | With `require_auth: true` |
+| --- | --- |
+| **Enforces it** (refuses a server that skips SCRAM): libpq 16 or newer (`psql` 16+; the psycopg2 / psycopg 3 binary wheels, which bundle libpq 17+; diesel on libpq 16+), pgx v5 (Go), postgres.js | turn it on |
+| **Ignores it** (connects, checks nothing): sqlx 0.8 / 0.7 (also via SeaORM; 0.8 logs `ignoring unrecognized connect parameter key=require_auth`), node-postgres (`pg`), pgjdbc 42.7 | no effect |
+| **Rejects it** (cannot connect): tokio-postgres 0.7 (`UnknownOption("require_auth")`; also deadpool-postgres, bb8-postgres), libpq 15 or older (`invalid URI query parameter`; also diesel on it, e.g. Debian 12), asyncpg and Go's lib/pq (`unrecognized configuration parameter`) | leave it off |
+
+A MySQL DSN never
+carries it: the common MySQL clients already refuse to send a password in cleartext by default
+(`--enable-cleartext-plugin`, `allowCleartextPasswords=true`), so do not turn those on.
 
 Rename the runtime var, and opt in to the migration DSN under a name of your choice:
 
@@ -1182,6 +1197,17 @@ inter-network isolation is the tenancy boundary: a container can resolve and rea
 project's workloads, never another project's, by name or by IP. The `compute.internal_dns`
 knobs above apply to the native bridge resolver; the `docker` backend needs no configuration for
 this. (Published-port host reach and the direct bridge-IP path for export/import are unchanged.)
+
+Docker's own isolation rules disappear when the host's firewall is reloaded or flushed (`nft
+flush ruleset`) and come back only when dockerd restarts. So boatramp installs its own guard on
+the docker host — an nftables table, `inet boatramp_dkr_guard`, listing the bridge of every
+docker network boatramp owns — that drops any new connection forwarded from one of those
+networks to another. Traffic inside one network, to services on the host (the binding shims)
+and out to the internet is not touched. The guard is checked every reconcile tick and
+re-applied when it is missing or emptied (counted in `boatramp_isolation_reapplied_after_wipe_total`).
+Under `multi-tenant` with a local daemon, a launch is refused while the guard cannot be installed
+(the node needs `nft` and `CAP_NET_ADMIN`); with a remote daemon (another host, Docker Desktop)
+boatramp cannot reach that host's firewall and logs it once; `single-tenant` only warns.
 
 Each per-project network draws a subnet from the Docker daemon's address pool; a network is
 reclaimed when the project's last workload stops. On a host expected to run **many concurrent

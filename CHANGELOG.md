@@ -48,12 +48,10 @@ versions.
   `tenant: single` for a compute-bound managed database outside `default`; cross-project reach
   from containers is planned through a node-side relay in the next release.
 
-- **Managed Postgres DSNs require SCRAM authentication.** Every injected managed Postgres DSN
-  (`url_env`, `migration_url_env`, `{{sql.dsn}}`, `{{sql.migration_dsn}}`) ends in
-  `?require_auth=scram-sha-256`, so the client refuses a server that cannot prove it knows the
-  password. libpq 15 and older, tokio-postgres, asyncpg and Go's lib/pq reject the parameter: set
-  `require_auth: false` on such a binding. Consumers relaunch once with the new DSN. Per-driver
-  table in *Upgrade boatramp*.
+- **Docker under `multi-tenant` refuses a launch while boatramp's inter-network guard cannot be
+  installed** on a local docker host (it needs `nft` and `CAP_NET_ADMIN`, as the native backend
+  already does; NixOS `compute = true` provides both). A remote daemon is logged once, not
+  refused; `single-tenant` only warns. See Security.
 
 - **Native compute: traffic routed into the compute bridge from another host interface** (a docker
   network, the uplink, an overlay) reaches no guest except as replies to a guest's own connection.
@@ -72,8 +70,14 @@ versions.
 
 ### Added
 
-- **`require_auth` on a compute `sql` binding** (opt out of the SCRAM requirement for a legacy
-  client), and the `boatramp_isolation_*` metrics on `/api/metrics` (apply failures, grant revocations,
+- **`require_auth: true` on a compute `sql` binding** (opt-in): every managed Postgres DSN it
+  gets (`url_env`, `migration_url_env`, `{{sql.dsn}}`, `{{sql.migration_dsn}}`) ends in
+  `?require_auth=scram-sha-256`, so a client that enforces it refuses a server that cannot prove
+  it knows the password. Off by default because several drivers reject the parameter; the compute
+  guide lists which enforce it (libpq 16+, pgx, postgres.js), ignore it (sqlx, node-postgres,
+  pgjdbc) or reject it (tokio-postgres, libpq 15 and older, asyncpg, lib/pq). The managed servers
+  already accept only SCRAM on network connections; the node-side relay planned for the next
+  release protects every client against impersonation. Also the `boatramp_isolation_*` metrics on `/api/metrics` (apply failures, grant revocations,
   re-applies after a wipe, bridge conntrack missing).
 
 - **`boatramp gateway upstream add --compute <workload>`** declares a compute-backed upstream (the
@@ -84,7 +88,9 @@ versions.
   `compute_instance_stem`, `EPHEMERAL_TARGET_ENV`, `DeployStore::check_imported_compute_workloads`
   and `STEM_INDEX_PREFIX`. `boatramp-types` gains `stable_b36_digest` (SHA-256 based),
   `legacy_stable_b36_digest` / `legacy_clamp_identifier` and `compute::isolation_metrics`;
-  `ComputeBinding` gains `require_auth` (`with_require_auth`, `requires_auth`).
+  `ComputeBinding` gains `require_auth` (`with_require_auth`, `requires_auth`), and
+  `compute::nft_generation`. `boatramp-docker` gains `with_network_guard_required` and
+  `NETWORK_GUARD_TABLE`.
   `boatramp-firecracker` gains `probe_bridge_conntrack`, `IsolationFabric::with_bridge_conntrack`,
   `stamp_generation` and `generation_of`. `boatramp-types`
   gains `stable_b36_digest`, `clamp_identifier` and `gateway::active_health_path_ok`.
@@ -258,6 +264,16 @@ versions.
   without it the export/import grants are now left out entirely (fail closed),
   an error is logged and the `boatramp_isolation_bridge_conntrack_missing` gauge is `1`. A grant
   revocation is also counted (`boatramp_isolation_grant_revocations_total`).
+
+- **A full firewall flush opened every docker project network to every other** (pre-existing).
+  Docker keeps networks apart with its own firewall rules; a firewall reload or `nft flush
+  ruleset` removed them until dockerd restarted, so a container could reach another project's
+  containers by IP. boatramp now installs its own guard on the docker host (`inet
+  boatramp_dkr_guard`: no new connection forwarded between two boatramp networks' bridges, the
+  set derived from the networks boatramp owns), checks it every reconcile tick and re-applies it
+  (marker + rule count; alert and counter). Same-network traffic, host services and egress are
+  untouched. Live-gated (two projects, `nft flush ruleset`, blocked again within one tick) in the
+  docker VM check.
 
 - **Gateway active health probes never follow redirects**, and a probe path must be a request path
   (`/…`), so a backend cannot steer the host-side prober at another address.
