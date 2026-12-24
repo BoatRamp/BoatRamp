@@ -130,7 +130,7 @@ pub fn env_cmdline_fragment(env: &BTreeMap<String, String>) -> String {
 /// Bit-for-bit identical to the firecracker crate's `tmpfs_cmdline_fragment`, so the **same
 /// guest init** decodes it on either substrate (the uniform-UX invariant, matching
 /// [`env_cmdline_fragment`]).
-pub fn tmpfs_cmdline_fragment(mounts: &[boatramp_core::compute::EphemeralMount]) -> String {
+pub fn tmpfs_cmdline_fragment(mounts: &[boatramp_types::compute::EphemeralMount]) -> String {
     if mounts.is_empty() {
         return String::new();
     }
@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn tmpfs_fragment_matches_firecracker_encoding_and_appends_to_cmdline() {
-        use boatramp_core::compute::EphemeralMount;
+        use boatramp_types::compute::EphemeralMount;
         assert_eq!(tmpfs_cmdline_fragment(&[]), "");
         // `/x\0size=8m\0` → the same hex the firecracker crate emits, so the shared vminit
         // decodes it identically on either substrate.
