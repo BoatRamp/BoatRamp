@@ -107,6 +107,62 @@ crossing.
   form. The same applies to the `BOATRAMP_ON_DEMAND_TLS_CHALLENGE` environment
   variable.
 
+## Upgrading 0.78.x → 0.79.x
+
+### Managed Postgres DSNs require SCRAM authentication
+
+Every DSN boatramp injects for a managed **Postgres** database — a compute binding's `url_env`
+and `migration_url_env`, and the `{{sql.dsn}}` / `{{sql.migration_dsn}}` templates — now ends
+in `?require_auth=scram-sha-256`. The client then refuses a server that does not prove it
+knows the password (`authentication method requirement "scram-sha-256" failed`), so a server
+impersonating the database can never collect it. Managed servers already use SCRAM, so a
+client that understands the parameter needs no change. The discrete `{{sql.*}}` parts are
+unchanged, and a MySQL DSN is unchanged.
+
+Some clients reject the parameter, or pass it to the server, which refuses it as an unknown
+setting; a few accept it but do not check anything (for those, the protection against a server
+impersonating the database is the network isolation, not the DSN). Check yours. Tested in December 2026 with the
+then-current release of each, against a SCRAM server (does it connect?) and a server that asks
+for no password (is it refused?):
+
+| Client | Connects | Refuses a server that skips SCRAM | What to do |
+| --- | --- | --- | --- |
+| libpq 16 or newer (`psql` 16+; the psycopg2 and psycopg 3 binary wheels bundle libpq 17 / 18) | yes | yes | nothing |
+| libpq 15 or older (for example Debian 12's `postgresql-client`) | no: `invalid URI query parameter: "require_auth"` | — | upgrade libpq, or opt out |
+| pgx v5 (Go) | yes | yes | nothing |
+| postgres.js | yes | yes | nothing |
+| node-postgres (`pg`) | yes | no (ignores the parameter) | nothing to change; it gets no SCRAM check |
+| pgjdbc 42.7 | yes | no (ignores the parameter) | nothing to change; it gets no SCRAM check |
+| asyncpg | no: `unrecognized configuration parameter "require_auth"` | — | opt out |
+| lib/pq (Go) | no: `unrecognized configuration parameter "require_auth"` | — | opt out |
+| tokio-postgres 0.7 (and pools on it: deadpool-postgres, bb8-postgres) | no: `UnknownOption("require_auth")` | — | opt out |
+| sqlx 0.8 / 0.7 (also via SeaORM) | yes (0.8 logs `ignoring unrecognized connect parameter key=require_auth`) | no (ignores the parameter) | nothing to change; it gets no SCRAM check |
+| diesel 2 (libpq) | as the libpq it links: yes on libpq 16+, no on libpq 15 or older | yes on libpq 16+ | as libpq |
+
+To opt a binding out, set `require_auth: false` on it. Its DSNs then carry no parameter;
+everything else, including the network protections, stays the same:
+
+```ron
+bindings: [ ( kind: sql, name: "app", require_auth: false ) ]
+```
+
+An operator `env:` template that builds its own DSN from the discrete parts is not changed;
+add `?require_auth=scram-sha-256` to it yourself if the client supports it. A consumer whose DSN
+changes is relaunched on the first reconcile after the upgrade, like any spec change.
+
+MySQL has no equivalent client setting to add: the common clients already refuse to send a
+password in cleartext by default (the `mysql` client and libmysqlclient need
+`--enable-cleartext-plugin`, Go's `go-sql-driver/mysql` needs `allowCleartextPasswords=true`),
+so do not turn those on for a managed database.
+
+### Shared managed databases from compute containers
+
+A `tenant: shared` managed database stays reachable from compute containers only in the
+`default` project; handlers in any project reach their own tenant database as before. A
+container in another project gets a DSN it cannot reach, on both backends. Use
+`tenant: single` for a compute-bound managed database outside `default`; cross-project reach is
+planned through a node-side relay in a later release.
+
 ## Upgrading 0.77.x → 0.78.x
 
 0.78 needs no store migration. It does tighten several checks, so some configs,

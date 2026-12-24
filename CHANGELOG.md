@@ -14,6 +14,8 @@ versions.
 - **`boatramp-core`:** `secret_store::SecretError` gains `EmptyValue` and is now
   `#[non_exhaustive]` (match it with a wildcard arm).
 
+- **`boatramp-core`:** `pgoutput::ReplayError` gains `NulByte` and is now `#[non_exhaustive]`.
+
 - **Guest WIT:** `boatramp:handlers` `0.17.0` adds `tenancy.current-principal-issuer()`. The change
   is append-only: already-deployed guests keep working, and a guest that imports it requires a
   0.17-capable host.
@@ -34,7 +36,58 @@ versions.
   triggers are its site config; build the component without `triggers`, or deploy it as a
   top-level function.
 
+- **Native compute: projects can no longer reach each other's containers or microVMs by IP.**
+  Every guest on the shared compute bridge now sits behind a per-project nftables table (see
+  Security). Traffic between two projects' guests that used to get through by IP is dropped;
+  publish a service another project needs through a gateway route.
+
+- **Native compute: a `tenant: shared` managed database server is a `default`-project guest.**
+  Containers in other projects no longer reach it by IP (they never resolved it by name). From
+  compute containers a shared managed database is reachable only in the `default` project, on both
+  backends; handlers in any project reach their own tenant database as before. Use
+  `tenant: single` for a compute-bound managed database outside `default`; cross-project reach
+  from containers is planned through a node-side relay in the next release.
+
+- **Managed Postgres DSNs require SCRAM authentication.** Every injected managed Postgres DSN
+  (`url_env`, `migration_url_env`, `{{sql.dsn}}`, `{{sql.migration_dsn}}`) ends in
+  `?require_auth=scram-sha-256`, so the client refuses a server that cannot prove it knows the
+  password. libpq 15 and older, tokio-postgres, asyncpg and Go's lib/pq reject the parameter: set
+  `require_auth: false` on such a binding. Consumers relaunch once with the new DSN. Per-driver
+  table in *Upgrade boatramp*.
+
+- **Native compute: traffic routed into the compute bridge from another host interface** (a docker
+  network, the uplink, an overlay) reaches no guest except as replies to a guest's own connection.
+
+- **Long instance ids and interface names are digested with SHA-256** (letter-led) instead of FNV.
+  Running containers keep the names an older release gave them until relaunched.
+
+- **Native compute guests reach only the host services meant for them.** From the compute bridge,
+  only the internal DNS and ping on the gateway, the configured binding-shim ports and the node's
+  public edge ports are reachable on the host's addresses; any other host port is dropped.
+
+- **A compute workload whose replica ids would equal another workload's is refused** (`409`), for
+  example project `acme-prod` workload `web` next to project `acme` workload `prod-web`. Workload
+  ids starting with `bramp-db-` are reserved for managed-database servers outside the `default`
+  project. Existing workloads are not touched.
+
 ### Added
+
+- **`require_auth` on a compute `sql` binding** (opt out of the SCRAM requirement for a legacy
+  client), and the `boatramp_isolation_*` metrics on `/api/metrics` (apply failures, grant revocations,
+  re-applies after a wipe, bridge conntrack missing).
+
+- **`boatramp gateway upstream add --compute <workload>`** declares a compute-backed upstream (the
+  gateway routes to the workload's live replicas) without hand-editing the site config.
+  `gateway ls` shows it as `compute:<workload>`.
+
+- **`boatramp-core`:** `ComputeBackend::sync_isolation` (default no-op), `IsolationView`,
+  `compute_instance_stem`, `EPHEMERAL_TARGET_ENV`, `DeployStore::check_imported_compute_workloads`
+  and `STEM_INDEX_PREFIX`. `boatramp-types` gains `stable_b36_digest` (SHA-256 based),
+  `legacy_stable_b36_digest` / `legacy_clamp_identifier` and `compute::isolation_metrics`;
+  `ComputeBinding` gains `require_auth` (`with_require_auth`, `requires_auth`).
+  `boatramp-firecracker` gains `probe_bridge_conntrack`, `IsolationFabric::with_bridge_conntrack`,
+  `stamp_generation` and `generation_of`. `boatramp-types`
+  gains `stable_b36_digest`, `clamp_identifier` and `gateway::active_health_path_ok`.
 
 - **Handler SDKs (P1): `boatramp-sdk` (Rust) and `@boatramp/sdk` (TypeScript).**
   - Handlers register themselves through `#[handler(route = "…")]` / `handler(…)`, and one component
@@ -149,6 +202,66 @@ versions.
 
 ### Security
 
+- **Per-project isolation on the native compute bridge.** Native containers and embedded-VMM
+  guests share one bridge, so a guest could reach another project's guest by IP, or by routing
+  through the gateway; only the internal DNS kept names project-scoped. A bridge-family nftables
+  table (`boatramp_iso`) now allows only same-project traffic, guests to boatramp's own services
+  on the gateway, and boatramp's export/import clients. It is
+  rebuilt from control-plane state every reconcile tick (survives restarts, drops removed
+  workloads), a guest joins it before its port joins the bridge, and a launch whose rules cannot be
+  installed is refused. It rides the anti-spoof posture: enforced wherever nftables is usable; a
+  single-tenant node without nftables runs without it, with a warning. Live-gated in the
+  `native-container-live` VM check. An export/import one-shot reaches only the one database it
+  runs against.
+
+- **A crafted MySQL import could run a shell in the export/import client.** The `mysql` client
+  reading a bundle's SQL on stdin interpreted client commands (`\!`/`system`, `connect`, `tee`), so
+  a bundle could run commands inside the one-shot container, on both the native and docker
+  backends. Every `mysql` client that reads SQL from stdin now runs with `--binary-mode`, which
+  passes statements to the server and fails the run on a client command.
+
+- **Two `(project, workload)` pairs could share a container identity.** Replica ids join names with
+  `-`, so crafted names collided, sharing the cgroup, interface and hostname (one tenant's stop or
+  launch acted on the other's container). The deploy store now refuses a colliding workload —
+  also on project import and sync, which write the slice directly — the isolation table puts an
+  interface two projects claim in no set, a failed launch never deletes an interface it did not
+  create, and `stop` refuses a container whose recorded owner is another workload.
+
+- **A crafted WAL delta could reach psql's backslash commands.** The true-delta replay feeds
+  rendered statements to `psql`, whose line reader stops at a NUL byte, so a NUL could end a quoted
+  literal early. A decoded name or value carrying a NUL is now refused (the import falls back to a
+  full dump).
+
+- **The native internal DNS never forwards a name under the internal domain.** A name under
+  `compute.dns_domain` that is none of its forms is refused locally instead of being sent upstream,
+  where a spoofed answer could point a guest elsewhere.
+
+- **Isolation fails closed through outages.** If the table fails to apply three times in a row,
+  every export/import grant is dropped and an alert is logged; replies are matched by connection
+  tracking (which also reassembles fragments), and a released guest address's conntrack entries
+  are flushed.
+
+- **Instance-id collisions are refused atomically and reported.** A compare-and-swap claim index
+  closes the race between two concurrent colliding creates; the refusal names nobody; collisions an
+  older release allowed are reported every tick, and the native backend keeps the running
+  container's isolation instead of cutting both off.
+
+- **A wiped isolation firewall is restored within one reconcile tick.** Tables were applied only
+  when their content changed, so a firewall reload or `nft flush ruleset` left them gone until the
+  next change. Each table now carries a generation marker of its content, every tick checks that
+  it is in force and complete (every rule present, so `nft flush table` counts too) and re-applies
+  it (with an alert and the `boatramp_isolation_reapplied_after_wipe_total` counter), and a
+  guest's missing anti-spoof filter is re-installed. Live-gated (delete or flush the tables, one
+  tick, blocked again).
+
+- **Bridge connection tracking is checked at startup.** The reply rules need `nf_conntrack_bridge`;
+  without it the export/import grants are now left out entirely (fail closed),
+  an error is logged and the `boatramp_isolation_bridge_conntrack_missing` gauge is `1`. A grant
+  revocation is also counted (`boatramp_isolation_grant_revocations_total`).
+
+- **Gateway active health probes never follow redirects**, and a probe path must be a request path
+  (`/…`), so a backend cannot steer the host-side prober at another address.
+
 - **An empty webhook secret no longer makes deliveries forgeable (0.78.1 and earlier).** A function
   webhook whose secret resolved to an empty value (an empty project secret, or an empty host env
   var under the single-tenant posture) was used as an empty HMAC key, so anyone could compute a
@@ -173,6 +286,40 @@ versions.
   exist yet is fine: the publish claims it).
 
 ### Fixed
+
+- **Smaller isolation fixes:** a veth named by the pre-0.79 digest is reused only while the very
+  container that owns it is live; a very recent instance-id claim whose workload is not written yet
+  counts as live (a concurrent create is not taken over) and the owner check reads fresh;
+  `conntrack -D` failures are logged, and a missing `conntrack` binary once.
+
+- **A `tenant: shared` database declared in a non-default project's manifest initializes.** Its
+  derived server is registered under `default`, where the declaration was not found, so the server
+  got an empty init env and never came up.
+
+- **Long project names no longer break microVM ids or collide tap names.** A firecracker VM id
+  longer than 64 characters, or carrying `_` from a tenant ident, is now bounded with a digest of
+  the full id (a conforming id is unchanged), and a tap name that does not fit 15 characters is
+  `tap-` plus a digest instead of a truncation that two VMs could share. The native container
+  backend has bounded its ids this way since v0.3.15. (construens: the `tenant: single` hostname
+  overrun.)
+
+- **Gateway active health checks cover `compute:` upstreams.** The prober only probed static and
+  DNS-discovered pools, so a compute upstream's dead replica was never taken out by active checks;
+  it now probes the workload's live replicas.
+
+- **Native export/import works when the data dir is on a `nosuid`/`nodev` filesystem.** A one-shot
+  remounting its root read-only dropped the mount's locked flags, which the kernel refuses inside a
+  user namespace, so every one-shot died (`remount root ro failed: EPERM`, exit 127) on a tmpfs or
+  hardened data dir.
+
+- **Native containers launch on linux/aarch64.** The seccomp allow-list named x86_64-only syscalls
+  (`access`, `open`, …), so installing it failed on arm64 and every launch was refused.
+
+- **Docs:** the compute guide no longer says the migration DSN is injected by default (it is
+  injected only when the binding sets `migration_url_env`); the gateway guide uses the real flag
+  names (`--max-retries`, `--probe-*-threshold`, `--probe-expected-status`,
+  `--discover-refresh-secs`, `route add <MATCH> <UPSTREAM>`); new worked example "Expose a
+  container's HTTP port on a domain".
 
 - **`function rm` no longer leaks a blob trigger's cloud notification pipeline.** Removing a
   function swept its trigger records without retracting the S3→SQS (or other provider) pipeline
