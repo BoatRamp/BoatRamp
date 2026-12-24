@@ -1386,6 +1386,26 @@ async fn session_listener_live_promote_splice_fail_closed_and_lane_isolation_gat
     // ---- 2. MAX-DURATION TEARDOWN of a live splice -----------------------------------------------
     {
         let (runtime, deploy) = live_runtime_egress(component, 61 + off, 4).await;
+        // WARM the session lane first. The connection below has a 2 s absolute lifetime, and a fresh
+        // runtime's first connection pays the component's cold compile inside it: on a loaded runner
+        // the (larger) rust-sdk guest's compile alone can outlast 2 s, so the guest never reaches its
+        // upstream dial (the nightly "upstream dial timed out"). One connection to the greeting under
+        // a generous cap compiles + caches the component on this runtime, so the 2 s cap then bounds
+        // what this block measures — reaping an idle live splice — not compile speed.
+        {
+            let (warm_handle, warm_addr) = bind_and_serve_session_egress(
+                runtime.clone(),
+                deploy.clone(),
+                Duration::from_secs(300),
+                vec!["wasi:sockets".into()],
+                Vec::new(),
+            )
+            .await;
+            let mut warm = TcpStream::connect(warm_addr).await.unwrap();
+            assert_eq!(&read_line(&mut warm).await, GREETING, "warm-up greeting");
+            drop(warm);
+            let _ = await_dispatch(warm_handle, Duration::from_secs(300), "promote-warmup").await;
+        }
         let (up_rx, up_addr) = spawn_one_shot_upstream().await;
         let (handle, addr) = bind_and_serve_session_egress(
             runtime,
