@@ -195,6 +195,10 @@ enum Refusal {
     ZoneCap,
 }
 
+/// How long a name refused only for budget rests before it is tried again (far shorter than the
+/// negative cache: it is not the name's fault).
+const BUDGET_BACKOFF: Duration = Duration::from_secs(45);
+
 /// Default for [`OnDemandConfig::max_names_per_zone`].
 pub(crate) const DEFAULT_MAX_NAMES_PER_ZONE: u32 = 100;
 /// Default for [`OnDemandConfig::unserved_expiry`] (30 days).
@@ -377,6 +381,10 @@ impl CertCache {
 struct IssuanceBudget {
     cap: u32,
     global: RateLimiter,
+    /// A hard ceiling on the reserved-floor orders granted once the node-wide budget is spent (one
+    /// more `cap` per hour), so many projects' floors can't grow the total without bound: the
+    /// node-wide total is at most twice `rate_limit_per_hour`.
+    floor_pool: RateLimiter,
     per_project: Mutex<HashMap<String, (Instant, u32)>>,
 }
 
@@ -385,6 +393,7 @@ impl IssuanceBudget {
         Self {
             cap,
             global: RateLimiter::new(cap),
+            floor_pool: RateLimiter::new(cap),
             per_project: Mutex::new(HashMap::new()),
         }
     }
@@ -420,7 +429,9 @@ impl IssuanceBudget {
         }
         // Within its share, an order draws on the node-wide budget; once that is spent, a project's
         // first `floor` orders of the hour still go through (the reserved floor).
-        if (entry.1 < self.share() && self.global.allow()) || entry.1 < self.floor() {
+        if (entry.1 < self.share() && self.global.allow())
+            || (entry.1 < self.floor() && self.floor_pool.allow())
+        {
             entry.1 += 1;
             return true;
         }
@@ -474,6 +485,11 @@ pub struct OnDemandIssuer {
     inflight: Mutex<HashSet<String>>,
     negative: Mutex<HashMap<String, Instant>>,
     sem: Arc<Semaphore>,
+    /// Names whose last order was refused for BUDGET only, and until when they rest (see
+    /// [`BUDGET_BACKOFF`]): a much shorter pause than the negative cache, so a legitimate name is
+    /// retried soon, but not by every handshake (each re-run costs gate, store and index lookups),
+    /// and a waiting first handshake returns at once instead of holding a prepare slot.
+    budget_backoff: Mutex<HashMap<String, Instant>>,
     /// The CA order budget for FIRST issuance (a name with no stored cert), shared per project.
     limiter: IssuanceBudget,
     /// A separate budget for RENEWALS, so a burst of first issuances (say, a tenant cycling
@@ -499,6 +515,26 @@ pub struct OnDemandIssuer {
 
 impl OnDemandIssuer {
     /// Whether `sni` is currently negatively cached (refused/failed recently).
+    fn budget_backed_off(&self, sni: &str) -> bool {
+        self.budget_backoff
+            .lock()
+            .ok()
+            .and_then(|m| m.get(sni).copied())
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    fn back_off_for_budget(&self, sni: &str) {
+        if let Ok(mut m) = self.budget_backoff.lock() {
+            let now = Instant::now();
+            if m.len() >= MAX_NEGATIVE_ENTRIES {
+                m.retain(|_, until| *until > now);
+            }
+            if m.len() < MAX_NEGATIVE_ENTRIES || m.contains_key(sni) {
+                m.insert(sni.to_string(), now + BUDGET_BACKOFF);
+            }
+        }
+    }
+
     fn negative_cached(&self, sni: &str) -> bool {
         self.negative
             .lock()
@@ -785,7 +821,7 @@ impl OnDemandIssuer {
     /// cache to fill. The caller bounds the wait. A follower with no stored cert records the
     /// cross-node request and returns at once — only the leader can issue, so waiting is pointless.
     async fn prepare_one(self: &Arc<Self>, sni: &str) {
-        if self.is_excluded(sni) || self.negative_cached(sni) {
+        if self.is_excluded(sni) || self.negative_cached(sni) || self.budget_backed_off(sni) {
             return;
         }
         if !self.gate.is_authorized(sni).await {
@@ -806,7 +842,10 @@ impl OnDemandIssuer {
         if !(self.is_leader)() {
             return;
         }
-        while self.cache.get_issued(sni).is_none() && !self.negative_cached(sni) {
+        while self.cache.get_issued(sni).is_none()
+            && !self.negative_cached(sni)
+            && !self.budget_backed_off(sni)
+        {
             tokio::time::sleep(PREPARE_POLL).await;
         }
     }
@@ -818,7 +857,7 @@ impl OnDemandIssuer {
     pub async fn issue_one(&self, sni: &str) {
         // A name another edge tier serves here is never the engine's (it must not issue, adopt,
         // renew or later delete that tier's cert in the shared store).
-        if self.is_excluded(sni) || self.negative_cached(sni) {
+        if self.is_excluded(sni) || self.negative_cached(sni) || self.budget_backed_off(sni) {
             return;
         }
         // THE abuse gate — fail-closed, before any CA contact. Only a #02-verified domain may issue.
@@ -940,6 +979,7 @@ impl OnDemandIssuer {
                     let scope = project.unwrap_or("-");
                     tracing::debug!(target: "boatramp::acme", %sni, project = scope, "on-demand order deferred: issuance budget spent");
                     boatramp_server::server_metrics().record_ondemand_refusal("budget", scope);
+                    self.back_off_for_budget(sni);
                 }
                 Some(Refusal::ZoneCap) => {
                     let zone = capped_zone.unwrap_or_default();
@@ -1165,6 +1205,7 @@ impl OnDemandTls {
             limiter,
             renew_limiter,
             zone_cap_warned: Mutex::new(HashSet::new()),
+            budget_backoff: Mutex::new(HashMap::new()),
             unauthorized_since: Mutex::new(HashMap::new()),
             certreq_recent: Mutex::new(HashMap::new()),
             excluded: std::sync::RwLock::default(),
@@ -2226,6 +2267,7 @@ mod tests {
             limiter: IssuanceBudget::new(0),
             renew_limiter: IssuanceBudget::new(0),
             zone_cap_warned: Mutex::new(HashSet::new()),
+            budget_backoff: Mutex::new(HashMap::new()),
             unauthorized_since: Mutex::new(HashMap::new()),
             certreq_recent: Mutex::new(HashMap::new()),
             excluded: std::sync::RwLock::default(),
@@ -2756,6 +2798,21 @@ mod tests {
             !budget.allow(None),
             "unattributed orders draw on the spent node budget"
         );
+        // The floors share a hard ceiling (one more `cap` per hour): many projects cannot grow the
+        // node-wide total past twice `rate_limit_per_hour`.
+        let mut granted = 0;
+        for p in 0..100 {
+            for _ in 0..4 {
+                if budget.allow(Some(&format!("many{p}"))) {
+                    granted += 1;
+                }
+            }
+        }
+        assert_eq!(
+            granted,
+            40 - 4,
+            "the floor pool (40) less the 4 `late` already took"
+        );
         assert!(IssuanceBudget::new(0).allow(Some("any")), "0 = unlimited");
     }
 
@@ -2780,6 +2837,72 @@ mod tests {
             !eng.negative_cached("b.example.com"),
             "but b is not refused for the TTL"
         );
+        // It rests briefly instead: a handshake storm does not re-run the whole issue path.
+        assert!(eng.budget_backed_off("b.example.com"));
+        let lookups_before = eng.cert_store.get("b.example.com").await.unwrap();
+        assert!(lookups_before.is_none());
+        eng.issue_one("b.example.com").await;
+        assert_eq!(
+            orders.load(Ordering::SeqCst),
+            1,
+            "no retry inside the backoff"
+        );
+    }
+
+    /// The budget backoff is short-circuited before the gate (no per-handshake lookups), and a
+    /// waiting first handshake for a budget-refused name returns at once instead of holding a
+    /// prepare slot for the whole `handshake_wait`.
+    #[tokio::test]
+    async fn a_budget_refused_name_neither_reruns_nor_holds_a_handshake() {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let eng = Arc::new(OnDemandIssuer {
+            limiter: IssuanceBudget::new(1),
+            ..Arc::into_inner(engine(
+                &["a.example.com", "b.example.com"],
+                Arc::new(AtomicUsize::new(0)),
+                lookups.clone(),
+            ))
+            .unwrap()
+        });
+        eng.issue_one("a.example.com").await;
+        eng.issue_one("b.example.com").await; // budget-refused
+        let before = lookups.load(Ordering::SeqCst);
+        for _ in 0..50 {
+            eng.issue_one("b.example.com").await;
+        }
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            before,
+            "no gate lookup per handshake"
+        );
+        let t0 = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), eng.prepare_one("b.example.com"))
+            .await
+            .expect("prepare returns at once");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A first handshake whose name is refused for budget DURING its wait stops waiting at once
+    /// (the refusal is signalled through the backoff), instead of holding its slot for the whole
+    /// `handshake_wait`.
+    #[tokio::test]
+    async fn a_waiting_handshake_stops_when_its_name_is_budget_refused() {
+        let eng = Arc::new(OnDemandIssuer {
+            limiter: IssuanceBudget::new(1),
+            ..Arc::into_inner(engine(
+                &["a.example.com", "c.example.com"],
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+            ))
+            .unwrap()
+        });
+        eng.issue_one("a.example.com").await; // spends the budget
+        let t0 = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), eng.prepare_one("c.example.com"))
+            .await
+            .expect("the wait ends on the budget refusal");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(eng.budget_backed_off("c.example.com"));
     }
 
     /// M1(2): one DNS-verified zone gets certificates for at most `max_names_per_zone` distinct names;
@@ -3900,6 +4023,7 @@ mod tests {
             limiter: IssuanceBudget::new(0),
             renew_limiter: IssuanceBudget::new(0),
             zone_cap_warned: Mutex::new(HashSet::new()),
+            budget_backoff: Mutex::new(HashMap::new()),
             unauthorized_since: Mutex::new(HashMap::new()),
             certreq_recent: Mutex::new(HashMap::new()),
             excluded: std::sync::RwLock::default(),

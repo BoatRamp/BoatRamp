@@ -114,8 +114,12 @@ certificates for any number of names under it. Three bounds keep that fair:
 - **Per-project shares.** One project may use at most a quarter of
   `rate_limit_per_hour` for first issuance, and separately a quarter for
   renewals. A tenth stays reserved for every project even once the node-wide
-  budget is spent. A name refused only because the budget is spent is not
-  negatively cached: the next handshake, sweep or cross-node request retries it.
+  budget is spent; those reserved orders share their own hourly ceiling of
+  `rate_limit_per_hour`, so with many projects the node places at most twice
+  `rate_limit_per_hour` orders an hour. A name refused only because the budget
+  is spent is not negatively cached: it rests for 45 seconds (a waiting first
+  handshake for it returns at once), then the next handshake, sweep or
+  cross-node request retries it.
 - **A per-zone name cap.** At most `max_names_per_zone` distinct names (default
   100) under one DNS-verified ancestor zone get certificates; a name verified on
   its own doesn't count. Reaching the cap logs a WARN once per zone, counts on

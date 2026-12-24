@@ -223,7 +223,9 @@ versions.
     get certificates, which is logged once per zone, counted on
     `boatramp_ondemand_refusals_total{reason="zone_cap"}` and shown by `boatramp domain ls`
     (via the new `GET /api/sites/{site}/domain-ondemand`);
-  - a budget refusal no longer negative-caches the name;
+  - a budget refusal no longer negative-caches the name: it rests for 45 s instead (a waiting first
+    handshake returns at once), and the reserved per-project floors share a ceiling of their own, so
+    the node-wide total is at most twice `rate_limit_per_hour`;
   - the renewal sweep renews the soonest-expiring certificates first;
   - a name not served for `unserved_expiry_secs` (new key, default 30 days) is no longer renewed.
 
