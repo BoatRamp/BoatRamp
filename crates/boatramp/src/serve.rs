@@ -5549,6 +5549,14 @@ async fn serve_acme_dns(
     // BEFORE the edge accepts a connection, so a restart never fails the first handshake for a name
     // that already has a cert.
     if let Some(engine) = &on_demand_engine {
+        // The names the static set and the explicit cert sources serve are never the on-demand
+        // engine's: it must not issue, adopt, renew or delete their certs (on a cluster they share the
+        // replicated `cert/` keyspace). Set before the pre-warm and before any handshake.
+        engine.exclude_names(
+            crate::acme_dns::server_domains(&args.acme_domain, args.acme_wildcard_preview)
+                .into_iter()
+                .chain(cert_sources.keys().cloned()),
+        );
         let loaded = engine.prewarm().await;
         tracing::info!(
             target: "boatramp::acme",
@@ -5697,17 +5705,10 @@ async fn serve_acme_dns(
     let mut tls = boatramp_server::ReloadableTls::new(config);
     // The on-demand pre-handshake hook: an authorized name's stored cert (or one issued within
     // `handshake_wait_secs`) is ready before the resolver runs, so the FIRST handshake succeeds.
+    // The engine skips the names the static set and the explicit cert sources serve (see
+    // `exclude_names` above), so their handshakes are never held.
     if let Some(engine) = &on_demand_engine {
-        // Skipped for a name the static set or an explicit cert source serves (they answer it from
-        // their own source; the on-demand engine must never touch those certs).
-        let served_elsewhere: Vec<crate::acme_dns::NodeCertSource> =
-            std::iter::once(node_certs.clone())
-                .chain(explicit_node.clone())
-                .collect();
-        tls = tls.with_sni_prepare(Arc::new(crate::on_demand_tls::EdgePrepare::new(
-            engine.clone(),
-            served_elsewhere,
-        )));
+        tls = tls.with_sni_prepare(engine.clone());
     }
 
     // Background cert task: (1) a DEFERRED initial pass that obtains the TLS-ALPN-01 control-plane

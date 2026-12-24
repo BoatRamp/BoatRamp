@@ -52,6 +52,13 @@ const ASSUMED_CERT_LIFETIME_SECS: u64 = 60 * 24 * 3600;
 /// control-plane certs that share the `cert/` keyspace on a cluster. Self-migrating: a cert issued
 /// before markers existed gains one the first time it is served.
 const OWNED_PREFIX: &str = "ondemand-cert/";
+/// Ownership-marker value for a cert the engine ISSUED (first issuance: no cert was stored). Only such
+/// a cert is ever deleted from the shared store.
+const OWNED_ISSUED: &[u8] = b"issued";
+/// Ownership-marker value for a cert the engine found in the store and ADOPTED for renewal (one issued
+/// before markers existed). It is renewed and served, but never deleted from the shared store: the
+/// store's `cert/` keyspace is shared with the static control-plane certs on a cluster.
+const OWNED_ADOPTED: &[u8] = b"adopted";
 /// Markers read per page by the sweep and the pre-warm.
 const OWNED_BATCH: usize = 64;
 /// How often the renewal sweep runs by default (`renew_check_interval_secs`).
@@ -330,6 +337,10 @@ pub struct OnDemandIssuer {
     /// A follower's recent cross-node request writes, so a name whose issuance keeps failing on the
     /// leader doesn't cost one replicated write per handshake.
     certreq_recent: Mutex<HashMap<String, Instant>>,
+    /// Name patterns another edge tier serves on this node — the static `--acme-domain` set (with its
+    /// preview wildcard) and the `[serve.cert_sources]` names. The engine never issues, loads, adopts,
+    /// renews or deletes a cert for them ([`OnDemandTls::exclude_names`]).
+    excluded: std::sync::RwLock<Vec<String>>,
     /// The replicated control-plane KV for cross-node issuance requests (cap-req 03 #3): a FOLLOWER
     /// that sees an authorized miss records `certreq/<sni>`, and the leader's [`certreq_consumer`]
     /// drains it + issues — so a new SNI that only ever hits a follower still gets a cert.
@@ -383,14 +394,37 @@ impl OnDemandIssuer {
     /// Record that the engine owns `sni`'s cert ([`OWNED_PREFIX`]), so the sweep renews it and the
     /// pre-warm loads it after a restart. Idempotent; best-effort (a missed marker only defers both
     /// until the name is next served).
-    async fn mark_owned(&self, sni: &str) {
+    ///
+    /// `issued` says the engine placed the FIRST order for this name (no cert was stored); otherwise the
+    /// cert is adopted. An existing marker is kept as it is: a renewal never turns an adopted cert into
+    /// an issued (deletable) one.
+    async fn mark_owned(&self, sni: &str, issued: bool) {
         let key = format!("{OWNED_PREFIX}{sni}");
         if matches!(self.certreq_kv.get(&key).await, Ok(Some(_))) {
             return;
         }
-        if let Err(e) = self.certreq_kv.put(&key, Vec::new()).await {
+        let value = if issued { OWNED_ISSUED } else { OWNED_ADOPTED };
+        if let Err(e) = self.certreq_kv.put(&key, value.to_vec()).await {
             tracing::debug!(target: "boatramp::acme", %sni, error = %e, "could not record on-demand cert ownership");
         }
+    }
+
+    /// Whether the engine issued `sni`'s cert itself (its marker says so) — the only case in which it
+    /// may delete the cert from the shared store.
+    async fn issued_by_engine(&self, sni: &str) -> bool {
+        matches!(
+            self.certreq_kv.get(&format!("{OWNED_PREFIX}{sni}")).await,
+            Ok(Some(v)) if v == OWNED_ISSUED
+        )
+    }
+
+    /// Whether another edge tier serves `sni` on this node (see [`Self::excluded`]).
+    fn is_excluded(&self, sni: &str) -> bool {
+        self.excluded.read().is_ok_and(|patterns| {
+            patterns
+                .iter()
+                .any(|pattern| crate::acme_dns::sni_matches(pattern, sni))
+        })
     }
 
     /// Every name the engine owns, in key order (paged).
@@ -435,7 +469,11 @@ impl OnDemandIssuer {
             *m.entry(sni.to_string()).or_insert_with(Instant::now)
         };
         if (self.is_leader)() && since.elapsed() >= self.cfg.unauthorized_grace {
-            if let Err(e) = self.cert_store.delete(sni).await {
+            // Only a cert the engine issued itself is deleted; an adopted one is just disowned (no
+            // longer renewed or served) — it may be a cert another tier wrote to the shared store.
+            if self.issued_by_engine(sni).await
+                && let Err(e) = self.cert_store.delete(sni).await
+            {
                 tracing::warn!(target: "boatramp::acme", %sni, error = %e, "could not remove an unauthorized on-demand cert");
                 return;
             }
@@ -466,6 +504,9 @@ impl OnDemandIssuer {
         let now = (self.now_unix)();
         let mut loaded = 0;
         for sni in self.owned_names().await {
+            if self.is_excluded(&sni) {
+                continue;
+            }
             // Load only a name confirmed authorized right now; never delete here (an unanswered
             // lookup at startup must not cost the stored cert — the sweep decides that).
             if self.gate.verdict(&sni).await != GateVerdict::Authorized {
@@ -489,6 +530,15 @@ impl OnDemandIssuer {
     async fn sweep_once(self: &Arc<Self>) -> usize {
         let names = self.owned_names().await;
         for sni in &names {
+            // A name another tier serves here is not the engine's: drop the claim, touch nothing else.
+            if self.is_excluded(sni) {
+                let _ = self
+                    .certreq_kv
+                    .delete(&format!("{OWNED_PREFIX}{sni}"))
+                    .await;
+                self.cache.remove_issued(sni);
+                continue;
+            }
             match self.gate.verdict(sni).await {
                 GateVerdict::Authorized => {
                     self.clear_unauthorized(sni);
@@ -516,7 +566,7 @@ impl OnDemandIssuer {
     /// cache to fill. The caller bounds the wait. A follower with no stored cert records the
     /// cross-node request and returns at once — only the leader can issue, so waiting is pointless.
     async fn prepare_one(self: &Arc<Self>, sni: &str) {
-        if self.negative_cached(sni) {
+        if self.is_excluded(sni) || self.negative_cached(sni) {
             return;
         }
         if !self.gate.is_authorized(sni).await {
@@ -528,8 +578,8 @@ impl OnDemandIssuer {
             && stored.not_after_unix > now
             && self.cache_stored(sni, &stored)
         {
-            // Adopted, as in `issue_one` (the hook runs only for names no other tier serves).
-            self.mark_owned(sni).await;
+            // Adopted, as in `issue_one`.
+            self.mark_owned(sni, false).await;
             return;
         }
         // Issue on its own task, so the issuance survives this handshake giving up.
@@ -547,7 +597,9 @@ impl OnDemandIssuer {
     /// or this node is not the leader (→ serve the leader's replicated cert when present). Only an
     /// authorized, stale/absent SNI on the leader, under the rate limit, reaches the CA.
     pub async fn issue_one(&self, sni: &str) {
-        if self.negative_cached(sni) {
+        // A name another edge tier serves here is never the engine's (it must not issue, adopt,
+        // renew or later delete that tier's cert in the shared store).
+        if self.is_excluded(sni) || self.negative_cached(sni) {
             return;
         }
         // THE abuse gate — fail-closed, before any CA contact. Only a #02-verified domain may issue.
@@ -585,14 +637,11 @@ impl OnDemandIssuer {
         .await;
         match result {
             Ok(Some(stored)) => {
-                // Claimed for the sweep. A cert found in the store (not issued just now) is adopted
-                // too — that is how a cert issued before ownership markers existed gets renewed. This
-                // path is reached only for a name no other edge tier serves (the resolver consults
-                // on-demand after the static and explicit tiers; the pre-handshake hook skips their
-                // names — see `EdgePrepare`), so a static control-plane cert sharing the cluster's
-                // `cert/` keyspace is never claimed.
+                // Claimed for the sweep: as ISSUED when this was the name's first cert, else ADOPTED
+                // (a cert found in the store — say one issued before ownership markers existed — is
+                // renewed, but never deleted). Excluded names never get here.
                 if self.cache_stored(sni, &stored) {
-                    self.mark_owned(sni).await;
+                    self.mark_owned(sni, !renewal).await;
                 }
             }
             // Follower with no stored cert for an AUTHORIZED name (we passed the gate above): record a
@@ -755,6 +804,7 @@ impl OnDemandTls {
             renew_limiter,
             unauthorized_since: Mutex::new(HashMap::new()),
             certreq_recent: Mutex::new(HashMap::new()),
+            excluded: std::sync::RwLock::default(),
             certreq_kv,
         });
         tokio::spawn(Arc::clone(&engine).run(rx));
@@ -779,6 +829,19 @@ impl OnDemandTls {
         self
     }
 
+    /// Name patterns (exact or `*.` single-label wildcards) another edge tier serves on this node —
+    /// the static `--acme-domain` set and the `[serve.cert_sources]` names. The engine never issues,
+    /// loads, adopts, renews or deletes a cert for them, and drops any earlier claim on one. Set this
+    /// before [`prewarm`](Self::prewarm).
+    pub fn exclude_names(&self, patterns: impl IntoIterator<Item = String>) {
+        if let Ok(mut excluded) = self.issuer.excluded.write() {
+            *excluded = patterns
+                .into_iter()
+                .map(|p| p.trim_end_matches('.').to_ascii_lowercase())
+                .collect();
+        }
+    }
+
     /// Load every stored, still-valid, still-authorized on-demand cert into the serving cache. The
     /// serve path awaits this BEFORE the edge accepts connections, so a restart never fails the first
     /// handshake for a name that already has a cert. Returns how many were loaded.
@@ -793,7 +856,7 @@ impl OnDemandTls {
     /// handshake proceeds as before (a miss fails it; the client retries).
     pub async fn prepare(&self, sni: &str) {
         let wait = self.issuer.cfg.handshake_wait;
-        if wait.is_zero() || self.cache.get_issued(sni).is_some() {
+        if wait.is_zero() || self.issuer.is_excluded(sni) || self.cache.get_issued(sni).is_some() {
             return;
         }
         let Ok(_slot) = self.prepare_slots.try_acquire() else {
@@ -835,41 +898,13 @@ impl OnDemandTls {
 
 /// The edge's pre-handshake hook (see [`boatramp_server::SniPrepare`]): an authorized name's stored
 /// cert — or a freshly issued one, within `handshake_wait` — is in the cache before the resolver runs,
-/// so the FIRST handshake succeeds instead of failing for the client to retry.
-///
-/// It runs only for names the edge's OTHER tiers don't already serve: a static control-plane name
-/// (`--acme-domain`) or an explicit `[serve.cert_sources]` name is answered from its own source, so
-/// the on-demand engine never loads (let alone claims) such a cert, and the handshake isn't held.
-pub(crate) struct EdgePrepare {
-    engine: Arc<OnDemandTls>,
-    served_elsewhere: Vec<crate::acme_dns::NodeCertSource>,
-}
-
-impl EdgePrepare {
-    /// The hook for `engine`, skipping every name one of `served_elsewhere` resolves (hot-swapped
-    /// sources: a renewed static set is seen live).
-    pub(crate) fn new(
-        engine: Arc<OnDemandTls>,
-        served_elsewhere: Vec<crate::acme_dns::NodeCertSource>,
-    ) -> Self {
-        Self {
-            engine,
-            served_elsewhere,
-        }
-    }
-}
-
+/// so the FIRST handshake succeeds instead of failing for the client to retry. A name another edge
+/// tier serves ([`OnDemandTls::exclude_names`]) is skipped at once, so its handshake is never held.
 #[async_trait]
-impl boatramp_server::SniPrepare for EdgePrepare {
+impl boatramp_server::SniPrepare for OnDemandTls {
     async fn prepare(&self, sni: &str) {
-        if self
-            .served_elsewhere
-            .iter()
-            .any(|source| source.resolve_sni(sni).is_some())
-        {
-            return;
-        }
-        self.engine.prepare(sni).await;
+        // The inherent method (not this trait method): inherent methods win name resolution.
+        Self::prepare(self, sni).await;
     }
 }
 
@@ -1820,6 +1855,7 @@ mod tests {
             renew_limiter: RateLimiter::new(0),
             unauthorized_since: Mutex::new(HashMap::new()),
             certreq_recent: Mutex::new(HashMap::new()),
+            excluded: std::sync::RwLock::default(),
             certreq_kv,
         })
     }
@@ -1845,7 +1881,7 @@ mod tests {
             .await
             .unwrap();
         eng.certreq_kv
-            .put(&format!("{OWNED_PREFIX}{sni}"), Vec::new())
+            .put(&format!("{OWNED_PREFIX}{sni}"), OWNED_ISSUED.to_vec())
             .await
             .unwrap();
     }
@@ -1925,41 +1961,148 @@ mod tests {
         );
     }
 
-    /// M1 at the edge: the pre-handshake hook skips a name the static set serves, so the on-demand
-    /// engine never even loads that cert; other names still go through it.
+    /// M1/N2: a name another edge tier serves (the static set, a cert source) is never the engine's —
+    /// not even before that tier has a cert (first boot): the hook doesn't hold its handshake or order
+    /// it, the issue path neither issues nor adopts it, and the sweep drops an earlier claim on it
+    /// without touching the stored cert. Other names still go through.
     #[tokio::test]
-    async fn the_edge_hook_skips_names_the_static_set_serves() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        use boatramp_server::SniPrepare as _;
+    async fn names_another_tier_serves_are_never_the_engines() {
         let orders = Arc::new(AtomicUsize::new(0));
-        let tls = Arc::new(started(
-            &["static.example.test", "od.example.test"],
+        let store = mem_store();
+        let tls = started(
+            &[
+                "static.example.test",
+                "x.preview.example.test",
+                "od.example.test",
+            ],
             orders.clone(),
             true,
-            mem_store(),
+            Arc::clone(&store),
             Duration::from_secs(10),
-        ));
-        let (sc, sk) = self_signed("static.example.test");
-        let node = crate::acme_dns::NodeCertSource::new(
-            crate::acme_dns::sni_resolver(vec![(
-                "static.example.test".to_string(),
-                boatramp_acme::acme::IssuedCert {
-                    certificate_pem: sc,
-                    private_key_pem: sk,
-                },
-            )])
-            .unwrap(),
         );
-        let hook = EdgePrepare::new(Arc::clone(&tls), vec![node]);
-        hook.prepare("static.example.test").await;
+        tls.exclude_names([
+            "Static.Example.Test".to_string(),
+            "*.preview.example.test".to_string(),
+        ]);
+        // First boot: the static tier has no cert yet.
+        boatramp_server::SniPrepare::prepare(&tls, "static.example.test").await;
+        tls.issuer.issue_one("x.preview.example.test").await;
         assert_eq!(
             orders.load(Ordering::SeqCst),
             0,
-            "a static name is not ordered"
+            "a static name is never ordered"
         );
         assert!(tls.cache.get_issued("static.example.test").is_none());
-        hook.prepare("od.example.test").await;
-        assert_eq!(orders.load(Ordering::SeqCst), 1, "an on-demand name is");
+        // The static tier's cert lands in the shared store; the engine still never adopts it.
+        let (sc, sk) = self_signed("static.example.test");
+        store
+            .put(
+                "static.example.test",
+                &StoredCert::new(sc, sk, 1_000_000 + 60 * 86_400),
+            )
+            .await
+            .unwrap();
+        tls.issuer.issue_one("static.example.test").await;
+        assert!(
+            !owned(&tls.issuer, "static.example.test").await,
+            "not adopted"
+        );
+        // An earlier claim (a node that served it on demand before) is dropped by the sweep, and the
+        // cert itself is left alone.
+        tls.issuer
+            .certreq_kv
+            .put(
+                &format!("{OWNED_PREFIX}static.example.test"),
+                OWNED_ISSUED.to_vec(),
+            )
+            .await
+            .unwrap();
+        tls.issuer.sweep_once().await;
+        assert!(
+            !owned(&tls.issuer, "static.example.test").await,
+            "claim dropped"
+        );
+        assert!(
+            store.get("static.example.test").await.unwrap().is_some(),
+            "cert kept"
+        );
+        assert_eq!(orders.load(Ordering::SeqCst), 0, "and never renewed");
+        // An ordinary on-demand name still works.
+        boatramp_server::SniPrepare::prepare(&tls, "od.example.test").await;
+        assert_eq!(
+            orders.load(Ordering::SeqCst),
+            1,
+            "an on-demand name is ordered"
+        );
+        assert!(owned(&tls.issuer, "od.example.test").await);
+    }
+
+    /// N2: only a cert the engine ISSUED is ever deleted from the shared store. An adopted one (found
+    /// in the store) whose domain lost authorization is disowned and no longer served, but kept.
+    #[tokio::test]
+    async fn an_adopted_cert_is_never_deleted() {
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = engine_no_grace(&["kept.example.com"], orders.clone(), true);
+        let (c, k) = self_signed("kept.example.com");
+        eng.cert_store
+            .put(
+                "kept.example.com",
+                &StoredCert::new(c, k, 1_000_000 + 60 * 86_400),
+            )
+            .await
+            .unwrap();
+        eng.issue_one("kept.example.com").await;
+        assert_eq!(orders.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            eng.certreq_kv
+                .get(&format!("{OWNED_PREFIX}kept.example.com"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(OWNED_ADOPTED),
+            "found in the store: adopted"
+        );
+        // Its domain is gone now.
+        let gone = engine_parts(
+            Arc::new(StubGate {
+                allowed: HashSet::new(),
+                lookups: Arc::new(AtomicUsize::new(0)),
+            }),
+            orders.clone(),
+            true,
+            Arc::clone(&eng.cert_store),
+            Arc::clone(&eng.certreq_kv),
+            OnDemandConfig {
+                unauthorized_grace: Duration::ZERO,
+                ..OnDemandConfig::default()
+            },
+        );
+        gone.sweep_once().await;
+        assert!(!owned(&gone, "kept.example.com").await, "disowned");
+        assert!(
+            gone.cert_store
+                .get("kept.example.com")
+                .await
+                .unwrap()
+                .is_some(),
+            "but never deleted"
+        );
+        // A cert the engine issued itself is marked as such (and so may be deleted).
+        let fresh = engine(
+            &["new.example.com"],
+            orders.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        fresh.issue_one("new.example.com").await;
+        assert_eq!(
+            fresh
+                .certreq_kv
+                .get(&format!("{OWNED_PREFIX}new.example.com"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(OWNED_ISSUED)
+        );
     }
 
     /// L3: a follower records a cross-node issuance request at most once per drain interval — a
@@ -2989,6 +3132,7 @@ mod tests {
             renew_limiter: RateLimiter::new(0),
             unauthorized_since: Mutex::new(HashMap::new()),
             certreq_recent: Mutex::new(HashMap::new()),
+            excluded: std::sync::RwLock::default(),
             certreq_kv: Arc::new(boatramp_core::kv::MemoryKv::new()),
         });
 
@@ -4062,8 +4206,7 @@ mod tests {
                 .iter()
                 .any(|p| p == b"acme-tls/1")
         );
-        let tls = boatramp_server::ReloadableTls::new(edge_config)
-            .with_sni_prepare(Arc::new(EdgePrepare::new(engine.clone(), Vec::new())));
+        let tls = boatramp_server::ReloadableTls::new(edge_config).with_sni_prepare(engine.clone());
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", TLS_ALPN_PORT))
             .await
             .expect("bind the edge on the Pebble tlsPort");

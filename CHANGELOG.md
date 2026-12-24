@@ -150,8 +150,8 @@ versions.
   The probe runs from the node against the address the gateway proxies to. A freshly launched or
   woken replica is probed every `interval_secs`, so held requests are released as soon as the app
   answers; a replica whose probe fails leaves the pool until it passes again. Probes run concurrently
-  on the node, off the reconcile loop (it reads a cached verdict), so one workload's slow endpoint
-  never delays another's; `timeout_secs` is at most 10. Holding is bounded: at most 256 requests per
+  on the node, off the reconcile loop (it reads a cached verdict, kept per replica), with a per-project
+  share of the probe workers, so one workload's slow endpoint never stalls another's; `timeout_secs` is at most 10. Holding is bounded: at most 256 requests per
   workload, a replica counts as starting for at most 10 minutes, and after a hold for a starting
   workload times out its requests get an immediate `502` for 15 seconds. CLI:
   `compute set`/`compute build --readiness-http PATH | --readiness-tcp`, plus
@@ -218,7 +218,8 @@ versions.
   before the app bound its port (a ~50 s window of `502`s at every (re)start was observed). Its
   health now also requires the port to accept, checked at the address the gateway dials (and
   robust to docker's userland proxy, which accepts on a published port even when nothing listens
-  behind it), like the other backends. And a request that finds no ready replica while one is
+  behind it), like the other backends; once a container's port has accepted it is re-checked at most
+  once a minute, so steady-state health stays cheap. And a request that finds no ready replica while one is
   starting (launched and inside its startup grace) is now held until a replica is ready (up to
   30 s), as a scale-to-zero wake already was; a workload that is genuinely down still `502`s at once.
 
@@ -235,7 +236,9 @@ versions.
   `ondemand-cert/<domain>` markers, so it never touches the static control-plane certificates; one
   issued before this release gains its marker the next time it is served. The engine's negative
   cache is now bounded, and a follower records a cross-node issuance request at most once per drain
-  interval.
+  interval. The engine never issues, loads, renews or deletes a certificate for a name the static
+  set or a `[serve.cert_sources]` entry serves, and deletes from the shared store only a certificate
+  it issued itself (one it found already stored is renewed, and only disowned once unauthorized).
 - **A restart no longer fails the first handshake for every on-demand domain.** The in-memory
   certificate cache started empty, so each name's first connection after a restart failed while its
   stored certificate was reloaded. `serve` now loads every stored, still-authorized on-demand
@@ -259,7 +262,8 @@ versions.
   now answered once its commit has run: the host holds the response (buffering a body of up to
   4 MiB) until the guest is done, and sends it only if the transaction committed: a failed commit,
   or a guest that traps after responding (its writes roll back), turns it into a `500`; a guest that
-  never finishes is aborted after twice the handler timeout (at least 60 s) and answered `504`.
+  never finishes is aborted after twice the handler timeout (at least 60 s) and answered `504` — but a
+  commit already running is never cut off; its outcome is awaited (up to 30 s more).
   Streaming handlers and bodies over 4 MiB are passed through as before (a failed commit there is
   still logged and counted on `commit_failed`).
 

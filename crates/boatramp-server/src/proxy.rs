@@ -1703,6 +1703,31 @@ struct HoldGroup {
     waiters: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// One request's place in a [`HoldGroup`]: leaving (on completion OR cancellation) decrements the
+/// count, and the last waiter out removes the group from the map, so an abandoned or finished poll is
+/// never joined again.
+struct HoldWaiter {
+    key: String,
+    waiters: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for HoldWaiter {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        let Ok(mut groups) = holds().lock() else {
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+            return;
+        };
+        if self.waiters.fetch_sub(1, Ordering::SeqCst) == 1
+            && groups
+                .get(&self.key)
+                .is_some_and(|g| std::sync::Arc::ptr_eq(&g.waiters, &self.waiters))
+        {
+            groups.remove(&self.key);
+        }
+    }
+}
+
 fn holds() -> &'static std::sync::Mutex<std::collections::HashMap<String, HoldGroup>> {
     static HOLDS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, HoldGroup>>,
@@ -1744,7 +1769,11 @@ pub(super) async fn hold_for_ready(
     {
         return Vec::new();
     }
-    let (pool, waiters) = {
+    // Joining (and the cap check) happen under the map lock, so the count and the group's presence
+    // in the map always agree; the guard leaves — and the last waiter removes the group — on any exit,
+    // including the request being cancelled (a client disconnect, an h2 reset): a cancelled waiter
+    // must never leave its count behind, or 256 of them would disable holds for the workload.
+    let (pool, _waiter) = {
         let Ok(mut groups) = holds().lock() else {
             return Vec::new();
         };
@@ -1762,19 +1791,20 @@ pub(super) async fn hold_for_ready(
                 waiters: std::sync::Arc::default(),
             }
         });
-        (group.pool.clone(), std::sync::Arc::clone(&group.waiters))
+        if group.waiters.load(Ordering::SeqCst) >= MAX_HELD_PER_WORKLOAD {
+            return Vec::new();
+        }
+        group.waiters.fetch_add(1, Ordering::SeqCst);
+        (
+            group.pool.clone(),
+            HoldWaiter {
+                key: key.clone(),
+                waiters: std::sync::Arc::clone(&group.waiters),
+            },
+        )
     };
-    if waiters.fetch_add(1, Ordering::SeqCst) >= MAX_HELD_PER_WORKLOAD {
-        waiters.fetch_sub(1, Ordering::SeqCst);
-        return Vec::new();
-    }
     let ready = pool.await;
-    waiters.fetch_sub(1, Ordering::SeqCst);
-    if let Ok(mut groups) = holds().lock()
-        && groups.get(&key).is_some_and(|g| g.pool.peek().is_some())
-    {
-        groups.remove(&key);
-    }
+    drop(_waiter);
     if let Ok(mut failed) = failed_holds().lock() {
         if ready.is_empty() && kind == HoldKind::Starting {
             failed.retain(|_, at| at.elapsed() < FAILED_HOLD_BACKOFF);
@@ -1827,11 +1857,64 @@ fn probe_threshold(probe: &boatramp_core::compute::ReadinessProbe) -> u32 {
 
 /// How many readiness probes run at once on a node (the watch and the cache each).
 const PROBE_CONCURRENCY: usize = 64;
+/// How many of those one project may hold at once, so one tenant's slow endpoints can't take every
+/// probe worker (a fair share, not a stall: the others keep probing).
+const PROBE_CONCURRENCY_PER_PROJECT: usize = 16;
+
+/// The probe workers: a node-wide cap plus a per-project fair share.
+#[derive(Clone)]
+pub(crate) struct ProbeSlots {
+    global: std::sync::Arc<tokio::sync::Semaphore>,
+    per_project: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
+    >,
+}
+
+#[cfg(test)]
+pub(crate) const PROBE_SHARE: usize = PROBE_CONCURRENCY_PER_PROJECT;
+
+impl Default for ProbeSlots {
+    fn default() -> Self {
+        Self {
+            global: std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY)),
+            per_project: std::sync::Arc::default(),
+        }
+    }
+}
+
+impl ProbeSlots {
+    /// Wait for a worker for one of `project`'s probes (its share first, then a node-wide slot).
+    pub(crate) async fn acquire(
+        &self,
+        project: &str,
+    ) -> Option<(
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    )> {
+        let share = {
+            let mut map = self.per_project.lock().ok()?;
+            if map.len() > 4096 {
+                // Forget idle projects' shares (all permits back).
+                map.retain(|_, s| s.available_permits() < PROBE_CONCURRENCY_PER_PROJECT);
+            }
+            std::sync::Arc::clone(map.entry(project.to_string()).or_insert_with(|| {
+                std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY_PER_PROJECT))
+            }))
+        };
+        let share = share.acquire_owned().await.ok()?;
+        let global = std::sync::Arc::clone(&self.global)
+            .acquire_owned()
+            .await
+            .ok()?;
+        Some((share, global))
+    }
+}
 
 #[async_trait::async_trait]
 impl boatramp_core::compute::ReadinessProber for TokioReadinessProber {
     async fn probe(
         &self,
+        _instance: &boatramp_core::compute::InstanceHandle,
         endpoint: &boatramp_core::compute::Endpoint,
         probe: &boatramp_core::compute::ReadinessProbe,
     ) -> Option<bool> {
@@ -1886,6 +1969,7 @@ impl boatramp_core::compute::ReadinessProber for TokioReadinessProber {
 
 /// A cached probe verdict (see [`ProbeCache`]).
 struct CachedProbe {
+    instance: boatramp_core::compute::InstanceHandle,
     endpoint: boatramp_core::compute::Endpoint,
     probe: boatramp_core::compute::ReadinessProbe,
     verdict: Option<bool>,
@@ -1896,7 +1980,7 @@ struct CachedProbe {
 
 /// How long a cached probe target survives without the reconcile asking for it.
 const PROBE_CACHE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
-/// Bound on the number of cached probe targets.
+/// Bound on the number of cached probe targets (past it, the least recently asked-for is evicted).
 const MAX_PROBE_CACHE: usize = 16_384;
 
 /// The [`ReadinessProber`](boatramp_core::compute::ReadinessProber) the reconcile pass uses: it
@@ -1904,27 +1988,29 @@ const MAX_PROBE_CACHE: usize = 16_384;
 /// [`refresh`](Self::refresh) re-probes the cached targets concurrently, each at its own interval,
 /// on a background task. The reconcile is serial across every tenant's workloads, so it must never
 /// wait out a probe inline: one tenant's black-holed endpoint would stall everyone's convergence.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct ProbeCache {
     entries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, CachedProbe>>>,
-    permits: std::sync::Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for ProbeCache {
-    fn default() -> Self {
-        Self {
-            entries: std::sync::Arc::default(),
-            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY)),
-        }
-    }
+    slots: ProbeSlots,
 }
 
 impl ProbeCache {
+    /// The cache key: the replica's identity (project, workload, ordinal, and the backend's instance
+    /// reference — a replaced replica is a new instance) plus the address and the probe. A verdict
+    /// never carries over to another replica, of this tenant or another, that reuses the address.
     fn key(
+        instance: &boatramp_core::compute::InstanceHandle,
         endpoint: &boatramp_core::compute::Endpoint,
         probe: &boatramp_core::compute::ReadinessProbe,
     ) -> String {
-        format!("{}|{probe:?}", endpoint.url())
+        format!(
+            "{}/{}/{}/{}|{}|{probe:?}",
+            instance.project,
+            instance.workload,
+            instance.replica,
+            instance.backend_ref,
+            endpoint.url()
+        )
     }
 
     /// Start a probe, on its own task, for every cached target that is due; drop targets the
@@ -1944,20 +2030,25 @@ impl ProbeCache {
                 .filter(|(_, e)| !e.in_flight && e.due <= now)
                 .map(|(k, e)| {
                     e.in_flight = true;
-                    (k.clone(), e.endpoint.clone(), e.probe.clone())
+                    (
+                        k.clone(),
+                        e.instance.clone(),
+                        e.endpoint.clone(),
+                        e.probe.clone(),
+                    )
                 })
                 .collect()
         };
         due.into_iter()
-            .map(|(key, endpoint, probe)| {
-                let (entries, permits, prober) = (
+            .map(|(key, instance, endpoint, probe)| {
+                let (entries, slots, prober) = (
                     std::sync::Arc::clone(&self.entries),
-                    std::sync::Arc::clone(&self.permits),
+                    self.slots.clone(),
                     std::sync::Arc::clone(&prober),
                 );
                 tokio::spawn(async move {
-                    let _permit = permits.acquire_owned().await;
-                    let verdict = prober.probe(&endpoint, &probe).await;
+                    let _slot = slots.acquire(&instance.project).await;
+                    let verdict = prober.probe(&instance, &endpoint, &probe).await;
                     if let Ok(mut entries) = entries.lock()
                         && let Some(e) = entries.get_mut(&key)
                     {
@@ -1975,6 +2066,7 @@ impl ProbeCache {
 impl boatramp_core::compute::ReadinessProber for ProbeCache {
     async fn probe(
         &self,
+        instance: &boatramp_core::compute::InstanceHandle,
         endpoint: &boatramp_core::compute::Endpoint,
         probe: &boatramp_core::compute::ReadinessProbe,
     ) -> Option<bool> {
@@ -1982,15 +2074,25 @@ impl boatramp_core::compute::ReadinessProber for ProbeCache {
         let Ok(mut entries) = self.entries.lock() else {
             return None;
         };
-        let key = Self::key(endpoint, probe);
+        let key = Self::key(instance, endpoint, probe);
         if let Some(e) = entries.get_mut(&key) {
             e.used = now;
             return e.verdict;
+        }
+        if entries.len() >= MAX_PROBE_CACHE
+            && let Some(lru) = entries
+                .iter()
+                .filter(|(_, e)| !e.in_flight)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+        {
+            entries.remove(&lru);
         }
         if entries.len() < MAX_PROBE_CACHE {
             entries.insert(
                 key,
                 CachedProbe {
+                    instance: instance.clone(),
                     endpoint: endpoint.clone(),
                     probe: probe.clone(),
                     verdict: None,
@@ -2023,7 +2125,7 @@ struct Watched {
 #[derive(Clone)]
 pub(crate) struct ReadinessWatch {
     watched: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Watched>>>,
-    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    slots: ProbeSlots,
     local_nodes: std::sync::Arc<[u64]>,
 }
 
@@ -2032,7 +2134,7 @@ impl ReadinessWatch {
     pub(crate) fn new(local_nodes: Vec<u64>) -> Self {
         Self {
             watched: std::sync::Arc::default(),
-            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(PROBE_CONCURRENCY)),
+            slots: ProbeSlots::default(),
             local_nodes: local_nodes.into(),
         }
     }
@@ -2088,17 +2190,23 @@ impl ReadinessWatch {
         };
         due.into_iter()
             .map(|(key, replica)| {
-                let (watched, permits, prober, deploy) = (
+                let (watched, slots, prober, deploy) = (
                     std::sync::Arc::clone(&self.watched),
-                    std::sync::Arc::clone(&self.permits),
+                    self.slots.clone(),
                     std::sync::Arc::clone(&prober),
                     deploy.clone(),
                 );
                 tokio::spawn(async move {
                     let passed = {
-                        let _permit = permits.acquire_owned().await;
+                        let _slot = slots.acquire(&replica.project).await;
+                        let instance = boatramp_core::compute::InstanceHandle::new(
+                            replica.project.clone(),
+                            replica.workload.clone(),
+                            replica.replica,
+                            replica.backend_ref.clone(),
+                        );
                         prober
-                            .probe(&replica.endpoint, &replica.probe)
+                            .probe(&instance, &replica.endpoint, &replica.probe)
                             .await
                             .unwrap_or(false)
                     };

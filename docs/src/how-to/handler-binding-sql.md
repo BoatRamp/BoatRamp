@@ -392,7 +392,9 @@ own write on the next request. The response is sent only if the transaction comm
 fails, or a guest that traps after producing its response (its writes are rolled back), turns it into
 a `500` instead of the handler's success. A guest that never finishes is cut off after twice the
 handler's timeout (at least 60 seconds): it is aborted, its transaction rolls back, and the request
-gets a `504`. The one case it cannot recover is a response that is already on the wire when
+gets a `504`. A commit already running at that point is never cut off: its outcome is awaited (up to
+30 seconds more), and only if it still has none does the request get a `504` saying the writes may or
+may not have been committed. The one case it cannot recover is a response that is already on the wire when
 the commit runs: a streaming handler, or a body larger than 4 MiB. There the failure is logged and
 metered, but the client may have seen success. Keep commit-critical work off those paths (or on the
 consumer path) when you need that guarantee.

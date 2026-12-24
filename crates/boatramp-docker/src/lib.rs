@@ -236,12 +236,18 @@ pub struct DockerBackend {
     allow_per_project_redaction_override: bool,
     /// Containers whose port has been confirmed accepting, keyed by container name, with the
     /// run (`State.StartedAt` + probe target) it was confirmed for. Once a run's port has accepted,
-    /// [`health`](ComputeBackend::health) trusts the run state for it and skips the port probe, so a
-    /// steady-state health refresh costs no network round trip (the serial reconcile pass would
-    /// otherwise pay the probe's hold for every replica, every tick). A restart (new `StartedAt`) or
-    /// a moved port re-arms the probe.
-    port_confirmed: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// [`health`](ComputeBackend::health) trusts the run state for it for [`PORT_RECHECK`] and skips
+    /// the port probe meanwhile, so a steady-state health refresh rarely costs a network round trip
+    /// (the serial reconcile pass would otherwise pay the probe's hold for every replica, every tick).
+    /// A restart (new `StartedAt`), a moved port, or the recheck interval re-arms the probe.
+    port_confirmed:
+        std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
 }
+
+/// How long a port confirmation is trusted before [`DockerBackend::health`] probes it again — so an
+/// app that stops listening while its container keeps running is still noticed (within this), while
+/// a steady-state health refresh costs a probe only this rarely.
+const PORT_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Bound on [`DockerBackend::port_confirmed`] (cleared when exceeded — the cache only saves probes).
 const MAX_PORT_CONFIRMED: usize = 16_384;
@@ -1555,12 +1561,10 @@ impl ComputeBackend for DockerBackend {
                 .and_then(|s| s.started_at.as_deref())
                 .unwrap_or_default()
         );
-        if self
-            .port_confirmed
-            .lock()
-            .ok()
-            .is_some_and(|m| m.get(&name) == Some(&run))
-        {
+        if self.port_confirmed.lock().ok().is_some_and(|m| {
+            m.get(&name)
+                .is_some_and(|(r, at)| *r == run && at.elapsed() < PORT_RECHECK)
+        }) {
             return Ok(Health::Healthy);
         }
         let health = port_accepts(&host, port).await;
@@ -1570,7 +1574,7 @@ impl ComputeBackend for DockerBackend {
             if m.len() >= MAX_PORT_CONFIRMED {
                 m.clear();
             }
-            m.insert(name, run);
+            m.insert(name, (run, std::time::Instant::now()));
         }
         Ok(health)
     }

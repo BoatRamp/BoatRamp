@@ -4272,9 +4272,15 @@ pub struct AwaitingReadiness {
 /// no verdict yet.
 #[async_trait]
 pub trait ReadinessProber: Send + Sync {
-    /// Whether `endpoint` passes `probe`: `Some(verdict)`, or `None` when no verdict is available
-    /// yet (the caller then keeps the replica's stored readiness).
-    async fn probe(&self, endpoint: &Endpoint, probe: &ReadinessProbe) -> Option<bool>;
+    /// Whether `instance`'s `endpoint` passes `probe`: `Some(verdict)`, or `None` when no verdict is
+    /// available yet (the caller then keeps the replica's stored readiness). `instance` identifies the
+    /// replica (a cached verdict must never carry over to another replica that reuses the address).
+    async fn probe(
+        &self,
+        instance: &InstanceHandle,
+        endpoint: &Endpoint,
+        probe: &ReadinessProbe,
+    ) -> Option<bool>;
 }
 
 /// The longest a request is held for a STARTING replica (see the serving layer's hold), whatever a
@@ -4303,7 +4309,10 @@ async fn observe_healthy(
     }
     Some(match (&spec.readiness, prober) {
         (None, _) => true,
-        (Some(probe), Some(prober)) => prober.probe(endpoint, probe).await.unwrap_or(current),
+        (Some(probe), Some(prober)) => prober
+            .probe(handle, endpoint, probe)
+            .await
+            .unwrap_or(current),
         (Some(_), None) => false,
     })
 }
@@ -11205,7 +11214,12 @@ mod tests {
     struct SwitchProber(std::sync::atomic::AtomicBool);
     #[async_trait]
     impl ReadinessProber for SwitchProber {
-        async fn probe(&self, _endpoint: &Endpoint, _probe: &ReadinessProbe) -> Option<bool> {
+        async fn probe(
+            &self,
+            _instance: &InstanceHandle,
+            _endpoint: &Endpoint,
+            _probe: &ReadinessProbe,
+        ) -> Option<bool> {
             Some(self.0.load(std::sync::atomic::Ordering::SeqCst))
         }
     }
@@ -11343,7 +11357,12 @@ mod tests {
         struct NoVerdict;
         #[async_trait]
         impl ReadinessProber for NoVerdict {
-            async fn probe(&self, _: &Endpoint, _: &ReadinessProbe) -> Option<bool> {
+            async fn probe(
+                &self,
+                _: &InstanceHandle,
+                _: &Endpoint,
+                _: &ReadinessProbe,
+            ) -> Option<bool> {
                 None
             }
         }

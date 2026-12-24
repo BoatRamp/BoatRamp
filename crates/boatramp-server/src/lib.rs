@@ -6173,22 +6173,28 @@ mod tests {
         }
         let ep = |port| Endpoint::new(Scheme::Http, "127.0.0.1".into(), port);
         let prober = crate::proxy::TokioReadinessProber;
+        let inst = boatramp_core::compute::InstanceHandle::new(
+            "default".into(),
+            "w".into(),
+            0,
+            "ref-0".into(),
+        );
         let ok = serve("200 OK").await;
         let down = serve("503 Service Unavailable").await;
         assert!(
             prober
-                .probe(&ep(ok), &ReadinessProbe::http("/healthz"))
+                .probe(&inst, &ep(ok), &ReadinessProbe::http("/healthz"))
                 .await
                 == Some(true)
         );
         assert!(
             prober
-                .probe(&ep(down), &ReadinessProbe::http("/healthz"))
+                .probe(&inst, &ep(down), &ReadinessProbe::http("/healthz"))
                 .await
                 == Some(false)
         );
         // TCP: a server holding the connection open passes.
-        assert!(prober.probe(&ep(ok), &ReadinessProbe::tcp()).await == Some(true));
+        assert!(prober.probe(&inst, &ep(ok), &ReadinessProbe::tcp()).await == Some(true));
         // TCP: accepted then dropped at once (a proxy with nothing behind it) fails.
         let dropper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let drop_port = dropper.local_addr().unwrap().port();
@@ -6197,16 +6203,26 @@ mod tests {
                 drop(s);
             }
         });
-        assert!(prober.probe(&ep(drop_port), &ReadinessProbe::tcp()).await == Some(false));
+        assert!(
+            prober
+                .probe(&inst, &ep(drop_port), &ReadinessProbe::tcp())
+                .await
+                == Some(false)
+        );
         // Nothing listening fails.
         let unused = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        assert!(prober.probe(&ep(unused), &ReadinessProbe::tcp()).await == Some(false));
         assert!(
             prober
-                .probe(&ep(unused), &ReadinessProbe::http("/healthz"))
+                .probe(&inst, &ep(unused), &ReadinessProbe::tcp())
+                .await
+                == Some(false)
+        );
+        assert!(
+            prober
+                .probe(&inst, &ep(unused), &ReadinessProbe::http("/healthz"))
                 .await
                 == Some(false)
         );
@@ -6221,7 +6237,12 @@ mod tests {
         struct Flip(AtomicBool);
         #[async_trait::async_trait]
         impl ReadinessProber for Flip {
-            async fn probe(&self, _: &Endpoint, _: &ReadinessProbe) -> Option<bool> {
+            async fn probe(
+                &self,
+                _: &boatramp_core::compute::InstanceHandle,
+                _: &Endpoint,
+                _: &ReadinessProbe,
+            ) -> Option<bool> {
                 Some(self.0.load(Ordering::SeqCst))
             }
         }
@@ -6292,7 +6313,12 @@ mod tests {
         struct HangOn(u16);
         #[async_trait::async_trait]
         impl ReadinessProber for HangOn {
-            async fn probe(&self, ep: &Endpoint, _: &ReadinessProbe) -> Option<bool> {
+            async fn probe(
+                &self,
+                _: &boatramp_core::compute::InstanceHandle,
+                ep: &Endpoint,
+                _: &ReadinessProbe,
+            ) -> Option<bool> {
                 if ep.port == self.0 {
                     std::future::pending::<()>().await;
                 }
@@ -6362,7 +6388,12 @@ mod tests {
         struct HangOn(u16);
         #[async_trait::async_trait]
         impl ReadinessProber for HangOn {
-            async fn probe(&self, ep: &Endpoint, _: &ReadinessProbe) -> Option<bool> {
+            async fn probe(
+                &self,
+                _: &boatramp_core::compute::InstanceHandle,
+                ep: &Endpoint,
+                _: &ReadinessProbe,
+            ) -> Option<bool> {
                 if ep.port == self.0 {
                     std::future::pending::<()>().await;
                 }
@@ -6376,8 +6407,21 @@ mod tests {
         slow.port = 1;
         let mut fast = slow.clone();
         fast.port = 2;
-        assert_eq!(cache.probe(&slow, &probe).await, None, "no verdict yet");
-        assert_eq!(cache.probe(&fast, &probe).await, None);
+        let inst = |n: u32| {
+            boatramp_core::compute::InstanceHandle::new(
+                "default".into(),
+                "x".into(),
+                n,
+                format!("ref-{n}"),
+            )
+        };
+        let (slow_i, fast_i) = (inst(1), inst(2));
+        assert_eq!(
+            cache.probe(&slow_i, &slow, &probe).await,
+            None,
+            "no verdict yet"
+        );
+        assert_eq!(cache.probe(&fast_i, &fast, &probe).await, None);
         let tasks = cache.refresh(Arc::new(HangOn(1)));
         assert_eq!(tasks.len(), 2);
         let mut tasks = tasks.into_iter();
@@ -6386,8 +6430,8 @@ mod tests {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), t).await;
         }
         let t0 = std::time::Instant::now();
-        let fast_v = cache.probe(&fast, &probe).await;
-        let slow_v = cache.probe(&slow, &probe).await;
+        let fast_v = cache.probe(&fast_i, &fast, &probe).await;
+        let slow_v = cache.probe(&slow_i, &slow, &probe).await;
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(100),
             "answers at once"
@@ -6400,6 +6444,16 @@ mod tests {
             fast_v.is_none() || slow_v.is_none(),
             "the hung one still has none"
         );
+        // N4: a verdict belongs to its replica — another replica (here: a replacement instance)
+        // reusing the same address starts with no verdict, never the old one's.
+        let reused = boatramp_core::compute::InstanceHandle::new(
+            "other".into(),
+            "y".into(),
+            0,
+            "new-instance".into(),
+        );
+        let answered = if fast_v == Some(true) { &fast } else { &slow };
+        assert_eq!(cache.probe(&reused, answered, &probe).await, None);
     }
 
     /// M2: a STARTING workload whose hold timed out is not held again for the backoff (a
@@ -6442,6 +6496,75 @@ mod tests {
         assert!(
             t2.elapsed() >= short,
             "a parked replica is still woken and waited for"
+        );
+    }
+
+    /// N4: one project can hold at most its share of the probe workers — another project's probe
+    /// still gets a worker at once.
+    #[tokio::test]
+    async fn one_project_cannot_take_every_probe_worker() {
+        let slots = crate::proxy::ProbeSlots::default();
+        let mut hog = Vec::new();
+        for _ in 0..crate::proxy::PROBE_SHARE {
+            hog.push(slots.acquire("hog").await.unwrap());
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), slots.acquire("hog"))
+                .await
+                .is_err(),
+            "the hog's share is spent"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                slots.acquire("other")
+            )
+            .await
+            .is_ok(),
+            "another project still gets a worker"
+        );
+        drop(hog);
+    }
+
+    /// N1: a cancelled hold (a client disconnect, an h2 reset) leaves no count behind — a flood of
+    /// abandoned requests must never disable holds for the workload.
+    #[tokio::test]
+    async fn cancelled_holds_leave_nothing_behind() {
+        let deploy = DeployStore::new(Arc::new(MemStorage::default()), Arc::new(MemoryKv::new()));
+        let mut held = Vec::new();
+        for _ in 0..crate::proxy::MAX_HELD_PER_WORKLOAD {
+            let deploy = deploy.clone();
+            held.push(tokio::spawn(async move {
+                crate::hold_for_ready(
+                    &deploy,
+                    "default",
+                    "cancel-n1",
+                    crate::HoldKind::Parked,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        for h in &held {
+            h.abort();
+        }
+        for h in held {
+            let _ = h.await;
+        }
+        let wait = std::time::Duration::from_millis(300);
+        let t0 = std::time::Instant::now();
+        let _ = crate::hold_for_ready(
+            &deploy,
+            "default",
+            "cancel-n1",
+            crate::HoldKind::Parked,
+            wait,
+        )
+        .await;
+        assert!(
+            t0.elapsed() >= wait,
+            "a new request is still held after every earlier waiter was cancelled"
         );
     }
 

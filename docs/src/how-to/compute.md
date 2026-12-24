@@ -697,8 +697,8 @@ The probe runs from the node, against the same address the gateway proxies to.
 A workload that is genuinely down (no replica, or a failed launch) is not held: requests to it
 still get an immediate `502`. Validation: a probe needs a non-zero `port`; the `http` path starts
 with `/`; `interval_secs` is 1–300, `timeout_secs` 1–10, `success_threshold` 1–20. Probes run
-concurrently from the node, off the reconcile loop, so a slow or unreachable endpoint of one
-workload never delays another's. (This probe is
+concurrently from the node, off the reconcile loop, and one project holds at most 16 of the node's
+64 probe workers, so a slow or unreachable endpoint of one workload never stalls another's. (This probe is
 unrelated to a managed database's `readiness_gate`, which sets how far a database must be
 provisioned before each surface uses it.)
 

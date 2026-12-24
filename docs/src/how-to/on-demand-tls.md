@@ -81,7 +81,14 @@ So the very first connection to a brand-new domain takes as long as the issuance
   store once it has stayed that way for `unauthorized_grace_secs` (default a day;
   `0` removes it at once). A brief misconfiguration therefore costs no
   re-issuance, and a failed lookup (the store not answering) never counts as
-  unauthorized: the certificate keeps being served and kept.
+  unauthorized: the certificate keeps being served and kept. Only a certificate
+  the engine issued itself is ever deleted; one it found already stored (say,
+  issued before this release) is renewed while authorized, but only disowned
+  when it is not.
+- The engine never touches a name your static set (`--acme-domain`, with its
+  preview wildcard) or a `[serve.cert_sources]` entry serves: it neither issues,
+  loads, renews nor deletes a certificate for it, even before that source has
+  its first certificate.
 
 ## The authorization gate (read this)
 

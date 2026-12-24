@@ -5038,6 +5038,10 @@ impl HandlerEngine {
 
         // Drive the guest on its own task: it may stream the body after setting
         // the response outparam, so the task must outlive the head response.
+        #[cfg(feature = "sql")]
+        let commit_gate = CommitGate::default();
+        #[cfg(feature = "sql")]
+        let drive_gate = commit_gate.clone();
         let task = tokio::spawn(async move {
             let result = proxy
                 .wasi_http_incoming_handler()
@@ -5058,7 +5062,9 @@ impl HandlerEngine {
             // reports it as its second value).
             #[cfg(feature = "sql")]
             let commit_failed = {
-                let committing = result.is_ok();
+                // Commit only if the commit-gate backstop has not stopped this invocation (then it
+                // rolls back — the client was already told its writes were not committed).
+                let committing = result.is_ok() && drive_gate.begin_commit();
                 let failed = store.data_mut().sql.finalize(committing).await.is_err() && committing;
                 if failed {
                     commit_stats.record_commit_failed(&commit_hash);
@@ -5106,7 +5112,7 @@ impl HandlerEngine {
                                 .max(CONSUMER_INVOKE_BACKSTOP_FLOOR_MS),
                         );
                         return Ok((
-                            commit_gated_response(response, task, max_wait).await,
+                            commit_gated_response(response, task, commit_gate, max_wait).await,
                             timing,
                         ));
                     }
@@ -5146,60 +5152,41 @@ const COMMIT_GATE_MAX_BUFFER: usize = 4 * 1024 * 1024;
 /// The handler's response stands only if its transaction COMMITTED: a guest that trapped after
 /// responding (its writes rolled back), a drive task that panicked, or a failed commit is answered
 /// `500`. The whole hold is bounded by `max_wait` (a backstop for a guest hung in a host call the
-/// epoch deadline can't interrupt): past it the guest is aborted (its transaction rolls back) and
-/// the request answered `504`.
+/// epoch deadline can't interrupt). Past it, a guest that has not begun committing is stopped —
+/// `gate` guarantees it then never commits — and the request answered `504`; one that is already
+/// committing is never cut off mid-commit: its outcome is awaited a little longer
+/// ([`COMMIT_OUTCOME_GRACE`]), and only if it still has none is the request answered `504` saying
+/// the outcome is unknown.
 #[cfg(feature = "sql")]
 async fn commit_gated_response<E>(
     response: http::Response<HyperOutgoingBody>,
     mut task: tokio::task::JoinHandle<(Result<(), E>, bool)>,
+    gate: CommitGate,
     max_wait: std::time::Duration,
 ) -> http::Response<HyperOutgoingBody> {
-    let (parts, body) = response.into_parts();
-    match tokio::time::timeout(max_wait, gate_on_commit(parts, body, &mut task)).await {
-        Ok(response) => response,
-        Err(_) => {
-            task.abort();
-            tracing::warn!(
-                target: "boatramp::handler",
-                max_wait_ms = u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX),
-                "handler did not finish within the commit-gate backstop; aborted (its SQL \
-                 transaction rolls back)"
-            );
-            gate_error_response(
-                http::StatusCode::GATEWAY_TIMEOUT,
-                "the handler did not finish; its database writes were not committed\n",
-            )
-        }
-    }
-}
-
-/// The body of [`commit_gated_response`], without its deadline.
-#[cfg(feature = "sql")]
-async fn gate_on_commit<E>(
-    parts: http::response::Parts,
-    mut body: HyperOutgoingBody,
-    task: &mut tokio::task::JoinHandle<(Result<(), E>, bool)>,
-) -> http::Response<HyperOutgoingBody> {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    let (parts, mut body) = response.into_parts();
     let mut frames: Vec<Frame<Bytes>> = Vec::new();
     let mut buffered = 0usize;
+    // 1. Drain the body (which lets a guest blocked on writing it finish). Past the deadline, go on
+    //    to the backstop below.
     loop {
-        match body.frame().await {
-            // The body is complete: wait for the guest (and so its commit), then answer.
-            None => break,
-            Some(Ok(frame)) => {
+        match tokio::time::timeout_at(deadline, body.frame()).await {
+            // The body is complete (or the deadline passed): on to the guest and its commit.
+            Err(_) | Ok(None) => break,
+            Ok(Some(Ok(frame))) => {
                 buffered = buffered.saturating_add(frame.data_ref().map_or(0, Bytes::len));
                 frames.push(frame);
                 if buffered > COMMIT_GATE_MAX_BUFFER {
                     tracing::debug!(
                         target: "boatramp::handler",
                         buffered,
-                        "response body exceeds the commit-gate buffer; streaming it without waiting \
-                         for the SQL commit"
+                        "response body exceeds the commit-gate buffer; streaming it without waiting                          for the SQL commit"
                     );
                     return http::Response::from_parts(parts, replay_then(frames, Some(body)));
                 }
             }
-            Some(Err(e)) => {
+            Ok(Some(Err(e))) => {
                 let mut out = replay(frames);
                 out.push(Err(e));
                 return http::Response::from_parts(
@@ -5209,24 +5196,105 @@ async fn gate_on_commit<E>(
             }
         }
     }
-    // The task ends after `finalize`, which has already logged + metered its outcome. The response
-    // is not on the wire yet, so it is sent only if the transaction COMMITTED: a failed commit, a
-    // guest that trapped after responding (finalize rolled its writes back), or a panicked drive task
-    // all mean the writes this response reports were LOST — answer `500` instead of success.
-    match task.await {
+    // 2. Wait for the drive task: it ends after `finalize`, which has already logged + metered its
+    //    outcome.
+    let outcome = match tokio::time::timeout_at(deadline, &mut task).await {
+        Ok(outcome) => outcome,
+        Err(_) if gate.try_abort() => {
+            // The guest had not begun committing, and now never will: stop it (its transaction
+            // rolls back).
+            task.abort();
+            tracing::warn!(
+                target: "boatramp::handler",
+                max_wait_ms = u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX),
+                "handler did not finish within the commit-gate backstop; aborted before its SQL                  commit (its transaction rolls back)"
+            );
+            return gate_error_response(
+                http::StatusCode::GATEWAY_TIMEOUT,
+                "the handler did not finish; its database writes were not committed
+",
+            );
+        }
+        // Already committing: never cut a commit off — wait for its outcome a little longer.
+        Err(_) => match tokio::time::timeout(COMMIT_OUTCOME_GRACE, &mut task).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                tracing::error!(
+                    target: "boatramp::handler",
+                    "handler's SQL commit did not finish within the commit-gate backstop; its                      outcome is unknown"
+                );
+                return gate_error_response(
+                    http::StatusCode::GATEWAY_TIMEOUT,
+                    "the handler did not finish; its database writes may or may not have been committed
+",
+                );
+            }
+        },
+    };
+    // 3. The response is not on the wire yet, so it is sent only if the transaction COMMITTED: a
+    //    failed commit, a guest that trapped after responding (finalize rolled its writes back), or a
+    //    panicked drive task all mean the writes this response reports were LOST — answer `500`.
+    match outcome {
         Ok((Ok(()), false)) => http::Response::from_parts(parts, replay_then(frames, None)),
         Ok((Ok(()), true)) => commit_failed_response(),
         Ok((Err(_), _)) => gate_error_response(
             http::StatusCode::INTERNAL_SERVER_ERROR,
-            "internal error: the handler failed after responding; its database writes were rolled back\n",
+            "internal error: the handler failed after responding; its database writes were rolled back
+",
         ),
         Err(join) => {
             tracing::error!(target: "boatramp::handler", error = %join, "handler drive task failed after responding");
             gate_error_response(
                 http::StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error: the handler failed after responding; its database writes were not committed\n",
+                "internal error: the handler failed after responding; its database writes were not committed
+",
             )
         }
+    }
+}
+
+/// How much longer [`commit_gated_response`] waits for a commit that was already running when its
+/// backstop fired (a commit is never cut off midway).
+#[cfg(feature = "sql")]
+const COMMIT_OUTCOME_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The hand-off between a drive task and [`commit_gated_response`]'s backstop: whichever moves first
+/// wins. The drive task may begin its commit only if the backstop has not stopped it, and the backstop
+/// may stop the task only if it has not begun committing — so an aborted invocation can never have
+/// committed, and a committing one is never aborted.
+#[cfg(feature = "sql")]
+#[derive(Clone, Default)]
+pub(crate) struct CommitGate(Arc<std::sync::atomic::AtomicU8>);
+
+#[cfg(feature = "sql")]
+impl CommitGate {
+    const RUNNING: u8 = 0;
+    const COMMITTING: u8 = 1;
+    const ABORTED: u8 = 2;
+
+    /// The drive task is about to commit: `false` if the backstop already stopped it (then it must
+    /// roll back instead).
+    fn begin_commit(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::RUNNING,
+                Self::COMMITTING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// The backstop fired: `true` if the task had not begun committing (and now never will).
+    fn try_abort(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::RUNNING,
+                Self::ABORTED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
     }
 }
 
@@ -5579,14 +5647,14 @@ mod commit_gate_tests {
     async fn the_held_response_stands_only_on_a_commit() {
         let committed = tokio::spawn(async { (Ok::<(), ()>(()), false) });
         assert_eq!(
-            commit_gated_response(ok_response(), committed, WAIT)
+            commit_gated_response(ok_response(), committed, CommitGate::default(), WAIT)
                 .await
                 .status(),
             201
         );
         let commit_failed = tokio::spawn(async { (Ok::<(), ()>(()), true) });
         assert_eq!(
-            commit_gated_response(ok_response(), commit_failed, WAIT)
+            commit_gated_response(ok_response(), commit_failed, CommitGate::default(), WAIT)
                 .await
                 .status(),
             500
@@ -5599,7 +5667,7 @@ mod commit_gate_tests {
     async fn a_trap_or_panic_after_the_response_answers_500() {
         let trapped = tokio::spawn(async { (Err::<(), &str>("trap"), false) });
         assert_eq!(
-            commit_gated_response(ok_response(), trapped, WAIT)
+            commit_gated_response(ok_response(), trapped, CommitGate::default(), WAIT)
                 .await
                 .status(),
             500,
@@ -5612,7 +5680,7 @@ mod commit_gate_tests {
             (Ok::<(), ()>(()), false)
         });
         assert_eq!(
-            commit_gated_response(ok_response(), panicked, WAIT)
+            commit_gated_response(ok_response(), panicked, CommitGate::default(), WAIT)
                 .await
                 .status(),
             500,
@@ -5630,13 +5698,47 @@ mod commit_gate_tests {
             drop(tx);
             (Ok::<(), ()>(()), false)
         });
+        let gate = CommitGate::default();
         let t0 = std::time::Instant::now();
-        let response =
-            commit_gated_response(ok_response(), hung, std::time::Duration::from_millis(200)).await;
+        let response = commit_gated_response(
+            ok_response(),
+            hung,
+            gate.clone(),
+            std::time::Duration::from_millis(200),
+        )
+        .await;
         assert_eq!(response.status(), 504);
         assert!(t0.elapsed() < std::time::Duration::from_secs(3));
-        // The guest was aborted: its task (and the sender it owned) is gone.
+        // The guest was aborted: its task (and the sender it owned) is gone, and it can never begin
+        // a commit now.
         assert!(tokio::time::timeout(WAIT, rx).await.unwrap().is_err());
+        assert!(!gate.begin_commit(), "an aborted invocation never commits");
+    }
+
+    /// N3: a guest already COMMITTING when the backstop fires is never cut off mid-commit — its
+    /// outcome is awaited, and a commit that lands is reported as the handler's success.
+    #[tokio::test]
+    async fn a_commit_in_flight_is_never_cut_off() {
+        let gate = CommitGate::default();
+        let drive = gate.clone();
+        let committing = tokio::spawn(async move {
+            assert!(drive.begin_commit());
+            // A slow commit, outlasting the backstop.
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            (Ok::<(), ()>(()), false)
+        });
+        let response = commit_gated_response(
+            ok_response(),
+            committing,
+            gate,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            201,
+            "the commit landed: the handler's response stands"
+        );
     }
 }
 
