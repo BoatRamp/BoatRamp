@@ -213,6 +213,15 @@ versions.
 
 ### Fixed
 
+- **An orphaned topic no longer floods the log.** The scheduler logged a WARN on every maintenance pass
+  (about twice a second) while a topic held claimable messages and no consumer covered it, so one
+  orphan wrote thousands of lines an hour. Now a topic that no declared consumer or stream matches
+  is a WARN when it first becomes orphaned, again at most every 15 minutes while it lasts (with its
+  current backlog), and an INFO when it clears. A topic that backs a declared `streams:` endpoint —
+  which normally queues while no client is attached — is logged only at DEBUG. New gauges
+  `boatramp_orphaned_topics{project,kind}` and `boatramp_orphaned_backlog{project,kind}` (`kind` is
+  `unmatched` or `stream`) make it alertable without the log.
+
 - **A denied `run` call now says why.** A guest's `run.*` call answered `access-denied` with no log
   in most cases, while a misleading "untenanted" WARN fired on every invocation of a component that
   merely imported `run` (probes, introspection, consumers that never call it). The reason is now

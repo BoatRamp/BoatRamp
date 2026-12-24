@@ -822,6 +822,10 @@ pub(super) async fn run_scheduler_tick(
     // `Skip`); a per-ready-topic drain (`Topics`) does not touch it (the maintenance loop owns this
     // signal). Cheap: one string per active consumer.
     let mut active_subscriptions: Vec<String> = Vec::new();
+    // The namespaced topic patterns of every declared `streams:` endpoint (any `{param}` segment a
+    // wildcard): a topic that backs a stream legitimately queues while no client is attached, so it
+    // is reported at DEBUG (and in the gauges), never warned about as a producer/consumer mismatch.
+    let mut declared_stream_topics: Vec<String> = Vec::new();
     // Fan out over every project: a same-named site/function/workflow in two
     // projects is scheduled independently (its background jobs run under its own
     // tenant, never `default`). For a single default-only store this is one pass.
@@ -942,6 +946,13 @@ pub(super) async fn run_scheduler_tick(
                 let Some(manifest) = deploy.get_manifest(&deploy_id).await? else {
                     continue;
                 };
+                if maintenance {
+                    for stream in &manifest.config.streams {
+                        for topic in &stream.topics {
+                            declared_stream_topics.push(namespaced_topic(project, &scope, topic));
+                        }
+                    }
+                }
                 // --- consumers (only with a messaging backend) ---
                 // Event-driven delivery: `consumers` selects WHICH topics to drive this pass.
                 // `ConsumerFilter::All` = the full walk (the fallback poll for a non-ready-set backend,
@@ -952,15 +963,14 @@ pub(super) async fn run_scheduler_tick(
                 if let Some(messaging) = inner.messaging.clone() {
                     for consumer in &manifest.config.consumers {
                         // `bus:<topic>` consumes the shared project bus; a plain topic its site scope.
-                        let (consumer_topic, consumer_prefix) = match consumer
+                        let consumer_topic = namespaced_topic(project, &scope, &consumer.topic);
+                        let consumer_prefix = if consumer
                             .topic
-                            .strip_prefix(boatramp_handlers::BUS_TOPIC_SELECTOR)
+                            .starts_with(boatramp_handlers::BUS_TOPIC_SELECTOR)
                         {
-                            Some(bus_topic) => {
-                                let bus = project.qualified("bus");
-                                (format!("{bus}/{bus_topic}"), format!("{bus}/"))
-                            }
-                            None => (format!("{scope}/{}", consumer.topic), format!("{scope}/")),
+                            format!("{}/", project.qualified("bus"))
+                        } else {
+                            format!("{scope}/")
                         };
                         // Orphaned-work signal (Item 7): record this active consumer's namespaced
                         // subscription (exact OR `{tenant}` template) on a maintenance pass, so the
@@ -1570,37 +1580,141 @@ pub(super) async fn run_scheduler_tick(
                     }
                     orphaned.insert(topic.clone(), backlog as u64);
                 }
-                // #17c WARN throttle: ONE summary line per pass (was one warn per orphan topic — the
-                // ~100/sec journal churn the operator saw). The per-topic detail lives in the
-                // `boatramp_orphaned_ready_topic` gauge (queryable, no log churn). A non-zero `dropped`
-                // is the visible "size cap engaged — data hard-reclaimed" signal (lossy, so surfaced).
-                if !orphaned.is_empty() {
-                    let total_claimable: u64 = orphaned.values().sum();
-                    let sample: Vec<&String> = orphaned.keys().take(5).collect();
+                // Log throttle (toliman: one orphan logged ~2/s): a topic that backs a declared stream
+                // is normal (it queues while no client is attached) — DEBUG only. Any other orphan is a
+                // real producer/consumer mismatch: WARN when it first appears, again at most every
+                // `ORPHAN_REPEAT` while it stays (with its current backlog), INFO when it clears. The
+                // full set lives in the gauges (per topic, and per project + kind).
+                let (stream_backed, unmatched) =
+                    split_stream_backed(&orphaned, &declared_stream_topics);
+                if !stream_backed.is_empty() {
+                    tracing::debug!(
+                        topics = stream_backed.len(),
+                        claimable = stream_backed.values().sum::<u64>(),
+                        sample = ?stream_backed.keys().take(5).collect::<Vec<_>>(),
+                        "stream-backed topics queueing with no client attached"
+                    );
+                }
+                for event in inner
+                    .metrics
+                    .orphan_log_events(std::time::Instant::now(), &unmatched)
+                {
+                    match event {
+                        crate::metrics::OrphanEvent::Became { topic, backlog } => tracing::warn!(
+                            topic = %topic,
+                            claimable = backlog,
+                            "orphaned topic: claimable work that no declared consumer or stream \
+                             matches (a producer with no consumer, or an un-routable consumer); \
+                             reported again every 15 minutes while it lasts"
+                        ),
+                        crate::metrics::OrphanEvent::Still { topic, backlog } => tracing::warn!(
+                            topic = %topic,
+                            claimable = backlog,
+                            "orphaned topic still has no consumer"
+                        ),
+                        crate::metrics::OrphanEvent::Cleared { topic } => {
+                            tracing::info!(topic = %topic, "orphaned topic cleared");
+                        }
+                    }
+                }
+                // Retention reclaim totals: a non-zero `dropped` is lossy (size cap engaged), so it
+                // stays visible — but once per pass only when something was actually reclaimed.
+                if swept.dropped > 0 || sweep_failures > 0 {
                     tracing::warn!(
-                        orphan_topics = orphaned.len(),
-                        total_claimable,
-                        reclaimed = swept.total(),
                         dead_lettered = swept.dead_lettered,
                         dropped = swept.dropped,
                         sweep_failures,
-                        sample = ?sample,
-                        "orphaned ready topics: claimable work with NO active consumer covering it \
-                         (producers with no consumer, or un-routable consumers) — see the \
-                         boatramp_orphaned_ready_topic gauge for the full set; retention sweep \
-                         dead-lettered aged records and hard-dropped oldest under size pressure"
+                        "orphan retention: hard-dropped the oldest no-consumer records under size \
+                         pressure"
+                    );
+                } else if swept.dead_lettered > 0 {
+                    tracing::debug!(
+                        dead_lettered = swept.dead_lettered,
+                        "orphan retention dead-lettered aged records"
                     );
                 }
+                inner
+                    .metrics
+                    .set_orphaned_summary(orphan_summary(&unmatched, &stream_backed));
                 inner.metrics.set_orphaned_topics(orphaned);
             }
             // A backend without `indexed_topics` (poll-only) can't enumerate — clear the signal
             // (no false positives) rather than erroring the tick.
-            Err(_) => inner
-                .metrics
-                .set_orphaned_topics(std::collections::BTreeMap::new()),
+            Err(_) => {
+                inner
+                    .metrics
+                    .set_orphaned_topics(std::collections::BTreeMap::new());
+                inner
+                    .metrics
+                    .set_orphaned_summary(std::collections::BTreeMap::new());
+            }
         }
     }
     Ok((acked, cron_handles))
+}
+
+/// A declared topic (a consumer's or a stream's) namespaced the way the host publishes it: a
+/// `bus:<topic>` selector names the project bus, anything else the deployment's scope.
+#[cfg(feature = "handlers")]
+fn namespaced_topic(project: ProjectRef<'_>, scope: &str, topic: &str) -> String {
+    match topic.strip_prefix(boatramp_handlers::BUS_TOPIC_SELECTOR) {
+        Some(bus_topic) => format!("{}/{bus_topic}", project.qualified("bus")),
+        None => format!("{scope}/{topic}"),
+    }
+}
+
+/// Split the orphaned topics into (stream-backed, unmatched): a topic one of the declared stream
+/// patterns matches is the backing topic of a `streams:` endpoint (normal while no client is
+/// attached); the rest match no declared consumer or stream at all.
+type TopicBacklog = std::collections::BTreeMap<String, u64>;
+fn split_stream_backed(
+    orphaned: &TopicBacklog,
+    stream_patterns: &[String],
+) -> (TopicBacklog, TopicBacklog) {
+    orphaned
+        .iter()
+        .map(|(t, b)| (t.clone(), *b))
+        .partition(|(topic, _)| {
+            stream_patterns
+                .iter()
+                .any(|pattern| declared_topic_matches(pattern, topic))
+        })
+}
+
+/// The orphan gauges' per-(project, kind) summary: (topics, claimable backlog). The project is a
+/// namespaced topic's first segment.
+fn orphan_summary(
+    unmatched: &TopicBacklog,
+    stream_backed: &TopicBacklog,
+) -> crate::metrics::OrphanSummary {
+    let mut summary = crate::metrics::OrphanSummary::new();
+    for (set, kind) in [(unmatched, "unmatched"), (stream_backed, "stream")] {
+        for (topic, backlog) in set {
+            let project = topic.split('/').next().unwrap_or_default().to_string();
+            let entry: &mut (u64, u64) = summary.entry((project, kind)).or_default();
+            entry.0 += 1;
+            entry.1 += backlog;
+        }
+    }
+    summary
+}
+
+/// Whether a declared (namespaced) topic pattern matches a concrete topic: same segment count,
+/// each segment equal or a whole-segment `{param}` placeholder (which matches one non-empty segment).
+fn declared_topic_matches(pattern: &str, concrete: &str) -> bool {
+    let (mut p, mut c) = (pattern.split('/'), concrete.split('/'));
+    loop {
+        match (p.next(), c.next()) {
+            (None, None) => return true,
+            (Some(ps), Some(cs)) => {
+                let placeholder = ps.len() > 2 && ps.starts_with('{') && ps.ends_with('}');
+                if !(ps == cs || (placeholder && !cs.is_empty())) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// The handler a cron fires: the GET handler matching `route`, only when `route` is a canonical
@@ -2131,5 +2245,74 @@ mod cron_trigger_gate {
             "a client-forged trigger never reaches the guest: {body}"
         );
         println!("CRON TRIGGER HOST-ASSERTED OK");
+    }
+}
+
+#[cfg(all(test, feature = "handlers"))]
+mod orphan_signal_gate {
+    use super::{declared_topic_matches, namespaced_topic, orphan_summary, split_stream_backed};
+    use boatramp_core::project::ProjectRef;
+
+    /// A declared stream/consumer topic is namespaced exactly as the host publishes it.
+    #[test]
+    fn declared_topics_are_namespaced_like_the_host_publishes() {
+        let p = ProjectRef::new("plm");
+        assert_eq!(
+            namespaced_topic(p, "plm/app", "{tenant}/events"),
+            "plm/app/{tenant}/events"
+        );
+        assert_eq!(
+            namespaced_topic(p, "plm/app", "bus:orders"),
+            "plm/bus/orders"
+        );
+    }
+
+    /// `{param}` segments match exactly one non-empty segment; everything else is literal.
+    #[test]
+    fn declared_topic_patterns_match_one_segment_per_placeholder() {
+        assert!(declared_topic_matches(
+            "plm/app/{tenant}/events",
+            "plm/app/acme/events"
+        ));
+        assert!(declared_topic_matches(
+            "shop/s/{mailbox}/events",
+            "shop/s/m1/events"
+        ));
+        assert!(!declared_topic_matches(
+            "plm/app/{tenant}/events",
+            "plm/app/acme/x/events"
+        ));
+        assert!(!declared_topic_matches(
+            "plm/app/{tenant}/events",
+            "plm/app//events"
+        ));
+        assert!(!declared_topic_matches(
+            "plm/app/{tenant}/events",
+            "plm/app/acme/other"
+        ));
+        assert!(declared_topic_matches("plm/bus/orders", "plm/bus/orders"));
+        assert!(!declared_topic_matches(
+            "plm/bus/orders",
+            "plm/bus/orders/x"
+        ));
+    }
+
+    /// A stream-backed orphan is told apart from a real mismatch, and both are summarised per
+    /// project + kind for the gauges.
+    #[test]
+    fn stream_backed_topics_are_not_mismatches() {
+        let orphaned: std::collections::BTreeMap<String, u64> = [
+            ("plm/app/acme/events".to_string(), 4),
+            ("plm/app/beta/events".to_string(), 1),
+            ("plm/bus/nobody".to_string(), 7),
+        ]
+        .into();
+        let (stream, unmatched) =
+            split_stream_backed(&orphaned, &["plm/app/{tenant}/events".to_string()]);
+        assert_eq!(stream.len(), 2);
+        assert_eq!(unmatched.keys().collect::<Vec<_>>(), vec!["plm/bus/nobody"]);
+        let summary = orphan_summary(&unmatched, &stream);
+        assert_eq!(summary[&("plm".to_string(), "stream")], (2, 5));
+        assert_eq!(summary[&("plm".to_string(), "unmatched")], (1, 7));
     }
 }

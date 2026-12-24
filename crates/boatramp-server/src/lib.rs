@@ -7617,6 +7617,74 @@ mod tests {
         );
     }
 
+    /// **Gate — stream-backed vs. mismatched orphans.** A topic that backs a declared `streams:`
+    /// endpoint (queueing while no client is attached) is classified `stream`, never as a mismatch;
+    /// a topic no declared consumer or stream matches is `unmatched` — both in the per-project gauges.
+    #[cfg(feature = "handlers")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_backed_orphans_are_not_mismatches() {
+        let storage = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> =
+            Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate(TokenAlg::Es256));
+        let (rt, deploy) = setup_consumer_topic(
+            storage,
+            kv.clone(),
+            messaging.clone(),
+            "bus:sync/{tenant}/import",
+            "loader",
+            signer,
+        )
+        .await;
+        // Redeploy the same site with a `streams:` endpoint over `live/{tenant}/events`.
+        let id = deploy
+            .current_id(ProjectRef::DEFAULT, "blog")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut manifest = deploy.get_manifest(&id).await.unwrap().unwrap();
+        manifest.config.streams = vec![
+            boatramp_core::config::StreamConfig::builder("/live/{tenant}")
+                .topics(vec!["live/{tenant}/events".into()])
+                .build(),
+        ];
+        let id = deploy.put_manifest(&manifest).await.unwrap();
+        deploy
+            .activate(ProjectRef::DEFAULT, "blog", &id)
+            .await
+            .unwrap();
+        let inner = rt.inner.clone().unwrap();
+        messaging
+            .publish("default/blog/live/acme/events", b"queued")
+            .await
+            .unwrap();
+        messaging
+            .publish("default/bus/nobody/listening", b"stuck")
+            .await
+            .unwrap();
+        run_ticks(&inner, &deploy, 1).await;
+        let gauges = inner.metrics.render_orphaned_gauges();
+        assert!(
+            gauges.contains("boatramp_orphaned_topics{project=\"default\",kind=\"stream\"} 1"),
+            "{gauges}"
+        );
+        assert!(
+            gauges.contains("boatramp_orphaned_topics{project=\"default\",kind=\"unmatched\"} 1"),
+            "{gauges}"
+        );
+        // Only the mismatch is in the WARN throttle: a second look reports nothing new for it, and
+        // the stream-backed topic was never entered.
+        let unmatched: std::collections::BTreeMap<String, u64> =
+            [("default/bus/nobody/listening".to_string(), 1)].into();
+        assert!(
+            inner
+                .metrics
+                .orphan_log_events(std::time::Instant::now(), &unmatched)
+                .is_empty()
+        );
+    }
+
     /// **Gate — retention sweep data-loss guard (v0.77.0, ROADMAP #15/#17b).** The leader's
     /// maintenance retention sweep reclaims an UNCOVERED (true-orphan) topic's no-consumer backlog but
     /// NEVER a COVERED (live-consumer) topic's — the sweep runs over exactly the orphan set. With an

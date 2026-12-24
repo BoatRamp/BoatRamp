@@ -23,7 +23,18 @@ Exported at `/api/metrics`.
 
 With the `handlers` feature the exporter also renders per-`(site, trigger,
 route)` handler-invocation counters and per-consumer queue-depth and dead-letter
-gauges.
+gauges, and the orphaned-topic gauges:
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `boatramp_orphaned_ready_topic` | gauge | `topic` | Claimable messages on a topic no active consumer covers. |
+| `boatramp_orphaned_topics` | gauge | `project`, `kind` | How many such topics. `kind="unmatched"`: no declared consumer or stream matches the topic — a real producer/consumer mismatch; alert on this. `kind="stream"`: the backing topic of a declared `streams:` endpoint, queueing while no client is attached — normal. |
+| `boatramp_orphaned_backlog` | gauge | `project`, `kind` | Their claimable messages, by the same split. |
+
+The log follows the same split. An unmatched topic is a WARN when it first
+appears, again at most every 15 minutes while it lasts (with its current
+backlog), and an INFO when it clears. A stream-backed topic is logged only at
+DEBUG.
 
 ## Access-log fields
 

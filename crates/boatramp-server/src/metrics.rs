@@ -162,9 +162,98 @@ pub struct Metrics {
     // ordered. This is the single signal that surfaces the "declared-but-un-routable consumer /
     // producer-with-no-consumer" silent stuck-backlog defect.
     orphaned: Mutex<BTreeMap<String, u64>>,
+    // The same orphaned set summarised per (project, kind) — `kind` is `unmatched` (no declared
+    // consumer or stream matches the topic: a real producer/consumer mismatch, the alertable one) or
+    // `stream` (the backing topic of a declared `streams:` endpoint with no client attached right
+    // now: normal). Value: (topics, claimable backlog).
+    orphaned_summary: Mutex<OrphanSummary>,
+    // The orphaned-topic log throttle (see [`OrphanLog`]).
+    orphan_log: Mutex<OrphanLog>,
+}
+
+/// The orphan gauges' summary: (project, kind) -> (topics, claimable backlog).
+pub(crate) type OrphanSummary = BTreeMap<(String, &'static str), (u64, u64)>;
+
+/// How often a topic that STAYS orphaned is re-reported (with its current backlog).
+pub(crate) const ORPHAN_REPEAT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// One orphaned-topic log event (see [`OrphanLog::observe`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OrphanEvent {
+    /// The topic just became orphaned (WARN).
+    Became { topic: String, backlog: u64 },
+    /// The topic is still orphaned, [`ORPHAN_REPEAT`] after it was last reported (WARN).
+    Still { topic: String, backlog: u64 },
+    /// The topic is no longer orphaned (INFO).
+    Cleared { topic: String },
+}
+
+/// The orphaned-topic log throttle: a topic is reported when it first becomes orphaned, then at most
+/// once per [`ORPHAN_REPEAT`] while it stays orphaned, and once more when it clears — instead of on
+/// every scheduler pass (a single orphan used to log twice a second).
+#[derive(Debug, Default)]
+pub(crate) struct OrphanLog {
+    last_reported: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl OrphanLog {
+    /// Fold in this pass's UNMATCHED orphans (topic -> backlog) at `now`; returns what to log.
+    pub(crate) fn observe(
+        &mut self,
+        now: std::time::Instant,
+        unmatched: &BTreeMap<String, u64>,
+    ) -> Vec<OrphanEvent> {
+        let mut events = Vec::new();
+        for (topic, backlog) in unmatched {
+            match self.last_reported.get(topic) {
+                None => {
+                    events.push(OrphanEvent::Became {
+                        topic: topic.clone(),
+                        backlog: *backlog,
+                    });
+                    self.last_reported.insert(topic.clone(), now);
+                }
+                Some(at) if now.duration_since(*at) >= ORPHAN_REPEAT => {
+                    events.push(OrphanEvent::Still {
+                        topic: topic.clone(),
+                        backlog: *backlog,
+                    });
+                    self.last_reported.insert(topic.clone(), now);
+                }
+                Some(_) => {}
+            }
+        }
+        let cleared: Vec<String> = self
+            .last_reported
+            .keys()
+            .filter(|t| !unmatched.contains_key(*t))
+            .cloned()
+            .collect();
+        for topic in cleared {
+            self.last_reported.remove(&topic);
+            events.push(OrphanEvent::Cleared { topic });
+        }
+        events
+    }
 }
 
 impl Metrics {
+    /// Fold this pass's unmatched orphans into the log throttle; returns the events to log.
+    pub(crate) fn orphan_log_events(
+        &self,
+        now: std::time::Instant,
+        unmatched: &BTreeMap<String, u64>,
+    ) -> Vec<OrphanEvent> {
+        self.orphan_log.lock().unwrap().observe(now, unmatched)
+    }
+
+    /// Replace the per-(project, kind) orphan summary (see the field).
+    pub(crate) fn set_orphaned_summary(
+        &self,
+        summary: BTreeMap<(String, &'static str), (u64, u64)>,
+    ) {
+        *self.orphaned_summary.lock().unwrap() = summary;
+    }
     /// Replace the set of **orphaned ready topics** (v0.7.1): concrete topics with claimable work
     /// that no active consumer subscription covers. The scheduler recomputes this cheaply each
     /// maintenance pass (a set-difference over the already-enumerated indexed topics vs the active
@@ -186,8 +275,31 @@ impl Metrics {
     /// `orphaned_ready_topic{topic="…"}` series per orphaned topic carrying its claimable-message
     /// count. Empty (no series) when nothing is orphaned — the healthy steady state.
     pub fn render_orphaned_gauges(&self) -> String {
-        let map = self.orphaned.lock().unwrap();
         let mut out = String::new();
+        {
+            let summary = self.orphaned_summary.lock().unwrap();
+            out.push_str(
+                "# HELP boatramp_orphaned_topics Topics with claimable work no active consumer covers, per project and kind (unmatched = no declared consumer or stream matches; stream = a declared stream's topic with no client attached).\n\
+                 # TYPE boatramp_orphaned_topics gauge\n",
+            );
+            for ((project, kind), (topics, _)) in summary.iter() {
+                out.push_str(&format!(
+                    "boatramp_orphaned_topics{{project=\"{}\",kind=\"{kind}\"}} {topics}\n",
+                    escape(project)
+                ));
+            }
+            out.push_str(
+                "# HELP boatramp_orphaned_backlog Claimable messages on those topics, per project and kind.\n\
+                 # TYPE boatramp_orphaned_backlog gauge\n",
+            );
+            for ((project, kind), (_, backlog)) in summary.iter() {
+                out.push_str(&format!(
+                    "boatramp_orphaned_backlog{{project=\"{}\",kind=\"{kind}\"}} {backlog}\n",
+                    escape(project)
+                ));
+            }
+        }
+        let map = self.orphaned.lock().unwrap();
         out.push_str(
             "# HELP boatramp_orphaned_ready_topic Claimable messages on a topic no active consumer covers.\n\
              # TYPE boatramp_orphaned_ready_topic gauge\n",
@@ -367,6 +479,77 @@ pub fn escape_label(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The orphan log throttle: WARN once when a topic becomes orphaned, again only every
+    /// `ORPHAN_REPEAT` while it stays (with the current backlog), INFO once when it clears — never
+    /// once per scheduler pass.
+    #[test]
+    fn an_orphan_is_reported_when_it_appears_every_15_minutes_and_when_it_clears() {
+        let mut log = OrphanLog::default();
+        let t0 = std::time::Instant::now();
+        let one: BTreeMap<String, u64> = [("p/bus/x".to_string(), 4)].into();
+        assert_eq!(
+            log.observe(t0, &one),
+            vec![OrphanEvent::Became {
+                topic: "p/bus/x".into(),
+                backlog: 4
+            }]
+        );
+        // Every following pass inside the window is silent (toliman: ~2 passes a second).
+        for s in 1..900 {
+            assert!(
+                log.observe(t0 + std::time::Duration::from_secs(s), &one)
+                    .is_empty()
+            );
+        }
+        let grown: BTreeMap<String, u64> = [("p/bus/x".to_string(), 9)].into();
+        assert_eq!(
+            log.observe(t0 + ORPHAN_REPEAT, &grown),
+            vec![OrphanEvent::Still {
+                topic: "p/bus/x".into(),
+                backlog: 9
+            }]
+        );
+        assert!(
+            log.observe(
+                t0 + ORPHAN_REPEAT + std::time::Duration::from_secs(1),
+                &grown
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            log.observe(t0 + ORPHAN_REPEAT * 2, &BTreeMap::new()),
+            vec![OrphanEvent::Cleared {
+                topic: "p/bus/x".into()
+            }]
+        );
+        assert!(
+            log.observe(t0 + ORPHAN_REPEAT * 3, &BTreeMap::new())
+                .is_empty()
+        );
+    }
+
+    /// The per-project + kind gauges render alongside the per-topic ones.
+    #[test]
+    fn orphan_summary_gauges_render_per_project_and_kind() {
+        let m = Metrics::default();
+        m.set_orphaned_summary(
+            [
+                (("plm".to_string(), "unmatched"), (1, 7)),
+                (("plm".to_string(), "stream"), (2, 5)),
+            ]
+            .into(),
+        );
+        let out = m.render_orphaned_gauges();
+        assert!(
+            out.contains("boatramp_orphaned_topics{project=\"plm\",kind=\"unmatched\"} 1"),
+            "{out}"
+        );
+        assert!(
+            out.contains("boatramp_orphaned_backlog{project=\"plm\",kind=\"stream\"} 5"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn consumer_gauges_render_depth_and_dlq() {
