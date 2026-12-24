@@ -75,8 +75,38 @@ const HOSTNAME_MAX: usize = 64;
 /// for `default` — preserving existing default-project deployments byte-identical.
 /// Delegates to the host-tested [`compute_instance_id`], then clamps to the UTS
 /// hostname limit so a long id can't fail `sethostname`.
+/// The content of a container's owner marker: its `(project, workload, replica)`, injectively.
+fn owner_marker(project: &str, workload: &str, replica: u32) -> String {
+    let project = if project.is_empty() {
+        boatramp_core::project::DEFAULT_PROJECT
+    } else {
+        project
+    };
+    format!("{project}\n{workload}\n{replica}\n")
+}
+
+/// This backend's owner name in the shared [`crate::isolation::IsolationFabric`].
+const ISOLATION_OWNER: &str = "container";
+
 fn container_id(project: &str, workload: &str, replica: u32) -> String {
-    clamp_container_id(compute_instance_id(project, workload, replica))
+    let raw = compute_instance_id(project, workload, replica);
+    live_container_id(raw, |id| {
+        cfg!(target_os = "linux") && Path::new("/sys/fs/cgroup/boatramp").join(id).exists()
+    })
+}
+
+/// The bounded id for `raw`: the current clamp, unless only a cgroup under the pre-v0.79.0 clamp
+/// exists (a container an older release launched keeps that id — cgroup, hostname, log — until it
+/// is relaunched). `live(id)` says whether a cgroup of that id exists.
+fn live_container_id(raw: String, live: impl Fn(&str) -> bool) -> String {
+    let legacy = boatramp_types::compute::legacy_clamp_identifier(&raw, HOSTNAME_MAX);
+    if legacy != raw {
+        let current = boatramp_types::compute::clamp_identifier(&raw, HOSTNAME_MAX);
+        if !live(&current) && live(&legacy) {
+            return legacy;
+        }
+    }
+    clamp_container_id(raw)
 }
 
 /// Clamp a container id to [`HOSTNAME_MAX`] so it is always a legal UTS hostname. A
@@ -91,24 +121,14 @@ fn container_id(project: &str, workload: &str, replica: u32) -> String {
 /// from `container_id`, so hostname, cgroup path, veth input, and log path clamp
 /// together and stay consistent.
 fn clamp_container_id(id: String) -> String {
-    if id.len() <= HOSTNAME_MAX {
-        return id;
+    let clamped = boatramp_types::compute::clamp_identifier(&id, HOSTNAME_MAX);
+    if clamped != id {
+        tracing::debug!(
+            original = %id,
+            clamped = %clamped,
+            "container id exceeded the UTS hostname limit; clamped with a stable digest"
+        );
     }
-    // A base-36 digest of the full id (11 chars ≈ 57 bits — collision-resistant across
-    // distinct long ids), joined to a readable head that fills the rest of the budget.
-    const DIGEST: usize = 11;
-    let head = HOSTNAME_MAX - 1 - DIGEST; // room for "-" + the digest
-    // Ids are validated ASCII (`[a-z0-9-_]`), so a byte slice is a char boundary; guard
-    // anyway so a surprise multi-byte char can't panic.
-    let head = id
-        .get(..head)
-        .unwrap_or_else(|| id.get(..head.min(id.len())).unwrap_or(&id));
-    let clamped = format!("{head}-{}", crate::net::hash_b36(&id, DIGEST));
-    tracing::debug!(
-        original = %id,
-        clamped = %clamped,
-        "container id exceeded the UTS hostname limit; clamped with a stable digest"
-    );
     clamped
 }
 
@@ -704,6 +724,12 @@ pub struct ContainerBackend {
     /// content-addressed staging paths. These serialize same-content stagers so exactly one
     /// stages and the rest reuse the published rootfs (see [`ContentStageLocks`]).
     stage_locks: ContentStageLocks,
+    /// The per-project L3 isolation table on the shared bridge ([`crate::isolation`]), shared
+    /// with the co-located embedded VMM (`with_isolation_fabric`): this backend's slice is rebuilt
+    /// from control-plane state each reconcile tick (`sync_isolation`) and extended by every
+    /// launch/restore/one-shot before its veth joins the bridge. Enforced only where nftables is
+    /// usable (the same posture as the anti-spoof filter).
+    isolation: crate::isolation::IsolationFabric,
 }
 
 impl ContainerBackend {
@@ -725,6 +751,10 @@ impl ContainerBackend {
         // Default to a private authority over `subnet`; `with_ip_authority` replaces it
         // with the shared one so co-located VMM backends draw from the same pool (A5).
         let authority = IpAuthority::over(pool);
+        // A private fabric guarding the host to DNS only; the node injects the shared one with
+        // the host services guests may use (`with_isolation_fabric`).
+        let isolation = crate::isolation::IsolationFabric::new(subnet, gateway)
+            .with_host_services(&bridge, std::collections::BTreeSet::new());
         Ok(Self {
             storage,
             data_dir,
@@ -751,7 +781,69 @@ impl ContainerBackend {
             // posture from `probe_nft_bridge` × `strict` via `with_antispoof`.
             antispoof: AntiSpoof::DisabledSingleTenant,
             stage_locks: ContentStageLocks::new(),
+            isolation,
         })
+    }
+
+    /// Share ONE isolation table with the other backends on this bridge (the node builds one
+    /// [`crate::isolation::IsolationFabric`] per bridge and injects it into each).
+    #[must_use]
+    pub fn with_isolation_fabric(mut self, fabric: crate::isolation::IsolationFabric) -> Self {
+        self.isolation = fabric;
+        if self.antispoof == AntiSpoof::Enforced {
+            self.isolation
+                .register(ISOLATION_OWNER, crate::isolation::CONTAINER_PORTS);
+        }
+        self
+    }
+
+    /// The host-side veth name of container `id` (the isolation model's member key).
+    fn host_veth_of(&self, id: &str) -> String {
+        VethNetwork::for_vm(id, &self.bridge).host_veth
+    }
+
+    /// Admit container `id` of `project` into the isolation table BEFORE its veth joins the
+    /// bridge, so it never runs outside the wall (fail closed: an apply error fails the launch).
+    /// A no-op unless nftables is usable ([`AntiSpoof::Enforced`]): without it a multi-tenant node
+    /// already refuses every launch, and a single-tenant one runs unfiltered, exactly as for the
+    /// anti-spoof filter.
+    async fn admit_isolation(&self, project: &str, id: &str) -> Result<(), BackendError> {
+        if self.antispoof != AntiSpoof::Enforced {
+            return Ok(());
+        }
+        let project = if project.is_empty() {
+            boatramp_core::project::DEFAULT_PROJECT
+        } else {
+            project
+        };
+        self.isolation
+            .admit(ISOLATION_OWNER, &self.host_veth_of(id), project)
+            .await
+            .map_err(|e| BackendError::Launch(format!("per-project isolation: {e}")))
+    }
+
+    /// Admit an operator one-shot's veth into the isolation table, allowed to reach only the
+    /// database its connection names (`target`), or retire it (`target` ignored, `live = false`).
+    async fn ephemeral_isolation(
+        &self,
+        id: &str,
+        live: bool,
+        target: Option<(Ipv4Addr, u16)>,
+    ) -> Result<(), BackendError> {
+        if self.antispoof != AntiSpoof::Enforced {
+            return Ok(());
+        }
+        let port = self.host_veth_of(id);
+        let res = if live {
+            self.isolation
+                .admit_ephemeral(ISOLATION_OWNER, &port, target)
+                .await
+        } else {
+            self.isolation
+                .retire_ephemeral(ISOLATION_OWNER, &port)
+                .await
+        };
+        res.map_err(|e| BackendError::Launch(format!("per-project isolation: {e}")))
     }
 
     /// Set the per-veth anti-spoof posture (see [`AntiSpoof`]). The node calls this at
@@ -761,6 +853,11 @@ impl ContainerBackend {
     #[must_use]
     pub fn with_antispoof(mut self, antispoof: AntiSpoof) -> Self {
         self.antispoof = antispoof;
+        if antispoof == AntiSpoof::Enforced {
+            // The per-project isolation table rides the same posture (nftables usable).
+            self.isolation
+                .register(ISOLATION_OWNER, crate::isolation::CONTAINER_PORTS);
+        }
         self
     }
 
@@ -1170,6 +1267,40 @@ impl ContainerBackend {
     /// dir (`<data_dir>/compute/criu/<id>.remat`) recording the [`RematSource`] so a later
     /// `snapshot` (park) stamps it into the snapshot `data_ref`. Written at launch/restore for
     /// an eligible (cross-node-capable) shape only; absent ⇒ the workload stays same-node.
+    /// Where the `(project, workload, replica)` that owns container `id` is recorded (written at
+    /// launch, checked at stop: two pairs whose ids coincide never act on each other's container).
+    fn owner_marker_path(&self, id: &str) -> PathBuf {
+        self.data_dir.join("compute").join("owners").join(id)
+    }
+
+    fn write_owner_marker(&self, id: &str, project: &str, workload: &str, replica: u32) {
+        let path = self.owner_marker_path(id);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, owner_marker(project, workload, replica));
+    }
+
+    fn read_owner_marker(&self, id: &str) -> Option<String> {
+        std::fs::read_to_string(self.owner_marker_path(id)).ok()
+    }
+
+    /// Refuse to act on container `id` when its owner marker names another
+    /// `(project, workload, replica)` than `handle` (a container launched before markers existed
+    /// has none and is acted on as before).
+    fn ensure_owned(&self, id: &str, handle: &InstanceHandle) -> Result<(), BackendError> {
+        match self.read_owner_marker(id) {
+            Some(owner)
+                if owner != owner_marker(&handle.project, &handle.workload, handle.replica) =>
+            {
+                Err(BackendError::Stop(format!(
+                    "container {id} belongs to another workload ({owner:?}); refusing to act on it"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn remat_hint_path(&self, id: &str) -> PathBuf {
         self.data_dir
             .join("compute")
@@ -1458,6 +1589,65 @@ impl ComputeBackend for ContainerBackend {
         }
     }
 
+    async fn sync_isolation(
+        &self,
+        view: &boatramp_core::compute::IsolationView,
+    ) -> Result<(), BackendError> {
+        if self.antispoof != AntiSpoof::Enforced {
+            return Ok(());
+        }
+        let default = boatramp_core::project::DEFAULT_PROJECT;
+        let mut membership = crate::isolation::OwnerMembership::default();
+        for (project, workload, replica) in &view.members {
+            let project = if project.is_empty() {
+                default
+            } else {
+                project.as_str()
+            };
+            let port = self.host_veth_of(&container_id(project, workload, *replica));
+            // Two workloads sharing an id (created before collisions were refused): the one whose
+            // container actually runs there (its owner marker) keeps its isolation set; the other
+            // is not admitted for that port.
+            if let Some(owner) = self.read_owner_marker(&container_id(project, workload, *replica))
+                && owner != owner_marker(project, workload, *replica)
+            {
+                continue;
+            }
+            membership.insert_member(port, project.to_string());
+        }
+        // A wiped ruleset (`nft flush ruleset` on a firewall reload) also removed every port's
+        // anti-spoof table: put back the ones whose port still exists.
+        let assigned: Vec<((String, String, u32), Ipv4Addr)> = self
+            .ipam
+            .lock()
+            .expect("ipam mutex")
+            .assigned
+            .iter()
+            .map(|(k, ip)| (k.clone(), *ip))
+            .collect();
+        for ((project, workload, replica), ip) in assigned {
+            let veth = self.veth_for(&container_id(&project, &workload, replica), ip);
+            match veth.ensure_filter().await {
+                Ok(true) => tracing::error!(
+                    port = %veth.host_veth,
+                    "anti-spoof table was missing (firewall reload?); re-installed"
+                ),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!(port = %veth.host_veth, %e, "anti-spoof re-install failed")
+                }
+            }
+        }
+        // A one-shot whose teardown never ran (a cancelled run) leaves no rule behind.
+        self.isolation.retain_ephemeral(ISOLATION_OWNER, |port| {
+            Path::new("/sys/class/net").join(port).exists()
+        });
+        self.isolation
+            .sync(ISOLATION_OWNER, membership)
+            .await
+            .map_err(|e| BackendError::Other(format!("per-project isolation: {e}")))
+    }
+
     async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
         let rootfs = match &req.artifact {
             Artifact::Rootfs { dir } => dir.clone(),
@@ -1479,11 +1669,22 @@ impl ComputeBackend for ContainerBackend {
         };
 
         // Run the launch, releasing the IP + tearing down on any failure.
-        match self.launch_inner(req, &id, &rootfs, ip).await {
-            Ok(instance) => Ok(instance),
+        // Only an interface THIS launch created is torn down on failure: an existing one with the
+        // same name belongs to a live container (never ours to delete).
+        let mut veth_created = false;
+        match self
+            .launch_inner(req, &id, &rootfs, ip, &mut veth_created)
+            .await
+        {
+            Ok(instance) => {
+                self.write_owner_marker(&id, &req.project, &req.workload, req.replica);
+                Ok(instance)
+            }
             Err(e) => {
-                let veth = VethNetwork::for_vm(&id, &self.bridge);
-                let _ = veth.teardown().await;
+                if veth_created {
+                    let veth = VethNetwork::for_vm(&id, &self.bridge);
+                    let _ = veth.teardown().await;
+                }
                 self.ipam.lock().expect("ipam mutex").launch_failed(
                     &req.project,
                     &req.workload,
@@ -1497,6 +1698,9 @@ impl ComputeBackend for ContainerBackend {
 
     async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
         let id = container_id(&handle.project, &handle.workload, handle.replica);
+        // Never kill a container another `(project, workload, replica)` owns under the same id.
+        self.ensure_owned(&id, handle)?;
+        let _ = std::fs::remove_file(self.owner_marker_path(&id));
         // Kill every process in the instance's cgroup (cgroup v2 `cgroup.kill`),
         // then remove the cgroup + tear down the veth.
         let cgroup = format!("/sys/fs/cgroup/boatramp/{id}");
@@ -1516,6 +1720,12 @@ impl ComputeBackend for ContainerBackend {
             .teardown()
             .await
             .map_err(|e| BackendError::Stop(e.to_string()))?;
+        // Its conntrack entries go with it: a later guest on the same address inherits no flow.
+        if let Some((ip, _)) = decode_ref(&handle.backend_ref)
+            && let Ok(ip) = ip.parse::<Ipv4Addr>()
+        {
+            crate::isolation::flush_conntrack(ip);
+        }
         // Release the replica's IP — but only if no other live replica still holds
         // it (the last-user rule, so tearing down one side of a stale collision can't
         // free the surviving replica's address). Forgets the ownership record.
@@ -1605,6 +1815,7 @@ impl ComputeBackend for ContainerBackend {
             BackendError::Other(format!("bad handle ref {:?}", handle.backend_ref))
         })?;
         let id = container_id(&handle.project, &handle.workload, handle.replica);
+        self.ensure_owned(&id, handle)?;
         let cgroup = format!("/sys/fs/cgroup/boatramp/{id}");
         let data_dir = self.data_dir.clone();
         let bridge = self.bridge.clone();
@@ -1704,6 +1915,16 @@ impl ComputeBackend for ContainerBackend {
             snapshot.replica,
             addr,
         );
+        // Inside the per-project L3 wall before the fresh veth joins the bridge (fail-closed).
+        if let Err(e) = self.admit_isolation(&snapshot.project, &id).await {
+            self.ipam.lock().expect("ipam mutex").stop(
+                &snapshot.project,
+                &snapshot.workload,
+                snapshot.replica,
+                &format!("{addr}:{port}"),
+            );
+            return Err(e);
+        }
         // Filtered under the enforced posture — the restore re-installs the SAME per-port
         // anti-spoof as the launch path (CRIU left the netns empty; the host veth is fresh).
         let veth = self.veth_for(&id, addr);
@@ -1767,6 +1988,7 @@ impl ComputeBackend for ContainerBackend {
             );
             return Err(BackendError::Launch(format!("restore netns setup: {e}")));
         }
+        self.write_owner_marker(&id, &snapshot.project, &snapshot.workload, snapshot.replica);
 
         Ok(Instance::new(
             InstanceHandle::new(
@@ -1930,13 +2152,29 @@ impl ComputeBackend for ContainerBackend {
         // the SAME shared pool as every replica, so it can't collide with a live workload.
         let id = ephemeral_container_id();
         let ip = self.ipam.lock().expect("ipam mutex").allocate_ephemeral()?;
+        // Consume the reserved target hint (never passed to the client): the one database this
+        // one-shot may reach on the bridge.
+        let mut hint: Option<String> = None;
+        let env: Vec<(String, String)> = env
+            .iter()
+            .filter(|(k, v)| {
+                if k == boatramp_core::compute::EPHEMERAL_TARGET_ENV {
+                    hint = Some(v.clone());
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        let target = crate::isolation::ephemeral_target(hint.as_deref(), self.isolation.subnet());
 
         // Run the one-shot; GUARANTEE teardown (veth + cgroup + IP) on every path — a
         // leaked ephemeral container (or a wedged run against an unreachable DSN) must
         // never hold a veth, a cgroup, or a pool address.
         let outcome = self
             .run_ephemeral_inner(
-                &id, &rootfs, ip, image, argv, env, &image_cfg, stdin, stdout,
+                &id, &rootfs, ip, image, argv, &env, target, &image_cfg, stdin, stdout,
             )
             .await;
         self.ephemeral_teardown(&id, ip).await;
@@ -2699,6 +2937,7 @@ impl ContainerBackend {
         id: &str,
         rootfs: &str,
         ip: Ipv4Addr,
+        veth_created: &mut bool,
     ) -> Result<Instance, BackendError> {
         // Fail-closed on a multi-tenant node without usable nftables (no L2 isolation).
         self.ensure_antispoof_allows_launch()?;
@@ -2772,12 +3011,15 @@ impl ContainerBackend {
         if self.cap_add_allowed {
             plan.cap_add = req.spec.cap_add.clone();
         }
+        // Inside the per-project L3 wall BEFORE the veth joins the bridge (fail-closed).
+        self.admit_isolation(&req.project, id).await?;
         // Filtered (per-port anti-spoof) under the enforced posture; unfiltered legacy wiring
         // otherwise. host_setup installs the filter BEFORE the veth joins the bridge.
         let veth = self.veth_for(id, ip);
         veth.host_setup()
             .await
             .map_err(|e| BackendError::Launch(format!("veth host setup: {e}")))?;
+        *veth_created = true;
 
         let mut child = tokio::process::Command::new(&self.self_exe)
             .arg(crate::worker::SANDBOX_SUBCOMMAND)
@@ -2956,6 +3198,7 @@ impl ContainerBackend {
         image: &str,
         argv: &[String],
         env: &[(String, String)],
+        target: Option<(Ipv4Addr, u16)>,
         image_cfg: &boatramp_firecracker::oci::ImageConfig,
         mut stdin: Option<&mut (dyn futures::io::AsyncRead + Send + Unpin)>,
         stdout: &mut (dyn futures::io::AsyncWrite + Send + Unpin),
@@ -3037,6 +3280,9 @@ impl ContainerBackend {
         }
 
         // --- Host veth + worker spawn + netns handshake (mirrors `launch_inner`). ---
+        // The one-shot (boatramp's own client against one database) may reach only the database
+        // its connection names, and nothing may open a connection to it (see `crate::isolation`).
+        self.ephemeral_isolation(id, true, target).await?;
         let veth = self.veth_for(id, ip);
         veth.host_setup()
             .await
@@ -3252,6 +3498,8 @@ impl ContainerBackend {
         let _ = std::fs::write(format!("{cgroup}/cgroup.kill"), b"1");
         let _ = std::fs::remove_dir(&cgroup);
         let _ = VethNetwork::for_vm(id, &self.bridge).teardown().await;
+        let _ = self.ephemeral_isolation(id, false, None).await;
+        crate::isolation::flush_conntrack(ip);
         self.ipam.lock().expect("ipam mutex").release_ephemeral(ip);
     }
 
@@ -6295,6 +6543,42 @@ mod tests {
 
     fn key(p: &str, w: &str, r: u32) -> (String, String, u32) {
         (p.to_string(), w.to_string(), r)
+    }
+
+    #[test]
+    fn an_older_release_s_container_keeps_its_legacy_id_until_relaunched() {
+        let raw = format!("{}-0", "p".repeat(70));
+        let current = boatramp_types::compute::clamp_identifier(&raw, HOSTNAME_MAX);
+        let legacy = boatramp_types::compute::legacy_clamp_identifier(&raw, HOSTNAME_MAX);
+        assert_ne!(current, legacy);
+        assert_eq!(live_container_id(raw.clone(), |_| false), current);
+        assert_eq!(live_container_id(raw.clone(), |id| id == legacy), legacy);
+        assert_eq!(live_container_id(raw.clone(), |_| true), current);
+        assert_eq!(live_container_id("web-0".into(), |_| true), "web-0");
+    }
+
+    #[test]
+    fn a_container_is_never_acted_on_for_another_workload_sharing_its_id() {
+        let data_dir = unique_dir("owner-marker");
+        let b = ContainerBackend::new(
+            Arc::new(OneBlob(Vec::new())),
+            data_dir.clone(),
+            "br-boatramp".into(),
+            "10.0.0.0/24",
+            PathBuf::from("/proc/self/exe"),
+        )
+        .expect("backend");
+        // `acme`/`prod-web` and `acme-prod`/`web` share the id `acme-prod-web-0`.
+        let id = container_id("acme", "prod-web", 0);
+        assert_eq!(id, container_id("acme-prod", "web", 0));
+        let handle =
+            |p: &str, w: &str| InstanceHandle::new(p.into(), w.into(), 0, "10.0.0.5:80".into());
+        // No marker (a container from before markers existed): acted on as before.
+        assert!(b.ensure_owned(&id, &handle("acme-prod", "web")).is_ok());
+        b.write_owner_marker(&id, "acme", "prod-web", 0);
+        assert!(b.ensure_owned(&id, &handle("acme", "prod-web")).is_ok());
+        assert!(b.ensure_owned(&id, &handle("acme-prod", "web")).is_err());
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[test]

@@ -1,0 +1,776 @@
+//! **Per-project L3 isolation on the native container bridge** — the live gate (Linux + root + a
+//! bridge + nftables; ignored by default).
+//!
+//! Every native container hangs off ONE bridge, so without a filter any container reaches any
+//! other by IP. This drives the REAL path — `reconcile_once` with the native `ContainerBackend`
+//! (anti-spoof enforced), the shipped `ManagedDbDsnResolver` + `ManagedDbEnv`, a shared managed
+//! Postgres under `default` — and probes from INSIDE each container's network namespace
+//! (`nsenter -n`, so every packet leaves through that container's own bridge port):
+//!
+//! - project A's container reaches its own sibling (TCP + ICMP);
+//! - A cannot reach project B's container (TCP + ICMP), nor B reach A;
+//! - the shared server is a guest of the `default` project like any other: no other project
+//!   reaches it, not even one provisioned as its tenant (cross-project reach to a shared server is
+//!   not part of this release), and it cannot open a connection to them;
+//! - a wiped or flushed table is back within one tick;
+//! - an export/import one-shot reaches exactly the database it was started against;
+//! - removing B's workload drops its port from the isolation table.
+//!
+//! Skips (passes) when `BOATRAMP_BIN` is absent. Run as root with a `br-boatramp` bridge
+//! (10.0.0.1/24), `nft`, `nsenter`, `ping`:
+//! ```sh
+//! sudo -E BOATRAMP_BIN=target/debug/boatramp cargo test -p boatramp-node \
+//!   --features sql-postgres --test native_project_isolation_live -- --ignored \
+//!   --test-threads=1 --nocapture
+//! ```
+
+#![cfg(target_os = "linux")]
+#![cfg(feature = "sql-postgres")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use boatramp_container::{AntiSpoof, ContainerBackend, VethNetwork};
+use boatramp_core::compute::{
+    AlwaysActive, BackendKind, BackendPolicy, BackendRegistry, BindingKind, ComputeBackend,
+    ComputeBinding, ComputeSpec, ComputeWorkload, Node, PlacementConstraints, ReplicaPhase,
+    RootSource, reconcile_once,
+};
+use boatramp_core::deploy::DeployStore;
+use boatramp_core::envelope::{EnvelopeError, KeyEnvelope};
+use boatramp_core::kv::{KvStore, MemoryKv};
+use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+use boatramp_core::{ByteStream, GetObject, ObjectMeta, PutMeta, Storage, StorageError};
+use boatramp_node::config::{
+    ExternalDatabaseConfig, ManagedDbPrivilege, TenantIsolation, TenantScope,
+};
+use boatramp_node::managed_db_dsn::ManagedDbDsnResolver;
+use boatramp_node::managed_sql::{
+    ManagedDbEnv, ManagedSqlCredentials, auto_register_managed_db_workloads,
+};
+use bytes::Bytes;
+use futures::StreamExt;
+
+#[path = "support/offline_images.rs"]
+mod offline_images;
+
+const SERVER: &str = "pg";
+const BINDING: &str = "app";
+const PROJECT_A: &str = "isoa";
+const PROJECT_B: &str = "isob";
+const PROJECT_C: &str = "isoc";
+const WEB: &str = "web";
+const CLIENT: &str = "client";
+const WEB_PORT: u16 = 8080;
+const IMAGE: &str = "pgvector/pgvector:pg16";
+/// The bridge gateway (the default `10.0.0.0/24` subnet's `.1`).
+const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 1);
+/// A host port declared as a guest-reachable host service, and one that is not.
+const HOST_ALLOWED: u16 = 18081;
+const HOST_OTHER: u16 = 18082;
+
+/// A tiny TCP listener (perl is Essential on the Debian-based image): accepts, answers, closes.
+const LISTENER: &str = "use IO::Socket::INET; my $s = IO::Socket::INET->new(LocalPort => 8080, \
+     Listen => 16, ReuseAddr => 1) or die \"listen: $!\"; while (my $c = $s->accept) { print $c \
+     \"ok\\n\"; close $c }";
+
+struct RevEnvelope;
+#[async_trait]
+impl KeyEnvelope for RevEnvelope {
+    async fn wrap(&self, p: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+        Ok(p.iter().rev().copied().collect())
+    }
+    async fn unwrap(&self, w: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+        Ok(w.iter().rev().copied().collect())
+    }
+}
+
+/// A storage that serves nothing (the Image path never reads it).
+struct NoBlobs;
+#[async_trait]
+impl Storage for NoBlobs {
+    async fn get(&self, _key: &str) -> Result<GetObject, StorageError> {
+        let body: ByteStream = futures::stream::once(async { Ok(Bytes::new()) }).boxed();
+        Ok(GetObject {
+            meta: ObjectMeta {
+                key: String::new(),
+                size: Some(0),
+                content_type: None,
+                etag: None,
+            },
+            body,
+        })
+    }
+    async fn get_range(&self, _: &str, _: u64, _: Option<u64>) -> Result<GetObject, StorageError> {
+        Err(StorageError::unsupported("range"))
+    }
+    async fn put(&self, _: &str, _: ByteStream, _: PutMeta) -> Result<ObjectMeta, StorageError> {
+        Err(StorageError::unsupported("put"))
+    }
+    async fn head(&self, _: &str) -> Result<ObjectMeta, StorageError> {
+        Err(StorageError::NotFound(String::new()))
+    }
+    async fn delete(&self, _: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+    async fn list(&self, _: &str) -> Result<Vec<ObjectMeta>, StorageError> {
+        Ok(Vec::new())
+    }
+}
+
+fn shared_binding() -> ExternalDatabaseConfig {
+    ExternalDatabaseConfig {
+        kind: "postgres".into(),
+        compute: Some(SERVER.into()),
+        database: Some("appdb".into()),
+        user: Some("app".into()),
+        tenant: TenantIsolation::Shared,
+        tenant_scope: TenantScope::Project,
+        connect_timeout_secs: Some(10),
+        ..Default::default()
+    }
+}
+
+/// A listener workload; `bound` adds the shared-DB binding (its launch provisions the tenant).
+fn spec(bound: bool) -> ComputeSpec {
+    let mut b = ComputeSpec::builder(RootSource::Image(IMAGE.into()), 1, 128, WEB_PORT)
+        .entrypoint(vec!["perl".into(), "-e".into(), LISTENER.into()]);
+    if bound {
+        let env = BTreeMap::from([("DATABASE_URL".to_string(), "{{sql.dsn}}".to_string())]);
+        b = b.env(env).bindings(vec![
+            ComputeBinding::new(BindingKind::Sql).with_name(BINDING),
+        ]);
+    }
+    b.build()
+}
+
+async fn register(deploy: &DeployStore, project: &str, name: &str, replicas: u32, bound: bool) {
+    let id = deploy
+        .put_compute_spec(&spec(bound))
+        .await
+        .expect("store spec");
+    deploy
+        .set_compute_workload(
+            ProjectRef::new(project),
+            &ComputeWorkload {
+                version: 1,
+                name: name.into(),
+                active: id,
+                replicas,
+                placement: PlacementConstraints::default(),
+                priority: Default::default(),
+            },
+        )
+        .await
+        .expect("register workload");
+}
+
+/// The container id the backend derives (short names: verbatim `<project>-<workload>-<n>`).
+fn cid(project: &str, workload: &str, replica: u32) -> String {
+    if project == DEFAULT_PROJECT {
+        format!("{workload}-{replica}")
+    } else {
+        format!("{project}-{workload}-{replica}")
+    }
+}
+
+/// The container's pid1 (its network namespace is where every probe starts).
+fn pid_of(id: &str) -> Result<u32, String> {
+    boatramp_container::criu::find_pid1(Path::new(&format!(
+        "/sys/fs/cgroup/boatramp/{id}/cgroup.procs"
+    )))
+    .ok_or_else(|| format!("no running container {id}"))
+}
+
+/// Run `argv` on the host; `true` iff it exits 0.
+fn host(argv: &[&str]) -> bool {
+    std::process::Command::new(argv[0])
+        .args(&argv[1..])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A peer on ANOTHER host interface that routes the compute subnet through the host (like a
+/// docker network, the uplink or an overlay): netns `brroute`, `172.31.99.2`, via veth `rtp0`.
+const ROUTED_PEER: &str = "172.31.99.2";
+
+fn setup_routed_peer() -> Result<(), String> {
+    for argv in [
+        &["ip", "netns", "add", "brroute"][..],
+        &[
+            "ip", "link", "add", "rtp0", "type", "veth", "peer", "name", "rtp1",
+        ],
+        &["ip", "link", "set", "rtp1", "netns", "brroute"],
+        &["ip", "addr", "add", "172.31.99.1/30", "dev", "rtp0"],
+        &["ip", "link", "set", "rtp0", "up"],
+        &[
+            "ip",
+            "-n",
+            "brroute",
+            "addr",
+            "add",
+            "172.31.99.2/30",
+            "dev",
+            "rtp1",
+        ],
+        &["ip", "-n", "brroute", "link", "set", "rtp1", "up"],
+        &[
+            "ip",
+            "-n",
+            "brroute",
+            "route",
+            "add",
+            "10.0.0.0/24",
+            "via",
+            "172.31.99.1",
+        ],
+        &["sysctl", "-qw", "net.ipv4.ip_forward=1"],
+    ] {
+        if !host(argv) {
+            return Err(format!("routed peer setup failed at {argv:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn teardown_routed_peer() {
+    host(&["ip", "netns", "del", "brroute"]);
+    host(&["ip", "link", "del", "rtp0"]);
+}
+
+fn ns_run(id: &str, argv: &[&str]) -> Result<bool, String> {
+    let pid = pid_of(id)?.to_string();
+    let out = std::process::Command::new("nsenter")
+        .args(["-t", &pid, "-n", "--"])
+        .args(argv)
+        .output()
+        .map_err(|e| format!("nsenter: {e}"))?;
+    Ok(out.status.success())
+}
+
+/// A TCP connect from inside `from` to `ip:port` (5 s budget).
+fn tcp(from: &str, ip: &str, port: u16) -> Result<bool, String> {
+    ns_run(
+        from,
+        &[
+            "timeout",
+            "5",
+            "bash",
+            "-c",
+            &format!("exec 3<>/dev/tcp/{ip}/{port}"),
+        ],
+    )
+}
+
+/// One ICMP echo from inside `from` to `ip` (2 s budget).
+fn icmp(from: &str, ip: &str) -> Result<bool, String> {
+    ns_run(from, &["ping", "-c", "1", "-W", "2", ip])
+}
+
+/// A reachability that must HOLD: retried (a loaded host may be slow), never a single shot.
+async fn must_reach(what: &str, probe: impl Fn() -> Result<bool, String>) -> Result<(), String> {
+    for _ in 0..30 {
+        if probe()? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    Err(format!("{what}: expected to get through, never did"))
+}
+
+/// A reachability that must be BLOCKED. Each is asserted right after a `must_reach` from the same
+/// source, so a block is the filter, not a not-yet-up network.
+fn must_block(what: &str, probe: impl Fn() -> Result<bool, String>) -> Result<(), String> {
+    if probe()? {
+        return Err(format!("{what}: got through, must be blocked"));
+    }
+    Ok(())
+}
+
+async fn ip_of(
+    deploy: &DeployStore,
+    project: &str,
+    workload: &str,
+    replica: u32,
+) -> Result<String, String> {
+    let states = deploy
+        .list_replica_states(ProjectRef::new(project), workload)
+        .await
+        .map_err(|e| e.to_string())?;
+    states
+        .iter()
+        .find(|s| s.handle.replica == replica && s.phase == ReplicaPhase::Running)
+        .map(|s| s.endpoint.host.clone())
+        .ok_or_else(|| format!("{project}/{workload}/{replica} is not running"))
+}
+
+fn table() -> String {
+    std::process::Command::new("nft")
+        .args([
+            "list",
+            "table",
+            "bridge",
+            boatramp_container::isolation::ISOLATION_TABLE,
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Linux + root + a bridge + nftables (privileged live seam)"]
+async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
+    let Some(bin) = std::env::var_os("BOATRAMP_BIN") else {
+        eprintln!(
+            "native_project_isolation_live: set BOATRAMP_BIN (root, br-boatramp, nft) to run"
+        );
+        return;
+    };
+    let bridge = std::env::var("CONTAINER_BRIDGE").unwrap_or_else(|_| "br-boatramp".into());
+    let subnet = std::env::var("CONTAINER_SUBNET").unwrap_or_else(|_| "10.0.0.0/24".into());
+    boatramp_container::probe_nft_bridge()
+        .expect("this gate needs usable nftables (bridge family)");
+
+    let data_dir = std::env::temp_dir().join(format!("boatramp-native-iso-{}", std::process::id()));
+    let backend = Arc::new(
+        ContainerBackend::new(
+            Arc::new(NoBlobs),
+            data_dir.clone(),
+            bridge.clone(),
+            &subnet,
+            PathBuf::from(bin),
+        )
+        .expect("backend")
+        .with_antispoof(AntiSpoof::Enforced)
+        // The node's wiring: one fabric for the bridge, guarding the host to DNS plus the
+        // declared host-service ports.
+        .with_isolation_fabric(
+            boatramp_container::isolation::IsolationFabric::new(&subnet, GATEWAY)
+                .with_host_services(&bridge, BTreeSet::from([HOST_ALLOWED])),
+        ),
+    );
+    // Two host listeners on the gateway: a declared host service, and anything else.
+    for port in [HOST_ALLOWED, HOST_OTHER] {
+        let l = std::net::TcpListener::bind((GATEWAY, port)).expect("bind a host listener");
+        std::thread::spawn(move || for _ in l.incoming() {});
+    }
+    offline_images::prestage(&data_dir, backend.userns_base());
+    let mut backends = BackendRegistry::new();
+    backends.insert(
+        "container".into(),
+        backend.clone() as Arc<dyn ComputeBackend>,
+    );
+    let support = backend.source_support();
+    let node = Node {
+        id: 1,
+        region: None,
+        labels: BTreeMap::new(),
+        free_vcpus: 16,
+        free_mem_mib: 16384,
+        backends: vec![
+            BackendKind::new("container", backend.capabilities().isolation)
+                .with_persistent_volumes(backend.capabilities().persistent_volumes)
+                .with_accepted_sources(support.accepted_sources)
+                .with_private_registry_credential(support.private_registry_credential)
+                .with_primary_source(support.primary_source),
+        ],
+    };
+
+    let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+    let store = tempfile::tempdir().expect("tempdir");
+    let deploy = DeployStore::new(
+        Arc::new(boatramp_storage::FsStorage::new(store.path().to_path_buf())),
+        kv.clone(),
+    );
+    let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
+    for name in [PROJECT_A, PROJECT_B, PROJECT_C] {
+        deploy
+            .put_project(&boatramp_core::project::Project {
+                version: 1,
+                name: name.to_string(),
+                created_at: 1,
+                meta: Default::default(),
+                config: Default::default(),
+                secrets_ref: None,
+            })
+            .await
+            .expect("create project");
+    }
+    let databases = BTreeMap::from([(BINDING.to_string(), shared_binding())]);
+    auto_register_managed_db_workloads(&deploy, &databases).await;
+    let managed_env = ManagedDbEnv::from_config(
+        &databases,
+        ManagedSqlCredentials::new(kv.clone(), envelope.clone()),
+        ManagedDbPrivilege::Rootless,
+        deploy.clone(),
+        BTreeSet::new(),
+    );
+    let dsn = ManagedDbDsnResolver::wrap(
+        None,
+        databases.clone(),
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        None,
+    );
+    let reconcile = || async {
+        let report = reconcile_once(
+            &deploy,
+            &backends,
+            std::slice::from_ref(&node),
+            &BackendPolicy::default(),
+            &AlwaysActive,
+            Some(&dsn),
+            Some(&managed_env),
+            None,
+            None,
+            boatramp_core::compute::BinPackTuning::default(),
+            None,
+        )
+        .await
+        .expect("reconcile pass");
+        if !report.errors.is_empty() {
+            eprintln!("reconcile: {:?}", report.errors);
+        }
+    };
+    let running = |project: &'static str, workload: &'static str, n: u32| {
+        let deploy = deploy.clone();
+        async move {
+            let states = deploy
+                .list_replica_states(ProjectRef::new(project), workload)
+                .await
+                .unwrap_or_default();
+            states
+                .iter()
+                .filter(|s| s.phase == ReplicaPhase::Running)
+                .count() as u32
+                >= n
+        }
+    };
+
+    let a0 = cid(PROJECT_A, WEB, 0);
+    let b0 = cid(PROJECT_B, WEB, 0);
+    let c0 = cid(PROJECT_C, WEB, 0);
+    let pg = cid(DEFAULT_PROJECT, SERVER, 0);
+
+    let outcome: Result<(), String> = async {
+        // 1. The shared server, and the projects' listeners (A ×2, B, C) — nobody provisioned yet.
+        register(&deploy, PROJECT_A, WEB, 2, false).await;
+        register(&deploy, PROJECT_B, WEB, 1, false).await;
+        register(&deploy, PROJECT_C, WEB, 1, false).await;
+        let mut up = false;
+        for _ in 0..120 {
+            reconcile().await;
+            if running(DEFAULT_PROJECT, SERVER, 1).await
+                && running(PROJECT_A, WEB, 2).await
+                && running(PROJECT_B, WEB, 1).await
+                && running(PROJECT_C, WEB, 1).await
+            {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !up {
+            return Err("the workloads never all came up".into());
+        }
+        let ip_a1 = ip_of(&deploy, PROJECT_A, WEB, 1).await?;
+        let ip_a0 = ip_of(&deploy, PROJECT_A, WEB, 0).await?;
+        let ip_b0 = ip_of(&deploy, PROJECT_B, WEB, 0).await?;
+        let ip_pg = ip_of(&deploy, DEFAULT_PROJECT, SERVER, 0).await?;
+        eprintln!(
+            "== up: a0={ip_a0} a1={ip_a1} b0={ip_b0} pg={ip_pg} ==\n{}",
+            table()
+        );
+
+        // 2. Same project: TCP + ICMP get through (also the positive control for every block).
+        must_reach("A -> its own sibling (TCP)", || tcp(&a0, &ip_a1, WEB_PORT)).await?;
+        must_reach("A -> its own sibling (ICMP)", || icmp(&a0, &ip_a1)).await?;
+        must_reach("the shared server answers (control, from the host)", || {
+            Ok(std::process::Command::new("timeout")
+                .args(["5", "bash", "-c", &format!("exec 3<>/dev/tcp/{ip_pg}/5432")])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false))
+        })
+        .await?;
+        // The host guard: a declared host service on the gateway is reachable, any other port
+        // on it is not.
+        must_reach("A -> a declared host service", || {
+            tcp(&a0, &GATEWAY.to_string(), HOST_ALLOWED)
+        })
+        .await?;
+        must_block("A -> an undeclared host port", || {
+            tcp(&a0, &GATEWAY.to_string(), HOST_OTHER)
+        })?;
+        // 2b. Host-routed traffic INTO the bridge (review MEDIUM-1): a peer on another host
+        //     interface reaches no guest (TCP, ICMP), while a guest-opened flow to it gets its
+        //     replies (control: the route works).
+        setup_routed_peer()?;
+        must_reach("A -> a routed peer (ICMP, guest-opened)", || {
+            icmp(&a0, ROUTED_PEER)
+        })
+        .await?;
+        must_block("a routed peer -> A (TCP)", || {
+            Ok(host(&[
+                "ip",
+                "netns",
+                "exec",
+                "brroute",
+                "timeout",
+                "5",
+                "bash",
+                "-c",
+                &format!("exec 3<>/dev/tcp/{ip_a0}/{WEB_PORT}"),
+            ]))
+        })?;
+        must_block("a routed peer -> A (ICMP)", || {
+            Ok(host(&[
+                "ip", "netns", "exec", "brroute", "ping", "-c", "1", "-W", "2", &ip_a0,
+            ]))
+        })?;
+        // 3. Across projects: nothing, in either direction.
+        must_block("A -> B's container (TCP)", || tcp(&a0, &ip_b0, WEB_PORT))?;
+        must_block("A -> B's container (ICMP)", || icmp(&a0, &ip_b0))?;
+        must_block("B -> A's container (TCP)", || tcp(&b0, &ip_a0, WEB_PORT))?;
+        // 3b. A wiped ruleset (a firewall reload dropping boatramp's tables) is back within ONE
+        //     tick: delete every boatramp table, see A reach B (the tables are what blocked it),
+        //     one reconcile pass, and A -> B is blocked again with the anti-spoof filters back.
+        let boatramp_tables = || -> Vec<(String, String)> {
+            let out = std::process::Command::new("nft")
+                .args(["list", "tables"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            out.lines()
+                .filter_map(|l| {
+                    let mut w = l.split_whitespace().skip(1);
+                    Some((w.next()?.to_string(), w.next()?.to_string()))
+                })
+                .filter(|(_, name)| {
+                    name == "boatramp_iso"
+                        || name == "boatramp_iso_host"
+                        || name.starts_with("brl2-")
+                })
+                .collect()
+        };
+        // Settle first (the table is current), so the tick after the wipe has nothing new to
+        // apply: only the wipe check can bring the tables back.
+        reconcile().await;
+        let reapplied = || {
+            boatramp_core::compute::isolation_metrics::REAPPLIED_AFTER_WIPE
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let steady = reapplied();
+        reconcile().await;
+        reconcile().await;
+        if reapplied() != steady {
+            return Err(
+                "the in-force check failed on an untouched table (it would re-apply every tick)"
+                    .into(),
+            );
+        }
+        // A flushed table (kept, sets kept, chains emptied) counts as wiped too.
+        let host_rules = || {
+            std::process::Command::new("nft")
+                .args(["-j", "list", "table", "inet", "boatramp_iso_host"])
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .matches("{\"rule\":")
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let full = host_rules();
+        if full == 0 || !host(&["nft", "flush", "table", "inet", "boatramp_iso_host"]) {
+            return Err(format!("could not flush the host table ({full} rules)"));
+        }
+        reconcile().await;
+        if host_rules() != full {
+            return Err(format!(
+                "a flushed host table was not restored within one tick ({} of {full} rules)",
+                host_rules()
+            ));
+        }
+        let installed = boatramp_tables();
+        if !installed.iter().any(|(_, n)| n.starts_with("brl2-")) {
+            return Err(format!("no anti-spoof filter installed: {installed:?}"));
+        }
+        for (family, name) in &installed {
+            if !host(&["nft", "delete", "table", family, name]) {
+                return Err(format!("could not delete table {family} {name}"));
+            }
+        }
+        must_reach("A -> B with the tables wiped (control)", || {
+            tcp(&a0, &ip_b0, WEB_PORT)
+        })
+        .await?;
+        reconcile().await;
+        must_block("A -> B one tick after a wipe", || {
+            tcp(&a0, &ip_b0, WEB_PORT)
+        })?;
+        let mut back = boatramp_tables();
+        back.sort();
+        let mut want = installed.clone();
+        want.sort();
+        if back != want {
+            return Err(format!(
+                "one tick after a wipe the tables are {back:?}, expected {want:?}"
+            ));
+        }
+        eprintln!("== a wiped ruleset is back within one tick ==");
+        // 4. The shared server is a `default` guest: no other project reaches it — not even A
+        //    once a workload of A is provisioned as its tenant — and it opens nothing to them.
+        register(&deploy, PROJECT_A, CLIENT, 1, true).await;
+        let mut provisioned = false;
+        for _ in 0..60 {
+            reconcile().await;
+            if running(PROJECT_A, CLIENT, 1).await {
+                reconcile().await; // the tick after the credential exists
+                provisioned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !provisioned {
+            return Err("A's bound workload never came up (tenant not provisioned)".into());
+        }
+        eprintln!("== A provisioned ==\n{}", table());
+        for (what, from) in [("A", &a0), ("B", &b0), ("C", &c0)] {
+            must_block(
+                &format!("{what} -> the shared server (another project)"),
+                || tcp(from, &ip_pg, 5432),
+            )?;
+        }
+        must_block("A -> shared server (ICMP)", || icmp(&a0, &ip_pg))?;
+        must_block("shared server -> A (server-initiated)", || {
+            tcp(&pg, &ip_a0, WEB_PORT)
+        })?;
+        must_block("A -> B's container, after provisioning (TCP)", || {
+            tcp(&a0, &ip_b0, WEB_PORT)
+        })?;
+
+        // 5b. An export/import one-shot (argv wrapped in `sh -c`, as the MySQL import paths run)
+        //     reaches exactly the database its target hint names — and no other guest.
+        let oneshot = |hint: Option<String>, ip: String, port: u16| {
+            let backend = backend.clone();
+            async move {
+                let mut env = Vec::new();
+                if let Some(h) = hint {
+                    env.push((boatramp_core::compute::EPHEMERAL_TARGET_ENV.to_string(), h));
+                }
+                let argv = vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    format!("exec 2>&1; timeout 5 bash -c 'exec 3<>/dev/tcp/{ip}/{port}'"),
+                ];
+                let mut out = futures::io::Cursor::new(Vec::new());
+                let code = backend
+                    .run_ephemeral(IMAGE, &argv, &env, None, &mut out)
+                    .await
+                    .map_err(|e| format!("one-shot: {e}"))?;
+                eprintln!(
+                    "one-shot -> {ip}:{port}: exit {code}: {}",
+                    String::from_utf8_lossy(out.get_ref()).trim()
+                );
+                Ok::<bool, String>(code == 0)
+            }
+        };
+        let target = Some(format!("{ip_pg}:5432"));
+        let mut reached = false;
+        for _ in 0..10 {
+            if oneshot(target.clone(), ip_pg.clone(), 5432).await? {
+                reached = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !reached {
+            return Err("a one-shot never reached the database its hint names".into());
+        }
+        if oneshot(target.clone(), ip_b0.clone(), WEB_PORT).await? {
+            return Err("a one-shot reached a guest other than its target".into());
+        }
+        if oneshot(None, ip_pg.clone(), 5432).await? {
+            return Err("a one-shot without a bridge target reached a guest".into());
+        }
+
+        // 6. Cleanup: B's workload removed → its port leaves the table.
+        let b_port = VethNetwork::for_vm(&b0, &bridge).host_veth;
+        if !table().contains(&b_port) {
+            return Err(format!(
+                "B's port {b_port} was never in the isolation table"
+            ));
+        }
+        deploy
+            .delete_compute_workload(ProjectRef::new(PROJECT_B), WEB)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut dropped = false;
+        for _ in 0..30 {
+            reconcile().await;
+            if !table().contains(&b_port) {
+                dropped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !dropped {
+            return Err(format!(
+                "B's port {b_port} stayed in the isolation table after removal"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+
+    teardown_routed_peer();
+    for (p, w) in [
+        (DEFAULT_PROJECT, SERVER),
+        (PROJECT_A, WEB),
+        (PROJECT_A, CLIENT),
+        (PROJECT_B, WEB),
+        (PROJECT_C, WEB),
+    ] {
+        if let Ok(states) = deploy.list_replica_states(ProjectRef::new(p), w).await {
+            for s in states {
+                let _ = backend.stop(&s.handle).await;
+            }
+        }
+    }
+    let _ = std::process::Command::new("nft")
+        .args([
+            "delete",
+            "table",
+            "bridge",
+            boatramp_container::isolation::ISOLATION_TABLE,
+        ])
+        .status();
+    let _ = std::process::Command::new("nft")
+        .args([
+            "delete",
+            "table",
+            "inet",
+            boatramp_container::isolation::HOST_TABLE,
+        ])
+        .status();
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    outcome.expect("per-project isolation on the native bridge");
+    println!(
+        "NATIVE PROJECT ISOLATION OK: same-project reach, no cross-project TCP or ICMP in either \
+         direction, only declared host services on the host, nothing routed in from another \
+         interface, a removed workload leaves the table"
+    );
+    println!(
+        "NATIVE SHARED SERVER + ONE-SHOT ISOLATION OK: a shared managed server is a default-project \
+         guest no other project reaches (provisioned tenants included); a one-shot reaches only its \
+         target"
+    );
+}

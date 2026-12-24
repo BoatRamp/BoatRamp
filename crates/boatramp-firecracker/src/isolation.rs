@@ -1,0 +1,1060 @@
+//! **Per-project L3 isolation on the shared compute bridge** — the pure ruleset builder
+//! (host-testable) and the node-wide [`IsolationFabric`] that applies it.
+//!
+//! Every guest port on the compute bridge — a native container's host-side veth (`vth-*`) and an
+//! embedded-VMM tap (`tap-*`) — hangs off ONE bridge. Without a filter a guest reaches any other
+//! guest on it by IP (or by routing through the host), so project isolation used to rest on the
+//! internal DNS refusing foreign names plus the per-port anti-spoof. This adds the L3 wall, in one
+//! nftables transaction over two tables:
+//!
+//! - **`bridge boatramp_iso`, forward** (frames bridged to or from a guest port) — allowed only:
+//!   - between two guests of the SAME project (a shared managed-DB server is a guest of the
+//!     `default` project like any other: other projects do not reach it);
+//!   - from one of boatramp's own export/import one-shots to the ONE database it was started
+//!     against (TCP to that address and port), and that database's replies;
+//!   - ARP (address resolution only; spoofing is the per-port anti-spoof filter's job).
+//!
+//!   Everything else to or from a guest port — another project's guest, a guest port nobody
+//!   registered or two projects claim (fail closed), ICMP or IPv6 across projects — is dropped.
+//!   Frames on other bridges (docker's, …) are not touched.
+//! - **`bridge boatramp_iso`, input**: a guest may not reach another bridge-subnet address by
+//!   routing through the gateway.
+//! - **`inet boatramp_iso_host`** (when the node declared the bridge's host services): a packet
+//!   from the bridge subnet to ANY of the host's own addresses is accepted only for the host
+//!   services guests use — the internal DNS (53/udp+tcp) and ICMP on the gateway address, and the
+//!   declared TCP service ports (the binding shims, the public edge) — or as a reply to a
+//!   connection the host opened; everything else is dropped. Routing a packet from the bridge back
+//!   into the bridge (a hairpin through the host, DNAT included) is dropped, and so is IPv6 from
+//!   the bridge to the host beyond neighbour discovery. A packet the host ROUTES INTO the bridge
+//!   from any other interface (a docker network, the uplink, an overlay) is accepted only as part
+//!   of a connection a guest opened (NAT egress replies); anything else is dropped — host-routed
+//!   traffic leaves through the bridge's output path, which the bridge table never sees.
+//!
+//! The tables are rebuilt from the whole model and swapped in ONE `nft -f` transaction (a partial
+//! ruleset is never live), only once EVERY registered backend has synced since start — before
+//! that the tables the previous run left in force stay (a partial model would cut guests nobody
+//! has re-declared yet).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+
+/// After this many consecutive failed applies the fabric installs a table without any one-shot
+/// grant (fail closed) and raises an alert.
+pub const APPLY_FAILURES_BEFORE_REVOKE: u32 = 3;
+
+/// Forget the conntrack entries of a guest address that is being released (`conntrack -D` for it
+/// as source and destination; best-effort — a missing tool is ignored), so a later guest given the
+/// same address never inherits an established flow of the previous one.
+pub fn flush_conntrack(ip: Ipv4Addr) {
+    static MISSING: std::sync::Once = std::sync::Once::new();
+    for dir in ["-s", "-d"] {
+        match std::process::Command::new("conntrack")
+            .args(["-D", dir, &ip.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            // `conntrack -D` exits 1 when there was nothing to delete: fine.
+            Ok(out) if out.status.success() || out.status.code() == Some(1) => {}
+            Ok(out) => eprintln!(
+                "boatramp isolation: conntrack -D {dir} {ip} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Err(e) => MISSING.call_once(|| {
+                eprintln!(
+                    "boatramp isolation: WARNING: cannot run `conntrack` ({e}); a released guest \
+                     address keeps its tracked connections until they expire — install \
+                     conntrack-tools"
+                );
+            }),
+        }
+    }
+}
+
+/// The bridge-family nftables table this module owns.
+pub const ISOLATION_TABLE: &str = "boatramp_iso";
+/// The inet-family nftables table guarding the host's own addresses from the bridge.
+pub const HOST_TABLE: &str = "boatramp_iso_host";
+
+/// The host-side port-name pattern of a native container (see the container backend's veth).
+pub const CONTAINER_PORTS: &str = "vth-*";
+/// The host-side port-name pattern of an embedded-VMM guest (its tap).
+pub const VM_PORTS: &str = "tap-*";
+
+/// The host services guests on the bridge may use (see the module docs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostServices {
+    /// The bridge interface (the packets' input interface on the host).
+    pub bridge: String,
+    /// TCP ports guests may reach on the host's addresses (shims, the public edge). DNS (53) on
+    /// the gateway is always allowed.
+    pub tcp_ports: BTreeSet<u16>,
+}
+
+/// Everything the ruleset is derived from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IsolationModel {
+    /// The guest port-name patterns the table governs (one per registered backend).
+    pub governed: BTreeSet<String>,
+    /// Host-side port name → the project of the guest behind it.
+    pub members: BTreeMap<String, String>,
+    /// Ports claimed by two different projects: in no set, so they reach nothing (fail closed).
+    pub conflicted: BTreeSet<String>,
+    /// The ports of live operator one-shots → the one database (`address`, TCP port) each may
+    /// reach. `None`: the target is not a guest on this bridge, so no guest is reachable.
+    pub ephemeral: BTreeMap<String, Option<(Ipv4Addr, u16)>>,
+    /// The host-services guard, when the node declared it.
+    pub host: Option<HostServices>,
+    /// Bridge connection tracking is unavailable: the one-shots' reply rules cannot be expressed,
+    /// so those grants are left out entirely (fail closed).
+    pub no_bridge_conntrack: bool,
+}
+
+/// Quote an interface name as an nft string (names are `[A-Za-z0-9-*]`).
+fn q(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '*' | '.'))
+        .collect();
+    format!("\"{clean}\"")
+}
+
+/// An ifname set definition (an empty set is legal and matches nothing).
+fn set_def(name: &str, elements: &BTreeSet<String>) -> String {
+    if elements.is_empty() {
+        format!("    set {name} {{ type ifname; }}\n")
+    } else {
+        let els: Vec<String> = elements.iter().map(|e| q(e)).collect();
+        format!(
+            "    set {name} {{ type ifname; elements = {{ {} }}; }}\n",
+            els.join(", ")
+        )
+    }
+}
+
+/// The complete `nft -f` script that atomically (re)builds the isolation tables for `model` on a
+/// bridge whose subnet is `subnet` (e.g. `10.0.0.0/24`) with gateway `gateway`.
+pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> String {
+    // Group members by project (each project gets a set; index-named so a project name never
+    // has to be an nft identifier).
+    let mut projects: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (port, project) in &model.members {
+        if model.conflicted.contains(port) {
+            continue;
+        }
+        projects
+            .entry(project.as_str())
+            .or_default()
+            .insert(port.clone());
+    }
+
+    let mut sets = String::new();
+    for (i, ports) in projects.values().enumerate() {
+        sets.push_str(&set_def(&format!("p{i}"), ports));
+    }
+
+    let mut hook = String::from("        type filter hook forward priority 0; policy accept;\n");
+    for pattern in &model.governed {
+        hook.push_str(&format!("        iifname {} jump iso_guest\n", q(pattern)));
+        hook.push_str(&format!("        oifname {} jump iso_guest\n", q(pattern)));
+    }
+
+    // A reply on a connection the other side opened (bridge conntrack; it also reassembles
+    // fragments before these rules see them).
+    let reply = "ct state established,related accept";
+    let mut guest = String::new();
+    guest.push_str("        ether type arp accept\n");
+    for (port, target) in &model.ephemeral {
+        let Some((ip, tcp)) = target else { continue };
+        if model.no_bridge_conntrack {
+            continue;
+        }
+        let port = q(port);
+        guest.push_str(&format!(
+            "        iifname {port} ip daddr {ip} tcp dport {tcp} accept\n"
+        ));
+        guest.push_str(&format!(
+            "        oifname {port} ip saddr {ip} tcp sport {tcp} {reply}\n"
+        ));
+    }
+    for i in 0..projects.len() {
+        guest.push_str(&format!("        iifname @p{i} oifname @p{i} accept\n"));
+    }
+    guest.push_str("        counter drop\n");
+
+    let mut inp = String::from("        type filter hook input priority 0; policy accept;\n");
+    for pattern in &model.governed {
+        inp.push_str(&format!(
+            "        iifname {} ip daddr {subnet} ip daddr != {gateway} counter drop\n",
+            q(pattern)
+        ));
+    }
+
+    let mut out = format!(
+        "table bridge {ISOLATION_TABLE}\n\
+         delete table bridge {ISOLATION_TABLE}\n\
+         table bridge {ISOLATION_TABLE} {{\n\
+         {sets}    chain iso_guest {{\n{guest}    }}\n    chain iso_forward {{\n{hook}    }}\n    \
+         chain iso_input {{\n{inp}    }}\n}}\n\
+         table inet {HOST_TABLE}\n\
+         delete table inet {HOST_TABLE}\n"
+    );
+    if let Some(host) = &model.host {
+        let br = q(&host.bridge);
+        let ports = if host.tcp_ports.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = host.tcp_ports.iter().map(u16::to_string).collect();
+            format!("        tcp dport {{ {} }} accept\n", list.join(", "))
+        };
+        out.push_str(&format!(
+            "table inet {HOST_TABLE} {{\n\
+             \x20   chain iso_host_input {{\n\
+             \x20       type filter hook input priority 0; policy accept;\n\
+             \x20       iifname {br} ip saddr {subnet} jump iso_guest_host\n\
+             \x20       iifname {br} meta nfproto ipv6 jump iso_guest_host6\n\
+             \x20   }}\n\
+             \x20   chain iso_guest_host {{\n\
+             \x20       ct state established,related accept\n\
+             \x20       ip daddr {gateway} udp dport 53 accept\n\
+             \x20       ip daddr {gateway} tcp dport 53 accept\n\
+             \x20       ip daddr {gateway} ip protocol icmp accept\n\
+             {ports}\
+             \x20       counter drop\n\
+             \x20   }}\n\
+             \x20   chain iso_guest_host6 {{\n\
+             \x20       icmpv6 type {{ 133, 135, 136 }} accept\n\
+             \x20       ct state established,related accept\n\
+             \x20       counter drop\n\
+             \x20   }}\n\
+             \x20   chain iso_host_forward {{\n\
+             \x20       type filter hook forward priority 0; policy accept;\n\
+             \x20       iifname {br} oifname {br} counter drop\n\
+             \x20       oifname {br} ct state established,related accept\n\
+             \x20       oifname {br} counter drop\n\
+             \x20   }}\n\
+             }}\n"
+        ));
+    }
+    stamp_generation(&out, ISOLATION_TABLE, "bridge")
+}
+
+/// Stamp `script` (which defines `table <family> <table> {`) with a generation marker: a
+/// one-element `gen` set holding a digest of the script. Each tick the applier checks the marker
+/// is still in force ([`generation_of`]) and re-applies when it is not — a wiped ruleset (`nft
+/// flush ruleset` on a firewall reload) must never leave isolation silently off.
+pub fn stamp_generation(script: &str, table: &str, family: &str) -> String {
+    let marker = format!(
+        "g{}",
+        boatramp_types::compute::stable_b36_digest(script, 14)
+    );
+    let head = format!("table {family} {table} {{\n");
+    script.replacen(
+        &head,
+        &format!("{head}    set gen {{ type ifname; elements = {{ \"{marker}\" }}; }}\n"),
+        1,
+    )
+}
+
+/// The generation marker [`stamp_generation`] put into `script`.
+pub fn generation_of(script: &str) -> Option<String> {
+    let at = script.find("set gen { type ifname; elements = { \"")?;
+    let rest = &script[at + "set gen { type ifname; elements = { \"".len()..];
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+/// One backend's contribution to the model.
+#[derive(Debug, Clone, Default)]
+struct OwnerSlice {
+    pattern: String,
+    synced: bool,
+    members: OwnerMembership,
+    /// One-shot port → (its target, when it was admitted).
+    ephemeral: BTreeMap<String, (Option<(Ipv4Addr, u16)>, std::time::Instant)>,
+}
+
+/// How long a one-shot entry is kept regardless of whether its port exists yet: it is admitted
+/// BEFORE its interface is created, so a prune in between must not drop it.
+const EPHEMERAL_PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Debug, Default)]
+struct FabricState {
+    /// Consecutive failed applies (see [`APPLY_FAILURES_BEFORE_REVOKE`]).
+    failures: u32,
+    /// How many grant-less fallback applies were attempted (observability + tests).
+    revocations: u32,
+    owners: BTreeMap<String, OwnerSlice>,
+    host: Option<HostServices>,
+    no_bridge_conntrack: bool,
+}
+
+impl FabricState {
+    fn model(&self) -> IsolationModel {
+        let mut m = IsolationModel {
+            host: self.host.clone(),
+            no_bridge_conntrack: self.no_bridge_conntrack,
+            ..Default::default()
+        };
+        for slice in self.owners.values() {
+            m.governed.insert(slice.pattern.clone());
+            for (port, project) in &slice.members.members {
+                match m.members.get(port) {
+                    Some(other) if other != project => {
+                        m.conflicted.insert(port.clone());
+                    }
+                    _ => {
+                        m.members.insert(port.clone(), project.clone());
+                    }
+                }
+            }
+            m.conflicted
+                .extend(slice.members.conflicted.iter().cloned());
+            m.ephemeral
+                .extend(slice.ephemeral.iter().map(|(k, (t, _))| (k.clone(), *t)));
+        }
+        m
+    }
+
+    fn ready(&self) -> bool {
+        !self.owners.is_empty() && self.owners.values().all(|s| s.synced)
+    }
+}
+
+/// One backend's full membership for [`IsolationFabric::sync`]. Two different projects claiming
+/// one port (two `(project, workload)` pairs whose derived port names coincide) leaves that port
+/// in no set: it reaches nothing until the clash is gone.
+#[derive(Debug, Clone, Default)]
+pub struct OwnerMembership {
+    members: BTreeMap<String, String>,
+    conflicted: BTreeSet<String>,
+}
+
+impl OwnerMembership {
+    /// Record that `port` is a guest of `project`.
+    pub fn insert_member(&mut self, port: String, project: String) {
+        match self.members.get(&port) {
+            Some(other) if *other != project => {
+                warn_clash(&port);
+                self.conflicted.insert(port);
+            }
+            _ => {
+                self.members.insert(port, project);
+            }
+        }
+    }
+}
+
+/// A port clash is a control-plane invariant violation (the deploy store refuses colliding
+/// instance ids); it is reported on stderr since this crate does not depend on `tracing`.
+fn warn_clash(port: &str) {
+    eprintln!(
+        "boatramp isolation: interface {port} is claimed by two projects; it is isolated from \
+         every guest until the clash is resolved"
+    );
+}
+
+/// The node-wide isolation table for ONE compute bridge, shared by every backend whose guests sit
+/// on it (the native container backend and the embedded VMM). Each backend [`register`]s its port
+/// pattern at construction, replaces its own slice every reconcile tick ([`sync`]) and admits a
+/// guest before its port joins the bridge ([`admit`]); the table is rendered from the union.
+///
+/// [`register`]: Self::register
+/// [`sync`]: Self::sync
+/// [`admit`]: Self::admit
+#[cfg(any(feature = "build", feature = "backend"))]
+#[derive(Clone)]
+pub struct IsolationFabric {
+    state: std::sync::Arc<std::sync::Mutex<FabricState>>,
+    /// Serializes render+apply so the last applied table is always the latest state, and holds
+    /// the script last applied (an unchanged table is not re-created every tick).
+    apply_lock: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
+    subnet: String,
+    gateway: Ipv4Addr,
+    /// The `nft` binary (a test points it at a missing one).
+    nft: String,
+}
+
+#[cfg(any(feature = "build", feature = "backend"))]
+impl IsolationFabric {
+    /// A fabric for the bridge with `gateway` on `subnet` (CIDR, e.g. `10.0.0.0/24`).
+    pub fn new(subnet: &str, gateway: Ipv4Addr) -> Self {
+        let subnet = subnet
+            .parse::<ipnet::Ipv4Net>()
+            .map(|n| n.trunc().to_string())
+            .unwrap_or_else(|_| subnet.to_string());
+        Self {
+            state: Default::default(),
+            apply_lock: Default::default(),
+            subnet,
+            gateway,
+            nft: "nft".to_string(),
+        }
+    }
+
+    /// Guard the host's own addresses from the bridge (see the module docs): only DNS and ICMP
+    /// on the gateway plus `tcp_ports` (the binding shims, the public edge) are reachable.
+    #[must_use]
+    pub fn with_host_services(self, bridge: &str, tcp_ports: BTreeSet<u16>) -> Self {
+        self.lock().host = Some(HostServices {
+            bridge: bridge.to_string(),
+            tcp_ports,
+        });
+        self
+    }
+
+    /// Record whether bridge connection tracking works on this host ([`probe_bridge_conntrack`]);
+    /// without it the one-shot grants are left out (fail closed) and a gauge
+    /// says so.
+    #[must_use]
+    pub fn with_bridge_conntrack(self, available: bool) -> Self {
+        self.lock().no_bridge_conntrack = !available;
+        if !available {
+            boatramp_types::compute::isolation_metrics::BRIDGE_CONNTRACK_MISSING
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self
+    }
+
+    /// The bridge subnet this fabric guards (CIDR).
+    pub fn subnet(&self) -> &str {
+        &self.subnet
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FabricState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Register backend `owner` whose guest ports match `pattern` (e.g. [`CONTAINER_PORTS`]). The
+    /// table is applied only once every registered owner has synced.
+    pub fn register(&self, owner: &str, pattern: &str) {
+        self.lock()
+            .owners
+            .entry(owner.to_string())
+            .or_default()
+            .pattern = pattern.to_string();
+    }
+
+    /// Replace `owner`'s whole membership (rebuilt from control-plane state each tick), then apply.
+    pub async fn sync(&self, owner: &str, membership: OwnerMembership) -> Result<(), String> {
+        {
+            let mut st = self.lock();
+            let slice = st.owners.entry(owner.to_string()).or_default();
+            slice.members = membership;
+            slice.synced = true;
+        }
+        self.apply().await
+    }
+
+    /// Admit `port` (a guest of `project`) BEFORE it joins the bridge. Fails closed: until every
+    /// backend on the bridge has synced (the reconcile syncs before it launches anything, so this
+    /// only bites when that sync failed) there is no complete table to put the guest behind; a
+    /// port another project already holds is refused; and an apply failure fails the launch too.
+    pub async fn admit(&self, owner: &str, port: &str, project: &str) -> Result<(), String> {
+        {
+            let mut st = self.lock();
+            if !st.ready() {
+                return Err(
+                    "the per-project isolation table has not been synced from control-plane \
+                     state yet (refusing to start a guest outside it; the next reconcile tick \
+                     retries)"
+                        .into(),
+                );
+            }
+            let held_elsewhere = st.owners.values().any(|s| {
+                s.members
+                    .members
+                    .get(port)
+                    .is_some_and(|other| other != project)
+            });
+            if held_elsewhere {
+                return Err(format!(
+                    "interface {port} already belongs to a guest of another project; refusing to \
+                     start this guest on it"
+                ));
+            }
+            st.owners
+                .entry(owner.to_string())
+                .or_default()
+                .members
+                .insert_member(port.to_string(), project.to_string());
+        }
+        self.apply().await
+    }
+
+    /// Admit an operator one-shot's port, allowed to reach only `target` (the database it runs
+    /// against; `None` when that is not a guest on this bridge).
+    pub async fn admit_ephemeral(
+        &self,
+        owner: &str,
+        port: &str,
+        target: Option<(Ipv4Addr, u16)>,
+    ) -> Result<(), String> {
+        self.lock()
+            .owners
+            .entry(owner.to_string())
+            .or_default()
+            .ephemeral
+            .insert(port.to_string(), (target, std::time::Instant::now()));
+        self.apply().await
+    }
+
+    /// Drop `owner`'s one-shot entries whose port no longer exists (`live` says which do), so an
+    /// entry left by a one-shot whose teardown never ran does not linger. An entry younger than
+    /// [`EPHEMERAL_PRUNE_GRACE`] is always kept (its interface may not exist yet).
+    pub fn retain_ephemeral(&self, owner: &str, live: impl Fn(&str) -> bool) {
+        let now = std::time::Instant::now();
+        if let Some(slice) = self.lock().owners.get_mut(owner) {
+            slice.ephemeral.retain(|port, (_, at)| {
+                now.duration_since(*at) < EPHEMERAL_PRUNE_GRACE || live(port)
+            });
+        }
+    }
+
+    /// Retire an operator one-shot's port.
+    pub async fn retire_ephemeral(&self, owner: &str, port: &str) -> Result<(), String> {
+        self.lock()
+            .owners
+            .entry(owner.to_string())
+            .or_default()
+            .ephemeral
+            .remove(port);
+        self.apply().await
+    }
+
+    /// The current rendered table, or `None` while not every owner has synced.
+    pub fn script(&self) -> Option<String> {
+        let st = self.lock();
+        st.ready()
+            .then(|| ruleset(&st.model(), &self.subnet, self.gateway))
+    }
+
+    async fn apply(&self) -> Result<(), String> {
+        let mut applied = self.apply_lock.lock().await;
+        let Some(script) = self.script() else {
+            return Ok(()); // not every backend has declared its guests yet: keep the old table
+        };
+        if applied.as_deref() == Some(script.as_str()) {
+            if in_force(&self.nft, &script).await {
+                return Ok(()); // already in force
+            }
+            boatramp_types::compute::isolation_metrics::inc(
+                &boatramp_types::compute::isolation_metrics::REAPPLIED_AFTER_WIPE,
+            );
+            eprintln!(
+                "boatramp isolation: ALERT: the isolation tables are no longer in force (a \
+                 firewall reload or `nft flush ruleset`?); re-applying"
+            );
+        }
+        match apply_script(&self.nft, script.clone()).await {
+            Ok(()) => {
+                self.lock().failures = 0;
+                *applied = Some(script);
+                Ok(())
+            }
+            Err(e) => {
+                *applied = None;
+                boatramp_types::compute::isolation_metrics::inc(
+                    &boatramp_types::compute::isolation_metrics::APPLY_FAILURES,
+                );
+                let failures = {
+                    let mut st = self.lock();
+                    st.failures = st.failures.saturating_add(1);
+                    st.failures
+                };
+                // The table in force may still carry one-shot grants that ended since. After a few
+                // failures in a row, try to install the table WITHOUT any one-shot grant (fail
+                // closed), and say so loudly.
+                if failures >= APPLY_FAILURES_BEFORE_REVOKE {
+                    let fallback = {
+                        let mut st = self.lock();
+                        st.revocations = st.revocations.saturating_add(1);
+                        boatramp_types::compute::isolation_metrics::inc(
+                            &boatramp_types::compute::isolation_metrics::GRANT_REVOCATIONS,
+                        );
+                        let mut m = st.model();
+                        m.ephemeral.clear();
+                        ruleset(&m, &self.subnet, self.gateway)
+                    };
+                    let revoked = apply_script(&self.nft, fallback).await;
+                    eprintln!(
+                        "boatramp isolation: ALERT: {failures} consecutive ruleset applies failed \
+                         ({e}); one-shot grants revoked: {}",
+                        match &revoked {
+                            Ok(()) => "yes".to_string(),
+                            Err(e2) => format!("no ({e2})"),
+                        }
+                    );
+                }
+                Err(format!("{e} ({failures} consecutive failures)"))
+            }
+        }
+    }
+}
+
+/// Whether the tables `script` defines are still installed as applied: its bridge table carries
+/// the same generation marker, and its inet host table (when it defines one) exists.
+#[cfg(any(feature = "build", feature = "backend"))]
+async fn in_force(nft: &str, script: &str) -> bool {
+    let Some(marker) = generation_of(script) else {
+        return false;
+    };
+    let nft = nft.to_string();
+    let expected = rule_counts(script);
+    tokio::task::spawn_blocking(move || {
+        let run = |args: &[&str]| {
+            std::process::Command::new(&nft)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        // This generation's table is the one installed...
+        let gen_ok = run(&["list", "set", "bridge", ISOLATION_TABLE, "gen"])
+            .is_some_and(|out| out.contains(&marker));
+        // ...and every table still holds every rule (a `flush table` / `flush chain` keeps the
+        // table and its sets but empties the chains).
+        gen_ok
+            && expected.iter().all(|((family, table), want)| {
+                run(&["-j", "list", "table", family, table])
+                    .is_some_and(|out| out.matches("{\"rule\":").count() == *want)
+            })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// The number of rules each table `script` defines holds: `(family, table) -> rules`, counting
+/// every line of a chain body but its hook declaration.
+fn rule_counts(script: &str) -> BTreeMap<(String, String), usize> {
+    let mut out = BTreeMap::new();
+    let mut table: Option<(String, String)> = None;
+    let mut in_chain = false;
+    for line in script.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("table ")
+            && let Some(head) = rest.strip_suffix(" {")
+        {
+            let mut w = head.split_whitespace();
+            if let (Some(f), Some(t)) = (w.next(), w.next()) {
+                let key = (f.to_string(), t.to_string());
+                out.entry(key.clone()).or_insert(0);
+                table = Some(key);
+            }
+        } else if line.starts_with("chain ") && line.ends_with('{') {
+            in_chain = true;
+        } else if line == "}" {
+            if in_chain {
+                in_chain = false;
+            } else {
+                table = None;
+            }
+        } else if in_chain
+            && !line.is_empty()
+            && !line.starts_with("type ")
+            && let Some(key) = &table
+        {
+            *out.entry(key.clone()).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+/// Whether bridge-family connection tracking works here (the reply rules need it — the
+/// `nf_conntrack_bridge` module): install and remove a throwaway table using it. `Err` says why.
+#[cfg(any(feature = "build", feature = "backend"))]
+pub fn probe_bridge_conntrack() -> Result<(), String> {
+    use std::io::Write;
+    let script = "table bridge boatramp_ct_probe\n\
+                  delete table bridge boatramp_ct_probe\n\
+                  table bridge boatramp_ct_probe {\n\
+                  \x20   chain probe { type filter hook forward priority 0; policy accept; ct state established accept; }\n\
+                  }\n\
+                  delete table bridge boatramp_ct_probe\n";
+    let mut child = std::process::Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn nft: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("nft stdin")?
+        .write_all(script.as_bytes())
+        .map_err(|e| format!("write nft script: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait nft: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "bridge connection tracking is unavailable (load `nf_conntrack_bridge`): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Atomically replace the isolation tables with `script` (`nft -f -`).
+#[cfg(any(feature = "build", feature = "backend"))]
+async fn apply_script(nft: &str, script: String) -> Result<(), String> {
+    let nft = nft.to_string();
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(&nft)
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn nft: {e}"))?;
+        child
+            .stdin
+            .take()
+            .ok_or("nft stdin")?
+            .write_all(script.as_bytes())
+            .map_err(|e| format!("write nft script: {e}"))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait nft: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "nft rejected the isolation ruleset ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    })
+    .await
+    .map_err(|e| format!("nft task join: {e}"))?
+}
+
+/// The database a one-shot client may reach, from the reserved target hint the node attaches to
+/// its environment (`host:port`, see `boatramp_core::compute::EPHEMERAL_TARGET_ENV`), when the
+/// host is an IPv4 address inside `subnet`. `None` otherwise (an external database, a name, or no
+/// hint): the one-shot then reaches no guest.
+pub fn ephemeral_target(hint: Option<&str>, subnet: &str) -> Option<(Ipv4Addr, u16)> {
+    let (host, port) = hint?.rsplit_once(':')?;
+    let ip: Ipv4Addr = host.parse().ok()?;
+    let port: u16 = port.parse().ok()?;
+    let net: ipnet::Ipv4Net = subnet.parse().ok()?;
+    net.contains(&ip).then_some((ip, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model() -> IsolationModel {
+        IsolationModel {
+            governed: BTreeSet::from([CONTAINER_PORTS.to_string(), VM_PORTS.to_string()]),
+            members: BTreeMap::from([
+                ("vth-a1".to_string(), "acme".to_string()),
+                ("tap-a2".to_string(), "acme".to_string()),
+                ("vth-b1".to_string(), "beta".to_string()),
+                ("vth-db".to_string(), "default".to_string()),
+                ("vth-ops".to_string(), "default".to_string()),
+                ("vth-x".to_string(), "acme".to_string()),
+            ]),
+            conflicted: BTreeSet::from(["vth-x".to_string()]),
+            ephemeral: BTreeMap::from([
+                (
+                    "vth-eph1".to_string(),
+                    Some((Ipv4Addr::new(10, 0, 0, 9), 5432)),
+                ),
+                ("vth-eph2".to_string(), None),
+            ]),
+            host: Some(HostServices {
+                bridge: "br-boatramp".into(),
+                tcp_ports: BTreeSet::from([8082, 443]),
+            }),
+            no_bridge_conntrack: false,
+        }
+    }
+
+    #[test]
+    fn ruleset_allows_same_project_and_drops_the_rest() {
+        let s = ruleset(&model(), "10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
+        if let Ok(path) = std::env::var("BOATRAMP_DUMP_ISOLATION_RULESET") {
+            std::fs::write(path, &s).unwrap();
+        }
+        // Atomic swap idiom: ensure, delete, recreate — both tables in one transaction.
+        assert!(s.starts_with(
+            "table bridge boatramp_iso\ndelete table bridge boatramp_iso\ntable bridge boatramp_iso {"
+        ));
+        assert!(s.contains("table inet boatramp_iso_host\ndelete table inet boatramp_iso_host\n"));
+        // Projects sorted: acme=p0 (a container AND a VM), beta=p1, default=p2 (its managed
+        // database server is a `default` guest like any other).
+        assert!(s.contains("set p0 { type ifname; elements = { \"tap-a2\", \"vth-a1\" }; }"));
+        assert!(s.contains("set p1 { type ifname; elements = { \"vth-b1\" }; }"));
+        assert!(s.contains("set p2 { type ifname; elements = { \"vth-db\", \"vth-ops\" }; }"));
+        assert!(!s.contains("set s0"), "no cross-project grant");
+        // A port two projects claim is in no set.
+        assert!(!s.contains("\"vth-x\""));
+        assert!(s.contains("iifname @p0 oifname @p0 accept"));
+        assert!(s.contains("iifname @p1 oifname @p1 accept"));
+        assert!(s.contains("iifname @p2 oifname @p2 accept"));
+        // No rule lets one project's set reach another's.
+        for (a, b) in [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)] {
+            assert!(!s.contains(&format!("iifname @p{a} oifname @p{b}")));
+        }
+        // A one-shot reaches exactly its database; one without a bridge target reaches nothing.
+        assert!(s.contains("iifname \"vth-eph1\" ip daddr 10.0.0.9 tcp dport 5432 accept"));
+        assert!(s.contains(
+            "oifname \"vth-eph1\" ip saddr 10.0.0.9 tcp sport 5432 ct state established,related accept"
+        ));
+        assert!(!s.contains("vth-eph2"));
+        // Nothing else to or from a guest port: the guest chain ends in a drop.
+        let guest = s
+            .split("chain iso_guest {")
+            .nth(1)
+            .unwrap()
+            .split("chain iso_forward")
+            .next()
+            .unwrap();
+        assert!(
+            guest
+                .trim_end()
+                .trim_end_matches('}')
+                .trim_end()
+                .ends_with("counter drop")
+        );
+        // Both guest kinds are governed, in both directions; other bridges are not touched.
+        for p in ["vth-*", "tap-*"] {
+            assert!(s.contains(&format!("iifname \"{p}\" jump iso_guest")));
+            assert!(s.contains(&format!("oifname \"{p}\" jump iso_guest")));
+            assert!(s.contains(&format!(
+                "iifname \"{p}\" ip daddr 10.0.0.0/24 ip daddr != 10.0.0.1 counter drop"
+            )));
+        }
+        // The host guard: DNS + ICMP on the gateway, the declared ports, replies; nothing else;
+        // no hairpin back into the bridge.
+        assert!(s.contains("iifname \"br-boatramp\" ip saddr 10.0.0.0/24 jump iso_guest_host"));
+        assert!(s.contains("ip daddr 10.0.0.1 udp dport 53 accept"));
+        assert!(s.contains("tcp dport { 443, 8082 } accept"));
+        assert!(s.contains("iifname \"br-boatramp\" oifname \"br-boatramp\" counter drop"));
+        // Host-routed traffic INTO the bridge: only replies on guest-opened connections.
+        assert!(s.contains("oifname \"br-boatramp\" ct state established,related accept"));
+        assert!(s.contains("oifname \"br-boatramp\" counter drop"));
+        let host = s.split("chain iso_guest_host {").nth(1).unwrap();
+        assert!(
+            host.split("\n    }")
+                .next()
+                .unwrap()
+                .trim_end()
+                .ends_with("counter drop")
+        );
+    }
+
+    #[test]
+    fn rule_counts_cover_every_chain_of_both_tables() {
+        let s = ruleset(&model(), "10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
+        let counts = rule_counts(&s);
+        let bridge = counts[&("bridge".to_string(), ISOLATION_TABLE.to_string())];
+        let inet = counts[&("inet".to_string(), HOST_TABLE.to_string())];
+        // Every non-hook chain line of each table is a rule.
+        let body_rules = |table: &str| {
+            let start = s.find(&format!("{table} {{\n")).unwrap();
+            let end = start + s[start..].find("\n}\n").unwrap();
+            s[start..end]
+                .lines()
+                .map(str::trim)
+                .filter(|l| {
+                    !l.is_empty()
+                        && !l.starts_with("table ")
+                        && !l.starts_with("set ")
+                        && !l.starts_with("chain ")
+                        && !l.starts_with("type ")
+                        && *l != "}"
+                })
+                .count()
+        };
+        assert_eq!(
+            bridge,
+            body_rules(&format!("table bridge {ISOLATION_TABLE}"))
+        );
+        assert_eq!(inet, body_rules(&format!("table inet {HOST_TABLE}")));
+        assert!(bridge > 5 && inet > 5, "{counts:?}");
+    }
+
+    #[test]
+    fn every_ruleset_carries_a_generation_marker_of_its_content() {
+        let a = ruleset(&model(), "10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
+        let marker = generation_of(&a).expect("a generation marker");
+        assert!(marker.starts_with('g') && marker.len() == 15, "{marker}");
+        assert!(a.contains(&format!(
+            "set gen {{ type ifname; elements = {{ \"{marker}\" }}; }}"
+        )));
+        // A different model, a different generation.
+        let b = ruleset(
+            &IsolationModel::default(),
+            "10.0.0.0/24",
+            Ipv4Addr::new(10, 0, 0, 1),
+        );
+        assert_ne!(generation_of(&b), Some(marker));
+    }
+
+    #[test]
+    fn without_bridge_conntrack_no_reply_grant_is_rendered() {
+        let mut m = model();
+        m.no_bridge_conntrack = true;
+        let s = ruleset(&m, "10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
+        assert!(!s.contains("vth-eph1"), "no one-shot grant");
+        // Same-project traffic is unaffected.
+        assert!(s.contains("iifname @p0 oifname @p0 accept"));
+    }
+
+    #[test]
+    fn empty_model_governs_nothing() {
+        let s = ruleset(
+            &IsolationModel::default(),
+            "10.0.0.0/24",
+            Ipv4Addr::new(10, 0, 0, 1),
+        );
+        assert!(!s.contains("jump iso_guest"));
+        assert!(!s.contains("@p0"));
+        // No host services declared: the host table is removed, not recreated.
+        assert!(s.ends_with("delete table inet boatramp_iso_host\n"));
+    }
+
+    #[test]
+    fn interface_names_cannot_inject_nft_syntax() {
+        assert_eq!(q("vth-a\"; flush ruleset; \""), "\"vth-aflushruleset\"");
+    }
+
+    #[test]
+    fn a_port_claimed_by_two_projects_is_isolated() {
+        let mut m = OwnerMembership::default();
+        m.insert_member("vth-a".into(), "acme".into());
+        m.insert_member("vth-a".into(), "acme".into()); // same project: fine
+        m.insert_member("vth-c".into(), "acme".into());
+        m.insert_member("vth-c".into(), "acme-prod".into()); // a clash
+        assert!(m.conflicted.contains("vth-c"));
+        assert!(!m.conflicted.contains("vth-a"));
+    }
+
+    #[test]
+    fn ephemeral_target_is_the_bridge_database_the_hint_names() {
+        let net = "10.0.0.0/24";
+        assert_eq!(
+            ephemeral_target(Some("10.0.0.7:5432"), net),
+            Some((Ipv4Addr::new(10, 0, 0, 7), 5432))
+        );
+        assert_eq!(
+            ephemeral_target(Some("10.0.0.8:3306"), net),
+            Some((Ipv4Addr::new(10, 0, 0, 8), 3306))
+        );
+        // Off the bridge, a name, malformed, or no hint: no guest is reachable.
+        for bad in [
+            "192.168.1.5:5432",
+            "db.example.com:5432",
+            "10.0.0.7",
+            "10.0.0.7:x",
+        ] {
+            assert_eq!(ephemeral_target(Some(bad), net), None, "{bad}");
+        }
+        assert_eq!(ephemeral_target(None, net), None);
+    }
+
+    #[cfg(any(feature = "build", feature = "backend"))]
+    #[test]
+    fn repeated_apply_failures_are_counted_and_trigger_the_grant_revocation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut f = IsolationFabric::new("10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
+        f.nft = "/nonexistent/nft".into();
+        f.register("container", CONTAINER_PORTS);
+        f.lock().owners.get_mut("container").unwrap().synced = true;
+        for n in 1..=APPLY_FAILURES_BEFORE_REVOKE {
+            assert_eq!(f.lock().revocations, 0);
+            let err = rt.block_on(f.apply()).unwrap_err();
+            assert!(err.contains(&format!("{n} consecutive failures")), "{err}");
+        }
+        assert_eq!(f.lock().failures, APPLY_FAILURES_BEFORE_REVOKE);
+        assert_eq!(
+            f.lock().revocations,
+            1,
+            "the grant-less table was attempted once"
+        );
+    }
+
+    #[cfg(any(feature = "build", feature = "backend"))]
+    #[test]
+    fn a_fresh_one_shot_entry_survives_a_prune_before_its_interface_exists() {
+        let f = IsolationFabric::new("10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
+        f.register("container", CONTAINER_PORTS);
+        f.lock()
+            .owners
+            .get_mut("container")
+            .unwrap()
+            .ephemeral
+            .insert("vth-new".into(), (None, std::time::Instant::now()));
+        let old = std::time::Instant::now()
+            .checked_sub(EPHEMERAL_PRUNE_GRACE * 2)
+            .unwrap();
+        f.lock()
+            .owners
+            .get_mut("container")
+            .unwrap()
+            .ephemeral
+            .insert("vth-gone".into(), (None, old));
+        f.retain_ephemeral("container", |_| false);
+        let st = f.lock();
+        let eph = &st.owners["container"].ephemeral;
+        assert!(
+            eph.contains_key("vth-new"),
+            "a just-admitted one-shot is kept"
+        );
+        assert!(!eph.contains_key("vth-gone"), "a stale one-shot is pruned");
+    }
+
+    #[cfg(any(feature = "build", feature = "backend"))]
+    #[test]
+    fn fabric_renders_only_once_every_backend_has_synced_and_unions_their_slices() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let f = IsolationFabric::new("10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
+        f.register("container", CONTAINER_PORTS);
+        f.register("vmm", VM_PORTS);
+        // Admitting before every backend synced is refused (fail closed); nothing is applied.
+        assert!(rt.block_on(f.admit("container", "vth-a1", "acme")).is_err());
+        assert!(f.script().is_none());
+        {
+            let mut st = f.lock();
+            st.owners.get_mut("container").unwrap().synced = true;
+        }
+        assert!(f.script().is_none(), "the VMM has not synced yet");
+        {
+            let mut st = f.lock();
+            let s = st.owners.get_mut("vmm").unwrap();
+            s.members.insert_member("tap-b1".into(), "beta".into());
+            s.members.insert_member("tap-db".into(), "default".into());
+            s.synced = true;
+            st.owners
+                .get_mut("container")
+                .unwrap()
+                .members
+                .insert_member("vth-a1".into(), "acme".into());
+        }
+        let s = f.script().expect("every owner synced");
+        assert!(s.contains("\"vth-a1\""), "{s}");
+        assert!(s.contains("\"tap-b1\""), "{s}");
+        assert!(s.contains("\"tap-db\""), "{s}");
+        assert!(s.contains("iifname \"vth-*\" jump iso_guest"));
+        assert!(s.contains("iifname \"tap-*\" jump iso_guest"));
+        // A port another project holds is refused at admit (checked before any apply).
+        let err = rt
+            .block_on(f.admit("container", "tap-b1", "acme"))
+            .unwrap_err();
+        assert!(err.contains("another project"), "{err}");
+    }
+}

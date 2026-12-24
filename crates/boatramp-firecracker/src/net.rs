@@ -326,10 +326,20 @@ impl TapNetwork {
     }
 
     /// `tap-<vm_id>`, truncated to the 15-char `IFNAMSIZ` interface-name limit.
+    /// `tap-<vm_id>` when it fits the 15-char `IFNAMSIZ` limit (every short id keeps its name);
+    /// otherwise `tap-` + an 11-char digest of the WHOLE id. A plain truncate collided: two VMs
+    /// whose ids share their first 11 chars (two workloads of one long-named project, or two
+    /// projects with a common prefix) got the same tap.
     fn tap_name(vm_id: &str) -> String {
-        let mut tap_name = format!("tap-{vm_id}");
-        tap_name.truncate(15);
-        tap_name
+        const MAX_BODY: usize = 15 - "tap-".len();
+        if vm_id.len() <= MAX_BODY {
+            format!("tap-{vm_id}")
+        } else {
+            format!(
+                "tap-{}",
+                boatramp_types::compute::stable_b36_digest(vm_id, MAX_BODY)
+            )
+        }
     }
 
     /// The per-tap nftables `bridge`-family table name owning this tap's anti-spoof
@@ -460,6 +470,20 @@ mod tests {
         let long = TapNetwork::for_vm("a-very-long-workload-name-7", "br-boatramp");
         assert_eq!(long.tap_name.len(), 15);
         assert!(long.tap_name.starts_with("tap-"));
+        // An id of exactly 11 chars still fits verbatim; 12 is digested.
+        assert_eq!(
+            TapNetwork::for_vm("abcdefghijk", "br").tap_name,
+            "tap-abcdefghijk"
+        );
+        assert_ne!(
+            TapNetwork::for_vm("abcdefghijkl", "br").tap_name,
+            "tap-abcdefghijk"
+        );
+        // Collision-safe: ids sharing their first 11 chars get distinct taps.
+        assert_ne!(
+            TapNetwork::for_vm("construens-preview-web-0", "br").tap_name,
+            TapNetwork::for_vm("construens-preview-api-0", "br").tap_name
+        );
     }
 
     #[test]

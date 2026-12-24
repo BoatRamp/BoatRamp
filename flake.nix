@@ -1528,6 +1528,7 @@
                 "rls_session_mysql_live"
                 "single_volume_live"
                 "single_reconcile_live"
+                "native_project_isolation_live"
               ];
 
           # The project-sync blob-transfer robustness gate (a mid-stream 503 ridden past), against a
@@ -2935,8 +2936,8 @@
             native-container-live = vmtest.mkBoatrampVmTest {
               name = "boatramp-native-container-live";
               kind = "gate";
-              # Five serial gates, each allowed 30 min under load: room beyond the 1 h default.
-              globalTimeout = 7200;
+              # Six serial gates, each allowed 30 min under load: room beyond the 1 h default.
+              globalTimeout = 10800;
               cores = 2;
               memoryMB = 6144;
               services = {
@@ -2949,6 +2950,9 @@
                   pkgs.iproute2
                   pkgs.nftables
                   pkgs.iptables
+                  # The isolation gate probes from inside each container's network namespace.
+                  pkgs.util-linux
+                  pkgs.iputils
                 ];
                 # Unpack each image the gates launch from its pinned nix-store tarball into
                 # /var/lib/offline-images/<name>/{ref,rootfs,config.json} (see the test support
@@ -3023,6 +3027,10 @@
                     "rls_session_mysql_live": ["RLS SESSION GUARD OK (mysql)"],
                     "single_volume_live": ["SINGLE VOLUME ISOLATION OK"],
                     "single_reconcile_live": ["SINGLE RECONCILE OK:", "SINGLE REPROVISION OK:"],
+                    "native_project_isolation_live": [
+                        "NATIVE PROJECT ISOLATION OK:",
+                        "NATIVE SHARED SERVER + ONE-SHOT ISOLATION OK:",
+                    ],
                 }
                 # Run EVERY gate before asserting (no fail-fast): one failing gate never hides
                 # another's result.

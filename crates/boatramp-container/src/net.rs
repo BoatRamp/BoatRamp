@@ -107,7 +107,36 @@ fn veth_body(vm_id: &str) -> String {
     if vm_id.len() <= MAX_BODY {
         return vm_id.to_string();
     }
-    hash_b36(vm_id, MAX_BODY)
+    let owner_live = cfg!(target_os = "linux")
+        && std::path::Path::new("/sys/fs/cgroup/boatramp")
+            .join(vm_id)
+            .exists();
+    veth_body_digested(vm_id, MAX_BODY, owner_live, |b| {
+        cfg!(target_os = "linux")
+            && std::path::Path::new("/sys/class/net")
+                .join(format!("vth-{b}"))
+                .exists()
+    })
+}
+
+/// The digested veth body for a long `vm_id`: the current digest, unless only a veth under the
+/// pre-v0.79.0 digest exists AND this very container is live (`owner_live`: a container an older
+/// release launched under this id — keep addressing its veth until it is relaunched). Interface
+/// names are unique, so a live container of this id with no new-named veth owns the legacy one;
+/// without a live owner the legacy name is never borrowed (it could be another container's).
+/// `exists(body)` says whether `vth-<body>` exists.
+fn veth_body_digested(
+    vm_id: &str,
+    width: usize,
+    owner_live: bool,
+    exists: impl Fn(&str) -> bool,
+) -> String {
+    let body = hash_b36(vm_id, width);
+    let legacy = boatramp_types::compute::legacy_stable_b36_digest(vm_id, width);
+    if owner_live && !exists(&body) && exists(&legacy) {
+        return legacy;
+    }
+    body
 }
 
 /// A stable, deterministic base-36 (`[0-9a-z]`) digest of `s`, `width` chars wide.
@@ -123,27 +152,7 @@ fn veth_body(vm_id: &str) -> String {
 /// `pub(crate)` so the container backend can reuse it to clamp an over-long container
 /// id to the UTS hostname limit with the same collision-resistant digest.
 pub(crate) fn hash_b36(s: &str, width: usize) -> String {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    // Two independently-seeded FNV-1a passes → a 128-bit accumulator, so the base-36
-    // body draws from far more entropy than its ~57 bits can represent (no truncation
-    // artifact narrows the effective space).
-    let mut lo = FNV_OFFSET;
-    let mut hi = FNV_OFFSET ^ 0x9e37_79b9_7f4a_7c15;
-    for &b in s.as_bytes() {
-        lo = (lo ^ b as u64).wrapping_mul(FNV_PRIME);
-        hi = (hi.wrapping_add(b as u64)).wrapping_mul(FNV_PRIME);
-    }
-    let mut acc = ((hi as u128) << 64) | lo as u128;
-    let mut buf = vec![b'0'; width];
-    let mut i = width;
-    while acc > 0 && i > 0 {
-        i -= 1;
-        buf[i] = DIGITS[(acc % 36) as usize];
-        acc /= 36;
-    }
-    String::from_utf8(buf).expect("base-36 digits are ASCII")
+    boatramp_types::compute::stable_b36_digest(s, width)
 }
 
 /// A netlink networking error.
@@ -240,6 +249,9 @@ impl VethNetwork {
     /// to before: create → enslave → up.
     pub async fn host_setup(&self) -> Result<(), NetError> {
         let handle = Self::handle()?;
+        // Creating the pair fails (EEXIST) when the name is taken: nothing of ours exists then, so
+        // nothing is cleaned up. Once it exists, a later failure removes it again, so a caller
+        // only ever tears down an interface its own successful setup created.
         handle
             .link()
             .add()
@@ -247,6 +259,15 @@ impl VethNetwork {
             .execute()
             .await
             .map_err(NetError::Rtnetlink)?;
+        let configured = self.configure_created(handle).await;
+        if configured.is_err() {
+            let _ = self.teardown().await;
+        }
+        configured
+    }
+
+    /// The rest of [`host_setup`](Self::host_setup), once the pair exists.
+    async fn configure_created(&self, handle: rtnetlink::Handle) -> Result<(), NetError> {
         let host_idx = Self::link_index(&handle, &self.host_veth).await?;
 
         if self.filter.is_some() {
@@ -310,6 +331,34 @@ impl VethNetwork {
             .await
             .map_err(NetError::Rtnetlink)?;
         Ok(())
+    }
+
+    /// Re-install this veth's anti-spoof table when the port exists but its table is gone (a
+    /// firewall reload / `nft flush ruleset` wiped it). `Ok(true)` when it was re-installed.
+    pub async fn ensure_filter(&self) -> Result<bool, NetError> {
+        if self.filter.is_none()
+            || !std::path::Path::new("/sys/class/net")
+                .join(&self.host_veth)
+                .exists()
+        {
+            return Ok(false);
+        }
+        let table = self.filter_table();
+        let present = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("nft")
+                .args(["list", "table", "bridge", &table])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .await
+        .unwrap_or(false);
+        if present {
+            return Ok(false);
+        }
+        run_nft_strict(self.antispoof_install_commands()).await?;
+        Ok(true)
     }
 
     /// Teardown: drop this veth's per-port anti-spoof table (best-effort), then delete the
@@ -562,6 +611,19 @@ pub(crate) fn mac_bytes(mac: &str) -> Result<[u8; 6], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_release_s_veth_is_found_until_relaunched() {
+        let id = "acme-a-long-workload-0";
+        let new = hash_b36(id, 11);
+        let legacy = boatramp_types::compute::legacy_stable_b36_digest(id, 11);
+        assert_ne!(new, legacy);
+        assert_eq!(veth_body_digested(id, 11, true, |_| false), new);
+        assert_eq!(veth_body_digested(id, 11, true, |b| b == legacy), legacy);
+        assert_eq!(veth_body_digested(id, 11, true, |_| true), new);
+        // No live container of this id: the legacy name is never borrowed (another's veth).
+        assert_eq!(veth_body_digested(id, 11, false, |b| b == legacy), new);
+    }
 
     #[test]
     fn names_are_derived_and_length_capped() {

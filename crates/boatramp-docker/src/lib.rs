@@ -1821,6 +1821,8 @@ impl ComputeBackend for DockerBackend {
         // Strip EVERY occurrence of the reserved hint (not just the first) so no duplicate pair can
         // ever survive into the client env; the last value wins as the network to join.
         let mut ephemeral_network: Option<String> = None;
+        // The isolation target hint is the native backend's; never pass it to the client.
+        env_pairs.retain(|(k, _)| k != boatramp_core::compute::EPHEMERAL_TARGET_ENV);
         env_pairs.retain(|(k, v)| {
             if k == EPHEMERAL_NETWORK_ENV {
                 ephemeral_network = Some(v.clone());

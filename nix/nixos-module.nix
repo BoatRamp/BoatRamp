@@ -303,6 +303,13 @@ in
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
 
+      # Native compute installs its per-port and per-project nftables rules and forgets a released
+      # guest address's conntrack entries.
+      path = lib.optionals cfg.compute [
+        pkgs.nftables
+        pkgs.conntrack-tools
+      ];
+
       serviceConfig = {
         Type = "exec";
         ExecStart = "${lib.getExe cfg.package} serve --config ${cfg.configFile}";

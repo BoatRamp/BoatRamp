@@ -966,6 +966,33 @@ pub async fn load_site_config(
     }
 }
 
+/// The instance-id claim index (`compute-stem/<stem>` → `<project>\n<workload>`): see
+/// [`DeployStore::set_compute_workload`].
+pub const STEM_INDEX_PREFIX: &str = "compute-stem/";
+
+/// How long a fresh instance-id claim counts as live even before its workload is written.
+const STEM_CLAIM_GRACE_SECS: u64 = 60;
+
+/// `((project, workload), claimed-at unix seconds)` of a claim index value (`0` when absent: a
+/// claim written before the timestamp existed is never "recent").
+fn claim_owner(v: &[u8]) -> ((&str, &str), u64) {
+    let s = std::str::from_utf8(v).unwrap_or("");
+    let mut it = s.splitn(3, '\n');
+    let p = it.next().unwrap_or("");
+    let w = it.next().unwrap_or("");
+    let at = it.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    ((p, w), at)
+}
+
+/// The refusal for a workload whose replica ids another workload already has. Generic on purpose:
+/// it never names the other workload or its project (a tenant learns nothing about others).
+fn stem_taken(name: &str) -> DeployError {
+    DeployError::Conflict(format!(
+        "compute workload `{name}` cannot be created: its replica ids would equal another \
+         workload's (a `-` join of project, workload and replica collides); pick another name"
+    ))
+}
+
 impl DeployStore {
     /// Build a deploy store over a blob `storage` and a metadata `kv`.
     pub fn new(storage: Arc<dyn Storage>, kv: Arc<dyn KvStore>) -> Self {
@@ -4037,6 +4064,10 @@ impl DeployStore {
             .is_some();
         self.ensure_default_scope_name_free(project, &workload.name, exists)
             .await?;
+        if !exists {
+            self.ensure_instance_stem_free(project, &workload.name)
+                .await?;
+        }
         // Crown-jewel (C2): the compute workload's declared desired-state identity — low-frequency,
         // so frontier-sync it (parallel to a function identity) rather than treat it as a hot pointer.
         self.kv
@@ -4149,6 +4180,19 @@ impl DeployStore {
         if existed {
             // Crown-jewel (C2): destroying a declared workload identity must be durable-past-frontier.
             self.kv.delete_checkpointed(&key).await?;
+            // Release its instance-id claim (only if it is still this workload's).
+            let stem_key = format!(
+                "{STEM_INDEX_PREFIX}{}",
+                crate::compute::compute_instance_stem(project.as_str(), name)
+            );
+            if self
+                .kv
+                .get(&stem_key)
+                .await?
+                .is_some_and(|v| claim_owner(&v).0 == (project.as_str(), name))
+            {
+                self.kv.delete(&stem_key).await?;
+            }
         }
         Ok(existed)
     }
@@ -4571,6 +4615,129 @@ impl DeployStore {
     /// while the default-scope re-home is unfinished, the `default` project gets no NEW site or
     /// compute workload named like an existing project — its bare data-plane scope would be that
     /// project's keyspace. `exists` says whether the resource already exists (an update is fine).
+    /// The import/sync counterpart of the instance-id guard in
+    /// [`set_compute_workload`](Self::set_compute_workload): every compute workload a KV slice
+    /// writes into `target` that does not exist there yet must pass the same check, since those
+    /// paths write the slice directly. Call it on the vetted slice before writing anything.
+    pub async fn check_imported_compute_workloads(
+        &self,
+        target: ProjectRef<'_>,
+        entries: &[crate::kv::KvDumpEntry],
+    ) -> Result<(), DeployError> {
+        let prefix = crate::compute::workloads_prefix(target.as_str());
+        for e in entries {
+            let Some(name) = e.key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if name.is_empty() || name.contains('/') {
+                continue;
+            }
+            let exists = self
+                .kv
+                .get(&crate::compute::workload_key(target.as_str(), name))
+                .await?
+                .is_some();
+            if !exists {
+                self.ensure_instance_stem_free(target, name).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a NEW workload whose replica ids would equal another workload's
+    /// ([`crate::compute::compute_instance_stem`]): the `-`-joined id keys the cgroup, veth/tap,
+    /// hostname and per-project isolation membership, so two `(project, workload)` pairs sharing a
+    /// stem (`acme`/`prod-web` vs `acme-prod`/`web`, or project `pg`/`shared` vs the `default`
+    /// workload `pg-shared`) would let one tenant's launch or stop act on the other's container.
+    /// Also reserves the derived managed-DB server prefix for the `default` project.
+    pub(crate) async fn ensure_instance_stem_free(
+        &self,
+        project: ProjectRef<'_>,
+        name: &str,
+    ) -> Result<(), DeployError> {
+        let stem = crate::compute::compute_instance_stem(project.as_str(), name);
+        let is_default = project.as_str() == crate::project::DEFAULT_PROJECT;
+        if !is_default && stem.starts_with(crate::compute::DERIVED_MANAGED_DB_PREFIX) {
+            return Err(DeployError::Conflict(format!(
+                "compute workload `{name}` in project `{}` would get instance ids starting with \
+                 `{}`, which is reserved for managed-database servers; pick another name",
+                project.as_str(),
+                crate::compute::DERIVED_MANAGED_DB_PREFIX
+            )));
+        }
+        let mut projects = self.discover_projects().await?;
+        if !projects
+            .iter()
+            .any(|p| p == crate::project::DEFAULT_PROJECT)
+        {
+            projects.push(crate::project::DEFAULT_PROJECT.to_string());
+        }
+        for other in projects {
+            let prefix = crate::compute::workloads_prefix(&other);
+            for key in self.kv.list_prefix(&prefix).await? {
+                let other_name = &key[prefix.len()..];
+                if other == project.as_str() && other_name == name {
+                    continue;
+                }
+                if crate::compute::compute_instance_stem(&other, other_name) == stem {
+                    return Err(stem_taken(name));
+                }
+            }
+        }
+        self.claim_instance_stem(project, name).await
+    }
+
+    /// Claim `stem`'s index entry (`compute-stem/<stem>` → `<project>\n<workload>`) with a
+    /// compare-and-swap, so two concurrent creates of colliding names cannot both pass the check.
+    /// An entry whose owner no longer exists is reclaimed (a deleted workload, or a refused import
+    /// that claimed but never wrote).
+    async fn claim_instance_stem(
+        &self,
+        project: ProjectRef<'_>,
+        name: &str,
+    ) -> Result<(), DeployError> {
+        let stem = crate::compute::compute_instance_stem(project.as_str(), name);
+        let key = format!("{STEM_INDEX_PREFIX}{stem}");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let me = format!("{}\n{name}\n{now}", project.as_str()).into_bytes();
+        for _ in 0..4 {
+            let current = self.kv.get_fresh(&key).await?;
+            match current {
+                Some(ref v) if claim_owner(v).0 == (project.as_str(), name) => return Ok(()),
+                Some(ref v) => {
+                    let ((p, w), claimed_at) = claim_owner(v);
+                    // A claim is live while its workload exists (a FRESH read) — or while it is
+                    // very recent: a concurrent create that claimed but has not written its
+                    // workload yet must not be taken over.
+                    let recent = now.saturating_sub(claimed_at) < STEM_CLAIM_GRACE_SECS;
+                    let alive = recent
+                        || self
+                            .kv
+                            .get_fresh(&crate::compute::workload_key(p, w))
+                            .await?
+                            .is_some();
+                    if alive {
+                        return Err(stem_taken(name));
+                    }
+                    if self.kv.compare_and_swap(&key, Some(v), me.clone()).await? {
+                        return Ok(());
+                    }
+                }
+                None => {
+                    if self.kv.compare_and_swap(&key, None, me.clone()).await? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(DeployError::Conflict(format!(
+            "compute workload `{name}`: its instance-id claim kept changing under concurrent \
+             writes; retry"
+        )))
+    }
+
     async fn ensure_default_scope_name_free(
         &self,
         project: ProjectRef<'_>,
@@ -10470,6 +10637,137 @@ mod tests {
     fn store() -> DeployStore {
         use crate::kv::MemoryKv;
         DeployStore::new(Arc::new(NullStorage), Arc::new(MemoryKv::new()))
+    }
+
+    #[tokio::test]
+    async fn a_workload_whose_instance_ids_collide_with_another_is_refused() {
+        use crate::compute::{ComputeWorkload, PlacementConstraints};
+        let s = store();
+        let wl = |name: &str| ComputeWorkload {
+            version: crate::SCHEMA_VERSION,
+            name: name.into(),
+            active: "h".into(),
+            replicas: 1,
+            placement: PlacementConstraints::default(),
+            priority: Default::default(),
+        };
+        s.set_compute_workload(ProjectRef::new("acme"), &wl("prod-web"))
+            .await
+            .unwrap();
+        s.set_compute_workload(ProjectRef::DEFAULT, &wl("pg-shared"))
+            .await
+            .unwrap();
+        // `acme-prod`/`web` and `acme`/`prod-web` both derive `acme-prod-web-<n>`.
+        let e = s
+            .set_compute_workload(ProjectRef::new("acme-prod"), &wl("web"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, DeployError::Conflict(_)), "{e}");
+        // Project `pg`'s `shared` would derive the `default` workload `pg-shared`'s ids.
+        assert!(matches!(
+            s.set_compute_workload(ProjectRef::new("pg"), &wl("shared"))
+                .await
+                .unwrap_err(),
+            DeployError::Conflict(_)
+        ));
+        // ...and the other way round.
+        s.set_compute_workload(ProjectRef::new("ops"), &wl("cache"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            s.set_compute_workload(ProjectRef::DEFAULT, &wl("ops-cache"))
+                .await
+                .unwrap_err(),
+            DeployError::Conflict(_)
+        ));
+        // A tenant can never take a managed-DB server's ids.
+        assert!(matches!(
+            s.set_compute_workload(ProjectRef::new("bramp"), &wl("db-abc"))
+                .await
+                .unwrap_err(),
+            DeployError::Conflict(_)
+        ));
+        s.set_compute_workload(ProjectRef::DEFAULT, &wl("bramp-db-abc"))
+            .await
+            .unwrap();
+        // The import/sync paths run the same check over the slice they write.
+        let slice = |name: &str| crate::kv::KvDumpEntry {
+            key: crate::compute::workload_key("acme-prod", name),
+            value: b"{}".to_vec(),
+            version: 1,
+        };
+        assert!(matches!(
+            s.check_imported_compute_workloads(ProjectRef::new("acme-prod"), &[slice("web")])
+                .await
+                .unwrap_err(),
+            DeployError::Conflict(_)
+        ));
+        s.check_imported_compute_workloads(ProjectRef::new("acme-prod"), &[slice("api")])
+            .await
+            .unwrap();
+        // The refusal names neither the other workload nor its project.
+        let msg = s
+            .set_compute_workload(ProjectRef::new("acme-prod"), &wl("web"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !msg.contains("prod-web") && !msg.contains("`acme`"),
+            "{msg}"
+        );
+        // The claim index: a stale claim (owner gone) is reclaimed; a live one refuses even when
+        // the scan cannot see the other workload yet (a concurrent create that claimed first).
+        s.kv.put("compute-stem/zz-q", b"gone\nx".to_vec())
+            .await
+            .unwrap();
+        s.set_compute_workload(ProjectRef::new("zz"), &wl("q"))
+            .await
+            .unwrap();
+        s.kv.put("compute-stem/yy-r", b"other\nworkload".to_vec())
+            .await
+            .unwrap();
+        s.kv.put(
+            &crate::compute::workload_key("other", "workload"),
+            serde_json::to_vec(&wl("workload")).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            s.set_compute_workload(ProjectRef::new("yy"), &wl("r"))
+                .await
+                .unwrap_err(),
+            DeployError::Conflict(_)
+        ));
+        // A very recent claim whose workload is not written yet (a concurrent create in flight)
+        // is live, not stale.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        s.kv.put(
+            "compute-stem/xx-s",
+            format!("racer\ninflight\n{now}").into_bytes(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            s.set_compute_workload(ProjectRef::new("xx"), &wl("s"))
+                .await
+                .unwrap_err(),
+            DeployError::Conflict(_)
+        ));
+        // Deleting a workload releases its claim.
+        s.delete_compute_workload(ProjectRef::new("zz"), "q")
+            .await
+            .unwrap();
+        assert!(s.kv.get("compute-stem/zz-q").await.unwrap().is_none());
+        // Updating an existing workload, and distinct stems, still work.
+        s.set_compute_workload(ProjectRef::new("acme"), &wl("prod-web"))
+            .await
+            .unwrap();
+        s.set_compute_workload(ProjectRef::new("acme"), &wl("prod"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

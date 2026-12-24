@@ -87,7 +87,12 @@ async-trait = { workspace = true, optional = true }
 # `+ time` for the health-probe connect timeout (workspace tokio omits it);
 # `+ net`/`rt` for the `build` feature's SSRF-screening DNS resolver
 # (`tokio::net::lookup_host`, which resolves on the runtime's blocking pool).
-tokio = { workspace = true, optional = true, features = ["time", "net", "rt"] }
+tokio = { workspace = true, optional = true, features = [
+  "time",
+  "net",
+  "rt",
+  "sync",
+] }
 futures = { workspace = true, optional = true }
 
 # `embedded` feature (the in-process rust-vmm VMM) — Linux/KVM only.

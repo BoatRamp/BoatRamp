@@ -63,6 +63,8 @@ pub mod device_manager;
 // over the virtqueue bridge. Linux + `embedded` feature; unit-tested via a mock
 // ring + an in-memory backing, the live wiring is the `compute-live` seam.
 pub mod executor;
+/// Per-project L3 isolation on the shared compute bridge (pure ruleset + the node-wide fabric).
+pub mod isolation;
 pub mod net;
 #[cfg(feature = "build")]
 pub mod oci;

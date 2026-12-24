@@ -75,6 +75,16 @@ fn blob_key(hash: &str) -> String {
 /// workloads never share a registry slot / tap), but the bare `<workload>-<replica>`
 /// for `default` (byte-identical to pre-v0.3.12). Delegates to the host-tested
 /// [`compute_instance_id`].
+/// A VM's owner, normalized (an empty project is `default`).
+fn vm_owner(project: &str, workload: &str, replica: u32) -> (String, String, u32) {
+    let project = if project.is_empty() {
+        boatramp_core::project::DEFAULT_PROJECT
+    } else {
+        project
+    };
+    (project.to_string(), workload.to_string(), replica)
+}
+
 fn vm_id(project: &str, workload: &str, replica: u32) -> String {
     compute_instance_id(project, workload, replica)
 }
@@ -204,6 +214,9 @@ struct RunningVm {
     ip: std::net::Ipv4Addr,
     /// The host tap (torn down on stop / snapshot, re-created on restore).
     tap: TapNetwork,
+    /// The `(project, workload, replica)` this VM runs: `stop`/`snapshot` act on it only for that
+    /// owner (two pairs whose instance ids coincide never act on each other's VM).
+    owner: (String, String, u32),
 }
 
 /// The embedded VMM compute backend. Each replica runs as a **jailed subprocess**
@@ -234,7 +247,13 @@ pub struct EmbeddedVmmBackend {
     /// would otherwise stream into the same `.tmp` at once. These serialize same-content stagers
     /// so exactly one streams and the rest reuse the published blob (see [`ContentStageLocks`]).
     stage_locks: ContentStageLocks,
+    /// The per-project L3 isolation table on the shared bridge, shared with the co-located
+    /// native container backend (`with_isolation_fabric`); every tap joins it before the bridge.
+    isolation: crate::isolation::IsolationFabric,
 }
+
+/// This backend's owner name in the shared [`crate::isolation::IsolationFabric`].
+const ISOLATION_OWNER: &str = "vmm-embedded";
 
 impl EmbeddedVmmBackend {
     /// Build an embedded VMM backend: stage blobs from `storage` under `data_dir`,
@@ -252,7 +271,12 @@ impl EmbeddedVmmBackend {
         verifier: Arc<dyn crate::KernelVerifier>,
     ) -> Result<Self, BackendError> {
         let pool = IpPool::new(subnet).map_err(|e| BackendError::Other(e.to_string()))?;
+        // The embedded VMM always runs anti-spoofed taps (nftables required), so its guests
+        // always sit inside the isolation table.
+        let isolation = crate::isolation::IsolationFabric::new(subnet, pool.gateway());
+        isolation.register(ISOLATION_OWNER, crate::isolation::VM_PORTS);
         Ok(Self {
+            isolation,
             storage,
             self_exe,
             data_dir,
@@ -275,6 +299,51 @@ impl EmbeddedVmmBackend {
     pub fn with_ip_authority(mut self, authority: IpAuthority) -> Self {
         self.ipam = authority;
         self
+    }
+
+    /// Share ONE isolation table with the other backends on this bridge (the node builds one
+    /// [`crate::isolation::IsolationFabric`] per bridge and injects it into each).
+    #[must_use]
+    pub fn with_isolation_fabric(mut self, fabric: crate::isolation::IsolationFabric) -> Self {
+        fabric.register(ISOLATION_OWNER, crate::isolation::VM_PORTS);
+        self.isolation = fabric;
+        self
+    }
+
+    /// Remove a tap left behind under this replica's own name (a stop whose best-effort teardown
+    /// failed) so the relaunch is not refused forever. Only when no running VM holds the id; the
+    /// caller has already been admitted, so the port is not another project's guest.
+    async fn clear_own_leftover_tap(&self, id: &str) {
+        if self.running.lock().expect("running mutex").contains_key(id) {
+            return;
+        }
+        let tap = TapNetwork::for_vm(id, &self.bridge);
+        if !Path::new("/sys/class/net").join(&tap.tap_name).exists() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for cmd in tap.teardown_commands() {
+                let _ = run_host_command(&cmd);
+            }
+        })
+        .await;
+    }
+
+    /// Admit VM `id` of `project` into the isolation table before its tap joins the bridge.
+    async fn admit_isolation(&self, project: &str, id: &str) -> Result<(), BackendError> {
+        let project = if project.is_empty() {
+            boatramp_core::project::DEFAULT_PROJECT
+        } else {
+            project
+        };
+        self.isolation
+            .admit(
+                ISOLATION_OWNER,
+                &TapNetwork::for_vm(id, &self.bridge).tap_name,
+                project,
+            )
+            .await
+            .map_err(|e| BackendError::Launch(format!("per-project isolation: {e}")))
     }
 
     /// Fetch blob `hash` to `<data_dir>/compute/<subdir>/<hash><ext>` (streamed;
@@ -450,6 +519,31 @@ fn list_net_ifaces() -> Vec<String> {
 /// call off the async runtime.
 #[cfg(target_os = "linux")]
 fn spawn_worker(
+    self_exe: &Path,
+    cfg: &WorkerConfig,
+    tap: &TapNetwork,
+    restore_file: Option<File>,
+) -> Result<Child, String> {
+    // A tap of this name already exists: it is another (live) VM's — never set it up or tear it
+    // down from here. Otherwise every failure past this point removes the tap this call created,
+    // so a caller never has to (and never tears down a tap it did not create).
+    if Path::new("/sys/class/net").join(&tap.tap_name).exists() {
+        return Err(format!(
+            "tap {} already exists (another VM's); refusing to launch on it",
+            tap.tap_name
+        ));
+    }
+    let spawned = spawn_worker_on_new_tap(self_exe, cfg, tap, restore_file);
+    if spawned.is_err() {
+        for cmd in tap.teardown_commands() {
+            let _ = run_host_command(&cmd);
+        }
+    }
+    spawned
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_worker_on_new_tap(
     self_exe: &Path,
     cfg: &WorkerConfig,
     tap: &TapNetwork,
@@ -931,6 +1025,28 @@ impl ComputeBackend for EmbeddedVmmBackend {
         })
     }
 
+    async fn sync_isolation(
+        &self,
+        view: &boatramp_core::compute::IsolationView,
+    ) -> Result<(), BackendError> {
+        let default = boatramp_core::project::DEFAULT_PROJECT;
+        let mut membership = crate::isolation::OwnerMembership::default();
+        for (project, workload, replica) in &view.members {
+            let project = if project.is_empty() {
+                default
+            } else {
+                project.as_str()
+            };
+            let port =
+                TapNetwork::for_vm(&vm_id(project, workload, *replica), &self.bridge).tap_name;
+            membership.insert_member(port, project.to_string());
+        }
+        self.isolation
+            .sync(ISOLATION_OWNER, membership)
+            .await
+            .map_err(|e| BackendError::Other(format!("per-project isolation: {e}")))
+    }
+
     async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
         let (rootfs_path, kernel_path) = match &req.artifact {
             Artifact::VmImages {
@@ -945,6 +1061,9 @@ impl ComputeBackend for EmbeddedVmmBackend {
         };
 
         let id = vm_id(&req.project, &req.workload, req.replica);
+        // Inside the per-project L3 wall before the tap exists (fail closed).
+        self.admit_isolation(&req.project, &id).await?;
+        self.clear_own_leftover_tap(&id).await;
         let ip = self
             .ipam
             .allocate()
@@ -1002,10 +1121,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
         let mut child = match spawned {
             Ok(child) => child,
             Err(err) => {
-                // Roll back the tap + the allocated IP.
-                for cmd in tap.teardown_commands() {
-                    let _ = run_host_command(&cmd);
-                }
+                // Roll back the allocated IP (`spawn_worker` removed any tap it created).
                 self.ipam.release(ip);
                 return Err(BackendError::Launch(err));
             }
@@ -1020,6 +1136,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
                 cfg,
                 ip,
                 tap,
+                owner: vm_owner(&req.project, &req.workload, req.replica),
             },
         );
 
@@ -1036,7 +1153,17 @@ impl ComputeBackend for EmbeddedVmmBackend {
 
     async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
         let id = vm_id(&handle.project, &handle.workload, handle.replica);
-        let running = self.running.lock().expect("running mutex").remove(&id);
+        let running = {
+            let mut map = self.running.lock().expect("running mutex");
+            if map.get(&id).is_some_and(|vm| {
+                vm.owner != vm_owner(&handle.project, &handle.workload, handle.replica)
+            }) {
+                return Err(BackendError::Stop(format!(
+                    "VM {id} belongs to another workload; refusing to stop it"
+                )));
+            }
+            map.remove(&id)
+        };
         let Some(mut running) = running else {
             return Ok(()); // already stopped / never launched — idempotent
         };
@@ -1049,6 +1176,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
             for cmd in running.tap.teardown_commands() {
                 let _ = run_host_command(&cmd);
             }
+            crate::isolation::flush_conntrack(running.ip);
             running.ip
         })
         .await
@@ -1081,7 +1209,17 @@ impl ComputeBackend for EmbeddedVmmBackend {
             BackendError::Other(format!("bad handle ref {:?}", handle.backend_ref))
         })?;
         let id = vm_id(&handle.project, &handle.workload, handle.replica);
-        let running = self.running.lock().expect("running mutex").remove(&id);
+        let running = {
+            let mut map = self.running.lock().expect("running mutex");
+            if map.get(&id).is_some_and(|vm| {
+                vm.owner != vm_owner(&handle.project, &handle.workload, handle.replica)
+            }) {
+                return Err(BackendError::Other(format!(
+                    "VM {id} belongs to another workload; refusing to snapshot it"
+                )));
+            }
+            map.remove(&id)
+        };
         let Some(running) = running else {
             return Ok(None); // not running — nothing to snapshot
         };
@@ -1184,6 +1322,9 @@ impl ComputeBackend for EmbeddedVmmBackend {
             .parse()
             .map_err(|e| BackendError::Other(format!("bad snapshot ip {ip}: {e}")))?;
         let id = vm_id(&snapshot.project, &snapshot.workload, snapshot.replica);
+        // Inside the per-project L3 wall before the tap exists (fail closed).
+        self.admit_isolation(&snapshot.project, &id).await?;
+        self.clear_own_leftover_tap(&id).await;
         let snap_path = format!("{stem}.snap");
         let cfg_path = format!("{stem}.cfg");
 
@@ -1212,9 +1353,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
         let mut child = match spawned {
             Ok(child) => child,
             Err(err) => {
-                for cmd in tap.teardown_commands() {
-                    let _ = run_host_command(&cmd);
-                }
+                // `spawn_worker` removed any tap it created.
                 self.ipam.release(addr);
                 return Err(BackendError::Launch(err));
             }
@@ -1229,6 +1368,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
                 cfg,
                 ip: addr,
                 tap,
+                owner: vm_owner(&snapshot.project, &snapshot.workload, snapshot.replica),
             },
         );
 
