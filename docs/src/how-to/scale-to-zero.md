@@ -27,6 +27,10 @@ and the microVM (or container) stops; the next request restores it from the
 snapshot. A restore is faster than a boot because the guest resumes where it left
 off rather than re-initializing.
 
+The waking request is held until the replica serves (up to 30 seconds). With a
+[readiness probe](./compute.md#expose-an-http-port-readiness) declared, it is held until the
+restored replica passes the probe, so it never reaches an app that isn't answering yet.
+
 ## Waking on another node
 
 A parked workload can wake on a node **other** than the one that parked it when

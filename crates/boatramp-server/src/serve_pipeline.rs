@@ -1487,8 +1487,11 @@ async fn serve_resolved(
                             gateway::record_activity(workload);
                             let mut pool =
                                 compute_endpoints(deploy, compute_project, workload).await;
+                            // An empty pool with a replica parked (scale-to-zero) or STARTING
+                            // (launched, its readiness not confirmed yet) is HELD until a replica
+                            // is ready — never answered `502` while one is about to serve.
                             if pool.is_empty()
-                                && has_parked_replica(deploy, compute_project, workload).await
+                                && has_wakeable_replica(deploy, compute_project, workload).await
                             {
                                 gateway::wake_reconcile();
                                 pool = await_warm(

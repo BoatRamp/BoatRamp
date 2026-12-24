@@ -1545,6 +1545,12 @@ pub(super) async fn put_compute(
     if let Err(reason) = request.spec.validate_ephemeral_mounts() {
         return (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response();
     }
+    // The readiness probe (item 5): it needs a port; its HTTP path is a clean `/…` of visible ASCII
+    // (the probe writes it into a request line — no CR/LF smuggling); its timings are bounded so a
+    // probe can't be made to hammer or stall.
+    if let Err(reason) = request.spec.validate_readiness() {
+        return (StatusCode::BAD_REQUEST, format!("{reason}\n")).into_response();
+    }
     // Two bindings injecting the same env var (several named `blob:<container>` binds without
     // their own `url_env`, say) would leave all but one unreachable — only one value per name
     // reaches the workload. Refused, naming the bindings.

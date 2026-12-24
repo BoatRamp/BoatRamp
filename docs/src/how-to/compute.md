@@ -498,9 +498,9 @@ boatramp compute set mailroom --image acme/mail-consumer:1 --port 0 \
   --bind messaging:deliver --bind blob
 ```
 
-The docker health probe is **container-run-state**, not a port check, so a no-port
-consumer still reports healthy while its process is up — it does not need a listener to
-pass readiness.
+With no port there is nothing to probe, so the replica counts as healthy while its process is
+up — a no-port consumer does not need a listener. (A workload that *does* declare a port must
+be listening on it before it gets traffic; see [Expose an HTTP port](#expose-an-http-port-readiness).)
 
 ## Docker workloads: read-only root, writable root, and volumes
 
@@ -641,6 +641,60 @@ larger per-engine default — **Postgres 60s**, **MySQL 120s** — because a sto
 first boot runs `initdb` before it opens its port. Override it per binding with
 `startup_grace_secs` (or the env var
 `BOATRAMP_HANDLERS_SQL_DB_<NAME>_STARTUP_GRACE_SECS`); omit it for the engine default.
+
+## Expose an HTTP port (readiness)
+
+A workload with a `--port` is routed through the site gateway (`compute: <workload>` on an
+upstream; see [Gateway](./gateway.md)). A replica gets traffic only once it is **ready**:
+
+- **By default**, ready means the backend runs it **and its port accepts connections**. Every
+  backend checks the port — including docker, which used to report a container healthy as soon
+  as its process started, so a container was sent requests during the seconds before its app
+  bound the port (each one a `502`).
+- **With a readiness probe** (`readiness` in the spec, or the `--readiness-*` flags), the probe
+  must pass as well. Point it at a cheap endpoint that answers only when the app can serve:
+
+```sh
+boatramp compute set web --image acme/web:3 --port 8080 \
+  --readiness-http /healthz --readiness-interval-secs 2
+```
+
+```ron
+compute: [
+    (
+        name: "web",
+        spec: (
+            root: image("acme/web:3"),
+            vcpus: 1, mem_mib: 256, port: 8080,
+            readiness: (
+                http: "/healthz",       // GET; a 2xx/3xx answer passes. Omit `http` for a TCP check.
+                interval_secs: 2,       // between probes while not ready (default 2)
+                timeout_secs: 2,        // per probe (default 2)
+                success_threshold: 1,   // consecutive passes before it is ready (default 1)
+            ),
+        ),
+    ),
+],
+```
+
+The probe runs from the node, against the same address the gateway proxies to.
+
+**What changes for clients:**
+
+- **No `502`s while a replica starts.** A request that finds no ready replica, while one is
+  launched and inside its startup grace (or is waking from [scale to zero](./scale-to-zero.md)),
+  is **held** until a replica is ready — up to 30 seconds — instead of failing. A freshly launched
+  replica is probed every `interval_secs`, so held requests are released as soon as the app answers.
+- **A replica that stops answering leaves the pool.** When its probe fails, the gateway stops
+  sending it requests; it returns once the probe passes again. A replica that stays unready past
+  its [startup grace](#startup-grace-slow-starting-images) is restarted, like any unhealthy
+  replica — so probe an endpoint that does not depend on other services being up.
+
+A workload that is genuinely down (no replica, or a failed launch) is not held: requests to it
+still get an immediate `502`. Validation: a probe needs a non-zero `port`; the `http` path starts
+with `/`; `interval_secs` is 1–300, `timeout_secs` 1–60, `success_threshold` 1–20. (This probe is
+unrelated to a managed database's `readiness_gate`, which sets how far a database must be
+provisioned before each surface uses it.)
 
 ## Run a command inside a workload (`compute exec`)
 

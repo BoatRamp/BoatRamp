@@ -1604,22 +1604,57 @@ pub(super) async fn compute_endpoint_regions(
 /// cold start stays invisible to the client.
 pub(super) const COMPUTE_WAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Whether `workload` has a replica parked in the [`Zero`] phase — i.e. there's
-/// something to wake (vs. a genuinely down/undeployed workload, which should just
-/// 502 rather than hold the request).
+/// Whether a request that finds the pool EMPTY should be held rather than answered `502`: a replica
+/// is parked in the [`Zero`] phase (something to wake), or one is STARTING — launched, inside its
+/// startup grace, its readiness not confirmed yet (it binds its port, or its readiness probe passes,
+/// shortly). A workload that is genuinely down (no replica, a failed launch, or a replica past its
+/// grace) is not held, so it still `502`s at once.
 ///
 /// [`Zero`]: boatramp_core::compute::ReplicaPhase::Zero
-pub(super) async fn has_parked_replica(
+pub(super) async fn has_wakeable_replica(
     deploy: &DeployStore,
     project: &str,
     workload: &str,
 ) -> bool {
-    deploy
+    use boatramp_core::compute::{Readiness, ReplicaPhase};
+    let states = deploy
         .list_replica_states(ProjectRef::new(project), workload)
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if states.iter().any(|s| s.phase == ReplicaPhase::Zero) {
+        return true;
+    }
+    let starting: Vec<u64> = states
         .iter()
-        .any(|state| state.phase == boatramp_core::compute::ReplicaPhase::Zero)
+        .filter(|s| {
+            s.phase == ReplicaPhase::Running
+                && !s.healthy
+                && !matches!(s.readiness, Readiness::LaunchFailed { .. })
+        })
+        .filter_map(|s| s.started_at)
+        .collect();
+    if starting.is_empty() {
+        return false;
+    }
+    let grace = startup_grace_secs(deploy, project, workload).await;
+    let now = boatramp_core::time::now_unix();
+    starting.iter().any(|&t| now < t.saturating_add(grace))
+}
+
+/// The workload's active spec's startup grace (seconds), or the generic default if unreadable.
+async fn startup_grace_secs(deploy: &DeployStore, project: &str, workload: &str) -> u64 {
+    let spec = match deploy
+        .get_compute_workload(ProjectRef::new(project), workload)
+        .await
+    {
+        Ok(Some(w)) => deploy.get_compute_spec(&w.active).await.ok().flatten(),
+        _ => None,
+    };
+    u64::from(
+        spec.map_or_else(boatramp_core::compute::default_startup_grace_secs, |s| {
+            s.startup_grace_secs
+        }),
+    )
 }
 
 /// Hold a wake-from-zero request: poll the workload's healthy endpoints until one
@@ -1638,6 +1673,160 @@ pub(super) async fn await_warm(
             return pool;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// How long the TCP readiness probe waits for the peer to drop a freshly accepted connection: a
+/// proxy in front of a port nothing listens on (docker's userland proxy) accepts and then closes at
+/// once, while a real server holds the connection open waiting for a request.
+const TCP_PROBE_HOLD: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The production [`ReadinessProber`](boatramp_core::compute::ReadinessProber): probes a replica's
+/// endpoint — the address the gateway proxies to — from this node. An HTTP probe `GET`s the path and
+/// passes on a `2xx`/`3xx` status line; a TCP probe passes when the peer keeps the connection open
+/// (or speaks first). An HTTPS endpoint is probed at the TCP level (the probe speaks no TLS).
+pub(crate) struct TokioReadinessProber;
+
+#[async_trait::async_trait]
+impl boatramp_core::compute::ReadinessProber for TokioReadinessProber {
+    async fn probe(
+        &self,
+        endpoint: &boatramp_core::compute::Endpoint,
+        probe: &boatramp_core::compute::ReadinessProbe,
+    ) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let timeout = std::time::Duration::from_secs(u64::from(probe.timeout_secs.max(1)));
+        let attempt = async {
+            let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+                .await
+                .ok()?;
+            match probe.http.as_deref() {
+                Some(path) if endpoint.scheme == boatramp_core::compute::Scheme::Http => {
+                    let request = format!(
+                        "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: boatramp-readiness\r\n\
+                         Accept: */*\r\nConnection: close\r\n\r\n",
+                        endpoint.host, endpoint.port
+                    );
+                    stream.write_all(request.as_bytes()).await.ok()?;
+                    // Just the status line, bounded.
+                    let mut head = Vec::with_capacity(64);
+                    let mut byte = [0u8; 1];
+                    while head.len() < 512 && !head.ends_with(b"\r\n") {
+                        if stream.read(&mut byte).await.ok()? == 0 {
+                            break;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let line = String::from_utf8_lossy(&head);
+                    let mut parts = line.split_whitespace();
+                    let proto = parts.next()?;
+                    let status: u16 = parts.next()?.parse().ok()?;
+                    Some(proto.starts_with("HTTP/1.") && (200..400).contains(&status))
+                }
+                _ => {
+                    let mut byte = [0u8; 1];
+                    match tokio::time::timeout(TCP_PROBE_HOLD.min(timeout), stream.read(&mut byte))
+                        .await
+                    {
+                        // Held open (no data yet), or the server spoke first: something listens.
+                        Err(_) | Ok(Ok(1..)) => Some(true),
+                        // Closed or reset straight after the accept: nothing behind it.
+                        Ok(Ok(0) | Err(_)) => Some(false),
+                    }
+                }
+            }
+        };
+        matches!(tokio::time::timeout(timeout, attempt).await, Ok(Some(true)))
+    }
+}
+
+/// One replica the fast readiness watch is probing.
+struct Watched {
+    replica: boatramp_core::compute::AwaitingReadiness,
+    passes: u32,
+    next: std::time::Instant,
+}
+
+/// The fast readiness watch (item 5): replicas the reconcile reported as launched-but-not-ready
+/// ([`ReconcileReport::awaiting_readiness`](boatramp_core::compute::ReconcileReport::awaiting_readiness))
+/// are probed at their probe's own `interval_secs` — far faster than the reconcile tick — and marked
+/// ready ([`mark_replica_ready`](boatramp_core::compute::mark_replica_ready)) after
+/// `success_threshold` consecutive passes, so a request the gateway is holding is released as soon as
+/// the app answers. A watch ends when the replica is marked ready, replaced, or its startup grace runs
+/// out (the reconcile then treats it as a broken launch).
+#[derive(Clone, Default)]
+pub(crate) struct ReadinessWatch {
+    watched: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Watched>>>,
+}
+
+impl ReadinessWatch {
+    fn key(r: &boatramp_core::compute::AwaitingReadiness) -> String {
+        format!(
+            "{}/{}/{}/{}",
+            r.project, r.workload, r.replica, r.backend_ref
+        )
+    }
+
+    /// Start watching the replicas a reconcile pass reported (already-watched ones keep their count).
+    pub(crate) fn track(&self, replicas: Vec<boatramp_core::compute::AwaitingReadiness>) {
+        let Ok(mut watched) = self.watched.lock() else {
+            return;
+        };
+        for replica in replicas {
+            watched.entry(Self::key(&replica)).or_insert(Watched {
+                replica,
+                passes: 0,
+                next: std::time::Instant::now(),
+            });
+        }
+    }
+
+    /// Probe every due replica once; mark the ones that reached their threshold ready.
+    pub(crate) async fn poll(
+        &self,
+        deploy: &DeployStore,
+        prober: &dyn boatramp_core::compute::ReadinessProber,
+    ) {
+        let now = std::time::Instant::now();
+        let now_unix = boatramp_core::time::now_unix();
+        let due: Vec<(String, boatramp_core::compute::AwaitingReadiness)> = {
+            let Ok(mut watched) = self.watched.lock() else {
+                return;
+            };
+            watched.retain(|_, w| w.replica.deadline_unix > now_unix);
+            watched
+                .iter()
+                .filter(|(_, w)| w.next <= now)
+                .map(|(k, w)| (k.clone(), w.replica.clone()))
+                .collect()
+        };
+        for (key, replica) in due {
+            let passed = prober.probe(&replica.endpoint, &replica.probe).await;
+            let ready = {
+                let Ok(mut watched) = self.watched.lock() else {
+                    return;
+                };
+                let Some(w) = watched.get_mut(&key) else {
+                    continue;
+                };
+                w.passes = if passed { w.passes + 1 } else { 0 };
+                w.next = std::time::Instant::now()
+                    + std::time::Duration::from_secs(u64::from(replica.probe.interval_secs.max(1)));
+                w.passes >= replica.probe.success_threshold.max(1)
+            };
+            if ready {
+                match boatramp_core::compute::mark_replica_ready(deploy, &replica).await {
+                    Ok(_) => {
+                        if let Ok(mut watched) = self.watched.lock() {
+                            watched.remove(&key);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, workload = %replica.workload, "readiness watch: could not mark a replica ready")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1694,6 +1883,22 @@ pub fn spawn_compute_reconcile(
         // reconcile of every other workload on the node.
         let pull =
             boatramp_core::compute::PullCoordinator::new(std::sync::Arc::new(TokioPullSpawner));
+        // Readiness probes (item 5): the reconcile probes each replica with a declared probe on
+        // every tick, and hands the launched-but-not-ready ones to the fast watch below.
+        let prober: &dyn boatramp_core::compute::ReadinessProber = &TokioReadinessProber;
+        let watch = ReadinessWatch::default();
+        {
+            let (watch, deploy, is_leader) = (watch.clone(), deploy.clone(), is_leader.clone());
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_millis(250));
+                loop {
+                    every.tick().await;
+                    if is_leader() {
+                        watch.poll(&deploy, &TokioReadinessProber).await;
+                    }
+                }
+            });
+        }
         let mut interval = tokio::time::interval(tick);
         loop {
             // Periodic convergence, or an immediate wake-from-zero nudge from the
@@ -1717,25 +1922,36 @@ pub fn spawn_compute_reconcile(
                 snapshot_store.as_deref(),
                 tuning,
                 Some(&pull),
+                Some(prober),
             )
             .await
             {
-                Ok(report) if !report.errors.is_empty() => tracing::warn!(
-                    launched = report.launched,
-                    stopped = report.stopped,
-                    errors = ?report.errors,
-                    "compute reconcile: partial",
-                ),
-                Ok(report) if report.launched + report.stopped > 0 => tracing::info!(
-                    launched = report.launched,
-                    stopped = report.stopped,
-                    "compute reconcile",
-                ),
-                Ok(_) => {}
+                Ok(report) => {
+                    watch.track(report.awaiting_readiness.clone());
+                    log_reconcile(&report);
+                }
                 Err(err) => tracing::warn!(%err, "compute reconcile tick failed"),
             }
         }
     })
+}
+
+/// Log one reconcile pass's outcome.
+fn log_reconcile(report: &boatramp_core::compute::ReconcileReport) {
+    if !report.errors.is_empty() {
+        tracing::warn!(
+            launched = report.launched,
+            stopped = report.stopped,
+            errors = ?report.errors,
+            "compute reconcile: partial",
+        );
+    } else if report.launched + report.stopped > 0 {
+        tracing::info!(
+            launched = report.launched,
+            stopped = report.stopped,
+            "compute reconcile",
+        );
+    }
 }
 
 /// Whether a request can be safely retried against another backend: a body-less

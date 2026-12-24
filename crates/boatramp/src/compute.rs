@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use boatramp_core::compute::{
     BindingKind, ComputeBinding, ComputeSpec, EphemeralMount, IsolationRequirement,
-    PlacementConstraints, PullPolicy as SpecPullPolicy, RestartPolicy, RootSource,
+    PlacementConstraints, PullPolicy as SpecPullPolicy, ReadinessProbe, RestartPolicy, RootSource,
 };
 use clap::Subcommand;
 use serde::Serialize;
@@ -137,6 +137,8 @@ enum ComputeCommand {
         /// it isn't killed mid-init. Omit for the default (30).
         #[arg(long)]
         startup_grace_secs: Option<u32>,
+        #[command(flatten)]
+        readiness: ReadinessArgs,
         /// Allow a writable root filesystem (honored only under the single-tenant
         /// posture; the hardened read-only root is the default). Prefer a persistent
         /// volume for app writes.
@@ -312,6 +314,8 @@ enum ComputeCommand {
         /// default (30).
         #[arg(long)]
         startup_grace_secs: Option<u32>,
+        #[command(flatten)]
+        readiness: ReadinessArgs,
         /// Allow a writable root filesystem (single-tenant posture only; the
         /// hardened read-only root is the default). Prefer a persistent volume.
         #[arg(long)]
@@ -1343,6 +1347,7 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
             restart,
             scale_to_zero,
             startup_grace_secs,
+            readiness,
             writable_root,
             cap_add,
             user,
@@ -1400,6 +1405,7 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
                 restart,
                 scale_to_zero,
                 startup_grace_secs,
+                readiness.probe()?,
                 writable_root,
                 cap_add,
                 user,
@@ -1458,6 +1464,7 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
             restart,
             scale_to_zero,
             startup_grace_secs,
+            readiness,
             writable_root,
             cap_add,
             user,
@@ -1511,6 +1518,7 @@ pub async fn run(args: ComputeArgs, config: &ProjectConfig) -> Result<ComputeOut
                 restart,
                 scale_to_zero,
                 startup_grace_secs,
+                readiness.probe()?,
                 writable_root,
                 cap_add,
                 user,
@@ -2243,6 +2251,67 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// The readiness-probe flags shared by `compute set` and `compute build` (see
+/// [`ReadinessProbe`]): a replica receives gateway traffic only once its probe passes.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct ReadinessArgs {
+    /// Readiness probe: `GET` this path (e.g. `/healthz`) on the workload's port; a `2xx`/`3xx`
+    /// answer passes. A replica receives traffic only once it passes, and requests that arrive while
+    /// it starts are held, not answered `502`.
+    #[arg(
+        long = "readiness-http",
+        value_name = "PATH",
+        conflicts_with = "readiness_tcp"
+    )]
+    readiness_http: Option<String>,
+    /// Readiness probe: a TCP connect to the workload's port (the app must hold the connection
+    /// open). See `--readiness-http`.
+    #[arg(long = "readiness-tcp")]
+    readiness_tcp: bool,
+    /// Seconds between probes of a replica that is not ready yet (default 2).
+    #[arg(long = "readiness-interval-secs", value_name = "SECS")]
+    readiness_interval_secs: Option<u32>,
+    /// Seconds one probe may take (default 2).
+    #[arg(long = "readiness-timeout-secs", value_name = "SECS")]
+    readiness_timeout_secs: Option<u32>,
+    /// Consecutive passing probes needed before a replica is marked ready (default 1).
+    #[arg(long = "readiness-success-threshold", value_name = "N")]
+    readiness_success_threshold: Option<u32>,
+}
+
+impl ReadinessArgs {
+    /// The probe these flags describe, `None` when no probe is requested. A timing flag without
+    /// `--readiness-http`/`--readiness-tcp` is refused (it would silently do nothing).
+    fn probe(&self) -> Result<Option<ReadinessProbe>> {
+        let mut probe = match (&self.readiness_http, self.readiness_tcp) {
+            (Some(path), _) => ReadinessProbe::http(path.clone()),
+            (None, true) => ReadinessProbe::tcp(),
+            (None, false) => {
+                if self.readiness_interval_secs.is_some()
+                    || self.readiness_timeout_secs.is_some()
+                    || self.readiness_success_threshold.is_some()
+                {
+                    return Err(Error::Args(
+                        "a --readiness-* timing flag needs --readiness-http <PATH> or --readiness-tcp"
+                            .to_string(),
+                    ));
+                }
+                return Ok(None);
+            }
+        };
+        if let Some(secs) = self.readiness_interval_secs {
+            probe = probe.interval_secs(secs);
+        }
+        if let Some(secs) = self.readiness_timeout_secs {
+            probe = probe.timeout_secs(secs);
+        }
+        if let Some(n) = self.readiness_success_threshold {
+            probe = probe.success_threshold(n);
+        }
+        Ok(Some(probe))
+    }
+}
+
 /// Assemble a [`ComputeSpec`] from CLI fields (parsing `K=V` env pairs).
 #[allow(clippy::too_many_arguments)]
 fn build_spec(
@@ -2256,6 +2325,7 @@ fn build_spec(
     restart: Restart,
     scale_to_zero: bool,
     startup_grace_secs: Option<u32>,
+    readiness: Option<ReadinessProbe>,
     writable_root: bool,
     cap_add: Vec<String>,
     user: Option<String>,
@@ -2274,7 +2344,11 @@ fn build_spec(
             .ok_or_else(|| Error::BadEnv(pair.clone()))?;
         env_map.insert(k.to_string(), v.to_string());
     }
-    let spec = ComputeSpec::builder(root, vcpus, mem_mib, port)
+    let mut builder = ComputeSpec::builder(root, vcpus, mem_mib, port);
+    if let Some(probe) = readiness {
+        builder = builder.readiness(probe);
+    }
+    let spec = builder
         .kernel(kernel)
         .entrypoint(entrypoint)
         .env(env_map)
@@ -2299,6 +2373,8 @@ fn build_spec(
     // Fail-fast on a bad ephemeral mount set (bad size/path/duplicate) BEFORE the request
     // leaves the host — the same pure rule the server enforces authoritatively.
     spec.validate_ephemeral_mounts().map_err(Error::Args)?;
+    // …on a malformed readiness probe (no port, a bad path, out-of-range timings)…
+    spec.validate_readiness().map_err(Error::Args)?;
     // …and on bindings that would inject the same env var (one would be unreachable).
     spec.validate_binding_env().map_err(Error::Args)?;
     Ok(spec)
@@ -2839,6 +2915,63 @@ mod tests {
         ));
     }
 
+    /// `--readiness-http` / `--readiness-tcp` + the timing flags build the probe; a timing flag alone
+    /// is refused; no flag ⇒ no probe.
+    #[test]
+    fn readiness_flags_build_the_probe() {
+        let args = |http: Option<&str>, tcp: bool, interval: Option<u32>| ReadinessArgs {
+            readiness_http: http.map(String::from),
+            readiness_tcp: tcp,
+            readiness_interval_secs: interval,
+            ..Default::default()
+        };
+        assert_eq!(args(None, false, None).probe().unwrap(), None);
+        assert_eq!(
+            args(Some("/healthz"), false, Some(5)).probe().unwrap(),
+            Some(ReadinessProbe::http("/healthz").interval_secs(5))
+        );
+        assert_eq!(
+            args(None, true, None).probe().unwrap(),
+            Some(ReadinessProbe::tcp())
+        );
+        assert!(
+            args(None, false, Some(5)).probe().is_err(),
+            "a timing flag alone"
+        );
+        // Parsed from the command line, and conflicting kinds refused.
+        let cli = crate::Cli::try_parse_from([
+            "boatramp",
+            "compute",
+            "set",
+            "web",
+            "--image",
+            "nginx",
+            "--port",
+            "80",
+            "--readiness-http",
+            "/healthz",
+            "--readiness-success-threshold",
+            "2",
+        ]);
+        assert!(cli.is_ok(), "{:?}", cli.err());
+        assert!(
+            crate::Cli::try_parse_from([
+                "boatramp",
+                "compute",
+                "set",
+                "web",
+                "--image",
+                "nginx",
+                "--port",
+                "80",
+                "--readiness-http",
+                "/healthz",
+                "--readiness-tcp",
+            ])
+            .is_err()
+        );
+    }
+
     #[test]
     fn compute_set_startup_grace_parses_and_defaults() {
         // `--startup-grace-secs 45` parses into the field and flows into the spec.
@@ -2886,6 +3019,7 @@ mod tests {
             Restart::Always,
             false,
             Some(45),
+            None,
             false,
             vec![],
             None,
@@ -2909,6 +3043,7 @@ mod tests {
             vec![],
             Restart::Always,
             false,
+            None,
             None,
             false,
             vec![],

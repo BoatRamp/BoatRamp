@@ -97,6 +97,12 @@ boatramp gateway upstream add api \
   --site my-site
 ```
 
+These checks cover an upstream's listed backends. A **compute** upstream (`compute:
+<workload>`) is health-checked by the workload itself: a replica gets traffic only once it is
+ready (its port accepts, and its `readiness` probe passes when one is declared), and requests
+arriving while it starts are held rather than failed. Configure that on the workload — see
+[Expose an HTTP port](./compute.md#expose-an-http-port-readiness).
+
 ## Rewrite the forwarded request
 
 On an upstream, control the `Host` header sent to the backend, strip a path prefix,

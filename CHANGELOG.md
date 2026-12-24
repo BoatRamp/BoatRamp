@@ -14,6 +14,11 @@ versions.
 - **`boatramp-core`:** `secret_store::SecretError` gains `EmptyValue` and is now
   `#[non_exhaustive]` (match it with a wildcard arm).
 
+- **`boatramp-core`:** `compute::reconcile_once` takes a trailing
+  `prober: Option<&dyn ReadinessProber>` (pass `None` to keep the old behaviour; a workload that
+  declares a readiness probe is then never marked ready by it), and `ReconcileReport` gains
+  `awaiting_readiness`.
+
 - **Guest WIT:** `boatramp:handlers` `0.17.0` adds `tenancy.current-principal-issuer()`. The change
   is append-only: already-deployed guests keep working, and a guest that imports it requires a
   0.17-capable host.
@@ -132,6 +137,17 @@ versions.
 - **`boatramp-core`: `CertStore::delete`**, with a no-op default (so existing implementors still
   compile); `KvCertStore` removes the record.
 
+- **Compute readiness probes (`readiness` on a compute spec).** A replica receives gateway traffic
+  only once it is ready, and requests that arrive while it starts are **held** instead of answered
+  `502`. Declare `readiness: (http: "/healthz")` (a `GET` that must answer `2xx`/`3xx`), or omit
+  `http` for a TCP connect probe; `interval_secs`, `timeout_secs` and `success_threshold` tune it.
+  The probe runs from the node against the address the gateway proxies to. A freshly launched or
+  woken replica is probed every `interval_secs`, so held requests are released as soon as the app
+  answers; a replica whose probe fails leaves the pool until it passes again. CLI:
+  `compute set`/`compute build --readiness-http PATH | --readiness-tcp`, plus
+  `--readiness-interval-secs`, `--readiness-timeout-secs` and `--readiness-success-threshold`. The
+  field is additive and absent from the spec's content hash when unset.
+
 ### Changed
 
 - **`function init --lang rust|js` scaffolds an SDK project** (`boatramp-sdk` / `@boatramp/sdk`
@@ -186,6 +202,15 @@ versions.
   exist yet is fine: the publish claims it).
 
 ### Fixed
+
+- **No more `502`s while a docker workload starts.** The docker backend reported a container
+  healthy as soon as its process was running, so the gateway sent it requests during the seconds
+  before the app bound its port (a ~50 s window of `502`s at every (re)start was observed). Its
+  health now also requires the port to accept, checked at the address the gateway dials (and
+  robust to docker's userland proxy, which accepts on a published port even when nothing listens
+  behind it), like the other backends. And a request that finds no ready replica while one is
+  starting (launched and inside its startup grace) is now held until a replica is ready (up to
+  30 s), as a scale-to-zero wake already was; a workload that is genuinely down still `502`s at once.
 
 - **On-demand TLS certificates are renewed.** A certificate the on-demand engine issued was never
   checked again once cached, so it ran out after ~90 days. A renewal sweep now re-checks every

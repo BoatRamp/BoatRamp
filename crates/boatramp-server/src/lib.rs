@@ -292,7 +292,7 @@ mod proxy;
 pub use proxy::spawn_compute_reconcile;
 pub(crate) use proxy::{
     COMPUTE_WAKE_TIMEOUT, await_warm, compute_endpoint_regions, compute_endpoints,
-    dispatch_gateway, has_parked_replica, proxy,
+    dispatch_gateway, has_wakeable_replica, proxy,
 };
 mod splice;
 // The unified serving front door: TLS + plaintext accept loops that drive every
@@ -6059,33 +6059,176 @@ mod tests {
         observed_state_in("default", workload, "10.0.0.2", healthy, phase)
     }
 
+    /// The empty-pool HOLD decision: a parked (Zero) replica is wakeable; a STARTING one (launched,
+    /// not ready yet, inside its startup grace — item 5) is held for; a serving, a long-unready, or a
+    /// launch-failed replica is not (a genuinely down workload still `502`s at once).
     #[tokio::test]
-    async fn has_parked_replica_detects_a_zeroed_replica() {
-        use boatramp_core::compute::ReplicaPhase;
+    async fn has_wakeable_replica_holds_for_a_parked_or_starting_replica_only() {
+        use boatramp_core::compute::{Readiness, ReplicaPhase};
         let storage = Arc::new(MemStorage::default());
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         let deploy = DeployStore::new(storage, kv);
+        let set = |state: boatramp_core::compute::ObservedInstance| {
+            let deploy = deploy.clone();
+            async move {
+                deploy
+                    .set_replica_state(ProjectRef::DEFAULT, &state)
+                    .await
+                    .unwrap();
+            }
+        };
 
         // Nothing → false.
-        assert!(!has_parked_replica(&deploy, "default", "w").await);
-        // A running replica → false (it's serving, not parked).
-        deploy
-            .set_replica_state(
-                ProjectRef::DEFAULT,
-                &observed_state("w", true, ReplicaPhase::Running),
-            )
-            .await
-            .unwrap();
-        assert!(!has_parked_replica(&deploy, "default", "w").await);
+        assert!(!has_wakeable_replica(&deploy, "default", "w").await);
+        // A serving replica → false (nothing to wait for).
+        set(observed_state("w", true, ReplicaPhase::Running)).await;
+        assert!(!has_wakeable_replica(&deploy, "default", "w").await);
+        // Launched just now, not ready yet → true (it is about to serve).
+        let now = boatramp_core::time::now_unix();
+        let mut starting = observed_state("w", false, ReplicaPhase::Running);
+        starting.started_at = Some(now);
+        set(starting.clone()).await;
+        assert!(has_wakeable_replica(&deploy, "default", "w").await);
+        // Unready long past the (default 30 s) grace → false (down, not starting).
+        let mut stuck = starting.clone();
+        stuck.started_at = Some(now - 3_600);
+        set(stuck).await;
+        assert!(!has_wakeable_replica(&deploy, "default", "w").await);
+        // A failed launch → false.
+        let mut failed = starting;
+        failed.readiness = Readiness::LaunchFailed {
+            reason: "boom".into(),
+        };
+        set(failed).await;
+        assert!(!has_wakeable_replica(&deploy, "default", "w").await);
         // A parked (Zero) replica → true (wakeable).
+        set(observed_state("w", false, ReplicaPhase::Zero)).await;
+        assert!(has_wakeable_replica(&deploy, "default", "w").await);
+    }
+
+    /// The production readiness prober against real sockets: an HTTP probe passes on `200` and
+    /// fails on `503`; a TCP probe passes when the peer holds the connection open, and fails when the
+    /// peer accepts and drops it at once (docker's userland proxy with nothing listening behind it) or
+    /// nothing listens at all.
+    #[tokio::test]
+    async fn the_readiness_prober_tells_listening_from_not() {
+        use boatramp_core::compute::{Endpoint, ReadinessProbe, ReadinessProber, Scheme};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn serve(status: &'static str) -> u16 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                        )
+                        .await;
+                }
+            });
+            port
+        }
+        let ep = |port| Endpoint::new(Scheme::Http, "127.0.0.1".into(), port);
+        let prober = crate::proxy::TokioReadinessProber;
+        let ok = serve("200 OK").await;
+        let down = serve("503 Service Unavailable").await;
+        assert!(
+            prober
+                .probe(&ep(ok), &ReadinessProbe::http("/healthz"))
+                .await
+        );
+        assert!(
+            !prober
+                .probe(&ep(down), &ReadinessProbe::http("/healthz"))
+                .await
+        );
+        // TCP: a server holding the connection open passes.
+        assert!(prober.probe(&ep(ok), &ReadinessProbe::tcp()).await);
+        // TCP: accepted then dropped at once (a proxy with nothing behind it) fails.
+        let dropper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_port = dropper.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = dropper.accept().await {
+                drop(s);
+            }
+        });
+        assert!(!prober.probe(&ep(drop_port), &ReadinessProbe::tcp()).await);
+        // Nothing listening fails.
+        let unused = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(!prober.probe(&ep(unused), &ReadinessProbe::tcp()).await);
+        assert!(
+            !prober
+                .probe(&ep(unused), &ReadinessProbe::http("/healthz"))
+                .await
+        );
+    }
+
+    /// The fast readiness watch counts CONSECUTIVE passes: a replica is marked ready only after
+    /// `success_threshold` of them in a row (a failure resets the count), then the watch ends.
+    #[tokio::test]
+    async fn the_readiness_watch_marks_ready_after_consecutive_passes() {
+        use boatramp_core::compute::{Endpoint, ReadinessProbe, ReadinessProber, ReplicaPhase};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Flip(AtomicBool);
+        #[async_trait::async_trait]
+        impl ReadinessProber for Flip {
+            async fn probe(&self, _: &Endpoint, _: &ReadinessProbe) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let storage = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let deploy = DeployStore::new(storage, kv);
+        let mut state = observed_state("w", false, ReplicaPhase::Running);
+        state.started_at = Some(boatramp_core::time::now_unix());
         deploy
-            .set_replica_state(
-                ProjectRef::DEFAULT,
-                &observed_state("w", false, ReplicaPhase::Zero),
-            )
+            .set_replica_state(ProjectRef::DEFAULT, &state)
             .await
             .unwrap();
-        assert!(has_parked_replica(&deploy, "default", "w").await);
+        let mut spec = boatramp_core::compute::ComputeSpec::builder(
+            boatramp_core::compute::RootSource::Image("x".into()),
+            1,
+            64,
+            80,
+        )
+        .readiness(ReadinessProbe::tcp().interval_secs(1).success_threshold(2))
+        .build();
+        spec.startup_grace_secs = 600;
+        let watch_entry = boatramp_core::compute::awaiting_readiness_for("default", &state, &spec)
+            .expect("watched");
+        let healthy = || {
+            let deploy = deploy.clone();
+            async move {
+                deploy
+                    .list_replica_states(ProjectRef::DEFAULT, "w")
+                    .await
+                    .unwrap()[0]
+                    .healthy
+            }
+        };
+        let watch = crate::proxy::ReadinessWatch::default();
+        watch.track(vec![watch_entry]);
+        let prober = Flip(AtomicBool::new(true));
+        watch.poll(&deploy, &prober).await; // pass 1
+        assert!(!healthy().await, "one pass is not two in a row");
+        // Not due again until its interval: an early poll changes nothing.
+        watch.poll(&deploy, &prober).await;
+        assert!(!healthy().await);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        prober.0.store(false, Ordering::SeqCst);
+        watch.poll(&deploy, &prober).await; // a failure resets the count
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        prober.0.store(true, Ordering::SeqCst);
+        watch.poll(&deploy, &prober).await; // pass 1 again
+        assert!(!healthy().await);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        watch.poll(&deploy, &prober).await; // pass 2
+        assert!(healthy().await, "two consecutive passes mark it ready");
     }
 
     #[tokio::test]
@@ -6119,7 +6262,7 @@ mod tests {
 
     /// The project-scoped compute upstream resolution (v0.3.12): a workload named
     /// `web` exists in BOTH the `acme` project and `default`, on different endpoints.
-    /// `compute_endpoints`/`has_parked_replica` must resolve against the project they
+    /// `compute_endpoints`/`has_wakeable_replica` must resolve against the project they
     /// are asked for — a non-default tenant no longer resolves against `default` (the
     /// project-blind bug that 502'd it / never woke it).
     #[tokio::test]

@@ -4226,6 +4226,122 @@ pub struct ReconcileReport {
     /// running and their IPs kept; they are neither scheduled nor preempted until readable again.
     /// `project/workload` per entry (an operator-facing report).
     pub held: Vec<String>,
+    /// Replicas that are launched but not yet ready per their [`ReadinessProbe`] — the serving
+    /// layer probes these at the probe's own interval (much faster than the reconcile tick) and
+    /// marks each ready ([`mark_replica_ready`]) once it passes, so held requests are released as
+    /// soon as the app answers.
+    pub awaiting_readiness: Vec<AwaitingReadiness>,
+}
+
+/// A launched replica waiting for its [`ReadinessProbe`] to pass (see
+/// [`ReconcileReport::awaiting_readiness`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AwaitingReadiness {
+    /// The owning project.
+    pub project: String,
+    /// The workload.
+    pub workload: String,
+    /// The replica ordinal.
+    pub replica: u32,
+    /// The backend reference of the instance being watched — a replaced replica (same ordinal, new
+    /// instance) is never marked ready on the old one's probe.
+    pub backend_ref: String,
+    /// The backend that runs it.
+    pub backend: String,
+    /// The address the gateway proxies to — the probe target.
+    pub endpoint: Endpoint,
+    /// The probe to run.
+    pub probe: ReadinessProbe,
+    /// Unix time after which the watch is dropped (its startup grace has run out; the reconcile then
+    /// treats a still-unready replica as a broken launch).
+    pub deadline_unix: u64,
+}
+
+/// Runs a [`ReadinessProbe`] against a replica's endpoint (the address the gateway proxies to).
+/// `boatramp-core` is runtime-agnostic, so the serving layer supplies the network implementation
+/// (`boatramp-server`'s tokio prober) to [`reconcile_once`] and to its fast readiness watch.
+#[async_trait]
+pub trait ReadinessProber: Send + Sync {
+    /// Whether `endpoint` passes `probe` right now.
+    async fn probe(&self, endpoint: &Endpoint, probe: &ReadinessProbe) -> bool;
+}
+
+/// A replica's health for routing: the backend reports it running AND (when the spec declares a
+/// [`ReadinessProbe`]) the probe passes against `endpoint`. `None` when the backend could not be
+/// asked (the caller keeps the stored value).
+///
+/// With a probe declared but no `prober` wired (an embedding without a network layer), the replica
+/// is never marked ready by the probe — fail closed, rather than routing to an unprobed replica.
+async fn observe_healthy(
+    backend: &dyn ComputeBackend,
+    prober: Option<&dyn ReadinessProber>,
+    handle: &InstanceHandle,
+    endpoint: &Endpoint,
+    spec: &ComputeSpec,
+) -> Option<bool> {
+    let up = matches!(backend.health(handle).await.ok()?, Health::Healthy);
+    if !up {
+        return Some(false);
+    }
+    Some(match (&spec.readiness, prober) {
+        (None, _) => true,
+        (Some(probe), Some(prober)) => prober.probe(endpoint, probe).await,
+        (Some(_), None) => false,
+    })
+}
+
+/// The watch entry for a launched-but-not-ready replica, or `None` when it needs no watch (no probe,
+/// already ready, not running, or a launch-failure marker).
+pub fn awaiting_readiness_for(
+    project: &str,
+    state: &ObservedInstance,
+    spec: &ComputeSpec,
+) -> Option<AwaitingReadiness> {
+    let probe = spec.readiness.clone()?;
+    if state.healthy
+        || state.phase != ReplicaPhase::Running
+        || matches!(state.readiness, Readiness::LaunchFailed { .. })
+    {
+        return None;
+    }
+    let started = state.started_at.unwrap_or_else(crate::time::now_unix);
+    Some(AwaitingReadiness {
+        project: project.to_string(),
+        workload: state.handle.workload.clone(),
+        replica: state.handle.replica,
+        backend_ref: state.handle.backend_ref.clone(),
+        backend: state.backend.clone(),
+        endpoint: state.endpoint.clone(),
+        probe,
+        deadline_unix: started.saturating_add(u64::from(spec.startup_grace_secs)),
+    })
+}
+
+/// Mark a watched replica ready (its probe passed `success_threshold` times in a row): re-read its
+/// stored state and set `healthy` — only if it is still the SAME running instance and still not
+/// ready, so a replaced or stopped replica is never resurrected. Returns whether it was written.
+pub async fn mark_replica_ready(
+    deploy: &DeployStore,
+    awaiting: &AwaitingReadiness,
+) -> Result<bool, crate::error::DeployError> {
+    let project = ProjectRef::new(&awaiting.project);
+    let Some(mut state) = deploy
+        .list_replica_states(project, &awaiting.workload)
+        .await?
+        .into_iter()
+        .find(|s| {
+            s.handle.replica == awaiting.replica && s.handle.backend_ref == awaiting.backend_ref
+        })
+    else {
+        return Ok(false);
+    };
+    if state.healthy || state.phase != ReplicaPhase::Running {
+        return Ok(false);
+    }
+    state.healthy = true;
+    deploy.set_replica_state(project, &state).await?;
+    Ok(true)
 }
 
 /// The cooldown (seconds) before a **failed/timed-out image pull** is re-attempted by the
@@ -5424,6 +5540,7 @@ pub async fn reconcile_once(
     snapshot_store: Option<&dyn SnapshotStore>,
     tuning: BinPackTuning,
     pull: Option<&PullCoordinator>,
+    prober: Option<&dyn ReadinessProber>,
 ) -> Result<ReconcileReport, crate::error::DeployError> {
     let mut report = ReconcileReport::default();
     // Per-backend capabilities (the planner gates scale-to-zero on them).
@@ -5883,13 +6000,13 @@ pub async fn reconcile_once(
                 // `healthy: false`; without persisting the refresh that pre-bind `false`
                 // sticks forever (a running healthy replica needs no Launch/Stop, so
                 // nothing else writes it). Persist only on a change to stay cheap.
-                if let Ok(health) = backend.health(&state.handle).await {
-                    let now_healthy = matches!(health, Health::Healthy);
-                    if now_healthy != state.healthy {
-                        state.healthy = now_healthy;
-                        changed = true;
-                    }
-                }
+                //
+                // With a declared `readiness` probe, "healthy" also means the probe passes against
+                // the address the gateway dials — so the endpoint re-point (1b) runs FIRST, and the
+                // probe targets the live address. A tick may flip a replica to unready, or to ready
+                // when one passing probe is enough; a higher `success_threshold` is counted by the
+                // serving layer's fast readiness watch, which this tick reports the replica to.
+                //
                 // 1b) Re-point the endpoint if the running replica's live address drifted
                 // out from under the stored record. The gateway routes to the STORED
                 // `endpoint` (see `compute_endpoints`), so an endpoint that moves while the
@@ -5911,6 +6028,29 @@ pub async fn reconcile_once(
                 {
                     state.endpoint = ep;
                     changed = true;
+                }
+                if let Some(now_healthy) = observe_healthy(
+                    backend.as_ref(),
+                    prober,
+                    &state.handle,
+                    &state.endpoint,
+                    &spec,
+                )
+                .await
+                {
+                    let threshold_met = spec
+                        .readiness
+                        .as_ref()
+                        .is_none_or(|p| p.success_threshold <= 1);
+                    let flip = now_healthy != state.healthy && (!now_healthy || threshold_met);
+                    if flip {
+                        state.healthy = now_healthy;
+                        changed = true;
+                    }
+                }
+                // A launched-but-not-ready replica is handed to the fast readiness watch.
+                if let Some(watch) = awaiting_readiness_for(&project_name, state, &spec) {
+                    report.awaiting_readiness.push(watch);
                 }
                 // 2) Advance SERVICE-level readiness (distinct from `healthy`). A managed
                 // DB gets a real `SELECT 1` probe + its derived post-launch provisioning
@@ -6403,7 +6543,14 @@ pub async fn reconcile_once(
                     .await
                     {
                         Ok(state) => match deploy.set_replica_state(project, &state).await {
-                            Ok(()) => report.launched += 1,
+                            Ok(()) => {
+                                report.launched += 1;
+                                if let Some(watch) =
+                                    awaiting_readiness_for(&project_name, &state, &spec)
+                                {
+                                    report.awaiting_readiness.push(watch);
+                                }
+                            }
                             Err(e) => report.errors.push(format!("{wl}/{replica}: persist: {e}")),
                         },
                         Err(e) => {
@@ -6689,13 +6836,18 @@ pub async fn reconcile_once(
                             // works off the snapshot ref alone).
                             let mut handle = instance.handle;
                             handle.project = snapshot.project.clone();
+                            // A restored replica serves as soon as it is restored — unless the spec
+                            // declares a readiness probe: then it serves only once the probe passes
+                            // (the fast readiness watch it is handed to), so a request held across
+                            // the wake never reaches an app that isn't answering yet.
+                            let healthy = spec.readiness.is_none();
                             let state = ObservedInstance {
                                 handle,
                                 node,
                                 backend: backend.clone(),
                                 endpoint: instance.endpoint,
                                 region: region_of_node(nodes, node),
-                                healthy: true,
+                                healthy,
                                 started_at: Some(crate::time::now_unix()),
                                 phase: ReplicaPhase::Running,
                                 // A woken replica re-advances through the readiness pass
@@ -6710,7 +6862,14 @@ pub async fn reconcile_once(
                                 active_spec: Some(workload.active.clone()),
                             };
                             match deploy.set_replica_state(project, &state).await {
-                                Ok(()) => report.woke += 1,
+                                Ok(()) => {
+                                    report.woke += 1;
+                                    if let Some(watch) =
+                                        awaiting_readiness_for(&project_name, &state, &spec)
+                                    {
+                                        report.awaiting_readiness.push(watch);
+                                    }
+                                }
                                 Err(e) => report.errors.push(format!(
                                     "{}/{}: persist running: {e}",
                                     snapshot.workload, snapshot.replica
@@ -7217,7 +7376,12 @@ async fn launch_with_artifact(
     // phase stays `Running` — the replica IS launched — so the next tick treats a
     // still-unhealthy replica as a launched-but-unready one (Stop + relaunch) rather
     // than a missing one (spurious extra launch).
-    let healthy = matches!(backend.health(&instance.handle).await, Ok(Health::Healthy));
+    //
+    // With a declared readiness probe the replica starts NOT ready: the probe runs from the serving
+    // layer (the reconcile's fast readiness watch, or the next tick), which marks it ready once the
+    // app answers — so no request is routed to it before that.
+    let healthy = spec.readiness.is_none()
+        && matches!(backend.health(&instance.handle).await, Ok(Health::Healthy));
     // The reconcile is the source of truth for the owning project; stamp it on the
     // returned handle so the persisted record always carries it (independent of the
     // backend) and the key/state stay consistent.
@@ -9630,6 +9794,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -9647,6 +9812,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -9674,6 +9840,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -9691,6 +9858,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -9906,6 +10074,7 @@ mod tests {
             Some(&store),
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -9921,6 +10090,7 @@ mod tests {
             None,
             Some(&store),
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -9952,6 +10122,7 @@ mod tests {
             None,
             Some(&store),
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -10005,6 +10176,7 @@ mod tests {
             Some(&store),
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -10030,6 +10202,7 @@ mod tests {
             None,
             Some(&store),
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -10119,6 +10292,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -10173,6 +10347,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -10400,6 +10575,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             Some(pull),
+            None,
         )
         .await
         .unwrap()
@@ -10857,6 +11033,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -10886,6 +11063,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -10950,6 +11128,7 @@ mod tests {
                 None,
                 BinPackTuning::default(),
                 None,
+                None,
             )
         };
         let r = run().await.unwrap();
@@ -11001,6 +11180,161 @@ mod tests {
         assert!(deploy.list_compute_workloads(acme).await.is_err());
     }
 
+    /// A [`ReadinessProber`] double whose verdict the test flips.
+    struct SwitchProber(std::sync::atomic::AtomicBool);
+    #[async_trait]
+    impl ReadinessProber for SwitchProber {
+        async fn probe(&self, _endpoint: &Endpoint, _probe: &ReadinessProbe) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Seed one workload `w` (1 replica) whose spec declares `probe`, on the always-healthy fake.
+    async fn probed_workload(probe: ReadinessProbe) -> (DeployStore, BackendRegistry, Vec<Node>) {
+        let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
+        let mut s = spec(1, 128);
+        s.readiness = Some(probe);
+        let hash = deploy.put_compute_spec(&s).await.unwrap();
+        deploy
+            .set_compute_workload(
+                crate::project::ProjectRef::DEFAULT,
+                &ComputeWorkload {
+                    version: 1,
+                    name: "w".into(),
+                    active: hash,
+                    replicas: 1,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), Arc::new(FakeBackend));
+        (deploy, backends, vec![fake_node()])
+    }
+
+    async fn pass(
+        deploy: &DeployStore,
+        backends: &BackendRegistry,
+        nodes: &[Node],
+        prober: Option<&dyn ReadinessProber>,
+    ) -> ReconcileReport {
+        reconcile_once(
+            deploy,
+            backends,
+            nodes,
+            &BackendPolicy::default(),
+            &AlwaysActive,
+            None,
+            None,
+            None,
+            None,
+            BinPackTuning::default(),
+            None,
+            prober,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn healthy_of(deploy: &DeployStore) -> bool {
+        deploy
+            .list_replica_states(crate::project::ProjectRef::DEFAULT, "w")
+            .await
+            .unwrap()[0]
+            .healthy
+    }
+
+    /// Item 5: with a readiness probe a freshly launched replica is NOT routable even though the
+    /// backend reports it running, and it is handed to the fast readiness watch; the next tick marks
+    /// it ready once the probe passes, and unready again when the probe fails.
+    #[tokio::test]
+    async fn a_probed_replica_routes_only_while_its_probe_passes() {
+        let (deploy, backends, nodes) = probed_workload(ReadinessProbe::http("/healthz")).await;
+        let prober = SwitchProber(std::sync::atomic::AtomicBool::new(false));
+        let r = pass(&deploy, &backends, &nodes, Some(&prober)).await;
+        assert_eq!(r.launched, 1, "{:?}", r.errors);
+        assert!(
+            !healthy_of(&deploy).await,
+            "launched, but not ready: not routable"
+        );
+        assert_eq!(
+            r.awaiting_readiness.len(),
+            1,
+            "handed to the readiness watch"
+        );
+        assert_eq!(
+            r.awaiting_readiness[0].probe.http.as_deref(),
+            Some("/healthz")
+        );
+
+        // Still failing: still not routable (and still watched; inside its startup grace, so the
+        // planner leaves it alone).
+        let r = pass(&deploy, &backends, &nodes, Some(&prober)).await;
+        assert!(!healthy_of(&deploy).await);
+        assert_eq!(r.awaiting_readiness.len(), 1);
+        assert_eq!((r.launched, r.stopped), (0, 0));
+
+        prober.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = pass(&deploy, &backends, &nodes, Some(&prober)).await;
+        assert!(healthy_of(&deploy).await, "the probe passes: routable");
+        assert!(r.awaiting_readiness.is_empty());
+
+        prober.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        pass(&deploy, &backends, &nodes, Some(&prober)).await;
+        assert!(
+            !healthy_of(&deploy).await,
+            "the probe fails: dropped from the pool"
+        );
+    }
+
+    /// A `success_threshold` above one is never satisfied by a single tick's probe: the fast watch
+    /// counts the consecutive passes.
+    #[tokio::test]
+    async fn a_tick_does_not_satisfy_a_higher_success_threshold() {
+        let (deploy, backends, nodes) =
+            probed_workload(ReadinessProbe::tcp().success_threshold(3)).await;
+        let prober = SwitchProber(std::sync::atomic::AtomicBool::new(true));
+        pass(&deploy, &backends, &nodes, Some(&prober)).await;
+        let r = pass(&deploy, &backends, &nodes, Some(&prober)).await;
+        assert!(
+            !healthy_of(&deploy).await,
+            "one passing probe per tick is not three in a row"
+        );
+        assert_eq!(r.awaiting_readiness.len(), 1, "left to the watch");
+    }
+
+    /// A probe declared with no prober wired never marks a replica ready (fail closed).
+    #[tokio::test]
+    async fn a_probe_without_a_prober_fails_closed() {
+        let (deploy, backends, nodes) = probed_workload(ReadinessProbe::tcp()).await;
+        pass(&deploy, &backends, &nodes, None).await;
+        pass(&deploy, &backends, &nodes, None).await;
+        assert!(!healthy_of(&deploy).await);
+    }
+
+    /// The watch's write: it marks the SAME running instance ready, and never a replaced one.
+    #[tokio::test]
+    async fn mark_replica_ready_only_touches_the_watched_instance() {
+        let (deploy, backends, nodes) = probed_workload(ReadinessProbe::tcp()).await;
+        let r = pass(&deploy, &backends, &nodes, None).await;
+        let watch = r.awaiting_readiness[0].clone();
+        let mut stale = watch.clone();
+        stale.backend_ref = "replaced-instance".into();
+        assert!(
+            !mark_replica_ready(&deploy, &stale).await.unwrap(),
+            "a replaced instance is not marked"
+        );
+        assert!(!healthy_of(&deploy).await);
+        assert!(mark_replica_ready(&deploy, &watch).await.unwrap());
+        assert!(healthy_of(&deploy).await);
+        assert!(
+            !mark_replica_ready(&deploy, &watch).await.unwrap(),
+            "idempotent"
+        );
+    }
+
     #[tokio::test]
     async fn reconcile_once_launches_converges_then_stops() {
         let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
@@ -11038,6 +11372,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -11066,6 +11401,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -11098,6 +11434,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -11171,6 +11508,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -11290,6 +11628,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -11358,6 +11697,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -11424,6 +11764,7 @@ mod tests {
                 None,
                 None,
                 BinPackTuning::default(),
+                None,
                 None,
             )
             .await
@@ -11537,6 +11878,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -11602,6 +11944,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -11691,6 +12034,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -11791,6 +12135,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -11834,6 +12179,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -11872,6 +12218,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -12025,6 +12372,7 @@ mod tests {
             None,
             None,
             BinPackTuning::default(),
+            None,
             None,
         )
         .await
@@ -12913,6 +13261,7 @@ mod tests {
             None,
             BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -13025,6 +13374,7 @@ mod tests {
                 None,
                 None,
                 tuning,
+                None,
                 None,
             )
             .await

@@ -160,6 +160,7 @@ malformed spec fails at parse time). It mirrors the server's `PutComputeRequest`
 | `volumes` | list\<VolumeRef\> | `[]` | Persistent volumes (`mount` / `name` / `size_mib`); opt-in (default root is read-only + ephemeral scratch). |
 | `restart` | enum | `always` | `never` (run-to-completion), `on_failure`, or `always`. |
 | `startup_grace_secs` | u32 | `30` | Window a fresh replica has to become healthy before it is treated as a broken launch. |
+| `readiness` | ReadinessProbe | — | Readiness probe: a replica gets gateway traffic only once it passes, and requests arriving while it starts are held instead of `502`ed. `(http: "/healthz")` GETs the path (a `2xx`/`3xx` passes); omit `http` for a TCP connect probe. Optional `interval_secs` (2), `timeout_secs` (2), `success_threshold` (1). Needs a non-zero `port`. Absent ⇒ the backend's own check (the port must accept). See [Expose an HTTP port](../how-to/compute.md#expose-an-http-port-readiness). |
 | `isolation` | enum | `trusted` | `trusted` (shared-kernel container is fine) or `untrusted` (requires a micro-VM / managed platform). |
 | `scale_to_zero` | bool | `false` | Snapshot + stop when idle; cold-restore on the next request. |
 | `writable_root` | bool | `false` | Writable root FS instead of the hardened read-only default (honored only under the single-tenant posture). |

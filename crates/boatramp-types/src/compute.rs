@@ -376,6 +376,90 @@ pub fn default_startup_grace_secs() -> u32 {
     30
 }
 
+/// A readiness probe for a compute workload's replicas: a replica receives gateway traffic only
+/// once its probe passes (on top of the backend reporting it running), and leaves the pool when it
+/// fails. The probe runs from the node, against the same address the gateway proxies to.
+///
+/// - `http: Some("/healthz")` — `GET` that path; a `2xx`/`3xx` answer within `timeout_secs` passes.
+/// - `http: None` — a TCP connect to the workload's `port` that the peer keeps open (a proxy that
+///   accepts and then drops the connection — nothing listening behind it — fails).
+///
+/// A freshly launched (or woken) replica is probed every `interval_secs` until `success_threshold`
+/// consecutive probes pass; requests that arrive meanwhile are held, not answered `502`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ReadinessProbe {
+    /// The HTTP path to `GET` (`/healthz`); `None` ⇒ a TCP connect probe on `port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<String>,
+    /// Seconds between probes of a replica that is not ready yet.
+    #[serde(default = "default_probe_interval_secs")]
+    pub interval_secs: u32,
+    /// Seconds one probe may take before it counts as a failure.
+    #[serde(default = "default_probe_timeout_secs")]
+    pub timeout_secs: u32,
+    /// Consecutive passing probes needed before a replica is marked ready.
+    #[serde(default = "default_probe_success_threshold")]
+    pub success_threshold: u32,
+}
+
+/// Default [`ReadinessProbe::interval_secs`].
+pub fn default_probe_interval_secs() -> u32 {
+    2
+}
+/// Default [`ReadinessProbe::timeout_secs`].
+pub fn default_probe_timeout_secs() -> u32 {
+    2
+}
+/// Default [`ReadinessProbe::success_threshold`].
+pub fn default_probe_success_threshold() -> u32 {
+    1
+}
+
+impl ReadinessProbe {
+    /// An HTTP probe: `GET path` must answer `2xx`/`3xx`.
+    pub fn http(path: impl Into<String>) -> Self {
+        Self {
+            http: Some(path.into()),
+            ..Self::tcp()
+        }
+    }
+    /// A TCP connect probe on the workload's `port`.
+    pub fn tcp() -> Self {
+        Self {
+            http: None,
+            interval_secs: default_probe_interval_secs(),
+            timeout_secs: default_probe_timeout_secs(),
+            success_threshold: default_probe_success_threshold(),
+        }
+    }
+    /// Seconds between probes of a not-yet-ready replica.
+    #[must_use]
+    pub fn interval_secs(mut self, secs: u32) -> Self {
+        self.interval_secs = secs;
+        self
+    }
+    /// Seconds one probe may take.
+    #[must_use]
+    pub fn timeout_secs(mut self, secs: u32) -> Self {
+        self.timeout_secs = secs;
+        self
+    }
+    /// Consecutive passing probes needed before a replica is marked ready.
+    #[must_use]
+    pub fn success_threshold(mut self, n: u32) -> Self {
+        self.success_threshold = n;
+        self
+    }
+}
+
+/// Upper bounds for a [`ReadinessProbe`] (validation).
+const MAX_PROBE_INTERVAL_SECS: u32 = 300;
+const MAX_PROBE_TIMEOUT_SECS: u32 = 60;
+const MAX_PROBE_SUCCESS_THRESHOLD: u32 = 20;
+const MAX_PROBE_PATH_LEN: usize = 1024;
+
 /// An immutable, content-addressed compute workload version (the analogue of a
 /// deployment manifest). Stored at `computever/<hash>`; the rootfs + kernel are
 /// blob hashes in the shared blob store (deduped, cached forever).
@@ -535,6 +619,12 @@ pub struct ComputeSpec {
     /// first-launch marker). Empty ⇒ omitted from the wire + the content hash (back-compat).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_launch: Vec<PostLaunchAction>,
+    /// The replica readiness probe ([`ReadinessProbe`]): gateway traffic reaches a replica only once
+    /// it passes. `None` ⇒ the backend's own health check decides (it already checks the port on every
+    /// backend that has one). Absent from the wire + the content hash when unset, so existing specs
+    /// keep their identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<ReadinessProbe>,
 }
 
 /// A single [`ComputeSpec::post_launch`] action. Extensible: `Exec` is the canonical
@@ -821,6 +911,53 @@ impl ComputeSpec {
         sha256_hex(&canonical)
     }
 
+    /// Validate the [`readiness`](Self::readiness) probe declared on this spec — the same set-time
+    /// choke points as [`validate_ephemeral_mounts`](Self::validate_ephemeral_mounts) run it, so a
+    /// direct API call, an `apply` manifest, and `compute set` share one fail-closed verdict. A probe
+    /// needs a non-zero `port`; an HTTP path starts with `/` and is visible ASCII (no CR/LF that could
+    /// split the probe request); the interval, timeout and success threshold are bounded. Returns a
+    /// human-readable reason on the first violation (surfaced as a `400`), else `Ok`.
+    pub fn validate_readiness(&self) -> Result<(), String> {
+        let Some(probe) = &self.readiness else {
+            return Ok(());
+        };
+        if self.port == 0 {
+            return Err(
+                "a readiness probe needs a port: a workload with `port: 0` has no ingress to probe"
+                    .to_string(),
+            );
+        }
+        if let Some(path) = &probe.http
+            && (!path.starts_with('/')
+                || path.len() > MAX_PROBE_PATH_LEN
+                || !path.bytes().all(|b| b.is_ascii_graphic()))
+        {
+            return Err(format!(
+                "readiness http path {path:?} must start with `/`, be at most {MAX_PROBE_PATH_LEN} bytes, \
+                 and contain only visible ASCII (no spaces or control characters)"
+            ));
+        }
+        if !(1..=MAX_PROBE_INTERVAL_SECS).contains(&probe.interval_secs) {
+            return Err(format!(
+                "readiness interval_secs must be 1..={MAX_PROBE_INTERVAL_SECS}, got {}",
+                probe.interval_secs
+            ));
+        }
+        if !(1..=MAX_PROBE_TIMEOUT_SECS).contains(&probe.timeout_secs) {
+            return Err(format!(
+                "readiness timeout_secs must be 1..={MAX_PROBE_TIMEOUT_SECS}, got {}",
+                probe.timeout_secs
+            ));
+        }
+        if !(1..=MAX_PROBE_SUCCESS_THRESHOLD).contains(&probe.success_threshold) {
+            return Err(format!(
+                "readiness success_threshold must be 1..={MAX_PROBE_SUCCESS_THRESHOLD}, got {}",
+                probe.success_threshold
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate the [`ephemeral_mounts`](Self::ephemeral_mounts) declared on this spec — the
     /// single pure rule the set-time choke points (the server's `put_compute`, and the CLI's
     /// fail-fast) share, so a direct API call, an `apply` manifest, and `compute set` all get
@@ -943,6 +1080,7 @@ impl ComputeSpec {
                 pull_policy: PullPolicy::default(),
                 bindings: Vec::new(),
                 post_launch: Vec::new(),
+                readiness: None,
             },
         }
     }
@@ -998,6 +1136,12 @@ impl ComputeSpecBuilder {
     #[must_use]
     pub fn startup_grace_secs(mut self, secs: u32) -> Self {
         self.inner.startup_grace_secs = secs;
+        self
+    }
+    /// Set the replica readiness probe.
+    #[must_use]
+    pub fn readiness(mut self, probe: ReadinessProbe) -> Self {
+        self.inner.readiness = Some(probe);
         self
     }
     /// Enable snapshot-and-stop-when-idle (scale to zero).
@@ -1950,7 +2094,90 @@ mod tests {
             bindings: vec![],
             post_launch: vec![],
             pull_policy: Default::default(),
+            readiness: None,
         }
+    }
+
+    /// An unset readiness probe is absent from the wire, so existing specs keep their content id;
+    /// a declared one is part of the identity, round-trips, and takes its documented defaults.
+    #[test]
+    fn readiness_probe_is_optional_defaulted_and_part_of_the_identity() {
+        let a = spec();
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(
+            !json.contains("readiness"),
+            "an unset probe is omitted: {json}"
+        );
+
+        let mut b = spec();
+        b.readiness = Some(ReadinessProbe::http("/healthz"));
+        assert_ne!(a.id(), b.id(), "a declared probe changes the id");
+        let round: ComputeSpec = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(round.readiness, b.readiness);
+
+        // `readiness: (http: "/healthz")` alone takes the defaults.
+        let parsed: ReadinessProbe = serde_json::from_str(r#"{"http": "/healthz"}"#).unwrap();
+        assert_eq!(parsed, ReadinessProbe::http("/healthz"));
+        assert_eq!(
+            (
+                parsed.interval_secs,
+                parsed.timeout_secs,
+                parsed.success_threshold
+            ),
+            (2, 2, 1)
+        );
+        // An empty probe is a TCP probe.
+        let tcp: ReadinessProbe = serde_json::from_str("{}").unwrap();
+        assert_eq!(tcp, ReadinessProbe::tcp());
+        // Unknown keys are refused (deny_unknown_fields).
+        assert!(serde_json::from_str::<ReadinessProbe>(r#"{"htp": "/x"}"#).is_err());
+    }
+
+    /// The set-time validation: a probe needs a port; the path is a clean `/…` of visible ASCII (no
+    /// CR/LF to split the probe request); the timings are bounded.
+    #[test]
+    fn readiness_probe_validation() {
+        let with = |p: ReadinessProbe| {
+            let mut s = spec();
+            s.readiness = Some(p);
+            s
+        };
+        assert!(spec().validate_readiness().is_ok(), "no probe is fine");
+        assert!(
+            with(ReadinessProbe::http("/healthz"))
+                .validate_readiness()
+                .is_ok()
+        );
+        assert!(with(ReadinessProbe::tcp()).validate_readiness().is_ok());
+        let mut no_port = with(ReadinessProbe::tcp());
+        no_port.port = 0;
+        assert!(
+            no_port.validate_readiness().is_err(),
+            "port 0 has nothing to probe"
+        );
+        for bad in ["healthz", "/a b", "/x\r\nHost: evil", ""] {
+            assert!(
+                with(ReadinessProbe::http(bad))
+                    .validate_readiness()
+                    .is_err(),
+                "{bad:?} is refused"
+            );
+        }
+        assert!(
+            with(ReadinessProbe::tcp().interval_secs(0))
+                .validate_readiness()
+                .is_err()
+        );
+        assert!(
+            with(ReadinessProbe::tcp().timeout_secs(61))
+                .validate_readiness()
+                .is_err()
+        );
+        assert!(
+            with(ReadinessProbe::tcp().success_threshold(0))
+                .validate_readiness()
+                .is_err()
+        );
     }
 
     #[test]

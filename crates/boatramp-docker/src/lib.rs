@@ -237,6 +237,24 @@ pub struct DockerBackend {
 }
 
 impl DockerBackend {
+    /// The address the gateway dials for `handle` right now — the probe target of
+    /// [`health`](ComputeBackend::health): the live published host port (`Published`, re-read per
+    /// call because docker reassigns it on an in-place restart), or the container's bridge address
+    /// (`Bridge`). `None` for a workload with no port.
+    fn live_target(
+        &self,
+        handle: &InstanceHandle,
+        info: &bollard::models::ContainerInspectResponse,
+    ) -> Option<(String, u16)> {
+        match self.endpoint {
+            DockerEndpoint::Published => {
+                published_host_port(info).map(|port| ("127.0.0.1".to_string(), port))
+            }
+            DockerEndpoint::Bridge => decode_ref(&handle.backend_ref)
+                .and_then(|(_, ip, port)| (port != 0).then_some((ip, port))),
+        }
+    }
+
     /// Connect to the Docker daemon configured by the environment
     /// (`DOCKER_HOST` + TLS/SSH vars, or the platform default socket).
     pub fn connect() -> Result<Self, BackendError> {
@@ -1038,6 +1056,50 @@ fn container_alias_is_current(aliases: Option<&[String]>, expected_alias: &str) 
 /// `starting` healthcheck does NOT (runner-level health is "the process is up" — the
 /// reconcile's separate readiness pass owns service-level readiness). `Status` absent (an
 /// older daemon) falls back to the `Running` bool.
+/// The first live host-port binding of a container's published ports (`None` for a workload with no
+/// port, or a container without a live binding).
+fn published_host_port(info: &bollard::models::ContainerInspectResponse) -> Option<u16> {
+    info.network_settings
+        .as_ref()
+        .and_then(|ns| ns.ports.as_ref())
+        .and_then(|ports| {
+            ports
+                .values()
+                .flatten() // Option<Vec<PortBinding>> → the Vecs that are Some
+                .flatten() // Vec<PortBinding> → each PortBinding
+                .find_map(|b| b.host_port.as_ref().and_then(|hp| hp.parse::<u16>().ok()))
+        })
+}
+
+/// How long [`port_accepts`] waits to connect.
+const PORT_PROBE_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long [`port_accepts`] waits for the peer to drop a fresh connection: docker's userland proxy
+/// accepts on the published port even when nothing listens inside the container, then closes at
+/// once; a real server holds the connection open waiting for a request.
+const PORT_PROBE_HOLD: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether something is listening at `host:port`: the connect succeeds AND the peer keeps the
+/// connection open (or speaks first). A refused or immediately dropped connection is `Unhealthy`; a
+/// connect that times out is `Unknown`.
+async fn port_accepts(host: &str, port: u16) -> Health {
+    use tokio::io::AsyncReadExt;
+    let mut stream = match tokio::time::timeout(
+        PORT_PROBE_CONNECT,
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => return Health::Unhealthy,
+        Err(_) => return Health::Unknown,
+    };
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(PORT_PROBE_HOLD, stream.read(&mut byte)).await {
+        Err(_) | Ok(Ok(1..)) => Health::Healthy,
+        Ok(Ok(0) | Err(_)) => Health::Unhealthy,
+    }
+}
+
 fn health_from_state(state: Option<&ContainerState>) -> Health {
     let Some(state) = state else {
         return Health::Unhealthy;
@@ -1462,7 +1524,18 @@ impl ComputeBackend for DockerBackend {
             // Inspect failed (gone / unreachable): not serving.
             Err(_) => return Ok(Health::Unhealthy),
         };
-        Ok(health_from_state(info.state.as_ref()))
+        let state = health_from_state(info.state.as_ref());
+        if state != Health::Healthy {
+            return Ok(state);
+        }
+        // Running is not serving: a container is `running` from the moment its process starts,
+        // long before the app binds its port — routing to it then 502s (a ~50 s window at every
+        // (re)start). Like the other backends, require the port to accept, probed at the address
+        // the gateway dials. A workload with no port (`port: 0`) keeps the run-state answer.
+        let Some((host, port)) = self.live_target(handle, &info) else {
+            return Ok(Health::Healthy);
+        };
+        Ok(port_accepts(&host, port).await)
     }
 
     async fn needs_redeploy(&self, handle: &InstanceHandle, _spec: &ComputeSpec) -> bool {
@@ -1541,17 +1614,7 @@ impl ComputeBackend for DockerBackend {
         }
         // The workload publishes a single container port; take the first live host-port
         // binding. (A no-port workload has an empty port map → `None`, correctly skipped.)
-        let port = info
-            .network_settings
-            .as_ref()
-            .and_then(|ns| ns.ports.as_ref())
-            .and_then(|ports| {
-                ports
-                    .values()
-                    .flatten() // Option<Vec<PortBinding>> → the Vecs that are Some
-                    .flatten() // Vec<PortBinding> → each PortBinding
-                    .find_map(|b| b.host_port.as_ref().and_then(|hp| hp.parse::<u16>().ok()))
-            })?;
+        let port = published_host_port(&info)?;
         Some(Endpoint::new(Scheme::Http, "127.0.0.1".to_string(), port))
     }
 
@@ -2447,6 +2510,38 @@ impl DockerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `health` requires the app to be LISTENING, not merely running: a held-open connection is
+    /// healthy; a connection accepted then dropped at once (docker's userland proxy with nothing
+    /// listening behind the published port) and a refused one are not.
+    #[tokio::test]
+    async fn port_accepts_tells_a_listener_from_a_dropping_proxy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let held = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut keep = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                keep.push(s);
+            }
+        });
+        assert_eq!(port_accepts("127.0.0.1", held).await, Health::Healthy);
+
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dropping = proxy.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = proxy.accept().await {
+                drop(s);
+            }
+        });
+        assert_eq!(port_accepts("127.0.0.1", dropping).await, Health::Unhealthy);
+
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert_eq!(port_accepts("127.0.0.1", refused).await, Health::Unhealthy);
+    }
     use bytes::Bytes;
     use std::sync::{Arc, Mutex, OnceLock};
 

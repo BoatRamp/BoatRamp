@@ -1728,6 +1728,13 @@
             features = "sql-postgres";
             testName = "single_reconcile_docker_live";
           };
+          # v0.79.0 item 5: compute HTTP readiness through the real gateway on the docker backend.
+          dockerComputeReadinessTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-docker-compute-readiness-test";
+            package = "boatramp-node";
+            features = "";
+            testName = "compute_readiness_docker_live";
+          };
 
           # Shared builder for the reproducible, Nix-first OCI images. Both targets
           # ship the *same* batteries-included binary and differ only in runtime
@@ -3698,6 +3705,7 @@
                 environment.systemPackages = [
                   dockerComputeNetTestBin
                   dockerSingleReconcileTestBin
+                  dockerComputeReadinessTestBin
                   pkgs.skopeo
                 ];
                 systemd.services.seed-registry = {
@@ -3799,6 +3807,25 @@
                 assert "DOCKER SINGLE REPROVISION OK:" in out, (
                     "docker managed-DB drop/re-provision never reached its marker"
                 )
+
+                # 7) Compute readiness (v0.79.0 item 5): a container binding its port late gets every
+                # gateway request HELD until it is ready (zero 502s) — with a declared readiness probe
+                # (which also drops the replica while it fails) and with none (the docker backend's own
+                # health now requires the port to accept). Uses the pre-pulled alpine:3.20.
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 compute_readiness_docker_live "
+                    "--ignored --test-threads=1 --nocapture 2>&1",
+                    timeout=650,
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 2 passed", out), (
+                    "compute readiness gate did not pass (a failure or silent skip)"
+                )
+                for marker in [
+                    "COMPUTE READINESS LIVE OK:",
+                    "COMPUTE PORT READINESS LIVE OK:",
+                ]:
+                    assert marker in out, f"compute readiness: missing marker: {marker}"
               '';
             };
           }

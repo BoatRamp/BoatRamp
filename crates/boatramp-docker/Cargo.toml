@@ -28,7 +28,8 @@ futures.workspace = true
 serde.workspace = true
 # `sync` = the pump→writer mpsc; `time` = reconnect backoff; `io-util` = the
 # per-stream in-memory pipes (`duplex`) feeding the pumps.
-tokio = { workspace = true, features = ["sync", "time", "io-util"] }
+# `net`: `health` connects to the workload's port (the app must be listening, not merely running).
+tokio = { workspace = true, features = ["sync", "time", "io-util", "net"] }
 # Operator-facing diagnostics for the background log forwarder (attach/reconnect).
 tracing.workspace = true
 

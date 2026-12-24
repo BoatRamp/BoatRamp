@@ -531,6 +531,7 @@ async fn reconcile(
         None,
         boatramp_core::compute::BinPackTuning::default(),
         None,
+        None,
     )
     .await
     .expect("reconcile pass")
