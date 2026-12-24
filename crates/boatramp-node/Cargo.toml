@@ -26,11 +26,6 @@ boatramp-firecracker = { workspace = true, features = [
   "backend",
   "embedded",
 ] }
-# The macOS-native VMM backend (Virtualization.framework). Its objc2/Virtualization
-# deps are `target_os = "macos"`-gated, so enabling `backend` cross-platform is a
-# no-op off macOS (the crate compiles to a shell whose `launch` is unreachable
-# because `build_compute` cfg-gates registration to macOS).
-boatramp-vz = { workspace = true, features = ["backend"] }
 # The Kubernetes compute backend (mailroom #26). OPTIONAL + gated behind this crate's
 # `k8s-backend` feature so a non-k8s build pulls none of the kube-rs / k8s-openapi tree;
 # `build_compute` registers it only when selected (`[compute].backend = "kubernetes"`)
@@ -121,6 +116,12 @@ bytes.workspace = true
 # it streams a bundle member file (tokio) through `ComputeBackend::run_ephemeral`'s
 # std-agnostic `futures` stdin/stdout. Optional — pulled only by `project-export`.
 tokio-util = { workspace = true, features = ["compat", "rt"], optional = true }
+
+# The macOS-native VMM backend (Virtualization.framework). Every use is
+# `#[cfg(target_os = "macos")]` (`build_compute` registers it only on macOS), so it is a
+# macOS-only dependency: elsewhere it would be unused (cargo's `unused_dependencies`).
+[target.'cfg(target_os = "macos")'.dependencies]
+boatramp-vz = { workspace = true, features = ["backend"] }
 
 [features]
 # Cfg markers matching the binary's feature set: `config` parses every section in
@@ -311,3 +312,6 @@ serde_json.workspace = true
 # (`tests/sync_blob_robustness_live.rs`): it forwards SigV4-signed requests to the real MinIO and
 # injects a `503 SlowDown` on the poisoned key. Only used by that `--features s3` gate.
 reqwest.workspace = true
+
+[lints]
+workspace = true

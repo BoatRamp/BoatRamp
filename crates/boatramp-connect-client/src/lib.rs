@@ -187,7 +187,7 @@ impl ConnectClientError {
     /// The RPC [`Status`] if this is an [`ConnectClientError::Rpc`], else `None`.
     pub fn status(&self) -> Option<&Status> {
         match self {
-            ConnectClientError::Rpc(s) => Some(s),
+            Self::Rpc(s) => Some(s),
             _ => None,
         }
     }

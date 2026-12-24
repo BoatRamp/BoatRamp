@@ -158,7 +158,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("acme")).unwrap();
         std::fs::write(dir.join("acme").join("blog.db"), b"x").unwrap();
 
-        let projects: HashSet<String> = ["default", "acme"].iter().map(|s| s.to_string()).collect();
+        let projects: HashSet<String> = ["default", "acme"]
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         let bare = libsql_bare_default_idents(dir, &projects);
         // Flags the bare `blog.db` + the `fn/` subdir; skips `default/` and `acme/`.
         assert_eq!(bare.len(), 2, "got {bare:?}");
@@ -230,7 +233,10 @@ mod tests {
 
     #[tokio::test]
     async fn blob_detector_true_for_bare_default_false_when_rehomed_or_named() {
-        let projects: HashSet<String> = ["default", "acme"].iter().map(|s| s.to_string()).collect();
+        let projects: HashSet<String> = ["default", "acme"]
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
 
         // A bare default-scoped object (`hblob/{site}/…`, site not a project) ⇒ outstanding.
         let bare: Arc<dyn Storage> = Arc::new(KeyStore {

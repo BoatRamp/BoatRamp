@@ -1305,7 +1305,6 @@ impl ControlPlane {
     // overwrite/identity/transport-key); a wrapper struct would only move the same fields the
     // single CLI caller already unpacks, so mirror the API surface directly.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn project_import(
         &self,
         project: &str,

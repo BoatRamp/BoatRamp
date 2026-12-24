@@ -450,11 +450,6 @@ boatramp-cloudflare.workspace = true
 # fused component to confirm the plugged interfaces were satisfied.
 wac-graph = "0.10"
 wasmparser = "0.252"
-# The macOS-native VMM backend: the `__vz-run` re-exec worker (macOS) boots a
-# microVM via Virtualization.framework; the pure layer compiles everywhere, and
-# the objc2/Virtualization deps are `target_os = "macos"`-gated, so it's a no-op
-# off macOS.
-boatramp-vz = { workspace = true, features = ["backend"] }
 boatramp-handlers = { workspace = true, optional = true }
 # The local single-function harness (`function dev`/`test`, FA-7) drives the
 # engine directly, so it builds requests + collects responses over `http`.
@@ -516,6 +511,12 @@ kube = { workspace = true, optional = true }
 k8s-openapi = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 serde_yaml = { workspace = true, optional = true }
+
+# The macOS-native VMM backend: the `__vz-run` re-exec worker boots a microVM via
+# Virtualization.framework. Every use is `#[cfg(target_os = "macos")]`, so it is a macOS-only
+# dependency: elsewhere it would be unused (cargo's `unused_dependencies`).
+[target.'cfg(target_os = "macos")'.dependencies]
+boatramp-vz = { workspace = true, features = ["backend"] }
 
 [target.'cfg(unix)'.dependencies]
 # The JS build's wizer wrapper (src/function/build.rs): the effective uid for the ownership check of

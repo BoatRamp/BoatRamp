@@ -29,7 +29,6 @@ handlers = [
   "dep:chrono",
   "dep:async-graphql-parser",
   "dep:async-graphql-value",
-  "dep:wasmparser",
 ]
 # The orm `related-aggregate` correlated roll-up. Independently toggleable so an operator can
 # ship a host that refuses the one scalar-subquery form; implies `handlers` (it rides the orm
@@ -412,10 +411,6 @@ hickory-resolver = { version = "0.26", default-features = false, features = [
 # JWT verification for the `oidc` control-plane auth feature. Optional.
 jsonwebtoken = { version = "9", optional = true }
 
-# Reads a component's `boatramp:function-manifest` custom section at deploy to detect a
-# self-declared GraphQL subgraph (`handlers` feature). Optional; the static server never parses
-# wasm.
-wasmparser = { version = "0.252", optional = true }
 
 # On-the-fly response compression (`compression` feature): pure-Rust gzip +
 # brotli stream encoders over the body stream. Optional.

@@ -474,8 +474,9 @@ fn jail_and_exec(plan: &SandboxPlan) -> Result<Infallible, WorkerError> {
     let envp = cstrings(&env)?;
     // `execve` the RESOLVED path (no glibc PATH search): a bare `argv[0]` was resolved against
     // the container PATH above; `argv[0]` keeps the ORIGINAL (conventional) name for the guest.
-    execve(&path, &argv, &envp).map_err(|e| WorkerError::Syscall("execve", e))?;
-    unreachable!("execve returned without error");
+    // It returns only on failure: its success type is uninhabited.
+    let Err(e) = execve(&path, &argv, &envp);
+    Err(WorkerError::Syscall("execve", e))
 }
 
 /// Make the mount tree private, then `pivot_root` into `root`, detaching the old

@@ -472,7 +472,10 @@ async fn build_s3(
         force_path_style: args.s3_path_style,
         // #505: when the operator configured a node-level sealed base credential, inject it so the S3
         // client signs with the sealed key rather than the ambient `AWS_ACCESS_KEY_ID`/`_SECRET`.
-        credential: args.s3_credential.as_ref().map(|c| c.as_pair()),
+        credential: args
+            .s3_credential
+            .as_ref()
+            .map(super::s3_credential::SealedS3Credential::as_pair),
     };
     match notify_tier {
         // Blob-change notification provisioning is enabled: build the

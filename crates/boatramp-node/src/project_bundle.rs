@@ -590,7 +590,7 @@ impl MemberFraming {
     /// Whether this is the default [`Sidecar`](Self::Sidecar) framing (used by
     /// `skip_serializing_if` so a v2/sidecar manifest stays byte-identical to the pre-v3 form).
     fn is_sidecar(&self) -> bool {
-        matches!(self, MemberFraming::Sidecar)
+        matches!(self, Self::Sidecar)
     }
 }
 
@@ -1461,10 +1461,10 @@ impl MemberClass {
     /// A short, stable label for logs / reports.
     pub fn label(self) -> &'static str {
         match self {
-            MemberClass::Derivative => "der",
-            MemberClass::Baseline => "base",
-            MemberClass::PrimaryBlob => "primary",
-            MemberClass::NonBlob => "non-blob",
+            Self::Derivative => "der",
+            Self::Baseline => "base",
+            Self::PrimaryBlob => "primary",
+            Self::NonBlob => "non-blob",
         }
     }
 }
@@ -2505,9 +2505,9 @@ mod tests {
     fn staged_bytes(dir: &Path) -> u64 {
         std::fs::read_dir(dir)
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .filter_map(|e| e.metadata().ok())
-            .filter(|m| m.is_file())
+            .filter(std::fs::Metadata::is_file)
             .map(|m| m.len())
             .sum()
     }

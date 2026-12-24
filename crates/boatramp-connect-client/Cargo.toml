@@ -38,6 +38,5 @@ thiserror = { workspace = true }
 # Tests derive `prost::Message` directly (no protoc) to exercise the request build + response parse.
 prost = { workspace = true }
 
-# NB: no `[lints] workspace = true`, matching the sibling `boatramp-connect-frame`: this crate is the
-# client-direction analog that is also vendored into the shim repo, so it stays on clippy's default
-# lint set rather than the host workspace's idiomaticity lints (which would force source rewrites).
+[lints]
+workspace = true

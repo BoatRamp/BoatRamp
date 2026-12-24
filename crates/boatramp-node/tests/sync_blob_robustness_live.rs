@@ -110,7 +110,7 @@ async fn proxy_handler(
     // Forward to MinIO, preserving every signed header (Host included; drop only hop-by-hop).
     let url = format!("{}{}", st.minio_base, path_and_query);
     let mut fwd = st.client.request(method, &url);
-    for (name, value) in headers.iter() {
+    for (name, value) in &headers {
         if is_hop_by_hop(name.as_str()) {
             continue;
         }
@@ -129,7 +129,7 @@ async fn proxy_handler(
     let resp_headers = resp.headers().clone();
     let resp_body = resp.bytes().await.unwrap_or_default();
     let mut builder = axum::response::Response::builder().status(status);
-    for (name, value) in resp_headers.iter() {
+    for (name, value) in &resp_headers {
         if is_hop_by_hop(name.as_str()) {
             continue;
         }

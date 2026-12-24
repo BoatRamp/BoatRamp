@@ -493,7 +493,7 @@ async fn drive(
         "SELECT current_database(), current_user",
     )
     .await?;
-    let (op_db, op_user) = match rows.rows.first().map(|r| r.as_slice()) {
+    let (op_db, op_user) = match rows.rows.first().map(Vec::as_slice) {
         Some([SqlValue::Text(db), SqlValue::Text(user)]) => (db.clone(), user.clone()),
         other => {
             return Err(format!(

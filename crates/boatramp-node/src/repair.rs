@@ -2155,7 +2155,7 @@ async fn check_connectivity(
                 "{label} role {role:?} credential not yet sealed — connectivity verified after apply"
             )),
             ConnectProbe::Refused => {
-                problems.push(format!("{label} role {role:?} could not connect"))
+                problems.push(format!("{label} role {role:?} could not connect"));
             }
             ConnectProbe::Failed(e) => problems.push(format!("{label}-connect probe failed: {e}")),
         }

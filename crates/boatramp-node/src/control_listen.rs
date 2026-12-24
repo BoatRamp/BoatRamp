@@ -399,7 +399,7 @@ mod tests {
         let others = vec![("`serve.s3_ingress_addr`".to_string(), a("0.0.0.0:9000"))];
         match validate_control_listen_runtime(a("0.0.0.0:443"), Some(&ctrl), &others, true) {
             Err(Error::ControlListenCollision { other, .. }) => {
-                assert!(other.contains("s3_ingress"))
+                assert!(other.contains("s3_ingress"));
             }
             other => panic!("expected a collision with the s3 face, got {other:?}"),
         }

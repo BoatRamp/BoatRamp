@@ -531,9 +531,26 @@ mod tests {
         .expect_err("empty env secret must fail closed");
         assert_eq!(err, S3CredentialError::EmptySecret);
 
-        // (b) a `boatramp:` secret sealed as empty bytes — same fail-closed outcome.
+        // (b) a `boatramp:` secret sealed as empty bytes — same fail-closed outcome. `SecretStore::set`
+        // now refuses an empty value, so this is a record sealed BEFORE that refusal: write it
+        // straight into the store (the identity envelope seals "" as no bytes), then check the store
+        // really reads it back as an empty secret, so the fixture cannot pass vacuously.
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
-        seed_boatramp_secret(&kv, "empty-sealed", "").await;
+        kv.put(
+            &format!("project/{}/secret/empty-sealed", ProjectRef::DEFAULT),
+            br#"{"version":1,"created_at":0,"updated_at":0,"revision":1,"sealed":[]}"#.to_vec(),
+        )
+        .await
+        .expect("seed a pre-refusal empty secret");
+        let legacy = SecretStore::new(kv.clone(), Arc::new(IdentityEnvelope))
+            .get(ProjectRef::DEFAULT, "empty-sealed")
+            .await
+            .expect("read the seeded secret");
+        assert_eq!(
+            legacy.as_deref(),
+            Some(&b""[..]),
+            "the fixture is an empty sealed secret"
+        );
         let err = resolve_s3_credential(
             &cfg("AKID-PUBLIC", "boatramp:empty-sealed"),
             kv,

@@ -1217,15 +1217,15 @@ impl UpstreamConn {
             let avail = self.buf.len().min(chunk_total - pos);
             // Validate the chunk's terminating CRLF as it passes (positions payload_end,
             // payload_end+1) — a malformed terminator is a fail-closed error.
-            for i in 0..avail {
+            for (i, &b) in self.buf[..avail].iter().enumerate() {
                 match pos + i {
-                    p if p == payload_end && self.buf[i] != b'\r' => {
+                    p if p == payload_end && b != b'\r' => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "bad chunk terminator",
                         ));
                     }
-                    p if p == payload_end + 1 && self.buf[i] != b'\n' => {
+                    p if p == payload_end + 1 && b != b'\n' => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "bad chunk terminator",

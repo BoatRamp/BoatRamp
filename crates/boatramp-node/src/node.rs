@@ -1405,7 +1405,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                     tracing::info!(
                         swept = n,
                         "project-export: removed stale libsql import shadows"
-                    )
+                    );
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "project-export: stale-shadow sweep failed"),

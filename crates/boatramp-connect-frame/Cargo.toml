@@ -33,6 +33,5 @@ repository = "https://github.com/BoatRamp/BoatRamp"
 # Deliberately none: the codec is pure bytes. Keeping it dependency-free is what lets the host
 # depend on it without feature entanglement and the shim vendor it unchanged.
 
-# NB: no `[lints] workspace = true`. This crate's SOURCE is vendored byte-identically into the
-# boatramp-uchron-shim repo (the shim-alignment discipline); opting into the host workspace's
-# idiomaticity lints (use_self, ...) would force source rewrites that desync that vendored copy.
+[lints]
+workspace = true

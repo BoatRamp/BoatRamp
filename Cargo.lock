@@ -2255,7 +2255,6 @@ dependencies = [
  "tower 0.5.3",
  "tower-service",
  "tracing",
- "wasmparser 0.252.0",
  "webpki-roots 1.0.10",
 ]
 

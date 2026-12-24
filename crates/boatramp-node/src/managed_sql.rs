@@ -2637,7 +2637,7 @@ async fn register_shared_server(
             "managed sql: auto-registered the shared co-located database compute workload"
         ),
         Err(e) => {
-            tracing::warn!(%workload, error = %e, "managed sql: could not register the auto-registered compute workload")
+            tracing::warn!(%workload, error = %e, "managed sql: could not register the auto-registered compute workload");
         }
     }
 }
@@ -3257,7 +3257,7 @@ impl boatramp_core::sql::OperatorSql for NodeOperatorSql {
         let cfg = &resolved;
         // A bring-your-own-URL binding isn't compute-backed, so there is no replica
         // fleet to probe — ping is for managed co-located databases.
-        if cfg.compute.as_deref().is_none_or(|c| c.is_empty()) {
+        if cfg.compute.as_deref().is_none_or(str::is_empty) {
             return Err(SqlError::other(format!(
                 "database {db:?} is not compute-backed; `sql ping` probes managed co-located \
                  replicas only"
@@ -3317,7 +3317,7 @@ impl boatramp_core::sql::OperatorSql for NodeOperatorSql {
         // A bring-your-own-URL binding isn't compute-backed: WS2 never hard-gates it
         // (per-DB resilience), so there is no replica fleet to reduce a readiness verdict
         // from.
-        if cfg.compute.as_deref().is_none_or(|c| c.is_empty()) {
+        if cfg.compute.as_deref().is_none_or(str::is_empty) {
             return Ok(SqlReadiness::NotManaged);
         }
         // Derive the tenant's workload + endpoint project EXACTLY as `ping`/`backend_for`
@@ -3370,7 +3370,7 @@ impl boatramp_core::sql::OperatorSql for NodeOperatorSql {
             };
             // A bring-your-own URL is never backed by a compute workload — never a dependent
             // of one.
-            if cfg.compute.as_deref().is_none_or(|c| c.is_empty()) {
+            if cfg.compute.as_deref().is_none_or(str::is_empty) {
                 continue;
             }
             // Derive the ACTUAL resolved workload for this (project, name) exactly as a live

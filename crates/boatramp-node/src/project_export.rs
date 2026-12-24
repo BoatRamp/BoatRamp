@@ -5864,7 +5864,7 @@ impl NodeProjectExport {
         db: &str,
         cfg: &ExternalDatabaseConfig,
     ) -> Result<PgShadowPlan, Perr> {
-        if cfg.compute.as_deref().is_none_or(|c| c.is_empty()) {
+        if cfg.compute.as_deref().is_none_or(str::is_empty) {
             return Err(Perr::Unavailable(format!(
                 "database {db:?}: the atomic pg shadow-restore is for MANAGED (compute-backed) \
                  databases only; an external bring-your-own-URL binding uses the sidecar path"
@@ -7044,7 +7044,7 @@ impl NodeProjectExport {
         cfg: &ExternalDatabaseConfig,
         allow_shared: bool,
     ) -> Result<MysqlShadowPlan, Perr> {
-        if cfg.compute.as_deref().is_none_or(|c| c.is_empty()) {
+        if cfg.compute.as_deref().is_none_or(str::is_empty) {
             return Err(Perr::Unavailable(format!(
                 "database {db:?}: the atomic mysql shadow-restore is for MANAGED \
                  (compute-backed) databases only; an external binding uses the sidecar path"
@@ -7756,7 +7756,7 @@ impl NodeProjectExport {
         // never reclaims a slot a legitimately-pending base still needs). §4 orphan sweep.
         let wanted_capture = self.collect_pending_capture_names().await;
         for (db, cfg) in &self.databases {
-            if cfg.compute.as_deref().is_none_or(|c| c.is_empty()) {
+            if cfg.compute.as_deref().is_none_or(str::is_empty) {
                 continue; // external bindings have no shadow dbs of ours
             }
             if kind_is_postgres(&cfg.kind) {
@@ -11364,7 +11364,11 @@ mod tests {
 
     #[test]
     fn swap_safety_refuses_empty_shadow_over_nonempty_live() {
-        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let s = |xs: &[&str]| {
+            xs.iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+        };
         // THE data-loss state: live has tables, shadow is EMPTY → swapping would move live aside +
         // drop it with nothing to put back → DESTROY live. MUST be flagged (the swap aborts).
         assert!(swap_would_destroy_live(&s(&["t", "victim"]), &s(&[])));

@@ -70,13 +70,8 @@ impl ControlPlane for LocalControlPlane {
         let request = builder
             .body(Body::from(bytes))
             .map_err(|e| boatramp_mcp::Error::Invalid(e.to_string()))?;
-        // In-memory dispatch through the real router (no socket); it is Infallible.
-        let resp = self
-            .router
-            .clone()
-            .oneshot(request)
-            .await
-            .map_err(|e| boatramp_mcp::Error::Invalid(e.to_string()))?;
+        // In-memory dispatch through the real router (no socket); its error type is Infallible.
+        let Ok(resp) = self.router.clone().oneshot(request).await;
         let status = resp.status();
         let body = axum::body::to_bytes(resp.into_body(), MAX_BODY)
             .await

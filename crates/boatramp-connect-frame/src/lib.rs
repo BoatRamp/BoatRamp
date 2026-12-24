@@ -168,118 +168,118 @@ pub enum Code {
 impl Code {
     /// The [`Code`] for a gRPC numeric status (the inverse of [`Code::grpc_status`]). An unknown
     /// number maps to [`Code::Unknown`] (a client must still surface a non-zero status as an error).
-    pub fn from_grpc_status(n: u32) -> Code {
+    pub fn from_grpc_status(n: u32) -> Self {
         match n {
-            0 => Code::Ok,
-            1 => Code::Canceled,
-            2 => Code::Unknown,
-            3 => Code::InvalidArgument,
-            4 => Code::DeadlineExceeded,
-            5 => Code::NotFound,
-            6 => Code::AlreadyExists,
-            7 => Code::PermissionDenied,
-            8 => Code::ResourceExhausted,
-            9 => Code::FailedPrecondition,
-            10 => Code::Aborted,
-            11 => Code::OutOfRange,
-            12 => Code::Unimplemented,
-            13 => Code::Internal,
-            14 => Code::Unavailable,
-            15 => Code::DataLoss,
-            16 => Code::Unauthenticated,
-            _ => Code::Unknown,
+            0 => Self::Ok,
+            1 => Self::Canceled,
+            2 => Self::Unknown,
+            3 => Self::InvalidArgument,
+            4 => Self::DeadlineExceeded,
+            5 => Self::NotFound,
+            6 => Self::AlreadyExists,
+            7 => Self::PermissionDenied,
+            8 => Self::ResourceExhausted,
+            9 => Self::FailedPrecondition,
+            10 => Self::Aborted,
+            11 => Self::OutOfRange,
+            12 => Self::Unimplemented,
+            13 => Self::Internal,
+            14 => Self::Unavailable,
+            15 => Self::DataLoss,
+            16 => Self::Unauthenticated,
+            _ => Self::Unknown,
         }
     }
 
     /// The [`Code`] for a Connect lower-snake-case name (the inverse of [`Code::connect_name`]). An
     /// unrecognized name maps to [`Code::Unknown`].
-    pub fn from_connect_name(name: &str) -> Code {
+    pub fn from_connect_name(name: &str) -> Self {
         match name {
-            "ok" => Code::Ok,
-            "canceled" => Code::Canceled,
-            "unknown" => Code::Unknown,
-            "invalid_argument" => Code::InvalidArgument,
-            "deadline_exceeded" => Code::DeadlineExceeded,
-            "not_found" => Code::NotFound,
-            "already_exists" => Code::AlreadyExists,
-            "permission_denied" => Code::PermissionDenied,
-            "resource_exhausted" => Code::ResourceExhausted,
-            "failed_precondition" => Code::FailedPrecondition,
-            "aborted" => Code::Aborted,
-            "out_of_range" => Code::OutOfRange,
-            "unimplemented" => Code::Unimplemented,
-            "internal" => Code::Internal,
-            "unavailable" => Code::Unavailable,
-            "data_loss" => Code::DataLoss,
-            "unauthenticated" => Code::Unauthenticated,
-            _ => Code::Unknown,
+            "ok" => Self::Ok,
+            "canceled" => Self::Canceled,
+            "unknown" => Self::Unknown,
+            "invalid_argument" => Self::InvalidArgument,
+            "deadline_exceeded" => Self::DeadlineExceeded,
+            "not_found" => Self::NotFound,
+            "already_exists" => Self::AlreadyExists,
+            "permission_denied" => Self::PermissionDenied,
+            "resource_exhausted" => Self::ResourceExhausted,
+            "failed_precondition" => Self::FailedPrecondition,
+            "aborted" => Self::Aborted,
+            "out_of_range" => Self::OutOfRange,
+            "unimplemented" => Self::Unimplemented,
+            "internal" => Self::Internal,
+            "unavailable" => Self::Unavailable,
+            "data_loss" => Self::DataLoss,
+            "unauthenticated" => Self::Unauthenticated,
+            _ => Self::Unknown,
         }
     }
 
     /// The [`Code`] a **Connect unary** error's HTTP status maps to (the inverse of
     /// [`Code::http_status`], used by a client when the response body omits a `code`). The Connect
     /// spec's HTTP→code fallback: an unmapped status folds to the nearest class default.
-    pub fn from_http_status(status: u16) -> Code {
+    pub fn from_http_status(status: u16) -> Self {
         match status {
-            200 => Code::Ok,
-            400 => Code::InvalidArgument,
-            401 => Code::Unauthenticated,
-            403 => Code::PermissionDenied,
-            404 => Code::NotFound,
-            409 => Code::Aborted,
-            412 => Code::FailedPrecondition,
-            429 => Code::ResourceExhausted,
-            499 => Code::Canceled,
-            501 => Code::Unimplemented,
-            503 => Code::Unavailable,
-            504 => Code::DeadlineExceeded,
-            _ => Code::Unknown,
+            200 => Self::Ok,
+            400 => Self::InvalidArgument,
+            401 => Self::Unauthenticated,
+            403 => Self::PermissionDenied,
+            404 => Self::NotFound,
+            409 => Self::Aborted,
+            412 => Self::FailedPrecondition,
+            429 => Self::ResourceExhausted,
+            499 => Self::Canceled,
+            501 => Self::Unimplemented,
+            503 => Self::Unavailable,
+            504 => Self::DeadlineExceeded,
+            _ => Self::Unknown,
         }
     }
 
     /// The gRPC numeric status (the `grpc-status` trailer value).
     pub fn grpc_status(self) -> u32 {
         match self {
-            Code::Ok => 0,
-            Code::Canceled => 1,
-            Code::Unknown => 2,
-            Code::InvalidArgument => 3,
-            Code::DeadlineExceeded => 4,
-            Code::NotFound => 5,
-            Code::AlreadyExists => 6,
-            Code::PermissionDenied => 7,
-            Code::ResourceExhausted => 8,
-            Code::FailedPrecondition => 9,
-            Code::Aborted => 10,
-            Code::OutOfRange => 11,
-            Code::Unimplemented => 12,
-            Code::Internal => 13,
-            Code::Unavailable => 14,
-            Code::DataLoss => 15,
-            Code::Unauthenticated => 16,
+            Self::Ok => 0,
+            Self::Canceled => 1,
+            Self::Unknown => 2,
+            Self::InvalidArgument => 3,
+            Self::DeadlineExceeded => 4,
+            Self::NotFound => 5,
+            Self::AlreadyExists => 6,
+            Self::PermissionDenied => 7,
+            Self::ResourceExhausted => 8,
+            Self::FailedPrecondition => 9,
+            Self::Aborted => 10,
+            Self::OutOfRange => 11,
+            Self::Unimplemented => 12,
+            Self::Internal => 13,
+            Self::Unavailable => 14,
+            Self::DataLoss => 15,
+            Self::Unauthenticated => 16,
         }
     }
 
     /// The Connect lower-snake-case name (the `code` field of a Connect error body / EndStream).
     pub fn connect_name(self) -> &'static str {
         match self {
-            Code::Ok => "ok",
-            Code::Canceled => "canceled",
-            Code::Unknown => "unknown",
-            Code::InvalidArgument => "invalid_argument",
-            Code::DeadlineExceeded => "deadline_exceeded",
-            Code::NotFound => "not_found",
-            Code::AlreadyExists => "already_exists",
-            Code::PermissionDenied => "permission_denied",
-            Code::ResourceExhausted => "resource_exhausted",
-            Code::FailedPrecondition => "failed_precondition",
-            Code::Aborted => "aborted",
-            Code::OutOfRange => "out_of_range",
-            Code::Unimplemented => "unimplemented",
-            Code::Internal => "internal",
-            Code::Unavailable => "unavailable",
-            Code::DataLoss => "data_loss",
-            Code::Unauthenticated => "unauthenticated",
+            Self::Ok => "ok",
+            Self::Canceled => "canceled",
+            Self::Unknown => "unknown",
+            Self::InvalidArgument => "invalid_argument",
+            Self::DeadlineExceeded => "deadline_exceeded",
+            Self::NotFound => "not_found",
+            Self::AlreadyExists => "already_exists",
+            Self::PermissionDenied => "permission_denied",
+            Self::ResourceExhausted => "resource_exhausted",
+            Self::FailedPrecondition => "failed_precondition",
+            Self::Aborted => "aborted",
+            Self::OutOfRange => "out_of_range",
+            Self::Unimplemented => "unimplemented",
+            Self::Internal => "internal",
+            Self::Unavailable => "unavailable",
+            Self::DataLoss => "data_loss",
+            Self::Unauthenticated => "unauthenticated",
         }
     }
 
@@ -288,23 +288,23 @@ impl Code {
     /// the in-body end frame.
     pub fn http_status(self) -> u16 {
         match self {
-            Code::Ok => 200,
-            Code::Canceled => 499,
-            Code::Unknown => 500,
-            Code::InvalidArgument => 400,
-            Code::DeadlineExceeded => 504,
-            Code::NotFound => 404,
-            Code::AlreadyExists => 409,
-            Code::PermissionDenied => 403,
-            Code::ResourceExhausted => 429,
-            Code::FailedPrecondition => 412,
-            Code::Aborted => 409,
-            Code::OutOfRange => 400,
-            Code::Unimplemented => 501,
-            Code::Internal => 500,
-            Code::Unavailable => 503,
-            Code::DataLoss => 500,
-            Code::Unauthenticated => 401,
+            Self::Ok => 200,
+            Self::Canceled => 499,
+            Self::Unknown => 500,
+            Self::InvalidArgument => 400,
+            Self::DeadlineExceeded => 504,
+            Self::NotFound => 404,
+            Self::AlreadyExists => 409,
+            Self::PermissionDenied => 403,
+            Self::ResourceExhausted => 429,
+            Self::FailedPrecondition => 412,
+            Self::Aborted => 409,
+            Self::OutOfRange => 400,
+            Self::Unimplemented => 501,
+            Self::Internal => 500,
+            Self::Unavailable => 503,
+            Self::DataLoss => 500,
+            Self::Unauthenticated => 401,
         }
     }
 }
@@ -367,22 +367,22 @@ pub enum FrameError {
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FrameError::ShortPrefix => write!(f, "truncated envelope prefix"),
-            FrameError::ShortPayload {
+            Self::ShortPrefix => write!(f, "truncated envelope prefix"),
+            Self::ShortPayload {
                 declared,
                 available,
             } => write!(
                 f,
                 "envelope declares {declared} payload bytes but only {available} are present"
             ),
-            FrameError::Compressed => {
+            Self::Compressed => {
                 write!(
                     f,
                     "compressed frames are not supported (identity encoding only)"
                 )
             }
-            FrameError::MissingMessage => write!(f, "expected one request message, found none"),
-            FrameError::UnexpectedEndFrame => {
+            Self::MissingMessage => write!(f, "expected one request message, found none"),
+            Self::UnexpectedEndFrame => {
                 write!(f, "expected a data frame, found an end-of-stream frame")
             }
         }

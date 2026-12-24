@@ -19,3 +19,6 @@ license = "Apache-2.0"
 boatramp-connect-client = { workspace = true }
 # The protobuf runtime for the generated message derives (`#[derive(::prost::Message)]`).
 prost = { workspace = true }
+
+[lints]
+workspace = true

@@ -221,8 +221,9 @@ mod tests {
     async fn the_purger_attributes_and_purges_by_segment() {
         use boatramp_core::deploy::PurgeScope;
         use std::collections::BTreeSet;
-        let own =
-            |segs: &[&str]| -> BTreeSet<String> { segs.iter().map(|s| s.to_string()).collect() };
+        let own = |segs: &[&str]| -> BTreeSet<String> {
+            segs.iter().map(std::string::ToString::to_string).collect()
+        };
         let tmp = tempfile::tempdir().unwrap();
         let store: Arc<dyn Storage> = Arc::new(boatramp_storage::fs::FsStorage::new(
             tmp.path().join("blobs"),
