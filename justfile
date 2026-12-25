@@ -149,7 +149,7 @@ build-fixtures:
     #!/usr/bin/env bash
     set -euo pipefail
     dest="crates/boatramp-handlers/tests/fixtures"
-    for name in http-200 session-echo session-greet session-imap-bridge tcp-echo tcp-spin graphql-accounts graphql-reviews graphql-agent; do
+    for name in http-200 sql-respond-trap session-echo session-greet session-imap-bridge tcp-echo tcp-spin graphql-accounts graphql-reviews graphql-agent; do
       echo "== building $name =="
       ( cd "examples/handlers/$name" && cargo build --release --target wasm32-wasip2 )
       # The crate emits boatramp_example_<name-with-underscores>.wasm; the fixture

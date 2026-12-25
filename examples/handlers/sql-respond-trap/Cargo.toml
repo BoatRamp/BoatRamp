@@ -1,0 +1,22 @@
+# TEST FIXTURE: a raw `wasi:http` guest (wit-bindgen, like `http-200`) that writes through the
+# host's `sql` binding, answers 200 in full, and THEN traps. The host's handler commit gate must
+# roll the write back and answer 500. Built to `crates/boatramp-handlers/tests/fixtures/
+# sql-respond-trap.wasm` by `just build-fixtures`. Excluded from the workspace (targets wasm).
+[package]
+name = "boatramp-example-sql-respond-trap"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Its own workspace root, so it builds the same from any checkout location (a nested worktree too).
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.46"
+
+[profile.release]
+opt-level = "s"
+strip = true

@@ -1,0 +1,7 @@
+// A test fixture world: a `wasi:http` proxy that also imports the host's SQL capability.
+package boatramp-test:sql-respond-trap;
+
+world guest {
+  include wasi:http/proxy@0.2.0;
+  import boatramp:handlers/sql-query;
+}

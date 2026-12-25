@@ -1,0 +1,81 @@
+// An excerpt of the host's `boatramp:handlers` package (crates/boatramp-handlers/wit/world.wit):
+// the two SQL interfaces this fixture imports, verbatim.
+package boatramp:handlers;
+
+/// Value types for the `sql` capability. Kept deliberately small and
+/// engine-agnostic (a wasi:sql-shaped vocabulary); richer SQL
+/// types are surfaced to the guest as `text`.
+interface sql-types {
+  /// A bound parameter or returned cell.
+  variant value {
+    null,
+    boolean(bool),
+    integer(s64),
+    %float(f64),
+    text(string),
+    blob(list<u8>),
+    /// A JSON document (the JSON text). The host binds it with the right column
+    /// type per engine (`jsonb`/`json` on Postgres, JSON string on MySQL, text on
+    /// SQLite) — so a guest can write a `jsonb` column without a `::jsonb` cast.
+    json(string),
+  }
+
+  /// One result row, column order matching `query-result.columns`.
+  record row {
+    values: list<value>,
+  }
+
+  /// The rows a `query` returned.
+  record query-result {
+    columns: list<string>,
+    rows: list<row>,
+  }
+
+  /// Why a statement failed.
+  variant error {
+    /// The statement could not be parsed/planned.
+    syntax(string),
+    /// A constraint (unique, type, ...) was violated.
+    constraint(string),
+    /// Any other backend error.
+    other(string),
+  }
+}
+
+/// The `sql` capability. A site may be bound several **named** databases (the
+/// operator maps each name to a backend — possibly different engines, e.g. a
+/// local `cache` and a shared `main`); `open` selects one. The host wraps each
+/// invocation in one transaction *per opened database*, committing them on a
+/// successful response and rolling them back on trap/error.
+/// They are independent transactions — there is no cross-database atomicity.
+interface sql-query {
+  use sql-types.{value, query-result, error};
+
+  /// A handle to one of the site's named databases.
+  resource database {
+    /// Run a row-returning statement (e.g. `SELECT`). Parameter placeholders
+    /// use **numbered SQLite syntax** (`?1`, `?2`, …) on *every* backend — the
+    /// host rewrites them to the engine's native form (Postgres `$N`, MySQL `?`)
+    /// for an external database, so guest SQL stays portable. Writing native
+    /// `$N` / `:name` is rejected. `params` bind positionally by number.
+    query: func(statement: string, params: list<value>) -> result<query-result, error>;
+
+    /// Run a non-row statement (`INSERT`/`UPDATE`/`DELETE`/DDL); `params` bind
+    /// placeholders. Returns the number of affected rows (0 for DDL).
+    execute: func(statement: string, params: list<value>) -> result<u64, error>;
+  }
+
+  /// Open one of the site's databases by the name the operator bound (the empty
+  /// string is the default database). Fails if no database was granted under
+  /// that name.
+  open: func(name: string) -> result<database, error>;
+
+  /// Open a database for **read-only** use. Where the operator has configured a
+  /// read replica, the handle's transaction is routed to it (reads → replica,
+  /// writes → primary), so read-heavy handlers can offload
+  /// the primary. A replica may lag, so reads are eventually consistent;
+  /// `execute` (a write) on this handle is rejected by the read endpoint. With
+  /// no replica configured this behaves exactly like `open`.
+  open-read-only: func(name: string) -> result<database, error>;
+}
+

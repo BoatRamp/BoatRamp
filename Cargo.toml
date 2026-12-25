@@ -80,6 +80,7 @@ members = [
 # build/test --workspace` on the host must not try to build it.
 exclude = [
   "examples/handlers/http-200",
+  "examples/handlers/sql-respond-trap",
   "examples/handlers/kv-counter",
   "examples/handlers/sql-counter",
   "examples/handlers/sql-named",

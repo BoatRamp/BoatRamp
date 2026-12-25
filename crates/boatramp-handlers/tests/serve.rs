@@ -1427,13 +1427,13 @@ mod sql_commit_failure {
         }
     }
 
-    /// A guest granted SQL that answers `200` in full and THEN traps: its writes are rolled back,
-    /// so the held response must become a `500` — never the `200` it produced before trapping.
+    /// A guest granted SQL that answers `200` in full and THEN traps must be answered `500` —
+    /// never the `200` it produced before trapping. (This guest writes nothing; the rollback of a
+    /// real write is the next test.)
     #[tokio::test(flavor = "multi_thread")]
     async fn http_lane_answers_500_when_the_guest_traps_after_responding() {
         let engine = engine();
         let backend = RecordingBackend::default();
-        let committed = backend.committed.clone();
         let granted = Bindings::new("blog").with_sql("", Arc::new(backend));
         let response = engine
             .serve(
@@ -1450,9 +1450,32 @@ mod sql_commit_failure {
             "a guest that trapped after responding must not be reported as a success"
         );
         let _ = response.into_body().collect().await;
+    }
+
+    /// A guest WRITES through its SQL binding, answers `200` in full, then traps: the write must be
+    /// rolled back (never committed) and the held response answered `500`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_lane_rolls_back_a_write_when_the_guest_traps_after_responding() {
+        const SQL_RESPOND_TRAP: &[u8] = include_bytes!("fixtures/sql-respond-trap.wasm");
+        let engine = engine();
+        let backend = RecordingBackend::default();
+        let committed = backend.committed.clone();
+        let rolled_back = backend.rolled_back.clone();
+        let granted = Bindings::new("blog").with_sql("", Arc::new(backend));
+        let response = engine
+            .serve("sql-respond-trap", SQL_RESPOND_TRAP, request(), granted)
+            .await
+            .expect("the lane answers");
+        assert_eq!(response.status(), 500, "the held 200 becomes a 500");
+        let _ = response.into_body().collect().await;
+        // The finalize runs on the drive task, which the gate awaited before answering.
+        assert!(
+            rolled_back.load(std::sync::atomic::Ordering::SeqCst),
+            "the trapped invocation's write is rolled back"
+        );
         assert!(
             !committed.load(std::sync::atomic::Ordering::SeqCst),
-            "nothing is committed for a trapped invocation"
+            "and never committed"
         );
     }
 
