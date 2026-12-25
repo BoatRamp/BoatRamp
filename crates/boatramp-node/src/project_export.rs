@@ -9913,8 +9913,23 @@ impl NodeProjectExport {
         // sink so a refusal is diagnosable (run_ephemeral drops stderr on a non-zero exit).
         let inv = mysql_shadow_invocation(&apply, &plan.shadow_db);
         let merged = merge_stderr_argv(&inv.argv);
+        // POSITIVE CHECK: the member declares its transactions (one `COMMIT` line each, as
+        // mysqlbinlog decodes them); the replay must execute exactly that many. A member that
+        // applies nothing — empty, comments only, a versioned comment the server skips — fails
+        // instead of passing on exit 0. The count is read back in the SAME session from a trailer
+        // boatramp appends after the member (the last such line: a member cannot print it later).
+        let expected = mysql_member_transactions(member);
+        if expected == 0 {
+            return Err(Perr::Other(format!(
+                "mysql binlog delta for shadow {:?} carries no transaction: an empty or \
+                 comment-only member applies nothing (refused)",
+                plan.shadow_db
+            )));
+        }
         let member_path = stage_dir.join(format!("mysqlreplay-{}.sql", shadow_suffix()));
-        tokio::fs::write(&member_path, member)
+        let mut input = member.to_vec();
+        input.extend_from_slice(MYSQL_REPLAY_COMMIT_PROBE.as_bytes());
+        tokio::fs::write(&member_path, &input)
             .await
             .map_err(other)?;
         let out = stage_dir.join(format!("mysqlreplay-{}.out", shadow_suffix()));
@@ -9932,8 +9947,37 @@ impl NodeProjectExport {
                 diag.trim()
             )));
         }
-        Ok(())
+        match executed_commits(&diag) {
+            Some(n) if n == expected => Ok(()),
+            got => Err(Perr::Other(format!(
+                "mysql binlog delta replay into shadow {:?} executed {} of the member's {expected} \
+                 transaction(s): refused (the member does not apply what it declares)",
+                plan.shadow_db,
+                got.map_or_else(|| "an unknown number".to_string(), |n| n.to_string())
+            ))),
+        }
     }
+}
+
+/// The trailer appended after a binlog delta member: the session's commit count, printed last.
+const MYSQL_REPLAY_COMMIT_PROBE: &str = "\nSHOW SESSION STATUS LIKE 'Com_commit';\n";
+
+/// The transactions a decoded binlog member declares: its `COMMIT` lines (mysqlbinlog decodes
+/// each transaction's end as `COMMIT/*!*/;` at the start of a line).
+fn mysql_member_transactions(member: &[u8]) -> u64 {
+    member
+        .split(|b| *b == b'\n')
+        .filter(|line| line.starts_with(b"COMMIT"))
+        .count() as u64
+}
+
+/// The `Com_commit` value of the LAST `Com_commit\t<n>` line in the replay's output.
+fn executed_commits(output: &str) -> Option<u64> {
+    output
+        .lines()
+        .filter_map(|l| l.trim_end().strip_prefix("Com_commit\t"))
+        .next_back()
+        .and_then(|n| n.trim().parse().ok())
 }
 
 // ===========================================================================================
@@ -11290,6 +11334,33 @@ mod tests {
             "-f".into(),
             "-".into()
         ]));
+    }
+
+    #[test]
+    fn a_binlog_member_declares_its_transactions_and_the_replay_must_execute_them() {
+        let member = b"/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=1*/;\nBEGIN\n/*!*/;\nBINLOG '\nAAA=\n'/*!*/;\nCOMMIT/*!*/;\nBEGIN\n/*!*/;\nCOMMIT/*!*/;\nROLLBACK/*!*/;\n";
+        assert_eq!(mysql_member_transactions(member), 2);
+        assert_eq!(mysql_member_transactions(b"/* nothing */\n-- x\n"), 0);
+        // Only a line that STARTS with COMMIT is a transaction end (not one mentioning it).
+        assert_eq!(
+            mysql_member_transactions(b"/* COMMIT */;\nSET @x='COMMIT';\n  COMMIT;\n"),
+            0
+        );
+        assert_eq!(
+            mysql_member_transactions(b"/*!99999 INSERT INTO t VALUES (1) */;\n"),
+            0
+        );
+        assert_eq!(
+            executed_commits("Variable_name\tValue\nCom_commit\t2\n"),
+            Some(2)
+        );
+        // The LAST line wins: a member printing a fake count earlier cannot pass for the trailer.
+        assert_eq!(
+            executed_commits("Com_commit\t7\nVariable_name\tValue\nCom_commit\t0\n"),
+            Some(0)
+        );
+        assert_eq!(executed_commits("ERROR 1064 at line 1"), None);
+        assert!(MYSQL_REPLAY_COMMIT_PROBE.starts_with('\n'));
     }
 
     #[test]
