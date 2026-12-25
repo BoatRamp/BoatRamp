@@ -179,6 +179,35 @@ fn component_declares_subgraph(component: &[u8]) -> bool {
     declared
 }
 
+/// Whether an explicit `PUT …/graphql/subgraphs/{name}/function` may introspect `name` WITH the
+/// host's `subgraph-introspection` provenance marker — the same gate deploy-time
+/// auto-registration applies ([`maybe_register_subgraph`]): the function is already a registered
+/// subgraph, or its ACTIVE component self-declares one ([`component_declares_subgraph`]). Any other
+/// function is introspected as a plain anonymous invoke, so the marker never reaches a function
+/// that has not opted in to being a subgraph.
+#[cfg(feature = "handlers")]
+pub(crate) async fn subgraph_introspection_permitted(
+    deploy: &DeployStore,
+    project: boatramp_core::project::ProjectRef<'_>,
+    name: &str,
+) -> bool {
+    if crate::graphql_registry::is_registered_subgraph(deploy.kv().as_ref(), project.as_str(), name)
+        .await
+    {
+        return true;
+    }
+    let Ok(Some(function)) = deploy.get_function(project, name).await else {
+        return false;
+    };
+    let Some(active) = function.versions.iter().find(|v| v.id == function.active) else {
+        return false;
+    };
+    matches!(
+        crate::handler_dispatch::read_blob_fully(deploy, &active.component).await,
+        Ok(blob) if component_declares_subgraph(&blob)
+    )
+}
+
 /// Whether a component's `boatramp:function-manifest` self-declares that the route with request
 /// path `route` is a **streaming** handler (`#[handler(stream)]` emits `"streaming": true` on that
 /// function's manifest line). Matches by the http trigger's path (the part after an optional
@@ -1634,6 +1663,99 @@ mod tests {
         ) -> Result<Vec<boatramp_core::ObjectMeta>, boatramp_core::StorageError> {
             Ok(Vec::new())
         }
+    }
+
+    /// L1: explicit subgraph registration attaches the host's introspection marker only to a
+    /// function that is a registered subgraph or whose ACTIVE component declares one — a plain
+    /// function is introspected without it.
+    #[tokio::test]
+    async fn only_a_declared_or_registered_subgraph_gets_the_introspection_marker() {
+        use futures::StreamExt as _;
+        use sha2::Digest as _;
+        let dir = std::env::temp_dir().join(format!(
+            "br-subgraph-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let deploy = DeployStore::new(
+            Arc::new(boatramp_storage::FsStorage::new(&dir)),
+            Arc::new(MemoryKv::new()),
+        );
+        let project = boatramp_core::project::ProjectRef::new("default");
+        let put = |bytes: Vec<u8>| {
+            let deploy = deploy.clone();
+            async move {
+                let hash = hex::encode(sha2::Sha256::digest(&bytes));
+                let body =
+                    futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed();
+                deploy.put_blob(&hash, body).await.unwrap();
+                hash
+            }
+        };
+        let deploy_fn = |name: &'static str, component: String| {
+            let deploy = deploy.clone();
+            async move {
+                let f = Function::new(
+                    name,
+                    Owner::Project("default".to_string()),
+                    component,
+                    FunctionConfig::default(),
+                    Lifecycle::default(),
+                    0,
+                );
+                deploy.put_function(project, &f).await.unwrap();
+            }
+        };
+        let plain = put(module_with_manifest(br#"{"name":"plain"}"#)).await;
+        let declared = put(module_with_manifest(br#"{"name":"acct","subgraph":true}"#)).await;
+        deploy_fn("plain", plain).await;
+        deploy_fn("accounts", declared).await;
+
+        assert!(
+            !subgraph_introspection_permitted(&deploy, project, "plain").await,
+            "a non-subgraph function gets no marker"
+        );
+        assert!(
+            !subgraph_introspection_permitted(&deploy, project, "ghost").await,
+            "nor does an undeployed one"
+        );
+        assert!(
+            subgraph_introspection_permitted(&deploy, project, "accounts").await,
+            "a self-declared subgraph does"
+        );
+        // A registered subgraph does, whatever its component declares.
+        crate::graphql_registry::put_subgraph_backend(
+            deploy.kv().as_ref(),
+            "default",
+            "plain",
+            &crate::graphql_registry::SubgraphBackendSpec::Function,
+        )
+        .await
+        .unwrap();
+        crate::graphql_registry::publish(
+            deploy.kv().as_ref(),
+            "default",
+            "plain",
+            "type Query { plain: String }",
+        )
+        .await
+        .expect("publish the subgraph");
+        assert!(
+            crate::graphql_registry::is_registered_subgraph(
+                deploy.kv().as_ref(),
+                "default",
+                "plain"
+            )
+            .await
+        );
+        assert!(
+            subgraph_introspection_permitted(&deploy, project, "plain").await,
+            "a registered subgraph does"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn a_function() -> Function {

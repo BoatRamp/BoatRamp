@@ -965,25 +965,35 @@ trait SdlSource: Send + Sync {
     ) -> Result<boatramp_handlers::InvokeResponse, boatramp_handlers::InvokeError>;
 }
 
+/// The production [`SdlSource`]: the project-scoped invoker, attaching the host's
+/// `subgraph-introspection` marker only when `marked` (see
+/// [`subgraph_introspection_permitted`](crate::function_api::subgraph_introspection_permitted)).
+#[cfg(feature = "handlers")]
+struct InvokerSdl<'a> {
+    invoker: &'a crate::function_runtime::FunctionInvoker,
+    marked: bool,
+}
+
 #[cfg(feature = "handlers")]
 #[async_trait::async_trait]
-impl SdlSource for crate::function_runtime::FunctionInvoker {
+impl SdlSource for InvokerSdl<'_> {
     async fn fetch_sdl(
         &self,
         name: &str,
         request: boatramp_handlers::InvokeRequest,
     ) -> Result<boatramp_handlers::InvokeResponse, boatramp_handlers::InvokeError> {
-        // The SAME host marker the deploy-time introspection attaches (over the trusted
-        // `HostAssertions` channel, never a raw header): an SDK subgraph that guards `_service`
-        // (`require_caller` / a `Query` rule) serves it to exactly this host-delivered request, so
-        // explicit registration works for a guarded subgraph too.
-        self.invoke_asserted(
-            name,
-            request,
-            0,
-            crate::function_runtime::subgraph_introspection_assertions(),
-        )
-        .await
+        // For a registered or self-declared subgraph: the SAME host marker the deploy-time
+        // introspection attaches (over the trusted `HostAssertions` channel, never a raw header),
+        // so an SDK subgraph that guards `_service` (`require_caller` / a `Query` rule) serves it.
+        // Any other function gets a plain anonymous invoke — no marker it never opted in to.
+        let assertions = if self.marked {
+            crate::function_runtime::subgraph_introspection_assertions()
+        } else {
+            boatramp_handlers::host_headers::HostAssertions::new()
+        };
+        self.invoker
+            .invoke_asserted(name, request, 0, assertions)
+            .await
     }
 }
 
@@ -1082,7 +1092,17 @@ pub(super) async fn put_graphql_function_subgraph(
         None,
         false,
     );
-    let sdl = match introspect_function_sdl(&scoped, &name).await {
+    let marked = crate::function_api::subgraph_introspection_permitted(
+        &deploy,
+        boatramp_core::project::ProjectRef::new(&project.0),
+        &name,
+    )
+    .await;
+    let source = InvokerSdl {
+        invoker: &scoped,
+        marked,
+    };
+    let sdl = match introspect_function_sdl(&source, &name).await {
         Ok(sdl) => sdl,
         Err((status, message)) => return (status, message).into_response(),
     };
