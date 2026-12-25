@@ -151,12 +151,18 @@ pub fn validate(args: ValidateArgs) -> Result<ValidateOutput> {
 
 /// Run `command` via the system shell, failing on a non-zero exit.
 pub async fn run_command(command: &str) -> Result<()> {
-    tracing::info!(%command, "running build command");
-    let status = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .status()
-        .await?;
+    run_command_in(command, None).await
+}
+
+/// [`run_command`] in `dir` (the CLI's working directory when `None`).
+pub async fn run_command_in(command: &str, dir: Option<&std::path::Path>) -> Result<()> {
+    tracing::info!(%command, dir = ?dir, "running build command");
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c").arg(command);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+    let status = cmd.status().await?;
     if !status.success() {
         return Err(Error::CommandFailed {
             command: command.to_string(),

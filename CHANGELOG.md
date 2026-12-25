@@ -20,6 +20,9 @@ versions.
   `awaiting_readiness`. A `ReadinessProber` answers `Option<bool>` (`None`: no verdict yet, keep the
   stored readiness) and must answer promptly — the reconcile pass is serial across tenants.
 
+- **`boatramp-node`:** `reconcile::ReconcileError` gains `SiteNeedsContent` (a site that declares
+  `routing` or a `build` but no content directory).
+
 - **Guest WIT:** `boatramp:handlers` `0.17.0` adds `tenancy.current-principal-issuer()`. The change
   is append-only: already-deployed guests keep working, and a guest that imports it requires a
   0.17-capable host.
@@ -30,6 +33,11 @@ versions.
   are unaffected; a guest built against the new WIT names `@0.2.10`.
 
 ### Breaking changes (operators)
+
+- **`apply`: a site's `path` / `build.output` resolve against the manifest file's directory, and
+  there is no implicit `.`.** Run from the manifest's directory, a site that sets `path` behaves
+  as before. A site that relied on the implicit `.` now publishes nothing (only its `config` is
+  applied): set `path` explicitly. A site build now runs in the manifest's directory.
 
 - **The `decl-` trigger-id prefix is reserved for deploy-managed (declared) triggers.** An
   operator `PUT` or `DELETE` of a trigger whose id starts with `decl-` (`function trigger add` /
@@ -212,6 +220,16 @@ versions.
   exist yet is fine: the publish claims it).
 
 ### Fixed
+
+- **`apply` no longer publishes the directory it happens to run in.** A site's `path` (and
+  `build.output`) resolved against the CLI's working directory, and a site with neither defaulted
+  to `.`, so running `apply` from a repository root could publish the whole repository. Both now
+  resolve against the manifest file's directory (an absolute path is kept), a site build runs
+  there too, and there is no implicit `.`: a site with neither `path` nor `build.output`
+  publishes no deployment and `apply` only applies its `config` (a gateway-only site needs
+  nothing else). A site that declares `routing`, or a `build` without `output`, but no `path` is
+  refused with an error naming the site. Sites that set `path` behave as before when `apply`
+  runs from the manifest's directory. `boatramp-node` gains `ReconcileError::SiteNeedsContent`.
 
 - **A gateway-only site serves without a deployment.** A site whose gateway routes were set with
   `boatramp gateway` (the site config) but that had no active deployment answered `404` for every

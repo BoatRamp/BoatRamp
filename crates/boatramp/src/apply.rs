@@ -280,6 +280,9 @@ impl ControlPlane for client::ControlPlane {
 /// default command is reachable.
 struct CliSiteBuilder<'a> {
     config: &'a ProjectConfig,
+    /// The manifest file's directory: a site build runs here, so its `build.output` (resolved
+    /// against the same directory) is where it lands.
+    manifest_dir: &'a Path,
 }
 
 impl SiteBuilder for CliSiteBuilder<'_> {
@@ -290,13 +293,13 @@ impl SiteBuilder for CliSiteBuilder<'_> {
     ) -> std::result::Result<(), ReconcileError> {
         // Build first when the site declares a build (or `--build` was passed).
         if let Some(build) = &site.build {
-            crate::build::run_command(&build.command)
+            crate::build::run_command_in(&build.command, Some(self.manifest_dir))
                 .await
                 .map_err(|e| ReconcileError::Build(Box::new(e)))?;
         } else if build_flag {
             let command = crate::build::resolve_command(None, self.config)
                 .map_err(|e| ReconcileError::Build(Box::new(e)))?;
-            crate::build::run_command(&command)
+            crate::build::run_command_in(&command, Some(self.manifest_dir))
                 .await
                 .map_err(|e| ReconcileError::Build(Box::new(e)))?;
         }
@@ -711,7 +714,6 @@ pub async fn run(args: ApplyArgs, config: &ProjectConfig) -> Result<ApplyOutput>
     let cp = client::ControlPlane::new(server, http, project.clone());
     // The local-infra seam (node-library N3): the CLI runs the real build command + the
     // content-addressed directory walk the reconcile core delegates via `SiteBuilder`.
-    let builder = CliSiteBuilder { config };
 
     // The header summary (declared counts) is the first line of the typed result's
     // human rendering (for both modes); the per-resource progress below rides `tracing`.
@@ -729,6 +731,10 @@ pub async fn run(args: ApplyArgs, config: &ProjectConfig) -> Result<ApplyOutput>
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    let builder = CliSiteBuilder {
+        config,
+        manifest_dir: &manifest_dir,
+    };
 
     // Drive the manifest to desired state (node-library N4): the reconcile *driver* —
     // the ordering contract (ensure project → tenancy → databases → sites → functions →

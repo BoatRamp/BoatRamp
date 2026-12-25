@@ -175,6 +175,12 @@ pub enum ReconcileError {
     /// The resolved publish path is not a directory.
     #[error("{0} is not a directory")]
     NotADirectory(String),
+    /// A site declares something that ships with a deployment (`routing`, a `build`) but names
+    /// no content to deploy (`path` or `build.output`).
+    #[error(
+        "site {site}: {reason}; set `path` (or `build.output`) to the content directory to publish"
+    )]
+    SiteNeedsContent { site: String, reason: &'static str },
     /// The server requested a blob we have no local source for.
     #[error("no local source for blob {0}")]
     NoLocalSource(String),
@@ -214,7 +220,9 @@ pub type ReconcileResult<T> = std::result::Result<T, ReconcileError>;
 pub struct ApplySite {
     /// Site slug within the project.
     pub name: String,
-    /// Content directory to publish. Default: `build.output`, then `.`.
+    /// Content directory to publish, relative to the manifest file's directory (or absolute).
+    /// Default: `build.output`. With neither, the site publishes NO deployment: `apply` only
+    /// applies its `config` (a gateway-only site serves through its gateway without one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Optional per-site build step, run before publishing.
@@ -551,7 +559,7 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
     build_flag: bool,
     dry_run: bool,
 ) -> ReconcileResult<Option<PlanSite>> {
-    let dir = site_content_dir(site);
+    let dir = site_content_dir(site, manifest_dir)?;
 
     if dry_run {
         // #470 legibility: surface any route that deliberately EXCEEDS the site tenancy ceiling, so an
@@ -607,13 +615,26 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
         }
         return Ok(Some(PlanSite {
             name: site.name.clone(),
-            dir: dir.display().to_string(),
+            dir: dir.as_ref().map_or_else(
+                || "(no content: config only)".to_string(),
+                |d| d.display().to_string(),
+            ),
             build: site.build.is_some() || build_flag,
             routing: site.routing.is_some(),
             config: site.config.is_some(),
             safelist_ops,
         }));
     }
+
+    // A site with no content publishes no deployment: apply its config (and safelists) only.
+    let Some(dir) = dir else {
+        if let Some(site_config) = &site.config {
+            cp.put_site_config(&site.name, site_config).await?;
+            tracing::info!(site = %site.name, "applied site config (no content: no deployment published)");
+        }
+        apply_safelists(cp, site, manifest_dir, false).await?;
+        return Ok(None);
+    };
 
     // Build first when the site declares a build (or `--build` was passed). Delegated to
     // the injected `SiteBuilder` (the CLI runs the real external command; a test a stub),
@@ -855,14 +876,37 @@ pub async fn apply_compute<C: ControlPlane>(
     Ok(None)
 }
 
-/// The content dir for a site: an explicit `path`, else the site build's
-/// `output`, else `.`.
-fn site_content_dir(site: &ApplySite) -> PathBuf {
-    site.path
-        .clone()
-        .or_else(|| site.build.as_ref().and_then(|b| b.output.clone()))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+/// The content dir for a site: an explicit `path`, else the site build's `output` — resolved
+/// against the manifest file's directory (an absolute path is kept), never the CLI's working
+/// directory. `None` for a site that publishes no deployment (neither is set): `apply` then only
+/// applies its config. There is deliberately no implicit `.` — that published whatever directory
+/// the CLI happened to run in (a whole repository).
+fn site_content_dir(site: &ApplySite, manifest_dir: &Path) -> ReconcileResult<Option<PathBuf>> {
+    let declared = site
+        .path
+        .as_deref()
+        .or_else(|| site.build.as_ref().and_then(|b| b.output.as_deref()));
+    match declared {
+        Some(path) => {
+            let path = Path::new(path);
+            // (A manifest in the working directory keeps the path as written.)
+            let here = manifest_dir.as_os_str().is_empty() || manifest_dir == Path::new(".");
+            Ok(Some(if path.is_absolute() || here {
+                path.to_path_buf()
+            } else {
+                manifest_dir.join(path)
+            }))
+        }
+        None if site.routing.is_some() => Err(ReconcileError::SiteNeedsContent {
+            site: site.name.clone(),
+            reason: "it declares `routing`, which ships with a deployment",
+        }),
+        None if site.build.is_some() => Err(ReconcileError::SiteNeedsContent {
+            site: site.name.clone(),
+            reason: "it declares a `build` but no `build.output`",
+        }),
+        None => Ok(None),
+    }
 }
 
 /// The desired-state inputs the reconcile driver walks: the already-resolved target
@@ -1649,6 +1693,124 @@ mod tests {
     // previously lived in the binary's `apply::run` and was only reachable through the
     // CLI. The per-resource helpers above are each tested in isolation; these test the
     // driver that sequences them.
+
+    /// A builder that records the content directory it was asked to hash.
+    #[derive(Default)]
+    struct DirRecorder(Mutex<Vec<PathBuf>>);
+    impl SiteBuilder for DirRecorder {
+        async fn build_site(&self, _site: &ApplySite, _build_flag: bool) -> ReconcileResult<()> {
+            Ok(())
+        }
+        async fn hash_site(
+            &self,
+            dir: &Path,
+        ) -> ReconcileResult<(Manifest, HashMap<String, BlobSource>)> {
+            self.0.lock().unwrap().push(dir.to_path_buf());
+            Ok((Manifest::default(), HashMap::new()))
+        }
+    }
+
+    /// A site's `path` (and `build.output`) resolves against the MANIFEST's directory, never the
+    /// CLI's working directory; an absolute path is kept.
+    #[tokio::test]
+    async fn a_site_path_resolves_against_the_manifest_dir() {
+        let manifest_dir = Path::new("/repo/deploy");
+        for (path, output, want) in [
+            (Some("dist"), None, "/repo/deploy/dist"),
+            (None, Some("build/out"), "/repo/deploy/build/out"),
+            (Some("/srv/www"), None, "/srv/www"),
+        ] {
+            let builder = DirRecorder::default();
+            let site = ApplySite {
+                name: "www".into(),
+                path: path.map(Into::into),
+                build: output.map(|o| BuildConfig {
+                    command: "true".into(),
+                    output: Some(o.into()),
+                }),
+                routing: None,
+                config: None,
+            };
+            apply_site(
+                &MockCp::default(),
+                &builder,
+                &site,
+                manifest_dir,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(builder.0.lock().unwrap().as_slice(), [PathBuf::from(want)]);
+        }
+    }
+
+    /// A site with no `path`/`build.output` publishes NO deployment (no implicit `.`): only its
+    /// config is applied. One that declares `routing` or a `build` without content is refused.
+    #[tokio::test]
+    async fn a_site_without_content_publishes_no_deployment() {
+        let mock = MockCp::default();
+        let builder = DirRecorder::default();
+        let site = ApplySite {
+            name: "gw".into(),
+            path: None,
+            build: None,
+            routing: None,
+            config: Some(SiteConfig::default()),
+        };
+        apply_site(&mock, &builder, &site, Path::new("/repo"), false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            mock.calls(),
+            ["put_site_config gw"],
+            "config only, no deployment"
+        );
+        assert!(builder.0.lock().unwrap().is_empty(), "nothing hashed");
+        let planned = apply_site(
+            &MockCp::default(),
+            &builder,
+            &site,
+            Path::new("/repo"),
+            false,
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(planned.dir, "(no content: config only)");
+        for (routing, build) in [
+            (Some(DeployConfig::default()), None),
+            (
+                None,
+                Some(BuildConfig {
+                    command: "make".into(),
+                    output: None,
+                }),
+            ),
+        ] {
+            let bad = ApplySite {
+                name: "bad".into(),
+                path: None,
+                build,
+                routing,
+                config: None,
+            };
+            let err = apply_site(
+                &MockCp::default(),
+                &builder,
+                &bad,
+                Path::new("/repo"),
+                false,
+                false,
+            )
+            .await;
+            assert!(
+                matches!(err, Err(ReconcileError::SiteNeedsContent { .. })),
+                "{err:?}"
+            );
+        }
+    }
 
     /// A plain site shipping an (empty) config, so the config-before-activate path runs
     /// (`put_site_config` lands before `activate`). No graphql handler ⇒ no safelist.

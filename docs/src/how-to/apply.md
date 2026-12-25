@@ -64,8 +64,14 @@ left untouched. There is deliberately no `--prune`.
 
 Each `sites[]` entry is a slug plus:
 
-- `path` — the content directory (defaults to the site build's `output`, then `.`).
-- `build` — an optional per-site build command run before publishing.
+- `path` — the content directory to publish, relative to the manifest file's directory (or
+  absolute). Defaults to the site build's `output` (same resolution). There is no implicit
+  `.`: a site with neither publishes **no deployment** — `apply` only applies its `config`.
+  That's what a gateway-only site wants (it serves through its gateway without a deployment).
+  A site that declares `routing`, or a `build` without `output`, but no `path` is refused,
+  since both ship with a deployment.
+- `build` — an optional per-site build command run before publishing, in the manifest file's
+  directory.
 - `routing` — deploy-scoped routing (redirects / rewrites / headers / handlers /
   crons …), folded into the deployment so it is atomic with the content and rolls
   back with it. Same schema as `project.cfg`'s `routing`.
