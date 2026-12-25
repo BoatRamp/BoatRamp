@@ -930,6 +930,18 @@ pub mod keys {
     pub fn invocations_prefix(project: &str, name: &str) -> String {
         format!("project/{project}/functions/{name}/invocations/")
     }
+    /// The prefix of a function's **pending markers**: one empty key per invocation that is not
+    /// terminal (queued or running), so the async drain reads only those instead of the function's
+    /// whole invocation history. A hint index: written around every write that leaves a record
+    /// pending, pruned by the drain, and rebuilt from the records by its periodic full scan. Its own
+    /// family (`fnpending`, node-runtime state — never exported), outside the function's record tree.
+    pub fn pending_prefix(project: &str, name: &str) -> String {
+        format!("project/{project}/fnpending/{name}/")
+    }
+    /// One invocation's pending marker (see [`pending_prefix`]).
+    pub fn pending(project: &str, name: &str, id: &str) -> String {
+        format!("project/{project}/fnpending/{name}/{id}")
+    }
     /// An idempotency key → invocation id pointer.
     pub fn idempotency(project: &str, name: &str, key: &str) -> String {
         format!("project/{project}/functions/{name}/idem/{key}")

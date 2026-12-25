@@ -18,6 +18,160 @@ pub(super) const CONSUMER_MAX_ATTEMPTS: u32 = 5;
 /// Messages claimed per consumer per tick.
 #[cfg(feature = "handlers")]
 pub(super) const CONSUMER_BATCH: usize = 16;
+/// How often the orphan maintenance pass runs: the orphaned-topic detection (a full scan of the
+/// indexed topics), the orphan retention sweep, the orphan gauges and the orphan WARN. It used to run
+/// on every 500 ms maintenance tick, so one orphaned topic cost two full scans a second. Also the cap
+/// on an uncovered ready topic's drainer backoff (see [`UncoveredPark`]), and the cadence of each
+/// function's / workflow's full invocation / run scan (between them the drain reads only the pending
+/// index — see `DeployStore::list_pending_invocations`).
+#[cfg(feature = "handlers")]
+pub(crate) const ORPHAN_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What the active consumers cover, as found by one complete maintenance walk: every active
+/// consumer's namespaced subscription (exact, or a `{tenant}` template) and every declared stream's
+/// namespaced topic pattern. Sorted and deduplicated, so two walks over the same deployments compare
+/// equal.
+#[cfg(feature = "handlers")]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ConsumerCoverage {
+    pub(crate) subscriptions: Vec<String>,
+    pub(crate) stream_topics: Vec<String>,
+}
+
+#[cfg(feature = "handlers")]
+impl ConsumerCoverage {
+    fn new(mut subscriptions: Vec<String>, mut stream_topics: Vec<String>) -> Self {
+        subscriptions.sort();
+        subscriptions.dedup();
+        stream_topics.sort();
+        stream_topics.dedup();
+        Self {
+            subscriptions,
+            stream_topics,
+        }
+    }
+
+    /// Whether an active consumer subscription matches this concrete topic, using the same matcher
+    /// the dispatch uses (so "covered" here and "dispatched" in a drain agree).
+    pub(crate) fn covers(&self, topic: &str) -> bool {
+        self.subscriptions
+            .iter()
+            .any(|sub| boatramp_core::messaging::tenant_tmpl_matches(sub, topic).is_some())
+    }
+}
+
+/// The latest [`ConsumerCoverage`] and a generation that advances each time it changes. `None` until
+/// the first complete maintenance walk (the drainer then parks nothing).
+#[cfg(feature = "handlers")]
+#[derive(Debug, Default)]
+pub(crate) struct CoverageState {
+    generation: u64,
+    current: Option<Arc<ConsumerCoverage>>,
+}
+
+/// Record this walk's coverage. Returns `true` when it differs from the previous one (a consumer or
+/// stream appeared or went away), so the caller can wake the drainer to re-probe parked topics now.
+#[cfg(feature = "handlers")]
+fn publish_coverage(inner: &HandlerRuntimeInner, coverage: ConsumerCoverage) -> bool {
+    let mut state = inner.consumer_coverage.lock().unwrap();
+    if state.current.as_deref() == Some(&coverage) {
+        return false;
+    }
+    state.generation = state.generation.wrapping_add(1);
+    state.current = Some(Arc::new(coverage));
+    true
+}
+
+/// The latest coverage and its generation.
+#[cfg(feature = "handlers")]
+fn coverage_snapshot(inner: &HandlerRuntimeInner) -> (u64, Option<Arc<ConsumerCoverage>>) {
+    let state = inner.consumer_coverage.lock().unwrap();
+    (state.generation, state.current.clone())
+}
+
+/// How often the scheduler loops actually did work. Read by tests; never a correctness input.
+#[cfg(feature = "handlers")]
+#[derive(Debug, Default)]
+pub(crate) struct SchedulerCounters {
+    /// Delivery-drainer passes that dispatched a non-empty topic set.
+    pub(crate) drain_passes: std::sync::atomic::AtomicU64,
+    /// Orphan maintenance passes that scanned the indexed topics.
+    pub(crate) orphan_scans: std::sync::atomic::AtomicU64,
+}
+
+/// The drainer's parking lot for ready topics no active consumer covers.
+///
+/// Such a topic keeps its ready marker forever: only a claim prunes a marker, and nothing claims a
+/// topic without a consumer. Without parking, every drainer cycle (each safety-net tick, and each
+/// publish anywhere on the node) dispatched it again: a full walk of every project, site and
+/// deployment manifest that found no consumer. Parked, the topic is left out of the drain and
+/// re-probed with an exponential backoff (from the safety-net interval up to the orphan maintenance
+/// interval). A change in coverage (a consumer or stream deployed or removed) clears every park, so a
+/// new consumer is served at once; a topic that leaves the ready set (drained, purged) is forgotten.
+///
+/// New records on a parked topic do not unpark it: nothing can claim them until a consumer covers
+/// the topic, and that is a coverage change.
+#[cfg(feature = "handlers")]
+#[derive(Debug, Default)]
+pub(crate) struct UncoveredPark {
+    coverage_generation: u64,
+    /// topic -> (next probe, current backoff)
+    parked: std::collections::HashMap<String, (std::time::Instant, Duration)>,
+}
+
+#[cfg(feature = "handlers")]
+impl UncoveredPark {
+    /// Filter this cycle's candidate topics: keep every covered topic, and an uncovered one only when
+    /// its probe is due (then back it off further). With no coverage yet, keep everything.
+    pub(crate) fn select(
+        &mut self,
+        candidates: Vec<String>,
+        coverage_generation: u64,
+        coverage: Option<&ConsumerCoverage>,
+        now: std::time::Instant,
+        base: Duration,
+        cap: Duration,
+    ) -> Vec<String> {
+        if coverage_generation != self.coverage_generation {
+            self.parked.clear();
+            self.coverage_generation = coverage_generation;
+        }
+        let Some(coverage) = coverage else {
+            return candidates;
+        };
+        let base = base.max(Duration::from_millis(1)).min(cap);
+        let candidates: std::collections::HashSet<String> = candidates.into_iter().collect();
+        // Forget a parked topic that is no longer a candidate (drained or purged).
+        self.parked.retain(|topic, _| candidates.contains(topic));
+        let mut keep = Vec::with_capacity(candidates.len());
+        for topic in candidates {
+            if coverage.covers(&topic) {
+                self.parked.remove(&topic);
+                keep.push(topic);
+                continue;
+            }
+            match self.parked.get_mut(&topic) {
+                Some((next, _)) if now < *next => {}
+                Some((next, backoff)) => {
+                    *backoff = backoff.saturating_mul(2).min(cap);
+                    *next = now + *backoff;
+                    keep.push(topic);
+                }
+                None => {
+                    self.parked.insert(topic.clone(), (now + base, base));
+                    keep.push(topic);
+                }
+            }
+        }
+        keep
+    }
+
+    /// How many topics are parked right now.
+    #[cfg(test)]
+    pub(crate) fn parked(&self) -> usize {
+        self.parked.len()
+    }
+}
 
 /// Which consumers a scheduler pass drives (event-driven delivery). Selects the topic set only — the
 /// binding-build + claim + dispatch body is identical whichever is chosen.
@@ -232,42 +386,20 @@ impl HandlerRuntime {
                 let deploy = deploy.clone();
                 tokio::spawn(async move { run_delivery_drainer(inner, deploy).await })
             });
-            // In-flight cron fires spawned by the maintenance tick. Held so shutdown can await them
-            // (a cron fire can enqueue an async invocation — a KV write). Pruned of finished handles
-            // each tick so it stays bounded on a long-running node.
-            let mut cron_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-
-            // --- the maintenance tick (crons, async lane, workflows, retention sweep, session reap,
-            // blob watchers) on the coarse periodic timer. When the drainer owns delivery it passes
-            // `ConsumerFilter::Skip` (no per-consumer poll); on the fallback it passes `All`.
-            let mut wasm_cache: std::collections::HashMap<String, Vec<u8>> =
-                std::collections::HashMap::new();
-            let mut cron_state: std::collections::HashMap<String, CronEntry> =
-                std::collections::HashMap::new();
-            let mut sweep_state: std::collections::HashMap<String, i64> =
-                std::collections::HashMap::new();
-            let mut blob_watchers: std::collections::HashMap<String, tokio::task::JoinHandle<()>> =
-                std::collections::HashMap::new();
+            // The maintenance pass's state across ticks (caches, cron/sweep throttles, the blob
+            // watchers and in-flight cron fires — the last two held so shutdown can stop them).
+            let mut state = MaintenanceState::default();
             let mut interval = tokio::time::interval(SCHEDULER_TICK);
-            let consumers = if ready_set {
-                ConsumerFilter::Skip // the drainer delivers; the tick only does maintenance
-            } else {
-                ConsumerFilter::All // no ready-set: the tick keeps the legacy full poll (fallback)
-            };
-            // Phase-D async sharding (B10) is ACTIVE only when the async claim can be made race-safe:
-            // a linearizable-CAS KV backend AND a messaging substrate to derive the HRW assignment
-            // from. Otherwise the async lane stays on the legacy leader-gate (owns-all), byte-for-byte
-            // unchanged — the fail-closed default (single node, a non-CAS remote KV, an old node
-            // during version skew — B18). Decided once at spawn (the backend/topology is fixed).
+            // A pass that takes longer than the tick must not be followed by catch-up ticks. The
+            // default (`Burst`) fires every missed tick at once, so once a pass costs ≥ 500 ms the
+            // loop runs back to back and pins a core (seen live: ~1.2 passes/s, 106% CPU). `Delay`
+            // always leaves a full tick of idle between passes.
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The orphan maintenance pass (orphan scan, its retention sweep, gauges, WARN) runs on
+            // its own coarse cadence, not every tick. First run: right after the first tick's walk.
+            let orphan_interval = inner.orphan_maintenance_interval();
+            let mut last_orphan_scan: Option<tokio::time::Instant> = None;
             let shard_active = deploy.supports_invocation_cas() && inner.messaging.is_some();
-            // The async pass this node runs every fast tick: the sharded fast path when sharding is
-            // active (owner-only crons/watchers + owner + safety-net invocation drains), else the
-            // legacy leader-gate. On single node both resolve to "own all" identically.
-            let fast_pass = if shard_active {
-                AsyncPass::Sharded
-            } else {
-                AsyncPass::Legacy
-            };
             // The unsharded safety-net cadence (B7 no-owner backstop) reuses the delivery safety-net
             // interval (B17: no new knob) — a coarse periodic full drain that re-derives every
             // function's queue so a function orphaned by a membership transition drains within one
@@ -287,25 +419,13 @@ impl HandlerRuntime {
                     }
                     _ = interval.tick() => {}
                 }
-                // Prune finished cron fires so the held set stays bounded on a long-running node.
-                cron_handles.retain(|h| !h.is_finished());
-                // (1) The fast pass: sharded owner-only work (or the legacy leader-gate).
-                match run_scheduler_tick(
-                    &inner,
-                    &deploy,
-                    &mut wasm_cache,
-                    &mut cron_state,
-                    &mut sweep_state,
-                    CronNow::now(),
-                    consumers,
-                    fast_pass,
-                )
-                .await
-                {
-                    Ok((_, fired)) => cron_handles.extend(fired),
-                    Err(err) => tracing::warn!(%err, "scheduler tick failed"),
+                // (1) The maintenance pass (crons, async lane, workflows, sweeps, blob watchers), plus
+                // the orphan maintenance pass at its own cadence.
+                let orphan_due = last_orphan_scan.is_none_or(|at| at.elapsed() >= orphan_interval);
+                // Not yet run successfully (no complete walk so far) ⇒ try again next tick.
+                if run_maintenance_pass(&inner, &deploy, &mut state, orphan_due).await {
+                    last_orphan_scan = Some(tokio::time::Instant::now());
                 }
-                reconcile_blob_watchers(&inner, &deploy, &mut blob_watchers, fast_pass).await;
                 // (2) The unsharded safety-net pass (B7): every `safetynet_interval`, on a live shard,
                 // drain EVERY function's queue regardless of ownership so a no-owner window can't
                 // strand work. Safe by the CAS claim (redundant scans are no-ops — Invariant 2). Crons
@@ -316,9 +436,9 @@ impl HandlerRuntime {
                     match run_scheduler_tick(
                         &inner,
                         &deploy,
-                        &mut wasm_cache,
-                        &mut cron_state,
-                        &mut sweep_state,
+                        &mut state.wasm_cache,
+                        &mut state.cron_state,
+                        &mut state.sweep_state,
                         CronNow::now(),
                         // The safety net is an async-only backstop; it drives no consumer delivery
                         // (the drainer / the fast pass own that) — `Skip` keeps it maintenance-only.
@@ -327,7 +447,7 @@ impl HandlerRuntime {
                     )
                     .await
                     {
-                        Ok((_, fired)) => cron_handles.extend(fired),
+                        Ok((_, fired)) => state.cron_handles.extend(fired),
                         Err(err) => tracing::warn!(%err, "async safety-net pass failed"),
                     }
                 }
@@ -341,14 +461,14 @@ impl HandlerRuntime {
                 drainer.abort();
                 let _ = drainer.await;
             }
-            for (_, watcher) in blob_watchers.drain() {
+            for (_, watcher) in state.blob_watchers.drain() {
                 watcher.abort();
                 let _ = watcher.await;
             }
             // In-flight cron fires: await the ones already running (bounded — the loop stopped
             // spawning new ones). A fire that has not finished is aborted+awaited so it cannot land
             // a late enqueue write. The outer `close` timeout bounds a wedged fire (fail-safe).
-            for fire in cron_handles.drain(..) {
+            for fire in state.cron_handles.drain(..) {
                 fire.abort();
                 let _ = fire.await;
             }
@@ -358,6 +478,70 @@ impl HandlerRuntime {
             cancel: cancel_tx,
         })
     }
+}
+
+/// The maintenance loop's state across passes.
+#[cfg(feature = "handlers")]
+#[derive(Default)]
+pub(crate) struct MaintenanceState {
+    pub(super) wasm_cache: std::collections::HashMap<String, Vec<u8>>,
+    pub(super) cron_state: std::collections::HashMap<String, CronEntry>,
+    pub(super) sweep_state: std::collections::HashMap<String, i64>,
+    pub(super) blob_watchers: std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
+    /// In-flight cron fires (a fire can enqueue an async invocation — a KV write), held so shutdown
+    /// can await them; pruned of finished ones each pass.
+    pub(super) cron_handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// One **maintenance pass**, as the scheduler loop runs it every tick: the walk (crons, the async
+/// lane, workflows, sweeps, session reap; the per-consumer poll too on a backend without a
+/// ready-set), the blob-watcher reconcile, and — when `orphan_due` — the orphan maintenance pass.
+/// Returns whether the orphan pass ran (it can't before a walk has completed).
+#[cfg(feature = "handlers")]
+pub(crate) async fn run_maintenance_pass(
+    inner: &Arc<HandlerRuntimeInner>,
+    deploy: &DeployStore,
+    state: &mut MaintenanceState,
+    orphan_due: bool,
+) -> bool {
+    // When the ready-set drainer owns delivery the walk skips the per-consumer poll (`Skip`);
+    // without a ready-set it keeps the legacy full poll (`All`, the fallback).
+    let consumers = if inner
+        .messaging
+        .as_ref()
+        .is_some_and(|m| m.supports_ready_set())
+    {
+        ConsumerFilter::Skip
+    } else {
+        ConsumerFilter::All
+    };
+    // Phase-D async sharding (B10) is ACTIVE only when the async claim can be made race-safe: a
+    // linearizable-CAS KV backend AND a messaging substrate to derive the HRW assignment from.
+    // Otherwise the legacy leader-gate (owns-all) — on single node both resolve to "own all".
+    let fast_pass = if deploy.supports_invocation_cas() && inner.messaging.is_some() {
+        AsyncPass::Sharded
+    } else {
+        AsyncPass::Legacy
+    };
+    // Prune finished cron fires so the held set stays bounded on a long-running node.
+    state.cron_handles.retain(|h| !h.is_finished());
+    match run_scheduler_tick(
+        inner,
+        deploy,
+        &mut state.wasm_cache,
+        &mut state.cron_state,
+        &mut state.sweep_state,
+        CronNow::now(),
+        consumers,
+        fast_pass,
+    )
+    .await
+    {
+        Ok((_, fired)) => state.cron_handles.extend(fired),
+        Err(err) => tracing::warn!(%err, "scheduler tick failed"),
+    }
+    reconcile_blob_watchers(inner, deploy, &mut state.blob_watchers, fast_pass).await;
+    orphan_due && run_orphan_maintenance(inner, deploy).await
 }
 
 /// The **event-driven delivery drainer** (Phase A): react to the durable ready-set + due-heap instead
@@ -409,6 +593,8 @@ async fn run_delivery_drainer(inner: Arc<HandlerRuntimeInner>, deploy: DeploySto
     // picks up any orphaned topic rather than waiting a full interval.
     let mut last_unsharded =
         tokio::time::Instant::now() - cfg.safetynet_interval.min(Duration::from_secs(60));
+    // Ready topics no active consumer covers, parked on a backoff (see [`UncoveredPark`]).
+    let mut uncovered = UncoveredPark::default();
 
     loop {
         // (1) Drain everything ready right now: the durable ready-set ∪ the topics whose lease-expiry
@@ -447,6 +633,18 @@ async fn run_delivery_drainer(inner: Arc<HandlerRuntimeInner>, deploy: DeploySto
             due_heap.pop();
             candidates.push(topic);
         }
+        // Leave out a ready topic no active consumer covers, re-probing it on a backoff (see
+        // [`UncoveredPark`]): it keeps its ready marker forever, so without this every cycle walked
+        // every deployment again to find no consumer for it.
+        let (coverage_generation, coverage) = coverage_snapshot(&inner);
+        let candidates = uncovered.select(
+            candidates,
+            coverage_generation,
+            coverage.as_deref(),
+            std::time::Instant::now(),
+            cfg.safetynet_interval,
+            inner.orphan_maintenance_interval(),
+        );
         let topics: std::collections::HashSet<String> = if unsharded_pass {
             // Unsharded backstop (B7): drain the WHOLE candidate set regardless of ownership, closing
             // the sharding no-owner window (a dead node's orphaned topics get picked up here). Also
@@ -465,6 +663,10 @@ async fn run_delivery_drainer(inner: Arc<HandlerRuntimeInner>, deploy: DeploySto
         };
 
         if !topics.is_empty() {
+            inner
+                .scheduler_counters
+                .drain_passes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Dispatch exactly the ready/due topics (the drainer's `Topics` filter): no cron/async/
             // sweep, no full walk — just the consumers whose topic is ready. Re-add the just-drained
             // topics' new deadlines to the due-heap afterward (below).
@@ -899,7 +1101,9 @@ pub(super) async fn run_scheduler_tick(
             }
         }
         for site in deploy.list_sites(project).await? {
-            let Some(site_config) = deploy.get_site_config(project, &site).await? else {
+            // The cached read (keyed by the immutable config-body hash): the walk needs only the
+            // handlers block, never the contexts overlay the uncached read adds.
+            let Some(site_config) = deploy.get_site_config_cached(project, &site).await? else {
                 continue;
             };
             let Some(site_handlers) = site_config.handlers.as_ref().filter(|h| h.enabled) else {
@@ -943,7 +1147,9 @@ pub(super) async fn run_scheduler_tick(
                 }
             }
             for (deploy_id, scope, activator_is_system) in active {
-                let Some(manifest) = deploy.get_manifest(&deploy_id).await? else {
+                // Decoded once per deployment id (a manifest is immutable under its id), not on
+                // every tick.
+                let Some(manifest) = deploy.get_manifest_cached(&deploy_id).await? else {
                     continue;
                 };
                 if maintenance {
@@ -1256,10 +1462,24 @@ pub(super) async fn run_scheduler_tick(
                             // one literal topic (unchanged). The maintenance pass's `targets` above is
                             // empty on the `Skip` pass (the drainer owns delivery), so enumerate the
                             // concrete sweep set here independently of `targets`.
-                            let sweep_topics: Vec<String> = if !consumer_topic
-                                .contains(boatramp_core::messaging::TENANT_TEMPLATE)
-                            {
+                            let templated =
+                                consumer_topic.contains(boatramp_core::messaging::TENANT_TEMPLATE);
+                            // A templated consumer enumerates every indexed topic (a full scan) to
+                            // find its concrete topics; do that once a minute, not on every tick
+                            // (each concrete topic is throttled to once a minute below anyway).
+                            let enumerate_key =
+                                format!("__gsweep_enum/{consumer_topic}#{}", consumer.group);
+                            let enumerate_due = !templated
+                                || sweep_state
+                                    .get(&enumerate_key)
+                                    .is_none_or(|stamp| *stamp != now.minute_stamp);
+                            if templated && enumerate_due {
+                                sweep_state.insert(enumerate_key, now.minute_stamp);
+                            }
+                            let sweep_topics: Vec<String> = if !templated {
                                 vec![consumer_topic.clone()]
+                            } else if !enumerate_due {
+                                Vec::new()
                             } else {
                                 match messaging.indexed_topics().await {
                                     Ok(all) => all
@@ -1392,6 +1612,21 @@ pub(super) async fn run_scheduler_tick(
             }
         }
     }
+    // The walk completed: publish what the active consumers cover, for the drainer (to park an
+    // uncovered ready topic) and the orphan maintenance pass. A change (a consumer or stream deployed
+    // or removed) wakes the drainer so it re-probes its parked topics now, not on their backoff.
+    if maintenance
+        && publish_coverage(
+            inner,
+            ConsumerCoverage::new(
+                std::mem::take(&mut active_subscriptions),
+                std::mem::take(&mut declared_stream_topics),
+            ),
+        )
+        && let Some(wake) = inner.messaging.as_ref().and_then(|m| m.wake_handle())
+    {
+        wake.notify();
+    }
     // --- async function invocations (FA-3) + function triggers + workflow runs ---
     // Phase-D sharding (B10) partitions this the same way as crons above:
     //   * `Legacy`  — leader-gated (single node ⇒ always), byte-for-byte the pre-B10 behavior.
@@ -1463,19 +1698,37 @@ pub(super) async fn run_scheduler_tick(
             }
         }
     }
-    // v0.7.1 orphaned-work signal (Item 7): on a maintenance pass, set-difference the backend's
-    // concrete indexed topics against the active consumer subscriptions collected above — a concrete
+    Ok((acked, cron_handles))
+}
+
+/// The **orphan maintenance pass**: find the topics with claimable work that no active consumer
+/// covers, bound their backlog with the retention sweep, and publish the orphan gauges and WARN.
+/// Runs every [`ORPHAN_MAINTENANCE_INTERVAL`] from the scheduler loop (it used to run on every
+/// 500 ms tick), over the coverage the last complete maintenance walk published. Returns `false`
+/// when no walk has completed yet (nothing ran; the caller retries next tick).
+#[cfg(feature = "handlers")]
+pub(super) async fn run_orphan_maintenance(
+    inner: &Arc<HandlerRuntimeInner>,
+    deploy: &DeployStore,
+) -> bool {
+    // v0.7.1 orphaned-work signal (Item 7): set-difference the backend's concrete indexed topics
+    // against the active consumer subscriptions the last maintenance walk collected — a concrete
     // topic with claimable work that NO consumer covers (exact OR `{tenant}`-match) is ORPHANED
     // (a declared-but-un-routable consumer, or a producer with no consumer). Emit a `warn` + record
     // it into the metrics registry (`orphaned_ready_topic{topic}` gauge + the operator `stats`
     // block), so the silent stuck-backlog defect surfaces in minutes. Leader-gated (single node =
     // always) so a cluster raises it once, not per-node. Cheap: one `indexed_topics` scan + a
     // per-orphan `backlog` count (only for the — normally empty — uncovered set).
+    let Some(coverage) = coverage_snapshot(inner).1 else {
+        return false; // no complete walk yet — nothing to compare against
+    };
     let is_leader = inner.cron_leader_gate.get().is_none_or(|gate| gate());
-    if maintenance
-        && is_leader
-        && let Some(messaging) = inner.messaging.clone()
-    {
+    if is_leader && let Some(messaging) = inner.messaging.clone() {
+        inner
+            .scheduler_counters
+            .orphan_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let declared_stream_topics = &coverage.stream_topics;
         match messaging.indexed_topics().await {
             Ok(indexed) => {
                 // v0.31.0 Finding 8 soak (polish #6): during the default-scope dual soak the OLD
@@ -1520,10 +1773,7 @@ pub(super) async fn run_scheduler_tick(
                     // so the orphaned signal and the delivery path agree exactly — OR a webhook sink
                     // drains this exact (already-namespaced) bus topic (a host-run pseudo-consumer the
                     // manifest-consumer walk never sees).
-                    let covered = sink_topics.contains(topic)
-                        || active_subscriptions.iter().any(|sub| {
-                            boatramp_core::messaging::tenant_tmpl_matches(sub, topic).is_some()
-                        });
+                    let covered = sink_topics.contains(topic) || coverage.covers(topic);
                     if covered {
                         continue;
                     }
@@ -1586,7 +1836,7 @@ pub(super) async fn run_scheduler_tick(
                 // `ORPHAN_REPEAT` while it stays (with its current backlog), INFO when it clears. The
                 // full set lives in the gauges (per topic, and per project + kind).
                 let (stream_backed, unmatched) =
-                    split_stream_backed(&orphaned, &declared_stream_topics);
+                    split_stream_backed(&orphaned, declared_stream_topics);
                 if !stream_backed.is_empty() {
                     tracing::debug!(
                         topics = stream_backed.len(),
@@ -1650,7 +1900,7 @@ pub(super) async fn run_scheduler_tick(
             }
         }
     }
-    Ok((acked, cron_handles))
+    true
 }
 
 /// A declared topic (a consumer's or a stream's) namespaced the way the host publishes it: a
@@ -2314,5 +2564,129 @@ mod orphan_signal_gate {
         let summary = orphan_summary(&unmatched, &stream);
         assert_eq!(summary[&("plm".to_string(), "stream")], (2, 5));
         assert_eq!(summary[&("plm".to_string(), "unmatched")], (1, 7));
+    }
+}
+
+#[cfg(all(test, feature = "handlers"))]
+mod uncovered_park_tests {
+    use super::{ConsumerCoverage, UncoveredPark};
+    use std::time::{Duration, Instant};
+
+    const BASE: Duration = Duration::from_millis(100);
+    const CAP: Duration = Duration::from_millis(800);
+
+    fn coverage(subs: &[&str]) -> ConsumerCoverage {
+        ConsumerCoverage::new(subs.iter().map(ToString::to_string).collect(), Vec::new())
+    }
+
+    /// An uncovered ready topic is probed once, then left out of the drain until its backoff expires;
+    /// the backoff doubles up to the cap. A covered topic is always kept.
+    #[test]
+    fn an_uncovered_topic_is_parked_with_a_capped_exponential_backoff() {
+        let cov = coverage(&["p/site/orders", "p/bus/sync/{tenant}/import"]);
+        let mut park = UncoveredPark::default();
+        let t0 = Instant::now();
+        let ready = || {
+            vec![
+                "p/site/orders".to_string(),
+                "p/bus/sync/acme/import".to_string(),
+                "p/site/plm/ws_1/events".to_string(),
+            ]
+        };
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        // First sight: probed (kept) and parked.
+        assert_eq!(park.select(ready(), 1, Some(&cov), t0, BASE, CAP).len(), 3);
+        assert_eq!(park.parked(), 1);
+        // Every cycle inside the backoff leaves it out; covered topics stay.
+        for ms in [0, 10, 50, 99] {
+            assert_eq!(
+                sorted(park.select(
+                    ready(),
+                    1,
+                    Some(&cov),
+                    t0 + Duration::from_millis(ms),
+                    BASE,
+                    CAP
+                )),
+                vec![
+                    "p/bus/sync/acme/import".to_string(),
+                    "p/site/orders".to_string()
+                ]
+            );
+        }
+        // Probes happen at 100, then +200, +400, +800, +800 (capped).
+        let mut at = t0;
+        let mut probes = Vec::new();
+        for ms in (0..=4000).step_by(10) {
+            let now = t0 + Duration::from_millis(ms);
+            if park
+                .select(ready(), 1, Some(&cov), now, BASE, CAP)
+                .iter()
+                .any(|t| t == "p/site/plm/ws_1/events")
+            {
+                probes.push(now.duration_since(at).as_millis());
+                at = now;
+            }
+        }
+        assert_eq!(&probes[..5], &[100, 200, 400, 800, 800], "{probes:?}");
+        assert!(probes.iter().skip(1).all(|gap| *gap <= 800), "{probes:?}");
+    }
+
+    /// A coverage change (a consumer deployed) clears every park at once; a covered topic is never
+    /// parked; a topic that leaves the ready set is forgotten; no coverage yet ⇒ nothing filtered.
+    #[test]
+    fn a_coverage_change_unparks_at_once_and_a_drained_topic_is_forgotten() {
+        let t0 = Instant::now();
+        let orphan = "p/site/plm/ws_1/events".to_string();
+        let mut park = UncoveredPark::default();
+        // No coverage published yet: everything passes, nothing parked.
+        assert_eq!(
+            park.select(vec![orphan.clone()], 0, None, t0, BASE, CAP)
+                .len(),
+            1
+        );
+        assert_eq!(park.parked(), 0);
+        let before = coverage(&["p/site/orders"]);
+        assert_eq!(
+            park.select(vec![orphan.clone()], 1, Some(&before), t0, BASE, CAP)
+                .len(),
+            1
+        );
+        assert!(
+            park.select(vec![orphan.clone()], 1, Some(&before), t0, BASE, CAP)
+                .is_empty()
+        );
+        // Any coverage change (some other consumer deployed) re-probes a parked topic at once,
+        // instead of waiting out its backoff.
+        let other = coverage(&["p/site/orders", "p/site/billing"]);
+        assert_eq!(
+            park.select(vec![orphan.clone()], 10, Some(&other), t0, BASE, CAP),
+            vec![orphan.clone()]
+        );
+        assert!(
+            park.select(vec![orphan.clone()], 10, Some(&other), t0, BASE, CAP)
+                .is_empty()
+        );
+        // A consumer for it appears (new generation): kept immediately, and no longer parked.
+        let after = coverage(&["p/site/orders", "p/site/plm/{tenant}/events"]);
+        assert_eq!(
+            park.select(vec![orphan.clone()], 2, Some(&after), t0, BASE, CAP),
+            vec![orphan.clone()]
+        );
+        assert_eq!(park.parked(), 0);
+        // Back to uncovered, then the topic drains (leaves the ready set): forgotten.
+        park.select(vec![orphan.clone()], 3, Some(&before), t0, BASE, CAP);
+        assert_eq!(park.parked(), 1);
+        park.select(Vec::new(), 3, Some(&before), t0, BASE, CAP);
+        assert_eq!(park.parked(), 0);
+        // Re-published later: probed at once again.
+        assert_eq!(
+            park.select(vec![orphan.clone()], 3, Some(&before), t0, BASE, CAP)
+                .len(),
+            1
+        );
     }
 }

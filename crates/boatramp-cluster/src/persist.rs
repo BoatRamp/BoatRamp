@@ -373,6 +373,21 @@ impl crate::raft::AppliedState for PersistentStateMachine {
     async fn list_prefix(&self, prefix: &str) -> Vec<String> {
         Self::list_prefix(self, prefix).await
     }
+    async fn list_from(&self, prefix: &str, after: &str, limit: usize) -> Vec<String> {
+        let start = format!("{prefix}{after}");
+        self.inner
+            .lock()
+            .await
+            .data
+            .range((
+                std::ops::Bound::Excluded(start),
+                std::ops::Bound::<String>::Unbounded,
+            ))
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .take(limit)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
     async fn applied_voters(&self) -> Vec<NodeId> {
         // The last APPLIED membership's voter ids (B8), from the durable state machine — replicated,
         // so identical across nodes (divergence bounded by apply lag).

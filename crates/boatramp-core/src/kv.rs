@@ -935,6 +935,17 @@ impl KvStore for CachedKv {
         self.inner.list_prefix(prefix).await
     }
 
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, KvError> {
+        // Forward to the inner store's native seek. Without this the trait default composes a full
+        // `list_prefix` per call — O(keys-under-prefix) for what callers rely on being O(limit).
+        self.inner.list_from(prefix, after, limit).await
+    }
+
     async fn dump_scan(&self) -> Result<Vec<KvDumpEntry>, KvError> {
         // Forward to the backing store so a dump reads the AUTHORITATIVE values (and real versions,
         // for a SQL inner store), never the LRU — the cache is a read-through mirror, not a source.

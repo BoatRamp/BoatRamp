@@ -1513,6 +1513,21 @@ pub trait AppliedState: Send + Sync {
     async fn get(&self, key: &str) -> Option<Vec<u8>>;
     /// Keys with `prefix` in local applied state.
     async fn list_prefix(&self, prefix: &str) -> Vec<String>;
+    /// Up to `limit` keys under `prefix` strictly after `{prefix}{after}`, in key order — the
+    /// seek behind [`KvStore::list_from`](boatramp_core::kv::KvStore::list_from). The default
+    /// filters a full [`list_prefix`](Self::list_prefix); the in-memory applied maps seek natively.
+    async fn list_from(&self, prefix: &str, after: &str, limit: usize) -> Vec<String> {
+        let start = format!("{prefix}{after}");
+        let mut keys: Vec<String> = self
+            .list_prefix(prefix)
+            .await
+            .into_iter()
+            .filter(|k| k.as_str() > start.as_str())
+            .collect();
+        keys.sort();
+        keys.truncate(limit);
+        keys
+    }
     /// The **applied, replicated** voter set — the node ids in the last APPLIED membership
     /// (`StoredMembership::voter_ids`), NOT the live `raft.metrics()` voter view (B8, Phase D
     /// topic sharding). Derived from applied state so every node converges to the identical set (any
@@ -1580,6 +1595,21 @@ impl AppliedState for StateMachineStore {
     }
     async fn list_prefix(&self, prefix: &str) -> Vec<String> {
         Self::list_prefix(self, prefix).await
+    }
+    async fn list_from(&self, prefix: &str, after: &str, limit: usize) -> Vec<String> {
+        let start = format!("{prefix}{after}");
+        self.inner
+            .lock()
+            .await
+            .data
+            .range((
+                std::ops::Bound::Excluded(start),
+                std::ops::Bound::<String>::Unbounded,
+            ))
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .take(limit)
+            .map(|(k, _)| k.clone())
+            .collect()
     }
     async fn applied_voters(&self) -> Vec<NodeId> {
         // The last APPLIED membership's voter ids (B8) — replicated state, so identical across nodes.
@@ -2269,6 +2299,17 @@ impl boatramp_core::kv::KvStore for RaftKv {
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, boatramp_core::kv::KvError> {
         Ok(self.state.list_prefix(prefix).await)
+    }
+
+    async fn list_from(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, boatramp_core::kv::KvError> {
+        // The applied state's seek (O(limit) on the in-memory maps), not the trait default's full
+        // prefix scan per call.
+        Ok(self.state.list_from(prefix, after, limit).await)
     }
 
     async fn write_batch(

@@ -310,9 +310,10 @@ pub fn import_class(key: &str, target: ProjectRef<'_>) -> Option<ImportClass> {
             "current-principal" | "domainverify" => Some(ImportClass::Security),
             // `siterev`: a site's write-revision record (its `If-Match` tag source) — the target
             // keeps its own, so an imported config never revives an old tag.
-            "compute_state" | "compute_placement" | "metering" | "dnsmanaged" | "siterev" => {
-                Some(ImportClass::Runtime)
-            }
+            // `fnpending` / `wfpending`: the pending-invocation / pending-run hint indexes — the
+            // target rebuilds them from the imported invocation and run records.
+            "compute_state" | "compute_placement" | "metering" | "dnsmanaged" | "siterev"
+            | "fnpending" | "wfpending" => Some(ImportClass::Runtime),
             "site"
             | "current"
             | "alias"
