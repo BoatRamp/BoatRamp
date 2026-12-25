@@ -12628,9 +12628,9 @@ mod scheduler_pass_cost_tests {
         async fn write_batch(&self, ops: Vec<WriteOp>) -> Result<(), KvError> {
             self.inner.write_batch(ops).await
         }
-        async fn write_batch_relaxed(&self, ops: Vec<WriteOp>) -> Result<(), KvError> {
-            self.inner.write_batch_relaxed(ops).await
-        }
+        // `write_batch_relaxed` is deliberately NOT forwarded: the trait default routes it through
+        // the durable `write_batch` above, and only the core decorators may call the relaxed path
+        // (CI's relaxed-durability sole-caller guard).
         fn supports_cas(&self) -> bool {
             self.inner.supports_cas()
         }
