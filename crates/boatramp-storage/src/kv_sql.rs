@@ -595,6 +595,11 @@ impl KvStore for SqlKv {
         }
     }
 
+    fn seeks_natively(&self) -> bool {
+        // Every backing's `list_from` is a bounded `key > ? ORDER BY key LIMIT ?` range query.
+        true
+    }
+
     async fn dump_scan(&self) -> Result<Vec<KvDumpEntry>, KvError> {
         // One ordered scan reading the REAL per-key `version` (vs the trait default's version=1) —
         // runs inside a single read-only transaction, so on Postgres it is an MVCC-consistent

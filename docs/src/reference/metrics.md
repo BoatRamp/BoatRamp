@@ -42,6 +42,9 @@ appears, again at most every 15 minutes while it lasts (with its current
 backlog), and an INFO when it clears. A stream-backed topic is logged only at
 DEBUG.
 
+The orphan gauges, the log and the orphan retention sweep are refreshed once a
+minute, so a new orphan shows up within about a minute.
+
 ## Access-log fields
 
 Every request is logged on the `boatramp::access` tracing target. Set

@@ -401,11 +401,19 @@ async fn collect_active_sinks(
         // Config-declared sinks from every current deployment (first-seen wins across sites).
         if let Ok(sites) = deploy.list_sites(pref).await {
             for site in sites {
-                if let Ok(Some(manifest)) = deploy.current_manifest(pref, &site).await {
-                    for sink in manifest.config.webhook_sinks {
+                // The decoded-manifest cache (immutable per deployment id): this runs on every
+                // supervisor tick and every orphan pass, and re-decoding each site's whole manifest
+                // (thousands of file entries) each time was the bulk of their cost.
+                let manifest = match deploy.current_id(pref, &site).await {
+                    Ok(Some(id)) => deploy.get_manifest_cached(&id).await,
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
+                };
+                if let Ok(Some(manifest)) = manifest {
+                    for sink in &manifest.config.webhook_sinks {
                         by_name
                             .entry((proj.clone(), sink.name.clone()))
-                            .or_insert(sink);
+                            .or_insert_with(|| sink.clone());
                     }
                 }
             }

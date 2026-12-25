@@ -752,6 +752,30 @@ struct HandlerRuntimeInner {
     /// healthy fast-path drain, with no server logs. Best-effort/monotonic; never a correctness gate.
     #[cfg(feature = "handlers")]
     safetynet_only_drains: std::sync::atomic::AtomicU64,
+    /// Which topics the active consumers cover, as found by the last complete maintenance walk (plus
+    /// a generation that advances only when it changes). The delivery drainer reads it to park a
+    /// ready topic that no consumer covers, instead of re-dispatching it on every wake; the orphan
+    /// maintenance pass reads it to find orphaned topics. See [`scheduler::CoverageState`].
+    #[cfg(feature = "handlers")]
+    consumer_coverage: std::sync::Mutex<scheduler::CoverageState>,
+    /// Scheduler loop counters (drainer dispatch passes, orphan maintenance passes), so a test (or a
+    /// debugger) can see how often the loops actually run.
+    #[cfg(feature = "handlers")]
+    scheduler_counters: scheduler::SchedulerCounters,
+    /// How often the orphan maintenance pass (orphan detection, its retention sweep, the orphan
+    /// gauges and WARN) runs, and the cap on an uncovered topic's drainer backoff. Unset ⇒
+    /// [`scheduler::ORPHAN_MAINTENANCE_INTERVAL`]. Crate-internal (tests shorten it).
+    #[cfg(feature = "handlers")]
+    orphan_maintenance_interval: std::sync::OnceLock<Duration>,
+    /// When each function's async drain last did its FULL scan (every invocation record, restoring
+    /// missing pending markers), keyed `{project}/{function}`. Between full scans the drain reads
+    /// only the pending markers. Per node; a restart starts with full scans.
+    #[cfg(feature = "handlers")]
+    invocation_full_scans: function_runtime::FullScanClock,
+    /// The same, for each workflow's full run scan (its own map: a function and a workflow may
+    /// share a name).
+    #[cfg(feature = "handlers")]
+    workflow_full_scans: function_runtime::FullScanClock,
 }
 
 /// The async-lane shard observability snapshot (B10/B14/B15), mirroring the delivery `DeliveryStats`
@@ -994,6 +1018,15 @@ impl HandlerRuntimeInner {
         self.messaging_retention.get().copied().unwrap_or_default()
     }
 
+    /// The orphan maintenance cadence (and the cap on an uncovered topic's drainer backoff).
+    #[cfg(feature = "handlers")]
+    fn orphan_maintenance_interval(&self) -> Duration {
+        self.orphan_maintenance_interval
+            .get()
+            .copied()
+            .unwrap_or(scheduler::ORPHAN_MAINTENANCE_INTERVAL)
+    }
+
     /// **Does THIS node own the async-lane work for `key`?** (B10 — the async-lane shard gate.) The
     /// key is a function/cron identity (see [`async_shard_key_function`]/[`async_shard_key_site_cron`]).
     ///
@@ -1177,6 +1210,16 @@ impl HandlerRuntime {
                 run_sweep_ttls: std::sync::OnceLock::new(),
                 messaging_retention: std::sync::OnceLock::new(),
                 safetynet_only_drains: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "handlers")]
+                consumer_coverage: std::sync::Mutex::new(scheduler::CoverageState::default()),
+                #[cfg(feature = "handlers")]
+                scheduler_counters: scheduler::SchedulerCounters::default(),
+                #[cfg(feature = "handlers")]
+                orphan_maintenance_interval: std::sync::OnceLock::new(),
+                #[cfg(feature = "handlers")]
+                invocation_full_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
+                #[cfg(feature = "handlers")]
+                workflow_full_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
             })),
         }
     }
@@ -7368,6 +7411,9 @@ mod tests {
             .await
             .unwrap()
             .0;
+            // The scheduler loop runs the orphan maintenance pass on its own cadence; a test tick
+            // runs it after every walk.
+            crate::scheduler::run_orphan_maintenance(inner, deploy).await;
         }
         acked
     }
@@ -8130,6 +8176,119 @@ mod tests {
             await_delivered(&kv, N.to_string().as_bytes(), Duration::from_secs(60)).await,
             "gate 4: no message stranded by a prune racing a publish (delivered without the rebuild)"
         );
+        handle.abort();
+    }
+
+    /// **Gate — an orphaned topic does not keep the scheduler hot (v0.78.1 hot-loop regression).**
+    /// One abandoned per-session topic with a few records and NO consumer keeps its ready marker
+    /// forever (only a claim prunes it). It used to be dispatched on every drainer cycle (a full walk
+    /// of every deployment, finding no consumer), and the orphan scan + retention sweep + WARN ran on
+    /// every 500 ms maintenance tick. Now the drainer parks it on a backoff and the orphan pass runs at
+    /// its own cadence — while a covered topic still delivers, and a consumer deployed for the orphan
+    /// is served at once.
+    ///
+    /// Load-tolerant: the window assertions are UPPER bounds on how often the loops ran (a loaded
+    /// machine only runs them less); everything that must HAPPEN is awaited with a generous deadline.
+    #[cfg(feature = "handlers")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_orphaned_topic_does_not_keep_the_scheduler_hot() {
+        use std::sync::atomic::Ordering;
+        const ORPHAN: &str = "default/blog/plm/ws_8d061966d5dcc44b/events";
+        let storage = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> =
+            Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+        let (rt, deploy) = setup_delivery_consumer(storage, kv.clone(), messaging.clone()).await;
+        // A tight safety-net: unparked, the orphan would be re-dispatched ~50 times a second.
+        rt.set_delivery_config(DeliveryConfig {
+            safetynet_interval: Duration::from_millis(20),
+            rebuild_interval: Duration::from_secs(3600),
+        });
+        for i in 0..6u8 {
+            messaging.publish(ORPHAN, &[i]).await.unwrap();
+        }
+        let inner = rt.inner.clone().unwrap();
+        let handle = rt.spawn_scheduler(deploy.clone()).unwrap();
+
+        // Wait (event-driven) until the orphan pass has flagged it and the drainer has probed it.
+        let start = std::time::Instant::now();
+        while !(inner.metrics.orphaned_topics().contains_key(ORPHAN)
+            && inner
+                .scheduler_counters
+                .drain_passes
+                .load(Ordering::Relaxed)
+                > 0)
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "precondition: the orphan is detected and probed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Observe a 3 s window in which a live producer keeps publishing to the orphan (production:
+        // a presence event about once a second; here ten a second). Every publish wakes the drainer.
+        let load = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+        let passes0 = load(&inner.scheduler_counters.drain_passes);
+        let scans0 = load(&inner.scheduler_counters.orphan_scans);
+        let window = std::time::Instant::now();
+        let mut published = 0u64;
+        while window.elapsed() < Duration::from_secs(3) {
+            messaging.publish(ORPHAN, b"presence").await.unwrap();
+            published += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let passes = load(&inner.scheduler_counters.drain_passes) - passes0;
+        let scans = load(&inner.scheduler_counters.orphan_scans) - scans0;
+        // Parked with backoff 20, 40, 80 … ms: at most ~8 probes in 3 s, however many publishes woke
+        // the drainer (unparked: one full dispatch per publish plus one per 20 ms safety-net tick).
+        assert!(
+            passes <= 10 && passes * 3 <= published,
+            "the drainer dispatched the orphaned topic {passes} times in 3 s ({published} publishes)"
+        );
+        // The orphan pass (scan, sweep, WARN) runs once a minute, not twice a second.
+        assert!(
+            scans <= 1,
+            "the orphan maintenance pass ran {scans} times in 3 s"
+        );
+        assert!(
+            inner.metrics.orphaned_topics().contains_key(ORPHAN),
+            "the orphan is still reported"
+        );
+
+        // A covered topic still delivers promptly while the orphan is parked.
+        messaging
+            .publish("default/blog/orders/created", b"x")
+            .await
+            .unwrap();
+        assert!(
+            await_delivered(&kv, b"1", Duration::from_secs(30)).await,
+            "a covered topic still delivers"
+        );
+
+        // A consumer deployed for the orphan's topic drains its backlog.
+        let id = deploy
+            .current_id(ProjectRef::DEFAULT, "blog")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut manifest = deploy.get_manifest(&id).await.unwrap().unwrap();
+        let mut consumer = manifest.config.consumers[0].clone();
+        consumer.topic = "plm/ws_8d061966d5dcc44b/events".into();
+        manifest.config.consumers.push(consumer);
+        let id = deploy.put_manifest(&manifest).await.unwrap();
+        deploy
+            .activate(ProjectRef::DEFAULT, "blog", &id)
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        while messaging.backlog(ORPHAN).await.unwrap() > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "a newly deployed consumer drains the formerly orphaned topic"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         handle.abort();
     }
 
@@ -12319,5 +12478,580 @@ mod b10_async_shard_tests {
             rec.attempts, 2,
             "still B's claim (attempts=2); the stale settle was dropped"
         );
+    }
+}
+
+/// **Per-pass cost of an idle maintenance pass.** A realistic idle fleet (several projects and
+/// sites, deployments with real-size manifests, functions with a long settled-invocation history,
+/// a few hundred live work-queue records) behind a KV that counts what each pass reads. The guard
+/// asserts on WORK (keys listed, records fetched/decoded), never wall time, so it is stable under
+/// CI load. Seen live on v0.78.1: an idle node's 500 ms maintenance pass cost ~800 ms of CPU.
+#[cfg(all(test, feature = "handlers"))]
+mod scheduler_pass_cost_tests {
+    use super::*;
+    use crate::test_support::MemStorage;
+    use boatramp_core::ByteStream;
+    use boatramp_core::deploy::{DeployStore, FileEntry, Manifest};
+    use boatramp_core::function::{
+        Function, FunctionVersion, Invocation, InvocationStatus, InvokeMode, Lifecycle, Owner,
+    };
+    use boatramp_core::kv::{Guard, KvError, KvStore, MemoryKv, WriteOp, WriterModel};
+    use boatramp_core::messaging::{LogMessaging, Messaging};
+    use boatramp_core::project::ProjectRef;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    const EVENT_CONSUMER: &[u8] =
+        include_bytes!("../../boatramp-handlers/tests/fixtures/event-consumer.wasm");
+
+    /// What one pass read, by key family: (list_prefix calls, keys listed, gets).
+    #[derive(Debug, Default, Clone)]
+    pub(super) struct Reads {
+        pub(super) by_family: BTreeMap<String, (u64, u64, u64)>,
+    }
+
+    impl Reads {
+        pub(super) fn listed(&self, family: &str) -> u64 {
+            self.by_family.get(family).map_or(0, |r| r.1)
+        }
+        pub(super) fn gets(&self, family: &str) -> u64 {
+            self.by_family.get(family).map_or(0, |r| r.2)
+        }
+        fn total_listed(&self) -> u64 {
+            self.by_family.values().map(|r| r.1).sum()
+        }
+        fn total_gets(&self) -> u64 {
+            self.by_family.values().map(|r| r.2).sum()
+        }
+    }
+
+    /// The family a key belongs to: `project/*/<kind>` (one level deeper under `functions`),
+    /// `manifests`, or the key's first segment.
+    fn family(key: &str) -> String {
+        let parts: Vec<&str> = key.split('/').collect();
+        match parts.as_slice() {
+            ["project", _, "functions", _, sub, ..] => format!("project/*/functions/*/{sub}"),
+            ["project", _, kind, ..] => format!("project/*/{kind}"),
+            ["project", ..] => "project".into(),
+            [first, ..] => (*first).to_string(),
+            [] => String::new(),
+        }
+    }
+
+    /// A KV that counts reads per key family (writes pass straight through).
+    pub(super) struct CountingKv {
+        inner: MemoryKv,
+        reads: Mutex<Reads>,
+        /// When set, every listing fails (a backend error part-way through a walk).
+        pub(super) fail_lists: std::sync::atomic::AtomicBool,
+    }
+
+    impl CountingKv {
+        fn new() -> Self {
+            Self {
+                inner: MemoryKv::new(),
+                reads: Mutex::new(Reads::default()),
+                fail_lists: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+        pub(super) fn take(&self) -> Reads {
+            std::mem::take(&mut *self.reads.lock().unwrap())
+        }
+        fn note_list(&self, prefix: &str, n: usize) {
+            let mut r = self.reads.lock().unwrap();
+            let e = r.by_family.entry(family(prefix)).or_default();
+            e.0 += 1;
+            e.1 += n as u64;
+        }
+        fn note_get(&self, key: &str) {
+            self.reads
+                .lock()
+                .unwrap()
+                .by_family
+                .entry(family(key))
+                .or_default()
+                .2 += 1;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl KvStore for CountingKv {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+            self.note_get(key);
+            self.inner.get(key).await
+        }
+        async fn get_fresh(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+            self.note_get(key);
+            self.inner.get_fresh(key).await
+        }
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), KvError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), KvError> {
+            self.inner.delete(key).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, KvError> {
+            if self.fail_lists.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(KvError::backend("injected listing failure"));
+            }
+            let keys = self.inner.list_prefix(prefix).await?;
+            self.note_list(prefix, keys.len());
+            Ok(keys)
+        }
+        async fn list_from(
+            &self,
+            prefix: &str,
+            after: &str,
+            limit: usize,
+        ) -> Result<Vec<String>, KvError> {
+            if self.fail_lists.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(KvError::backend("injected listing failure"));
+            }
+            let keys = self.inner.list_from(prefix, after, limit).await?;
+            self.note_list(prefix, keys.len());
+            Ok(keys)
+        }
+        async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, KvError> {
+            let rows = self.inner.scan_prefix(prefix).await?;
+            self.note_list(prefix, rows.len());
+            for (k, _) in &rows {
+                self.note_get(k);
+            }
+            Ok(rows)
+        }
+        fn seeks_natively(&self) -> bool {
+            self.inner.seeks_natively()
+        }
+        fn atomic_write_batch(&self) -> bool {
+            self.inner.atomic_write_batch()
+        }
+        async fn write_batch(&self, ops: Vec<WriteOp>) -> Result<(), KvError> {
+            self.inner.write_batch(ops).await
+        }
+        async fn write_batch_relaxed(&self, ops: Vec<WriteOp>) -> Result<(), KvError> {
+            self.inner.write_batch_relaxed(ops).await
+        }
+        fn supports_cas(&self) -> bool {
+            self.inner.supports_cas()
+        }
+        fn writer_model(&self) -> WriterModel {
+            self.inner.writer_model()
+        }
+        async fn compare_and_swap(
+            &self,
+            key: &str,
+            expected: Option<&[u8]>,
+            new: Vec<u8>,
+        ) -> Result<bool, KvError> {
+            self.inner.compare_and_swap(key, expected, new).await
+        }
+        async fn write_batch_if(
+            &self,
+            guards: &[Guard],
+            ops: Vec<WriteOp>,
+        ) -> Result<bool, KvError> {
+            self.inner.write_batch_if(guards, ops).await
+        }
+        fn atomic_batch_if(&self) -> bool {
+            self.inner.atomic_batch_if()
+        }
+    }
+
+    pub(super) struct Fleet {
+        pub(super) kv: Arc<CountingKv>,
+        pub(super) deploy: DeployStore,
+        pub(super) rt: HandlerRuntime,
+        pub(super) messaging: Arc<dyn Messaging>,
+    }
+
+    /// `projects` projects × `sites` sites, each with a `files`-file manifest, a consumer and a cron;
+    /// `functions` functions per project with `invocations` settled invocations each; `mq` live
+    /// work-queue records on a covered topic.
+    pub(super) async fn idle_fleet(
+        projects: usize,
+        sites: usize,
+        files: usize,
+        functions: usize,
+        invocations: usize,
+        mq: usize,
+    ) -> Fleet {
+        use boatramp_core::config::{
+            ConsumerConfig, CronConfig, DeployConfig, HandlersSiteConfig, SiteConfig,
+        };
+        use futures::StreamExt;
+        let storage = Arc::new(MemStorage::default());
+        let counting = Arc::new(CountingKv::new());
+        let kv: Arc<dyn KvStore> = counting.clone();
+        let messaging: Arc<dyn Messaging> =
+            Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+        let deploy = DeployStore::new(storage.clone(), kv.clone());
+        let hash = boatramp_core::deploy::sha256_hex(EVENT_CONSUMER);
+        let stream: ByteStream =
+            futures::stream::once(async move { Ok(bytes::Bytes::from_static(EVENT_CONSUMER)) })
+                .boxed();
+        deploy.put_blob(&hash, stream).await.unwrap();
+        for p in 0..projects {
+            let project_name = if p == 0 {
+                "default".to_string()
+            } else {
+                format!("proj{p}")
+            };
+            let project = ProjectRef::new(&project_name);
+            for s in 0..sites {
+                let site = format!("site{s}");
+                let mut file_map = BTreeMap::new();
+                file_map.insert(
+                    "consumer.wasm".to_string(),
+                    FileEntry {
+                        hash: hash.clone(),
+                        size: EVENT_CONSUMER.len() as u64,
+                        content_type: None,
+                        variants: BTreeMap::new(),
+                    },
+                );
+                for f in 0..files {
+                    file_map.insert(
+                        format!("assets/static/build/{s}/chunk-{f:05}-0123456789abcdef.js"),
+                        FileEntry {
+                            // Every entry references the one stored blob (a manifest must reference
+                            // stored blobs); the decode cost is per entry either way.
+                            hash: hash.clone(),
+                            size: 1024 + f as u64,
+                            content_type: Some("application/javascript".into()),
+                            variants: BTreeMap::new(),
+                        },
+                    );
+                }
+                let mut consumer: ConsumerConfig = serde_json::from_value(serde_json::json!({
+                    "topic": "orders/created",
+                    "component": "consumer.wasm",
+                    "imports": ["wasi:keyvalue"],
+                }))
+                .unwrap();
+                consumer.lease_ms = Some(30_000);
+                let cron: CronConfig = serde_json::from_value(serde_json::json!({
+                    "schedule": "0 3 * * *",
+                    "route": "/nightly",
+                }))
+                .unwrap();
+                let manifest = Manifest {
+                    files: file_map,
+                    config: DeployConfig {
+                        consumers: vec![consumer],
+                        crons: vec![cron],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let id = deploy.put_manifest(&manifest).await.unwrap();
+                deploy.activate(project, &site, &id).await.unwrap();
+                deploy
+                    .set_site_config(
+                        project,
+                        &site,
+                        &SiteConfig {
+                            handlers: Some(
+                                HandlersSiteConfig::builder()
+                                    .enabled(true)
+                                    .allow_imports(vec!["wasi:keyvalue".into()])
+                                    .build(),
+                            ),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            for f in 0..functions {
+                let name = format!("fn{f}");
+                let function = Function {
+                    name: name.clone(),
+                    owner: Owner::Project(project_name.clone()),
+                    versions: vec![FunctionVersion {
+                        id: "v1".into(),
+                        component: hash.clone(),
+                        created: 0,
+                        lifecycle: Lifecycle::Independent,
+                    }],
+                    active: "v1".into(),
+                    aliases: Default::default(),
+                    config: Default::default(),
+                };
+                deploy.put_function(project, &function).await.unwrap();
+                for i in 0..invocations {
+                    let inv = Invocation {
+                        id: format!("inv-{i:08}"),
+                        function: name.clone(),
+                        version: "v1".into(),
+                        mode: InvokeMode::Async,
+                        status: InvocationStatus::Succeeded,
+                        idempotency_key: None,
+                        attempts: 1,
+                        lease_expires: None,
+                        request_b64: Some("eyJrZXkiOiJ2YWx1ZSJ9".into()),
+                        request_content_type: Some("application/json".into()),
+                        result: None,
+                        created: 1_700_000_000 + i as u64,
+                        updated: 1_700_000_000 + i as u64,
+                    };
+                    deploy.put_invocation(project, &inv).await.unwrap();
+                }
+            }
+            // A workflow with a settled run history as long as each function's.
+            if functions > 0 {
+                let workflow: boatramp_core::workflow::Workflow =
+                    serde_json::from_value(serde_json::json!({
+                        "name": "wf",
+                        "steps": [{"id": "s1", "function": "fn0"}],
+                    }))
+                    .unwrap();
+                deploy.put_workflow(project, &workflow).await.unwrap();
+                for i in 0..invocations {
+                    let mut run = boatramp_core::workflow::WorkflowRun::start(
+                        &workflow,
+                        format!("run-{i:08}"),
+                        None,
+                        0,
+                    );
+                    run.status = boatramp_core::workflow::WorkflowStatus::Succeeded;
+                    deploy.put_workflow_run(project, &run).await.unwrap();
+                }
+            }
+        }
+        // A covered topic with live records LEASED far into the future (in flight, nothing to do).
+        for i in 0..mq {
+            messaging
+                .publish("default/site0/orders/created", format!("m{i}").as_bytes())
+                .await
+                .unwrap();
+        }
+        if mq > 0 {
+            let _leased = messaging
+                .claim(
+                    "default/site0/orders/created",
+                    Duration::from_secs(3600),
+                    mq,
+                    5,
+                )
+                .await
+                .unwrap();
+        }
+        let engine =
+            boatramp_handlers::HandlerEngine::new(boatramp_handlers::Limits::default(), 16)
+                .unwrap();
+        let rt = HandlerRuntime::new(engine, kv, storage, None, Some(messaging.clone()));
+        Fleet {
+            kv: counting,
+            deploy,
+            rt,
+            messaging,
+        }
+    }
+
+    /// One maintenance pass exactly as the scheduler loop runs it on a ready-set backend: the
+    /// `Skip` walk (crons, async lane, workflows, sweeps), the blob-watcher reconcile, and (when
+    /// `orphan`) the orphan maintenance pass.
+    pub(super) async fn maintenance_pass(
+        fleet: &Fleet,
+        state: &mut crate::scheduler::MaintenanceState,
+        orphan: bool,
+    ) {
+        let inner = fleet.rt.inner.clone().unwrap();
+        crate::scheduler::run_maintenance_pass(&inner, &fleet.deploy, state, orphan).await;
+    }
+
+    /// **Gate — an idle maintenance pass does O(changed) work, not O(history).** After a first pass
+    /// (which reads everything once, including the full invocation scans), an idle pass:
+    /// - decodes no manifest (they are cached per deployment id);
+    /// - reads no invocation record and lists no invocation key (the drain reads pending markers);
+    /// - discovers projects and functions by seeking, not by listing every key under them;
+    /// so its total reads stay far below the fleet's history (here 2 × 3 × 500 invocations and
+    /// 3 × 3 manifests of 1 500 files). The orphan pass, too, decodes no manifest. And a pending
+    /// invocation enqueued after warm-up is still found by the next idle pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_maintenance_pass_does_no_history_proportional_work() {
+        use boatramp_core::function::{Invocation, InvocationStatus, InvokeMode};
+        let fleet = idle_fleet(3, 3, 1500, 2, 500, 100).await;
+        let mut state = crate::scheduler::MaintenanceState::default();
+        maintenance_pass(&fleet, &mut state, true).await;
+        fleet.kv.take();
+
+        maintenance_pass(&fleet, &mut state, false).await;
+        let idle = fleet.kv.take();
+        let invocation_reads = idle.listed("project/*/functions/*/invocations")
+            + idle.gets("project/*/functions/*/invocations");
+        // Workflow definitions are found by seeking; no run is read (all are settled).
+        assert!(
+            idle.listed("project/*/workflows") + idle.gets("project/*/workflows") <= 3 * 4,
+            "workflow run history read: {idle:#?}"
+        );
+        assert_eq!(idle.gets("manifests"), 0, "manifests re-read: {idle:#?}");
+        assert_eq!(invocation_reads, 0, "invocation history read: {idle:#?}");
+        // Project discovery seeks (one key per seek, a few seeks per project, twice a pass), never
+        // the whole `project/` keyspace.
+        assert!(idle.listed("project") <= 2 * 3 * 3, "{idle:#?}");
+        // Function discovery seeks too, instead of listing every key under `functions/`.
+        assert!(
+            idle.listed("project/*/functions") <= 3 * 2 * 3 * 3,
+            "{idle:#?}"
+        );
+        let total = idle.total_listed() + idle.total_gets();
+        assert!(
+            total < 300,
+            "an idle pass read {total} keys/records: {idle:#?}"
+        );
+
+        maintenance_pass(&fleet, &mut state, true).await;
+        let orphan = fleet.kv.take();
+        assert_eq!(orphan.gets("manifests"), 0, "{orphan:#?}");
+        assert_eq!(
+            orphan.listed("project/*/functions/*/invocations")
+                + orphan.gets("project/*/functions/*/invocations"),
+            0,
+            "{orphan:#?}"
+        );
+
+        // Still correct: an invocation queued now is claimed by the next idle pass.
+        let queued = Invocation {
+            id: "fresh".into(),
+            function: "fn0".into(),
+            version: "v1".into(),
+            mode: InvokeMode::Async,
+            status: InvocationStatus::Queued,
+            idempotency_key: None,
+            attempts: 0,
+            lease_expires: None,
+            request_b64: None,
+            request_content_type: None,
+            result: None,
+            created: 0,
+            updated: 0,
+        };
+        let p = ProjectRef::new("proj1");
+        fleet.deploy.put_invocation(p, &queued).await.unwrap();
+        maintenance_pass(&fleet, &mut state, false).await;
+        let after = fleet
+            .deploy
+            .get_invocation(p, "fn0", "fresh")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            after.status,
+            InvocationStatus::Queued,
+            "the pending invocation was claimed"
+        );
+        assert_eq!(after.attempts, 1);
+    }
+
+    /// **Gate — the manifest cache fits the active set.** With more active deployments than the
+    /// cache's starting capacity (300 sites), the walk sizes the cache to hold them all, so a
+    /// second idle pass decodes no manifest (a fixed-size LRU or clear-all would miss on every one).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_manifest_cache_holds_more_active_deployments_than_its_start_size() {
+        let fleet = idle_fleet(1, 300, 1, 0, 0, 0).await;
+        let mut state = crate::scheduler::MaintenanceState::default();
+        maintenance_pass(&fleet, &mut state, true).await;
+        fleet.kv.take();
+        maintenance_pass(&fleet, &mut state, false).await;
+        let idle = fleet.kv.take();
+        assert_eq!(idle.gets("manifests"), 0, "{idle:#?}");
+        let (entries, capacity) = fleet.deploy.manifest_cache_usage();
+        assert!(entries >= 300 && capacity >= 600, "{entries}/{capacity}");
+    }
+
+    /// **Gate — a failed walk drops stale coverage.** A walk that errors part-way publishes no
+    /// coverage; the last one is forgotten so the drainer stops parking topics on it (a consumer
+    /// deployed since must not wait out a backoff). The next complete walk publishes it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_walk_forgets_the_coverage() {
+        use std::sync::atomic::Ordering;
+        let fleet = idle_fleet(1, 1, 1, 0, 0, 0).await;
+        let inner = fleet.rt.inner.clone().unwrap();
+        let mut state = crate::scheduler::MaintenanceState::default();
+        maintenance_pass(&fleet, &mut state, false).await;
+        let (generation, coverage) = crate::scheduler::coverage_snapshot(&inner);
+        assert!(coverage.is_some());
+        fleet.kv.fail_lists.store(true, Ordering::Relaxed);
+        maintenance_pass(&fleet, &mut state, false).await;
+        let (after, coverage) = crate::scheduler::coverage_snapshot(&inner);
+        assert!(
+            coverage.is_none(),
+            "stale coverage kept after a failed walk"
+        );
+        assert_ne!(
+            after, generation,
+            "the drainer must see a change (its parks clear)"
+        );
+        fleet.kv.fail_lists.store(false, Ordering::Relaxed);
+        maintenance_pass(&fleet, &mut state, false).await;
+        assert!(crate::scheduler::coverage_snapshot(&inner).1.is_some());
+    }
+
+    /// **Gate — separate full-scan clocks.** A function's full invocation scan does not satisfy
+    /// a same-named workflow's full run scan (or the reverse).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn function_and_workflow_full_scans_keep_separate_clocks() {
+        use crate::function_runtime::{full_scan_due, record_full_scan};
+        let fleet = idle_fleet(1, 0, 0, 0, 0, 0).await;
+        let inner = fleet.rt.inner.clone().unwrap();
+        let p = ProjectRef::new("default");
+        record_full_scan(&inner.invocation_full_scans, p, "same");
+        assert!(!full_scan_due(
+            &inner,
+            &inner.invocation_full_scans,
+            p,
+            "same"
+        ));
+        assert!(full_scan_due(&inner, &inner.workflow_full_scans, p, "same"));
+    }
+
+    /// Report (not a gate): per-pass reads and wall time on a production-sized idle fleet. Run with
+    /// `cargo test -p boatramp-server --all-features --release --lib -- --ignored --nocapture
+    /// idle_maintenance_pass_cost_report`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "report, not a gate"]
+    async fn idle_maintenance_pass_cost_report() {
+        let fleet = idle_fleet(4, 4, 3000, 3, 3000, 300).await;
+        let mut state = crate::scheduler::MaintenanceState::default();
+        // Warm-up pass (first sight of everything), then measure steady-state idle passes.
+        maintenance_pass(&fleet, &mut state, true).await;
+        fleet.kv.take();
+        let n = 10;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            maintenance_pass(&fleet, &mut state, false).await;
+        }
+        let per_pass = start.elapsed() / n;
+        let reads = fleet.kv.take();
+        println!("IDLE MAINTENANCE PASS: {per_pass:?} per pass (avg of {n})");
+        println!(
+            "  per pass: {} keys listed, {} records fetched",
+            reads.total_listed() / n as u64,
+            reads.total_gets() / n as u64
+        );
+        for (family, (lists, listed, gets)) in &reads.by_family {
+            println!(
+                "  {family:<40} lists {:>6}  keys {:>8}  gets {:>8}",
+                lists / n as u64,
+                listed / n as u64,
+                gets / n as u64
+            );
+        }
+        let start = std::time::Instant::now();
+        maintenance_pass(&fleet, &mut state, true).await;
+        let first_orphan_pass = start.elapsed();
+        fleet.kv.take();
+        let start = std::time::Instant::now();
+        maintenance_pass(&fleet, &mut state, true).await;
+        let orphan_pass = start.elapsed();
+        println!("FIRST ORPHAN PASS (after warm-up): {first_orphan_pass:?}");
+        let reads = fleet.kv.take();
+        println!(
+            "WITH ORPHAN PASS: {orphan_pass:?}; {} keys listed, {} records fetched",
+            reads.total_listed(),
+            reads.total_gets()
+        );
+        let _ = &fleet.messaging;
     }
 }

@@ -205,6 +205,18 @@ impl ComputeWorkloadsAll {
 #[derive(Clone)]
 pub struct DeployStore(Arc<DeployStoreInner>);
 
+/// Whether an invocation in `status` is settled for good (it leaves the pending index).
+fn invocation_terminal(status: crate::function::InvocationStatus) -> bool {
+    matches!(
+        status,
+        crate::function::InvocationStatus::Succeeded | crate::function::InvocationStatus::Failed
+    )
+}
+
+/// The decoded-manifest cache's starting capacity (an LRU, grown on demand — see
+/// [`DeployStore::reserve_manifest_cache`]).
+const MANIFEST_CACHE_MIN: usize = 256;
+
 /// The control-plane KV key holding the envelope-sealed cluster AOT root (cold-start cap-req
 /// 09). A public wrapper over the `pub(crate)` `keys` module so the serve layer can
 /// get-or-create the sealed root against the raw KV it already holds.
@@ -238,6 +250,13 @@ pub struct DeployStoreInner {
     /// only on a cache miss / new deploy) so it doesn't add the per-request mutex
     /// contention a plain `Mutex` would.
     site_config_cache: Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<SiteConfig>>>>,
+    /// Decoded manifests keyed by deployment id (a manifest never changes under its id — the id is
+    /// its content hash), for readers that look at the same active deployments over and over: the
+    /// scheduler's maintenance walk re-decoded every active manifest (thousands of file entries
+    /// each) on every 500 ms tick. An LRU whose capacity a reader that cycles through a known set
+    /// raises to fit it ([`DeployStore::reserve_manifest_cache`]) — a cyclic walk over more entries
+    /// than an LRU holds would otherwise miss on every read.
+    manifest_cache: Arc<std::sync::Mutex<lru::LruCache<String, Arc<Manifest>>>>,
     /// Hot-path cache of small, content-addressed blob *bodies* (the static serve
     /// path), keyed by the immutable content hash. A hit serves a single refcounted
     /// `Bytes` frame — no `open`, no `ReaderStream` per-chunk allocation, no disk
@@ -1010,6 +1029,9 @@ impl DeployStore {
             kv,
             domain_claim_lock: Arc::new(futures::lock::Mutex::new(())),
             site_config_cache: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            manifest_cache: Arc::new(std::sync::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MANIFEST_CACHE_MIN).expect("non-zero"),
+            ))),
             blob_body_cache: Arc::new(std::sync::RwLock::new(BlobBodyCache::default())),
             domain_cache: Arc::new(std::sync::RwLock::new(DomainResolveCache::default())),
             domain_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1032,6 +1054,7 @@ impl DeployStore {
             kv: inner.kv.clone(),
             domain_claim_lock: inner.domain_claim_lock.clone(),
             site_config_cache: inner.site_config_cache.clone(),
+            manifest_cache: inner.manifest_cache.clone(),
             blob_body_cache: inner.blob_body_cache.clone(),
             domain_cache: inner.domain_cache.clone(),
             domain_epoch: inner.domain_epoch.clone(),
@@ -1168,6 +1191,58 @@ impl DeployStore {
             Some(bytes) => Ok(Some(Manifest::from_bytes(&bytes)?)),
             None => Ok(None),
         }
+    }
+
+    /// [`get_manifest`](Self::get_manifest), served from a decoded cache keyed by the deployment id
+    /// (a manifest is immutable under its id), so a reader that revisits the same deployments — the
+    /// scheduler — neither re-reads nor re-decodes them. An absent manifest is not cached.
+    pub async fn get_manifest_cached(
+        &self,
+        id: &str,
+    ) -> Result<Option<Arc<Manifest>>, DeployError> {
+        if let Some(m) = self
+            .manifest_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+        {
+            return Ok(Some(m.clone()));
+        }
+        let Some(manifest) = self.get_manifest(id).await? else {
+            return Ok(None);
+        };
+        let manifest = Arc::new(manifest);
+        let mut cache = self
+            .manifest_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.put(id.to_string(), manifest.clone());
+        Ok(Some(manifest))
+    }
+
+    /// Make the decoded-manifest cache hold at least twice `in_use` entries (never shrinks), so a
+    /// reader that revisits `in_use` deployments every pass (the scheduler: every active deployment
+    /// plus background aliases) keeps them all cached, however many there are.
+    pub fn reserve_manifest_cache(&self, in_use: usize) {
+        let want = in_use.saturating_mul(2).max(MANIFEST_CACHE_MIN);
+        let mut cache = self
+            .manifest_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(want) = std::num::NonZeroUsize::new(want)
+            && want > cache.cap()
+        {
+            cache.resize(want);
+        }
+    }
+
+    /// The decoded-manifest cache's (entries, capacity) — for tests and diagnostics.
+    pub fn manifest_cache_usage(&self) -> (usize, usize) {
+        let cache = self
+            .manifest_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (cache.len(), cache.cap().get())
     }
 
     /// Resolve a deployment-id **prefix** to the one full id it uniquely names
@@ -2472,13 +2547,75 @@ impl DeployStore {
     /// pointer exists, so a fan-out reaches projects created only implicitly (e.g.
     /// pre-migration data re-keyed under `default`).
     pub async fn discover_projects(&self) -> Result<Vec<String>, DeployError> {
-        let mut projects = BTreeSet::new();
-        for key in self.kv.list_prefix(keys::PROJECT_ROOT).await? {
-            if let Some(p) = keys::project_of_key(&key) {
-                projects.insert(p.to_string());
+        // Seek from project to project instead of listing every project-scoped key: the old full
+        // `project/` scan was O(every record of every project, invocation history included) and
+        // ran several times per scheduler tick.
+        self.child_segments(keys::PROJECT_ROOT).await
+    }
+
+    /// The distinct non-empty first path segments of the keys under `prefix` (which ends in `/`),
+    /// in order — found by seeking past each one with [`KvStore::list_from`], so it costs a few
+    /// seeks per segment on an ordered backend, not a scan of every key under `prefix`.
+    ///
+    /// Exact: a key `{prefix}{seg}` or `{prefix}{seg}/…` names `seg`. After a segment is first
+    /// seen the next seek starts right after `{prefix}{seg}` (so a sibling like `{seg}-x`, which
+    /// sorts between `{seg}` and `{seg}/…`, is not skipped); landing on an already-seen segment's
+    /// sub-key jumps past its whole subtree.
+    pub async fn child_segments(&self, prefix: &str) -> Result<Vec<String>, DeployError> {
+        // A backend whose `list_from` is itself a full listing gains nothing from seeking (each
+        // seek would cost a whole scan): list once instead.
+        if !self.kv.seeks_natively() {
+            return self.child_segments_by_listing(prefix).await;
+        }
+        // Sorts after any character a key segment can contain, so `{seg}/{PAST}` is past `{seg}/…`.
+        const PAST: char = char::MAX;
+        let mut seen = BTreeSet::new();
+        let mut after = String::new();
+        while let Some(key) = self
+            .kv
+            .list_from(prefix, &after, 1)
+            .await?
+            .into_iter()
+            .next()
+        {
+            // No-progress guard: a seek must return a key past its cursor. One that does not (a
+            // backend or wrapper whose ordering disagrees with ours) would loop or skip — fall back
+            // to the plain listing, which is always exact.
+            let cursor = format!("{prefix}{after}");
+            if key.as_str() <= cursor.as_str() || !key.starts_with(prefix) {
+                tracing::debug!(%prefix, %key, %cursor, "child_segments: a seek did not advance; listing instead");
+                return self.child_segments_by_listing(prefix).await;
+            }
+            let seg = key[prefix.len()..]
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            if seen.contains(&seg) {
+                after = format!("{seg}/{PAST}");
+            } else {
+                after.clone_from(&seg);
+                seen.insert(seg);
             }
         }
-        Ok(projects.into_iter().collect())
+        seen.remove("");
+        Ok(seen.into_iter().collect())
+    }
+
+    /// [`child_segments`](Self::child_segments) from one full listing of `prefix` — the exact
+    /// fallback for a backend without a native seek.
+    async fn child_segments_by_listing(&self, prefix: &str) -> Result<Vec<String>, DeployError> {
+        let mut seen = BTreeSet::new();
+        for key in self.kv.list_prefix(prefix).await? {
+            if let Some(seg) = key
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.split('/').next())
+                .filter(|seg| !seg.is_empty())
+            {
+                seen.insert(seg.to_string());
+            }
+        }
+        Ok(seen.into_iter().collect())
     }
 
     // ---- Top-level functions (PLAN-faas FA-2) --------------------------------
@@ -2553,10 +2690,9 @@ impl DeployStore {
         let prefix = crate::function::keys::functions_prefix(project.as_str());
         let mut out = Vec::new();
         let mut undecodable = Vec::new();
-        for key in self.kv.list_prefix(&prefix).await? {
-            if key[prefix.len()..].contains('/') {
-                continue;
-            }
+        // One seek per function, not a scan of every key under it (its invocation history).
+        for name in self.child_segments(&prefix).await? {
+            let key = format!("{prefix}{name}");
             if let Some(bytes) = self.kv.get(&key).await? {
                 match serde_json::from_slice(&bytes) {
                     Ok(f) => out.push(f),
@@ -2602,6 +2738,17 @@ impl DeployStore {
         // deleted function leaves orphaned keys under `project/<proj>/` that both look
         // "still registered" and keep delete_project at 409 (see delete_project).
         for key in self.kv.list_prefix(&format!("{meta}/")).await? {
+            self.kv.delete(&key).await?;
+        }
+        // …and its pending-invocation markers (their own family, outside the record tree).
+        for key in self
+            .kv
+            .list_prefix(&crate::function::keys::pending_prefix(
+                project.as_str(),
+                name,
+            ))
+            .await?
+        {
             self.kv.delete(&key).await?;
         }
         self.kv.delete(&meta).await?;
@@ -2732,13 +2879,139 @@ impl DeployStore {
         inv: &crate::function::Invocation,
     ) -> Result<(), DeployError> {
         let bytes = serde_json::to_vec(inv).map_err(|e| DeployError::Serde(e.to_string()))?;
+        let pending = !invocation_terminal(inv.status);
+        if pending {
+            self.mark_invocation_pending(project, &inv.function, &inv.id)
+                .await?;
+        }
         self.kv
             .put(
                 &crate::function::keys::invocation(project.as_str(), &inv.function, &inv.id),
                 bytes,
             )
             .await?;
+        if pending {
+            // Again AFTER the write: closes the race with a concurrent prune (see
+            // `prune_invocation_pending`).
+            self.mark_invocation_pending(project, &inv.function, &inv.id)
+                .await?;
+        }
         Ok(())
+    }
+
+    /// Write `id`'s pending marker (see [`keys::pending_prefix`](crate::function::keys::pending_prefix)).
+    /// Every write that can leave an invocation non-terminal writes it BEFORE and AFTER the record,
+    /// so a concurrent [`prune_invocation_pending`](Self::prune_invocation_pending) can never leave
+    /// a pending record unmarked.
+    async fn mark_invocation_pending(
+        &self,
+        project: ProjectRef<'_>,
+        function: &str,
+        id: &str,
+    ) -> Result<(), DeployError> {
+        self.kv
+            .put(
+                &crate::function::keys::pending(project.as_str(), function, id),
+                Vec::new(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Drop `id`'s pending marker, then re-read the record and restore the marker if the record is
+    /// (now) pending. With writers marking before and after their write, the marker survives any
+    /// interleaving with a write that leaves the record pending: either the writer's after-mark
+    /// lands after this delete, or this re-read sees the write.
+    pub async fn prune_invocation_pending(
+        &self,
+        project: ProjectRef<'_>,
+        function: &str,
+        id: &str,
+    ) -> Result<(), DeployError> {
+        self.kv
+            .delete(&crate::function::keys::pending(
+                project.as_str(),
+                function,
+                id,
+            ))
+            .await?;
+        // A FRESH (linearizable) read: a lagging cluster follower must not see a stale terminal
+        // record and drop the marker of a record a writer just made pending.
+        if let Some(bytes) = self
+            .kv
+            .get_fresh(&crate::function::keys::invocation(
+                project.as_str(),
+                function,
+                id,
+            ))
+            .await?
+            && serde_json::from_slice::<crate::function::Invocation>(&bytes)
+                .is_ok_and(|inv| !invocation_terminal(inv.status))
+        {
+            self.mark_invocation_pending(project, function, id).await?;
+        }
+        Ok(())
+    }
+
+    /// A function's PENDING invocations (queued or running), read through its pending markers —
+    /// O(pending), not O(history) like [`list_invocations`](Self::list_invocations). A marker whose
+    /// record is gone or terminal is pruned. Exhaustive as long as every pending record is marked,
+    /// which the writers maintain and
+    /// [`reconcile_pending_invocations`](Self::reconcile_pending_invocations) restores (records
+    /// written by an older version, or a crash between a write and its marker).
+    pub async fn list_pending_invocations(
+        &self,
+        project: ProjectRef<'_>,
+        function: &str,
+    ) -> Result<Vec<crate::function::Invocation>, DeployError> {
+        let prefix = crate::function::keys::pending_prefix(project.as_str(), function);
+        let mut out = Vec::new();
+        for key in self.kv.list_prefix(&prefix).await? {
+            let id = &key[prefix.len()..];
+            if id.is_empty() || id.contains('/') {
+                continue;
+            }
+            match self.get_invocation(project, function, id).await {
+                Ok(Some(inv)) if !invocation_terminal(inv.status) => out.push(inv),
+                Ok(_) => {
+                    self.prune_invocation_pending(project, function, id).await?;
+                }
+                // Undecodable: skipped, like the full listing does; the marker stays.
+                Err(DeployError::Serde(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The full scan behind [`list_pending_invocations`](Self::list_pending_invocations): read
+    /// every invocation record of the function, restore any missing pending marker, and return the
+    /// pending ones. O(history) — the drain runs it on a slow cadence as the self-heal.
+    pub async fn reconcile_pending_invocations(
+        &self,
+        project: ProjectRef<'_>,
+        function: &str,
+    ) -> Result<Vec<crate::function::Invocation>, DeployError> {
+        let prefix = crate::function::keys::pending_prefix(project.as_str(), function);
+        let marked: BTreeSet<String> = self
+            .kv
+            .list_prefix(&prefix)
+            .await?
+            .into_iter()
+            .map(|k| k[prefix.len()..].to_string())
+            .collect();
+        let mut out = Vec::new();
+        for inv in self.list_invocations(project, function).await? {
+            if invocation_terminal(inv.status) {
+                continue;
+            }
+            if !marked.contains(&inv.id) {
+                self.mark_invocation_pending(project, function, &inv.id)
+                    .await?;
+            }
+            out.push(inv);
+        }
+        Ok(out)
     }
 
     /// Load one invocation record, if any.
@@ -2844,7 +3117,18 @@ impl DeployStore {
     ) -> Result<bool, DeployError> {
         let key = crate::function::keys::invocation(project.as_str(), &inv.function, &inv.id);
         let bytes = serde_json::to_vec(inv).map_err(|e| DeployError::Serde(e.to_string()))?;
-        Ok(self.kv.compare_and_swap(&key, None, bytes).await?)
+        let pending = !invocation_terminal(inv.status);
+        if pending {
+            self.mark_invocation_pending(project, &inv.function, &inv.id)
+                .await?;
+        }
+        let created = self.kv.compare_and_swap(&key, None, bytes).await?;
+        if created && pending {
+            self.mark_invocation_pending(project, &inv.function, &inv.id)
+                .await?;
+        }
+        // Not created: the existing record stands; a marker it does not need is pruned by the drain.
+        Ok(created)
     }
 
     /// **Enqueue or re-fire** a change-triggered invocation (B10, blob watchers). Creates the record
@@ -2864,6 +3148,23 @@ impl DeployStore {
     ) -> Result<bool, DeployError> {
         let key = crate::function::keys::invocation(project.as_str(), &inv.function, &inv.id);
         let next = serde_json::to_vec(inv).map_err(|e| DeployError::Serde(e.to_string()))?;
+        let pending = !invocation_terminal(inv.status);
+        if pending {
+            self.mark_invocation_pending(project, &inv.function, &inv.id)
+                .await?;
+        }
+        let refired = self.refire_invocation_record(&key, &next).await?;
+        if refired && pending {
+            self.mark_invocation_pending(project, &inv.function, &inv.id)
+                .await?;
+        }
+        Ok(refired)
+    }
+
+    /// The CAS loop of [`refire_invocation`](Self::refire_invocation) (record only).
+    async fn refire_invocation_record(&self, key: &str, next: &[u8]) -> Result<bool, DeployError> {
+        let key = key.to_string();
+        let next = next.to_vec();
         for _ in 0..4 {
             match self.kv.get(&key).await? {
                 // Absent — create it. A lost create race means a concurrent enqueuer/claimer beat us;
@@ -2935,10 +3236,16 @@ impl DeployStore {
         let expected =
             serde_json::to_vec(claimed).map_err(|e| DeployError::Serde(e.to_string()))?;
         let next = serde_json::to_vec(settled).map_err(|e| DeployError::Serde(e.to_string()))?;
-        Ok(self
+        let won = self
             .kv
             .compare_and_swap(&key, Some(&expected), next)
-            .await?)
+            .await?;
+        if won && invocation_terminal(settled.status) {
+            // Settled for good: drop it from the pending index now rather than on the next drain.
+            self.prune_invocation_pending(project, &settled.function, &settled.id)
+                .await?;
+        }
+        Ok(won)
     }
 
     /// Bind an idempotency key to an invocation id (the dedup pointer). The value
@@ -3163,10 +3470,9 @@ impl DeployStore {
     ) -> Result<Vec<crate::workflow::Workflow>, DeployError> {
         let prefix = crate::workflow::keys::definitions_prefix(project.as_str());
         let mut out = Vec::new();
-        for key in self.kv.list_prefix(&prefix).await? {
-            if key[prefix.len()..].contains('/') {
-                continue;
-            }
+        // One seek per workflow, not a scan of every key under it (its run history).
+        for name in self.child_segments(&prefix).await? {
+            let key = format!("{prefix}{name}");
             if let Some(bytes) = self.kv.get(&key).await?
                 && let Ok(w) = serde_json::from_slice(&bytes)
             {
@@ -3186,6 +3492,18 @@ impl DeployStore {
         let key = crate::workflow::keys::definition(project.as_str(), name);
         let existed = self.kv.get(&key).await?.is_some();
         self.kv.delete(&key).await?;
+        // Its runs stay (history); its pending markers go — a re-created workflow's executor
+        // rebuilds them from the runs on its first full scan.
+        for marker in self
+            .kv
+            .list_prefix(&crate::workflow::keys::pending_prefix(
+                project.as_str(),
+                name,
+            ))
+            .await?
+        {
+            self.kv.delete(&marker).await?;
+        }
         Ok(existed)
     }
 
@@ -3196,13 +3514,112 @@ impl DeployStore {
         run: &crate::workflow::WorkflowRun,
     ) -> Result<(), DeployError> {
         let bytes = serde_json::to_vec(run).map_err(|e| DeployError::Serde(e.to_string()))?;
+        let marker = crate::workflow::keys::pending(project.as_str(), &run.workflow, &run.id);
+        let pending = !run.is_terminal();
+        if pending {
+            self.kv.put(&marker, Vec::new()).await?;
+        }
         self.kv
             .put(
                 &crate::workflow::keys::run(project.as_str(), &run.workflow, &run.id),
                 bytes,
             )
             .await?;
+        if pending {
+            // Again AFTER the write (see `prune_invocation_pending` for why both).
+            self.kv.put(&marker, Vec::new()).await?;
+        } else {
+            self.prune_workflow_run_pending(project, &run.workflow, &run.id)
+                .await?;
+        }
         Ok(())
+    }
+
+    /// Drop a run's pending marker, then restore it if the run is (now) pending — the run-side
+    /// twin of [`prune_invocation_pending`](Self::prune_invocation_pending).
+    async fn prune_workflow_run_pending(
+        &self,
+        project: ProjectRef<'_>,
+        workflow: &str,
+        id: &str,
+    ) -> Result<(), DeployError> {
+        let marker = crate::workflow::keys::pending(project.as_str(), workflow, id);
+        self.kv.delete(&marker).await?;
+        // A FRESH (linearizable) read — see `prune_invocation_pending`.
+        if let Some(bytes) = self
+            .kv
+            .get_fresh(&crate::workflow::keys::run(project.as_str(), workflow, id))
+            .await?
+            && serde_json::from_slice::<crate::workflow::WorkflowRun>(&bytes)
+                .is_ok_and(|run| !run.is_terminal())
+        {
+            self.kv.put(&marker, Vec::new()).await?;
+        }
+        Ok(())
+    }
+
+    /// A workflow's PENDING runs, read through its pending markers — O(pending), not O(history)
+    /// like [`list_workflow_runs`](Self::list_workflow_runs). A marker whose run is gone or
+    /// terminal is pruned. Exhaustive as long as every pending run is marked, which
+    /// [`put_workflow_run`](Self::put_workflow_run) maintains and
+    /// [`reconcile_pending_workflow_runs`](Self::reconcile_pending_workflow_runs) restores.
+    pub async fn list_pending_workflow_runs(
+        &self,
+        project: ProjectRef<'_>,
+        workflow: &str,
+    ) -> Result<Vec<crate::workflow::WorkflowRun>, DeployError> {
+        let prefix = crate::workflow::keys::pending_prefix(project.as_str(), workflow);
+        let mut out = Vec::new();
+        for key in self.kv.list_prefix(&prefix).await? {
+            let id = &key[prefix.len()..];
+            if id.is_empty() || id.contains('/') {
+                continue;
+            }
+            match self.get_workflow_run(project, workflow, id).await {
+                Ok(Some(run)) if !run.is_terminal() => out.push(run),
+                Ok(_) => {
+                    self.prune_workflow_run_pending(project, workflow, id)
+                        .await?;
+                }
+                Err(DeployError::Serde(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The full scan behind [`list_pending_workflow_runs`](Self::list_pending_workflow_runs): read
+    /// every run, restore any missing marker, return the pending ones. O(history) — the executor
+    /// runs it on a slow cadence as the self-heal.
+    pub async fn reconcile_pending_workflow_runs(
+        &self,
+        project: ProjectRef<'_>,
+        workflow: &str,
+    ) -> Result<Vec<crate::workflow::WorkflowRun>, DeployError> {
+        let prefix = crate::workflow::keys::pending_prefix(project.as_str(), workflow);
+        let marked: BTreeSet<String> = self
+            .kv
+            .list_prefix(&prefix)
+            .await?
+            .into_iter()
+            .map(|k| k[prefix.len()..].to_string())
+            .collect();
+        let mut out = Vec::new();
+        for run in self.list_workflow_runs(project, workflow).await? {
+            if run.is_terminal() {
+                continue;
+            }
+            if !marked.contains(&run.id) {
+                self.kv
+                    .put(
+                        &crate::workflow::keys::pending(project.as_str(), workflow, &run.id),
+                        Vec::new(),
+                    )
+                    .await?;
+            }
+            out.push(run);
+        }
+        Ok(out)
     }
 
     /// Load one workflow run, if any.
@@ -8758,7 +9175,7 @@ mod tests {
 
     /// A do-nothing blob backend, so we can exercise the KV-only site-config and
     /// host-routing logic without a real `Storage`.
-    struct NullStorage;
+    pub(super) struct NullStorage;
 
     #[async_trait::async_trait]
     impl Storage for NullStorage {
@@ -14080,5 +14497,490 @@ mod tests {
                 .unwrap()
         );
         assert!(kv.get(&proof_key).await.unwrap().is_none());
+    }
+}
+
+/// The scheduler's idle-cost primitives: seek-based enumeration ([`DeployStore::child_segments`])
+/// and the pending-invocation / pending-run hint indexes.
+#[cfg(test)]
+mod pending_index_tests {
+    use super::*;
+    use crate::function::{Invocation, InvocationStatus, InvokeMode};
+    use crate::kv::MemoryKv;
+
+    fn store_over(kv: Arc<MemoryKv>) -> DeployStore {
+        DeployStore::new(Arc::new(super::tests::NullStorage), kv)
+    }
+
+    fn inv(id: &str, status: InvocationStatus) -> Invocation {
+        Invocation {
+            id: id.into(),
+            function: "f".into(),
+            version: "v1".into(),
+            mode: InvokeMode::Async,
+            status,
+            idempotency_key: None,
+            attempts: 0,
+            lease_expires: None,
+            request_b64: None,
+            request_content_type: None,
+            result: None,
+            created: 0,
+            updated: 0,
+        }
+    }
+
+    fn ids(list: &[Invocation]) -> Vec<String> {
+        let mut v: Vec<String> = list.iter().map(|i| i.id.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// `child_segments` names exactly the distinct first segments a full listing would, including
+    /// names that sort between a segment's leaf and its sub-keys (`a-b`, `a.b` sort between `a` and
+    /// `a/…`), a segment with only sub-keys, and one that extends another (`a0`).
+    #[tokio::test]
+    async fn child_segments_matches_a_full_listing() {
+        let kv = Arc::new(MemoryKv::new());
+        for key in [
+            "p/a",
+            "p/a/x",
+            "p/a/y/z",
+            "p/a-b",
+            "p/a-b/q",
+            "p/a.b/only-sub",
+            "p/a0",
+            "p/b/only/sub",
+            "p/zz",
+            "q/outside",
+            "p//empty-segment",
+        ] {
+            kv.put(key, b"v".to_vec()).await.unwrap();
+        }
+        let store = store_over(kv.clone());
+        let got = store.child_segments("p/").await.unwrap();
+        let mut want: Vec<String> = kv
+            .list_prefix("p/")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|k| k["p/".len()..].split('/').next().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .collect();
+        want.sort();
+        want.dedup();
+        assert_eq!(got, want);
+        assert_eq!(got, ["a", "a-b", "a.b", "a0", "b", "zz"]);
+        assert!(store.child_segments("none/").await.unwrap().is_empty());
+    }
+
+    /// The writers keep every pending invocation marked; settling for good unmarks it; a record with
+    /// no marker (an older version's, or a crash between write and marker) is missed by the pending
+    /// read until the full scan restores its marker; a deleted function leaves no markers.
+    #[tokio::test]
+    async fn the_pending_index_tracks_exactly_the_pending_invocations() {
+        let kv = Arc::new(MemoryKv::new());
+        let store = store_over(kv.clone());
+        let p = ProjectRef::new("acme");
+        store
+            .put_invocation(p, &inv("q1", InvocationStatus::Queued))
+            .await
+            .unwrap();
+        store
+            .put_invocation(p, &inv("done", InvocationStatus::Succeeded))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .enqueue_invocation_if_absent(p, &inv("q2", InvocationStatus::Queued))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .refire_invocation(p, &inv("done", InvocationStatus::Queued))
+                .await
+                .unwrap(),
+            "a terminal record re-fires"
+        );
+        assert_eq!(
+            ids(&store.list_pending_invocations(p, "f").await.unwrap()),
+            ["done", "q1", "q2"]
+        );
+
+        // Claim then settle q1 for good: it leaves the index.
+        let q1 = store.get_invocation(p, "f", "q1").await.unwrap().unwrap();
+        let mut running = q1.clone();
+        running.status = InvocationStatus::Running;
+        assert!(store.claim_invocation(p, &q1, &running).await.unwrap());
+        let mut settled = running.clone();
+        settled.status = InvocationStatus::Succeeded;
+        assert!(
+            store
+                .settle_invocation(p, &running, &settled)
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.get(&crate::function::keys::pending("acme", "f", "q1"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            ids(&store.list_pending_invocations(p, "f").await.unwrap()),
+            ["done", "q2"]
+        );
+
+        // A pending record without a marker: missed by the pending read, restored by the full scan.
+        kv.put(
+            &crate::function::keys::invocation("acme", "f", "legacy"),
+            serde_json::to_vec(&inv("legacy", InvocationStatus::Queued)).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ids(&store.list_pending_invocations(p, "f").await.unwrap()),
+            ["done", "q2"]
+        );
+        assert_eq!(
+            ids(&store.reconcile_pending_invocations(p, "f").await.unwrap()),
+            ["done", "legacy", "q2"]
+        );
+        assert_eq!(
+            ids(&store.list_pending_invocations(p, "f").await.unwrap()),
+            ["done", "legacy", "q2"]
+        );
+
+        // A stale marker (its record settled by a writer that skipped the index) is pruned on read.
+        kv.put(
+            &crate::function::keys::invocation("acme", "f", "q2"),
+            serde_json::to_vec(&inv("q2", InvocationStatus::Failed)).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ids(&store.list_pending_invocations(p, "f").await.unwrap()),
+            ["done", "legacy"]
+        );
+        assert!(
+            kv.get(&crate::function::keys::pending("acme", "f", "q2"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Deleting the function removes its markers too (they are outside its record tree).
+        store.delete_function(p, "f").await.unwrap();
+        assert!(
+            kv.list_prefix(&crate::function::keys::pending_prefix("acme", "f"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The prune never strands a record a concurrent writer is making pending: whatever the
+    /// interleaving of the writer's (mark, write, mark) with the pruner's (delete, re-read, re-mark),
+    /// a pending record ends up marked. Exercised at each split point of the writer.
+    #[tokio::test]
+    async fn a_prune_racing_a_writer_never_unmarks_a_pending_record() {
+        let marker = crate::function::keys::pending("acme", "f", "r");
+        let record = crate::function::keys::invocation("acme", "f", "r");
+        let queued = serde_json::to_vec(&inv("r", InvocationStatus::Queued)).unwrap();
+        let done = serde_json::to_vec(&inv("r", InvocationStatus::Succeeded)).unwrap();
+        // Writer steps: 0 = mark, 1 = write Queued, 2 = mark. The prune runs between steps `at`
+        // and `at + 1` (and its re-read sees the record as of then).
+        for at in 0..=3 {
+            let kv = Arc::new(MemoryKv::new());
+            let store = store_over(kv.clone());
+            kv.put(&record, done.clone()).await.unwrap();
+            for step in 0..3 {
+                if step == at {
+                    store
+                        .prune_invocation_pending(ProjectRef::new("acme"), "f", "r")
+                        .await
+                        .unwrap();
+                }
+                match step {
+                    1 => kv.put(&record, queued.clone()).await.unwrap(),
+                    _ => kv.put(&marker, Vec::new()).await.unwrap(),
+                }
+            }
+            if at == 3 {
+                store
+                    .prune_invocation_pending(ProjectRef::new("acme"), "f", "r")
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                kv.get(&marker).await.unwrap().is_some(),
+                "prune at step {at} left the pending record unmarked"
+            );
+        }
+    }
+
+    /// A KV whose plain `get` answers from a stale snapshot (a lagging cluster follower) while
+    /// `get_fresh` answers from the live store.
+    struct LaggingGets {
+        live: Arc<MemoryKv>,
+        stale: MemoryKv,
+    }
+
+    #[async_trait::async_trait]
+    impl KvStore for LaggingGets {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.stale.get(key).await
+        }
+        async fn get_fresh(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.live.get(key).await
+        }
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), crate::kv::KvError> {
+            self.live.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), crate::kv::KvError> {
+            self.live.delete(key).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, crate::kv::KvError> {
+            self.live.list_prefix(prefix).await
+        }
+    }
+
+    /// The prune's re-read is linearizable: on a node whose plain reads lag (still showing the
+    /// record terminal after a writer made it pending again), the marker survives.
+    #[tokio::test]
+    async fn a_prune_on_a_lagging_node_keeps_the_marker_of_a_pending_record() {
+        let live = Arc::new(MemoryKv::new());
+        let stale = MemoryKv::new();
+        let record = crate::function::keys::invocation("acme", "f", "r");
+        let marker = crate::function::keys::pending("acme", "f", "r");
+        stale
+            .put(
+                &record,
+                serde_json::to_vec(&inv("r", InvocationStatus::Succeeded)).unwrap(),
+            )
+            .await
+            .unwrap();
+        live.put(
+            &record,
+            serde_json::to_vec(&inv("r", InvocationStatus::Queued)).unwrap(),
+        )
+        .await
+        .unwrap();
+        live.put(&marker, Vec::new()).await.unwrap();
+        let store = DeployStore::new(
+            Arc::new(super::tests::NullStorage),
+            Arc::new(LaggingGets {
+                live: live.clone(),
+                stale,
+            }),
+        );
+        store
+            .prune_invocation_pending(ProjectRef::new("acme"), "f", "r")
+            .await
+            .unwrap();
+        assert!(
+            live.get(&marker).await.unwrap().is_some(),
+            "a stale read dropped the marker of a pending record"
+        );
+    }
+
+    /// A KV without a native seek (`list_from` is the trait default), counting listings.
+    struct NoSeek {
+        inner: MemoryKv,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl KvStore for NoSeek {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), crate::kv::KvError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), crate::kv::KvError> {
+            self.inner.delete(key).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, crate::kv::KvError> {
+            self.lists
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.list_prefix(prefix).await
+        }
+    }
+
+    /// A KV whose `list_from` ignores the cursor (always the first key) — an ordering it can't
+    /// honour; it claims a native seek.
+    struct StuckSeek(MemoryKv);
+
+    #[async_trait::async_trait]
+    impl KvStore for StuckSeek {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), crate::kv::KvError> {
+            self.0.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), crate::kv::KvError> {
+            self.0.delete(key).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, crate::kv::KvError> {
+            self.0.list_prefix(prefix).await
+        }
+        async fn list_from(
+            &self,
+            prefix: &str,
+            _after: &str,
+            limit: usize,
+        ) -> Result<Vec<String>, crate::kv::KvError> {
+            // Yield, so the test's timeout can fire if `child_segments` loops on this.
+            tokio::task::yield_now().await;
+            let mut keys = self.0.list_prefix(prefix).await?;
+            keys.truncate(limit);
+            Ok(keys)
+        }
+        fn seeks_natively(&self) -> bool {
+            true
+        }
+    }
+
+    /// Without a native seek, `child_segments` lists ONCE (not one full listing per seek); with a
+    /// seek that does not advance, it falls back to the listing instead of looping. Both exact.
+    #[tokio::test]
+    async fn child_segments_lists_once_without_a_seek_and_survives_a_stuck_one() {
+        let keys = ["p/a", "p/a/x", "p/b/y", "p/c"];
+        let no_seek = Arc::new(NoSeek {
+            inner: MemoryKv::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let stuck = Arc::new(StuckSeek(MemoryKv::new()));
+        for key in keys {
+            no_seek.put(key, b"v".to_vec()).await.unwrap();
+            stuck.put(key, b"v".to_vec()).await.unwrap();
+        }
+        let store = DeployStore::new(Arc::new(super::tests::NullStorage), no_seek.clone());
+        assert_eq!(store.child_segments("p/").await.unwrap(), ["a", "b", "c"]);
+        assert_eq!(
+            no_seek.lists.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "one listing, not one per seek"
+        );
+        let store = DeployStore::new(Arc::new(super::tests::NullStorage), stuck);
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            store.child_segments("p/"),
+        )
+        .await
+        .expect("a stuck seek must not loop")
+        .unwrap();
+        assert_eq!(got, ["a", "b", "c"]);
+    }
+
+    /// The decoded-manifest cache grows to what its reader revisits: with capacity reserved for
+    /// N deployments, a cyclic walk over N > the initial capacity hits on every revisit.
+    #[tokio::test]
+    async fn the_manifest_cache_holds_every_reserved_deployment() {
+        let kv = Arc::new(MemoryKv::new());
+        let store = store_over(kv.clone());
+        let n = MANIFEST_CACHE_MIN + 44;
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let manifest = Manifest {
+                config: serde_json::from_value(serde_json::json!({"spa": i % 2 == 0}))
+                    .unwrap_or_default(),
+                files: [(
+                    format!("f{i}"),
+                    FileEntry {
+                        hash: "0".repeat(64),
+                        size: 1,
+                        content_type: None,
+                        variants: Default::default(),
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            };
+            let id = manifest.id().unwrap();
+            kv.put(&keys::manifest(&id), manifest.to_bytes().unwrap())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        store.reserve_manifest_cache(n);
+        for id in &ids {
+            store.get_manifest_cached(id).await.unwrap().unwrap();
+        }
+        // Remove the stored manifests: a second cyclic walk must be served entirely from cache.
+        for id in &ids {
+            kv.delete(&keys::manifest(id)).await.unwrap();
+        }
+        for id in &ids {
+            assert!(
+                store.get_manifest_cached(id).await.unwrap().is_some(),
+                "manifest {id} was evicted on a cyclic walk"
+            );
+        }
+        assert!(store.manifest_cache_usage().1 >= n);
+    }
+
+    /// Workflow runs: the same index — pending runs marked, a terminal run unmarked, the full scan
+    /// restores a missing marker, deleting the workflow drops its markers.
+    #[tokio::test]
+    async fn the_pending_index_tracks_exactly_the_pending_workflow_runs() {
+        use crate::workflow::{WorkflowRun, WorkflowStatus};
+        let kv = Arc::new(MemoryKv::new());
+        let store = store_over(kv.clone());
+        let p = ProjectRef::new("acme");
+        let run = |id: &str, status: WorkflowStatus| {
+            let mut r: WorkflowRun = serde_json::from_value(serde_json::json!({
+                "id": id, "workflow": "w", "status": "running", "steps": {},
+                "created": 0, "updated": 0
+            }))
+            .unwrap();
+            r.status = status;
+            r
+        };
+        store
+            .put_workflow_run(p, &run("a", WorkflowStatus::Running))
+            .await
+            .unwrap();
+        store
+            .put_workflow_run(p, &run("b", WorkflowStatus::Running))
+            .await
+            .unwrap();
+        store
+            .put_workflow_run(p, &run("b", WorkflowStatus::Succeeded))
+            .await
+            .unwrap();
+        let pending = |list: Vec<WorkflowRun>| {
+            let mut v: Vec<String> = list.into_iter().map(|r| r.id).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            pending(store.list_pending_workflow_runs(p, "w").await.unwrap()),
+            ["a"]
+        );
+        kv.put(
+            &crate::workflow::keys::run("acme", "w", "legacy"),
+            serde_json::to_vec(&run("legacy", WorkflowStatus::Running)).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pending(store.reconcile_pending_workflow_runs(p, "w").await.unwrap()),
+            ["a", "legacy"]
+        );
+        assert_eq!(
+            pending(store.list_pending_workflow_runs(p, "w").await.unwrap()),
+            ["a", "legacy"]
+        );
+        store.delete_workflow(p, "w").await.unwrap();
+        assert!(
+            kv.list_prefix(&crate::workflow::keys::pending_prefix("acme", "w"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

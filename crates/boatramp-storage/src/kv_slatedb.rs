@@ -1593,6 +1593,10 @@ impl KvStore for SlateKv {
         Ok(out)
     }
 
+    fn seeks_natively(&self) -> bool {
+        true
+    }
+
     fn atomic_write_batch(&self) -> bool {
         // One SlateDB `WriteBatch` = a single atomic, durable commit (below), so the ready-set
         // fast path (B2) is safe over SlateKv: the ready marker rides the same batch as the index.

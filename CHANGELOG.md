@@ -561,6 +561,53 @@ the new binary's `boatramp config check --config <path>` against every node's co
 
 ### Fixed
 
+- **An idle node no longer burns a core in the scheduler.** Seen live on v0.78.1: an idle node held
+  about one core (106 to 120% CPU) for days. Removing the one orphaned topic it was warning about
+  did not help. The cost was the maintenance pass itself, which ran every 500 ms:
+  - Each pass re-read the whole history. It listed every key of every project twice to find the
+    projects. For each function it listed and decoded every invocation record, settled ones
+    included, and listed every key under the function to find it. For each workflow it did the
+    same with every run. It also re-decoded every active deployment's manifest.
+  - On a fixture with 4 projects, 16 sites (3 000-file manifests), 12 functions with 3 000
+    settled invocations each and 300 work-queue records, an idle pass read 180 000 keys and
+    36 000 records and took 580 ms. It now reads 88 keys and 76 records and takes under 1 ms.
+  - Passes ran back to back once one took longer than 500 ms, because the timer fired catch-up
+    ticks.
+  - The webhook-sink supervisor re-decoded every active manifest every second.
+  - An orphaned ready topic (one with no consumer) made it worse. Its ready marker never clears,
+    so every publish wake and every 2 s safety-net tick walked every deployment again. Each
+    maintenance pass also redid the orphan scan, its retention sweep and the WARN.
+
+  Now:
+  - Projects, functions and workflows are found by seeking from one name to the next.
+    `DeployStore::discover_projects` and the function and workflow listings no longer scan
+    every key under them. `CachedKv` and the cluster's applied state now seek natively in
+    `list_from`; `CachedKv` used to fall back to a full prefix scan on every call.
+  - The async drain and the workflow executor read a new pending index. It holds one marker per
+    queued or running invocation (`project/<p>/fnpending/…`) and per running workflow run
+    (`…/wfpending/…`). The full scan of every record runs once a minute per function or workflow,
+    each kind on its own clock, and restores any missing marker. That covers records from an
+    older version, and a crash between a write and its marker. The index is node-runtime state,
+    so `project export` leaves it out and an import rebuilds it.
+  - Decoded manifests are cached by deployment id (a manifest never changes under its id), in an
+    LRU the scheduler sizes to hold every active deployment and background alias. The scheduler
+    also reads site configs through the existing cache.
+  - On a backend without a native `list_from` (the new `KvStore::seeks_natively` is false, as
+    for `CloudflareKv`), the name enumeration lists once instead of seeking. A seek that fails to
+    advance also falls back to the listing.
+  - The pending-marker prune re-reads the record with `get_fresh`, so a lagging cluster follower
+    cannot drop a marker.
+  - A maintenance walk that fails part-way forgets the last coverage, so the drainer stops
+    parking topics on stale coverage.
+  - The maintenance loop leaves a full tick idle after a slow pass.
+  - The orphan scan, its retention sweep, the orphan gauges and the WARN run once a minute.
+  - The drainer leaves out a ready topic that no active consumer covers. It re-checks the topic
+    after a delay that doubles each time, from the safety-net interval up to a minute.
+    Deploying or removing a consumer or stream re-checks parked topics at once.
+  - A templated grouped consumer's retention sweep lists the indexed topics once a minute.
+
+  Retention is unchanged: orphaned records still dead-letter after the 7-day default, as before.
+
 - **Site-config writes are atomic, and can be made conditional.**
   - `GET /api/sites/{site}/config` now returns an `ETag`. A `PUT` with `If-Match` lands only if
     the config is unchanged since (`412` otherwise). A `PUT` without it is unconditional, as before.

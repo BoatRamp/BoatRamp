@@ -291,6 +291,18 @@ pub mod keys {
     pub fn runs_prefix(project: &str, name: &str) -> String {
         format!("project/{project}/workflows/{name}/runs/")
     }
+    /// The prefix of a workflow's **pending markers**: one empty key per run that is not terminal,
+    /// so the executor reads only those instead of the workflow's whole run history. A hint index
+    /// (like a function's `fnpending`): written around every write that leaves a run pending,
+    /// pruned by the executor, rebuilt from the runs by its periodic full scan; node-runtime state,
+    /// never exported.
+    pub fn pending_prefix(project: &str, name: &str) -> String {
+        format!("project/{project}/wfpending/{name}/")
+    }
+    /// One run's pending marker (see [`pending_prefix`]).
+    pub fn pending(project: &str, name: &str, id: &str) -> String {
+        format!("project/{project}/wfpending/{name}/{id}")
+    }
     /// The prefix listing every workflow definition in a project.
     pub fn definitions_prefix(project: &str) -> String {
         format!("project/{project}/workflows/")
