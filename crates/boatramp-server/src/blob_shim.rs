@@ -757,7 +757,7 @@ pub async fn spawn_blob_shim(
     let shim =
         BlobShim::new().with_max_object_bytes(max_object_bytes.unwrap_or(DEFAULT_MAX_OBJECT_BYTES));
     let router = shim.router();
-    match tokio::net::TcpListener::bind(bind).await {
+    match crate::shim_port::claim("blob-shim", bind).await {
         Ok(listener) => {
             // TCP_NODELAY: the shim serves small control responses (PUT/HEAD/DELETE) to the
             // guest's `blob` binding over keep-alive; Nagle would add a ~40 ms delayed-ACK
@@ -771,9 +771,14 @@ pub async fn spawn_blob_shim(
             });
             tracing::info!(%bind, %base_url, "compute blob-shim listening");
         }
-        Err(err) => {
-            tracing::warn!(%bind, error = %err, "compute blob-shim bind failed; blob bindings disabled");
-            return None;
+        Err(why) => {
+            // Fail closed: a workload bound to blob is not launched while the port is not held
+            // (whoever holds it would receive the workload's token).
+            tracing::error!(%bind, %why, "compute blob-shim: port not held; blob-bound workloads wait");
+            return Some(Arc::new(crate::shim_port::Unavailable::new(
+                boatramp_core::compute::BindingKind::Blob,
+                why,
+            )));
         }
     }
     let mut resolver = BlobShimResolver::new(blob, shim, base_url, secret);

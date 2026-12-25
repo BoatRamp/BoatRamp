@@ -380,7 +380,18 @@ pub mod signal {
     /// [`held_records`](super::held_records) under the source
     /// [`COMPUTE_ENV_COLLISION_SOURCE`](super::COMPUTE_ENV_COLLISION_SOURCE)`<project>/<workload>`.
     pub const COMPUTE_ENV_COLLISION: &str = "compute_env_collision";
+    /// A port boatramp must hold for compute guests (a binding shim's, the database relay's) is
+    /// not held — another process holds it, or the relay is not running: workloads whose bindings
+    /// would name it are not launched until it is. Reported through
+    /// [`held_records`](super::held_records) under
+    /// [`PORT_UNAVAILABLE_SOURCE`](super::PORT_UNAVAILABLE_SOURCE)`<owner>` (see
+    /// `compute::port_claims`).
+    pub const PORT_UNAVAILABLE: &str = "port_unavailable";
 }
+
+/// The [`held_records`] source prefix of a [`signal::PORT_UNAVAILABLE`] report (`<prefix><owner>`,
+/// its keys: the unheld ports).
+pub const PORT_UNAVAILABLE_SOURCE: &str = "port-unavailable/";
 
 /// The [`held_records`] source prefix of a [`signal::COMPUTE_ENV_COLLISION`] report.
 pub const COMPUTE_ENV_COLLISION_SOURCE: &str = "compute-env-collision/";

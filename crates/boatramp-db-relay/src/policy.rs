@@ -95,8 +95,16 @@ pub struct Policy {
     /// A policy older than this many seconds (no push since) accepts nothing new.
     pub lease_secs: u64,
     /// Whether the isolation that makes source addresses trustworthy is in force; while false,
-    /// nothing new is accepted.
+    /// nothing new is accepted over TCP.
     pub isolation_in_force: bool,
+    /// How long `isolation_in_force` holds without a newer push (shorter than the policy lease,
+    /// so a wiped isolation stops admissions quickly even if pushes stall). `0` ⇒ `lease_secs`.
+    #[serde(default)]
+    pub isolation_lease_secs: u64,
+    /// Every port of the configured relay range: the relay listens on all of them (a port with no
+    /// server refuses), so no other local process can take one before a server is assigned it.
+    #[serde(default)]
+    pub reserve_ports: Vec<u16>,
     /// Where to accept.
     pub listeners: Vec<Listener>,
     /// Relay port → the server behind it.

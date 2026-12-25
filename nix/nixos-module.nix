@@ -212,7 +212,12 @@ in
     dbRelayPorts = lib.mkOption {
       type = lib.types.strMatching "[0-9]+-[0-9]+";
       default = "15432-15531";
-      description = "The relay's port range (`compute.db_relay_ports`), one port per shared server.";
+      description = ''
+        The relay's port range (`compute.db_relay_ports`), one port per shared server. The relay
+        holds the whole range from its start, and a server whose port it cannot hold gets no
+        consumer DSN. A range below 1024 (the unit has `CAP_NET_BIND_SERVICE`), e.g. `"900-919"`
+        on a host that serves nothing there, also keeps every unprivileged local process off it.
+      '';
     };
 
     computeTrustBridges = lib.mkOption {
@@ -480,9 +485,16 @@ in
         RuntimeDirectoryPreserve = true;
         # The projects' socket directories (`transport: unix`).
         ReadWritePaths = [ "${cfg.dataDir}/compute/dbsock" ];
-        # Interface-bound listeners (one per compute bridge).
-        AmbientCapabilities = [ "CAP_NET_RAW" ];
-        CapabilityBoundingSet = [ "CAP_NET_RAW" ];
+        # Interface-bound listeners (one per compute bridge), and a relay range below 1024 when
+        # `dbRelayPorts` is set to one (no unprivileged local process can hold those ports).
+        AmbientCapabilities = [
+          "CAP_NET_RAW"
+          "CAP_NET_BIND_SERVICE"
+        ];
+        CapabilityBoundingSet = [
+          "CAP_NET_RAW"
+          "CAP_NET_BIND_SERVICE"
+        ];
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;

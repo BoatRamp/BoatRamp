@@ -901,6 +901,13 @@ firewall](#nixos-open-the-compute-firewall) below. The `native container` and
 `firecracker` backends share one bridge (`br-boatramp`, gateway `10.0.0.1`); point the
 shim URLs there and the same firewall rule admits them.
 
+**A shim port boatramp cannot hold fails closed.** Each shim claims its port when the node
+starts. If another process already holds it, the shim renders no URL or token, a workload bound to
+that kind is **not launched** (it waits, with the reason in `compute status`), and the node raises
+the `port_unavailable` alert naming the shim and the port — whoever holds the port would otherwise
+receive the workload's bearer token. The database relay's ports follow the same rule (see
+[the database relay](#the-database-relay-shared-managed-databases)).
+
 ### NixOS: open the compute firewall
 
 On a default-firewall NixOS host the INPUT chain DROPs the container→host:shim-port
@@ -1212,14 +1219,27 @@ shared server keeps one port from `compute.db_relay_ports` (default `15432-15531
   native backend, the address the node allocated to that replica (the anti-spoof rules make the
   address trustworthy). An unknown source is refused.
 - **Whether its project is a tenant** of that server. A project with no tenancy is refused.
-- **Whether it logs in as itself.** Postgres: the startup packet's `user` (when the policy names
-  users) and `database` must be the project's own; MySQL: the login `user`. Another tenant's
-  database or user is refused, before any byte reaches the server.
-- **Whether the isolation it relies on is in force** (native: the per-project tables; if they
-  have been flushed, nothing new is admitted until a tick re-applies them) and whether its
-  policy is fresh (the node pushes it every 2 seconds with a 20-second lease; a relay whose
-  lease ran out refuses everything).
-- **A per-project session cap** (`compute.db_relay_max_sessions_per_tenant`, default 256).
+- **Whether it logs in as itself.** Postgres: the startup packet's `user` and `database` must be
+  the project's own; MySQL: the login `user`. Another tenant's database or user is refused,
+  before any byte reaches the server (a Postgres server is not even dialled).
+- **Whether the isolation it relies on is in force** (native: the per-project tables and every
+  guest port's anti-spoof table; if they have been flushed, nothing new is admitted until a tick
+  re-applies them; the relay trusts that answer for 6 seconds only) and whether its policy is
+  fresh (the node pushes it every 2 seconds with a 20-second lease; a relay whose lease ran out
+  refuses everything).
+- **A per-project session cap** (`compute.db_relay_max_sessions_per_tenant`, default 256), and at
+  most 20 Postgres cancel requests per project per second.
+
+**The relay holds its whole port range.** From its start the relay listens on every port of
+`compute.db_relay_ports` (a port with no server behind it refuses), so no other local process can
+take one first and collect the logins sent to it. If it still cannot hold a server's port (it was
+taken before the relay started), that server's consumers get **no DSN** and are not launched until
+the relay holds it, and the node raises the `port_unavailable` alert naming the ports. To keep
+unprivileged local processes off the range entirely, use a range below 1024 that the host serves
+nothing on (the relay needs `CAP_NET_BIND_SERVICE`; the NixOS unit and the node's own detached
+relay have it). `require_auth: true` (above) adds a client-side check for drivers that support it;
+it stays opt-in, because the relay's fail-closed port holding protects every driver and the
+parameter breaks several common ones.
 
 Removing a project's tenancy resets its open sessions within one tick. Every refusal is
 counted (`boatramp_db_relay_refused_total{project,server,reason}`) and written to the audit log
@@ -1230,9 +1250,12 @@ revocations have their own counters.
 always answers "no" itself, so it can read the startup packet: managed servers serve plaintext on
 their private network anyway, so a client with `sslmode=prefer` (the default) continues in
 plaintext, and one with `sslmode=require` fails, exactly as it would against the server
-directly. A MySQL client that starts TLS hides its login from the relay: the session is still
-checked for source and tenancy but not for the user, and is counted in
-`boatramp_db_relay_uninspected_total`.
+directly. **MySQL is different:** the stock `mysql` image serves TLS, and MySQL clients use it
+when offered, so most MySQL sessions hide their login from the relay. Such a session is still
+checked for its source and its project's tenancy, but not for the user (the server's password
+check and grants still apply), and is counted in `boatramp_db_relay_uninspected_total`. The relay
+does not strip TLS from the handshake: without TLS, MySQL 8's default authentication
+(`caching_sha2_password`) needs an RSA key exchange many clients refuse.
 
 **Over a Unix socket instead (`transport: unix`).** A binding can reach the relay without any
 network path:
@@ -1263,7 +1286,9 @@ the relay reaches it directly on its network.
 
 **Running the relay.** Without further setup the node starts the relay as a detached child (its
 own process group, so stopping the node's process group leaves it running) and finds it again
-after a restart. Under an init system you can run it as its own service instead and point the
+after a restart. A node running as root starts it unprivileged: uid `nobody` with only
+`CAP_NET_RAW` (interface-bound listeners) and `CAP_NET_BIND_SERVICE`; its control-socket
+directory and the projects' socket directories are handed to that uid. Under an init system you can run it as its own service instead and point the
 node at its control socket with `compute.db_relay_socket`: the node then only pushes the policy
 and never starts or replaces it. The NixOS module does this for you: `services.boatramp.dbRelay`
 (on by default) runs the `boatramp-db-relay` unit (`boatramp __db-relay --control

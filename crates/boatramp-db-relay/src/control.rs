@@ -46,6 +46,10 @@ pub struct Response {
     pub draining: bool,
     /// Listeners in force (`device|addr:port`).
     pub listening: Vec<String>,
+    /// Servers' ports the relay does not listen on at every listener address (the node routes no
+    /// consumer to them).
+    #[serde(default)]
+    pub unbound: Vec<u16>,
     /// Cumulative counters.
     pub stats: Vec<TenantStats>,
     /// Audit events since the last answer.
@@ -130,6 +134,7 @@ async fn handle(
                         .map(|p| format!("unix|{}", p.display())),
                 )
                 .collect(),
+            unbound: relay.unbound_ports(),
             stats: relay.stats(),
             audit,
             audit_dropped,

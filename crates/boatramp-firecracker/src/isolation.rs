@@ -511,13 +511,25 @@ impl IsolationFabric {
     }
 
     /// Check NOW that the applied tables are still installed and complete (a wipe since the last
-    /// tick is seen at once, not at the next apply); records and returns the answer.
+    /// tick is seen at once, not at the next apply), and that every guest port present on the host
+    /// still has its per-port anti-spoof table (`brl2-<port>`, which is what makes a guest's source
+    /// address trustworthy); records and returns the answer.
     pub async fn verify(&self) -> bool {
         let applied = self.apply_lock.lock().await.clone();
-        let ok = match applied {
+        let mut ok = match applied {
             Some(script) => in_force(&self.nft, &script).await,
             None => false,
         };
+        if ok {
+            let ports: Vec<String> = {
+                let st = self.lock();
+                st.owners
+                    .values()
+                    .flat_map(|o| o.members.members.keys().cloned())
+                    .collect()
+            };
+            ok = anti_spoof_in_force(&self.nft, ports).await;
+        }
         self.lock().in_force = ok;
         ok
     }
@@ -736,6 +748,46 @@ async fn in_force(nft: &str, script: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether every one of `ports` that exists on the host has its per-port anti-spoof table.
+#[cfg(any(feature = "build", feature = "backend"))]
+async fn anti_spoof_in_force(nft: &str, ports: Vec<String>) -> bool {
+    let nft = nft.to_string();
+    tokio::task::spawn_blocking(move || {
+        let present: Vec<&String> = ports
+            .iter()
+            .filter(|p| std::path::Path::new("/sys/class/net").join(p).exists())
+            .collect();
+        if present.is_empty() {
+            return true;
+        }
+        let Some(tables) = std::process::Command::new(&nft)
+            .args(["list", "tables", "bridge"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        else {
+            return false;
+        };
+        anti_spoof_tables_cover(&tables, &present)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Whether the `nft list tables bridge` output names `brl2-<port>` for every one of `ports`.
+#[cfg(any(feature = "build", feature = "backend", test))]
+fn anti_spoof_tables_cover(tables: &str, ports: &[&String]) -> bool {
+    let names: std::collections::BTreeSet<&str> = tables
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("table bridge "))
+        .map(str::trim)
+        .collect();
+    ports
+        .iter()
+        .all(|p| names.contains(format!("brl2-{p}").as_str()))
+}
+
 /// Whether bridge-family connection tracking works here (the reply rules need it — the
 /// `nf_conntrack_bridge` module): install and remove a throwaway table using it. `Err` says why.
 #[cfg(any(feature = "build", feature = "backend"))]
@@ -825,6 +877,18 @@ pub fn ephemeral_target(hint: Option<&str>, subnet: &str) -> Option<(Ipv4Addr, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_anti_spoof_table_is_seen() {
+        let tables =
+            "table bridge boatramp_iso\ntable bridge brl2-vth-a-web-0\ntable bridge brl2-tap-b1\n";
+        let a = "vth-a-web-0".to_string();
+        let b = "tap-b1".to_string();
+        let c = "vth-c-web-0".to_string();
+        assert!(anti_spoof_tables_cover(tables, &[&a, &b]));
+        assert!(!anti_spoof_tables_cover(tables, &[&a, &c]));
+        assert!(anti_spoof_tables_cover(tables, &[]));
+    }
 
     fn model() -> IsolationModel {
         IsolationModel {

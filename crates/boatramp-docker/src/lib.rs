@@ -642,7 +642,10 @@ impl DockerBackend {
                 .and_then(|n| n.first())
                 .map(|n| n.trim_start_matches('/').to_string())
                 .unwrap_or_default();
-            if name.is_empty() || in_flight.contains(&name) || c.state.as_deref() == Some("running")
+            let labels = c.labels.clone().unwrap_or_default();
+            if name.is_empty()
+                || in_flight.contains(&name)
+                || !stale_one_shot(&labels, c.state.as_deref(), &self.ephemeral_owner())
             {
                 continue;
             }
@@ -750,6 +753,11 @@ impl DockerBackend {
     pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
         self.data_dir = data_dir.into();
         self
+    }
+
+    /// This node's one-shot owner label (see [`EPHEMERAL_OWNER_LABEL`]).
+    fn ephemeral_owner(&self) -> String {
+        ephemeral_owner_of(&self.data_dir)
     }
 
     /// Whether the daemon answers a `ping` — used to decide whether to register
@@ -2714,10 +2722,18 @@ impl ComputeBackend for DockerBackend {
         // thread the operator auth here when one is wanted. Anonymous for now.
         let reference = self.pull_image(image, None).await?;
         // Run exactly what was pulled: the image ID, not a tag that could move in between.
-        let reference = match self.docker.inspect_image(&reference).await {
-            Ok(img) => img.id.unwrap_or(reference),
-            Err(_) => reference,
-        };
+        // An image that cannot be inspected fails the run: never fall back to the tag.
+        let reference = self
+            .docker
+            .inspect_image(&reference)
+            .await
+            .ok()
+            .and_then(|img| img.id)
+            .ok_or_else(|| {
+                BackendError::Other(format!(
+                    "ephemeral: cannot resolve the pulled image {reference} to its ID"
+                ))
+            })?;
 
         // Hardened one-shot: dropped caps, read-only root, no-new-privileges, PID cap,
         // auto-removed on exit, and NO published port — it only needs network egress to
@@ -2775,10 +2791,16 @@ impl ComputeBackend for DockerBackend {
             stdin_once: Some(has_stdin),
             // Found again by the stale-one-shot sweep (a node that died between create and
             // start leaves a never-started one-shot attached to its network).
-            labels: Some(HashMap::from([(
-                EPHEMERAL_LABEL.to_string(),
-                "true".to_string(),
-            )])),
+            labels: Some(HashMap::from([
+                (EPHEMERAL_LABEL.to_string(), "true".to_string()),
+                // Which node process (and which data dir) runs it: the sweep removes one-shots a
+                // previous process of THIS node left behind, never another node's.
+                (EPHEMERAL_OWNER_LABEL.to_string(), self.ephemeral_owner()),
+                (
+                    EPHEMERAL_INSTANCE_LABEL.to_string(),
+                    ephemeral_instance().to_string(),
+                ),
+            ])),
             ..Default::default()
         };
 
@@ -3280,6 +3302,38 @@ where
 /// A unique, daemon-safe container name for a one-shot ephemeral run.
 /// The label every one-shot container carries.
 const EPHEMERAL_LABEL: &str = "boatramp.ephemeral";
+/// The one-shot's owner: a digest of the node's data directory (one node per data directory).
+const EPHEMERAL_OWNER_LABEL: &str = "boatramp.ephemeral.owner";
+/// The node process that started the one-shot.
+const EPHEMERAL_INSTANCE_LABEL: &str = "boatramp.ephemeral.instance";
+
+/// This process's one-shot instance id (random, fixed for the process's life).
+fn ephemeral_instance() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let mut b = [0u8; 8];
+        let _ = getrandom::getrandom(&mut b);
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    })
+}
+
+/// Whether a one-shot (its labels, its state) is stale for the node `owner`: not running, or
+/// started by an EARLIER process of this node (it died mid-run, so nothing will ever reap it).
+/// A running one-shot of another node (another data directory) is left alone.
+fn stale_one_shot(labels: &HashMap<String, String>, state: Option<&str>, owner: &str) -> bool {
+    if state != Some("running") {
+        return true;
+    }
+    labels.get(EPHEMERAL_OWNER_LABEL).map(String::as_str) == Some(owner)
+        && labels.get(EPHEMERAL_INSTANCE_LABEL).map(String::as_str) != Some(ephemeral_instance())
+}
+
+/// The owner label of a node whose data directory is `data_dir`.
+fn ephemeral_owner_of(data_dir: &Path) -> String {
+    use sha2::Digest;
+    let d = sha2::Sha256::digest(data_dir.to_string_lossy().as_bytes());
+    d.iter().take(8).map(|x| format!("{x:02x}")).collect()
+}
 
 /// Removes a one-shot's name from the in-flight set when its run ends (any exit path).
 struct InFlightGuard {
@@ -4356,6 +4410,33 @@ mod tests {
             serde_json::from_str::<DockerVolumeMode>("\"bind\"").unwrap(),
             DockerVolumeMode::Bind
         );
+    }
+
+    #[test]
+    fn only_this_node_s_earlier_one_shots_are_stale_while_running() {
+        let me = ephemeral_owner_of(Path::new("/var/lib/boatramp"));
+        let other = ephemeral_owner_of(Path::new("/srv/other"));
+        assert_ne!(me, other);
+        let labels = |owner: &str, instance: &str| {
+            HashMap::from([
+                (EPHEMERAL_LABEL.to_string(), "true".to_string()),
+                (EPHEMERAL_OWNER_LABEL.to_string(), owner.to_string()),
+                (EPHEMERAL_INSTANCE_LABEL.to_string(), instance.to_string()),
+            ])
+        };
+        let now = ephemeral_instance();
+        // Not running: always stale.
+        assert!(stale_one_shot(&labels(&other, now), Some("exited"), &me));
+        assert!(stale_one_shot(&labels(&me, now), Some("created"), &me));
+        // Running: stale only when an earlier process of THIS node started it.
+        assert!(stale_one_shot(&labels(&me, "0000"), Some("running"), &me));
+        assert!(!stale_one_shot(&labels(&me, now), Some("running"), &me));
+        assert!(!stale_one_shot(
+            &labels(&other, "0000"),
+            Some("running"),
+            &me
+        ));
+        assert!(!stale_one_shot(&HashMap::new(), Some("running"), &me));
     }
 
     #[test]

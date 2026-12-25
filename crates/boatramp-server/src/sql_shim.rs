@@ -287,7 +287,7 @@ pub async fn spawn_sql_shim(
     };
     let shim = SqlShim::new();
     let router = shim.router();
-    match tokio::net::TcpListener::bind(bind).await {
+    match crate::shim_port::claim("sql-shim", bind).await {
         Ok(listener) => {
             // TCP_NODELAY: the hrana-over-HTTP shim serves small JSON responses to
             // the guest's `sql` binding over keep-alive; Nagle would add a ~40 ms
@@ -301,9 +301,14 @@ pub async fn spawn_sql_shim(
             });
             tracing::info!(%bind, %base_url, "compute sql-shim listening");
         }
-        Err(err) => {
-            tracing::warn!(%bind, error = %err, "compute sql-shim bind failed; sql bindings disabled");
-            return None;
+        Err(why) => {
+            // Fail closed: a workload bound to sql is not launched while the port is not held
+            // (whoever holds it would receive the workload's token).
+            tracing::error!(%bind, %why, "compute sql-shim: port not held; sql-bound workloads wait");
+            return Some(Arc::new(crate::shim_port::Unavailable::new(
+                boatramp_core::compute::BindingKind::Sql,
+                why,
+            )));
         }
     }
     let mut resolver = SqlShimResolver::new(sql, shim, base_url, secret);

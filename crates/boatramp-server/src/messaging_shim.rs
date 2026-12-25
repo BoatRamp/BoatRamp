@@ -455,7 +455,7 @@ pub async fn spawn_messaging_shim(
     };
     let shim = MessagingShim::new();
     let router = shim.router();
-    match tokio::net::TcpListener::bind(bind).await {
+    match crate::shim_port::claim("messaging-shim", bind).await {
         Ok(listener) => {
             // TCP_NODELAY: the shim serves small publish ACKs to the guest's `messaging`
             // binding over keep-alive; Nagle would add a ~40 ms delayed-ACK stall to each.
@@ -469,9 +469,14 @@ pub async fn spawn_messaging_shim(
             });
             tracing::info!(%bind, %base_url, "compute messaging-shim listening");
         }
-        Err(err) => {
-            tracing::warn!(%bind, error = %err, "compute messaging-shim bind failed; messaging bindings disabled");
-            return None;
+        Err(why) => {
+            // Fail closed: a workload bound to messaging is not launched while the port is not held
+            // (whoever holds it would receive the workload's token).
+            tracing::error!(%bind, %why, "compute messaging-shim: port not held; messaging-bound workloads wait");
+            return Some(Arc::new(crate::shim_port::Unavailable::new(
+                boatramp_core::compute::BindingKind::Messaging,
+                why,
+            )));
         }
     }
     let mut resolver = MessagingShimResolver::new(messaging, shim, base_url, secret);

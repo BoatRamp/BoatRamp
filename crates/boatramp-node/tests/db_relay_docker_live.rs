@@ -294,6 +294,7 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
         deploy.clone(),
         BTreeSet::new(),
     );
+    let availability = boatramp_node::db_relay::RelayAvailability::default();
     let dsn = ManagedDbDsnResolver::wrap(
         None,
         databases.clone(),
@@ -305,6 +306,7 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
     .with_db_relay(Some(RelayDsn {
         domain: DOMAIN.into(),
         ports: PORTS,
+        availability: availability.clone(),
     }));
     let builder = PolicyBuilder {
         deploy: deploy.clone(),
@@ -321,16 +323,18 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
         },
     };
     let relay_dir = tempfile::tempdir().expect("relay dir");
-    let supervisor = std::sync::Mutex::new(Arc::new(RelaySupervisor::new(
-        relay_dir.path().to_path_buf(),
-        bin.clone(),
-    )));
+    let supervisor = std::sync::Mutex::new(Arc::new(
+        RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
+            .with_socket_root(boatramp_core::compute::db_socket_root(data_dir.path())),
+    ));
     let generation = std::sync::atomic::AtomicU64::new(0);
     let push = || async {
         let g = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let policy = builder.build(g).await.expect("build the relay policy");
         let sup = supervisor.lock().unwrap().clone();
-        sup.push(&policy).await.expect("push the relay policy")
+        let answer = sup.push(&policy).await.expect("push the relay policy");
+        boatramp_node::db_relay::note_push(&policy, Some(&answer), &availability);
+        answer
     };
     let reconcile = || async {
         let report = reconcile_once(
@@ -762,13 +766,18 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
             return Err("A's long session ended before the restart".into());
         }
         let before = push().await.pid;
-        *supervisor.lock().unwrap() = Arc::new(RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone()));
+        *supervisor.lock().unwrap() = Arc::new(
+            RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
+                .with_socket_root(boatramp_core::compute::db_socket_root(data_dir.path())),
+        );
         let after = push().await.pid;
         if before != after {
             return Err(format!("a restarted node did not adopt the running relay ({before} -> {after})"));
         }
         *supervisor.lock().unwrap() = Arc::new(
-            RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone()).with_version("next"),
+            RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
+                .with_version("next")
+                .with_socket_root(boatramp_core::compute::db_socket_root(data_dir.path())),
         );
         let newer = push().await;
         if newer.pid == before {

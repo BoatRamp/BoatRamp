@@ -17,6 +17,7 @@
 
 pub mod control;
 pub mod policy;
+pub mod privdrop;
 pub mod proto;
 pub mod relay;
 
@@ -27,7 +28,20 @@ pub use policy::{Engine, Guest, Listener, Policy, Server, SocketDir, Tenant, soc
 pub const SUBCOMMAND: &str = "__db-relay";
 pub use relay::{AuditEvent, Relay, TenantStats};
 
-/// The relay process: serve `control` (a Unix socket path) until drained and idle.
-pub async fn run(control: &std::path::Path, version: &str) -> std::io::Result<()> {
-    control::serve(Relay::new(), control, version).await
+/// The relay process: serve `control` (a Unix socket path) until drained and idle. `socket_root`
+/// is set for a privilege-dropped relay (see [`privdrop`]): the projects' socket root, reached
+/// through [`privdrop::SOCKET_ROOT_FD`].
+pub async fn run(
+    control: &std::path::Path,
+    version: &str,
+    socket_root: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    let relay = match socket_root {
+        Some(root) => Relay::new().with_socket_root_via(
+            root.to_path_buf(),
+            privdrop::via_fd(privdrop::SOCKET_ROOT_FD, std::path::Path::new("")),
+        ),
+        None => Relay::new(),
+    };
+    control::serve(relay, control, version).await
 }

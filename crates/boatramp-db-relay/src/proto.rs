@@ -133,8 +133,10 @@ pub fn mysql_opening(packet: &[u8]) -> Result<Opening, ProtoError> {
     if caps & CLIENT_PROTOCOL_41 == 0 {
         return Err(ProtoError::Malformed("pre-4.1 handshake"));
     }
-    // The 32-byte SSL request is the handshake response's fixed part alone.
-    if caps & CLIENT_SSL != 0 && p.len() == 32 {
+    // A client that asks for TLS hides its real login inside the TLS session. Any packet
+    // carrying CLIENT_SSL counts as that — also a full-length one with a (decoy) user after the
+    // fixed part, which a server may still treat as the start of TLS.
+    if caps & CLIENT_SSL != 0 {
         return Ok(Opening::MysqlTls);
     }
     let rest = p.get(32..).ok_or(ProtoError::Malformed("handshake"))?;
@@ -218,6 +220,14 @@ mod tests {
         ssl.extend_from_slice(&[0u8; 28]);
         let mut pkt = vec![32, 0, 0, 1];
         pkt.extend_from_slice(&ssl);
+        assert_eq!(mysql_opening(&pkt).unwrap(), Opening::MysqlTls);
+        // A full-length response with CLIENT_SSL and a (decoy) user is TLS too: its user is not
+        // the login that will be authenticated.
+        let mut decoy = (CLIENT_PROTOCOL_41 | CLIENT_SSL).to_le_bytes().to_vec();
+        decoy.extend_from_slice(&[0u8; 28]);
+        decoy.extend_from_slice(b"acme_app\0");
+        let mut pkt = vec![decoy.len() as u8, 0, 0, 1];
+        pkt.extend_from_slice(&decoy);
         assert_eq!(mysql_opening(&pkt).unwrap(), Opening::MysqlTls);
     }
 }

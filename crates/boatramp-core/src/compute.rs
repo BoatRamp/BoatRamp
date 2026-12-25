@@ -3336,7 +3336,56 @@ pub fn ensure_db_socket_dir(
         std::fs::Permissions::from_mode(0o711),
     )?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    // The relay creates its sockets in the directory: it belongs to whoever owns the root (the
+    // relay's uid when the node dropped the relay's privileges).
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::fs::metadata(db_socket_root(data_dir))?;
+        let own = std::fs::metadata(&dir)?;
+        if (own.uid(), own.gid()) != (root.uid(), root.gid()) {
+            std::os::unix::fs::chown(&dir, Some(root.uid()), Some(root.gid()))?;
+        }
+    }
     Ok(dir)
+}
+
+/// The ports boatramp must hold for compute guests to reach it safely (the binding shims' ports,
+/// the database relay's), and which of them it does not hold right now. One registry for every
+/// owner: a port an owner cannot hold raises the `port_unavailable` alert, and the owner's binding
+/// resolver reports its bindings unavailable (see [`ComputeBindingResolver::unavailable`]), so no
+/// endpoint or token naming that port is ever rendered.
+pub mod port_claims {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static UNBOUND: LazyLock<Mutex<BTreeMap<String, BTreeSet<u16>>>> =
+        LazyLock::new(Default::default);
+
+    /// Record `owner`'s ports that it does not hold (empty: it holds all of them).
+    pub fn set_unbound(owner: &str, ports: impl IntoIterator<Item = u16>) {
+        let ports: BTreeSet<u16> = ports.into_iter().collect();
+        crate::health_alert::held_records::report(
+            &format!("{}{owner}", crate::health_alert::PORT_UNAVAILABLE_SOURCE),
+            ports.iter().map(u16::to_string),
+        );
+        let mut all = UNBOUND.lock().unwrap_or_else(PoisonError::into_inner);
+        if ports.is_empty() {
+            all.remove(owner);
+        } else {
+            all.insert(owner.to_string(), ports);
+        }
+    }
+
+    /// `owner`'s ports it does not hold.
+    #[must_use]
+    pub fn unbound(owner: &str) -> BTreeSet<u16> {
+        UNBOUND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(owner)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 /// The key of a replica's launched-env record ([`EnvRecord`]): outside the `compute_state/`
@@ -3354,7 +3403,9 @@ pub fn replica_env_key(project: &str, workload: &str, replica: u32) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[non_exhaustive]
 pub struct EnvRecord {
-    /// SHA-256 over the folded launch env (sorted `key=value` lines).
+    /// HMAC-SHA256 over the folded launch env (sorted `key=value` lines), keyed with the
+    /// cluster's env-digest key ([`ENV_DIGEST_KEY`]), so the record is no offline oracle for a
+    /// low-entropy secret in the env.
     pub digest: String,
     /// The folded env's variable names.
     pub keys: Vec<String>,
@@ -3364,22 +3415,69 @@ pub struct EnvRecord {
 }
 
 impl EnvRecord {
-    /// The record of `env` (already folded).
+    /// The record of `env` (already folded), its digest keyed with `key`.
     #[must_use]
-    pub fn of(env: &BTreeMap<String, String>) -> Self {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
+    pub fn of(key: &[u8; 32], env: &BTreeMap<String, String>) -> Self {
+        let mut msg = Vec::new();
         for (k, v) in env {
-            h.update(k.as_bytes());
-            h.update([0]);
-            h.update(v.as_bytes());
-            h.update([0]);
+            msg.extend_from_slice(k.as_bytes());
+            msg.push(0);
+            msg.extend_from_slice(v.as_bytes());
+            msg.push(0);
         }
         Self {
-            digest: hex::encode(h.finalize()),
+            digest: hex::encode(hmac_sha256(key, &msg)),
             keys: env.keys().cloned().collect(),
             pending: None,
         }
+    }
+}
+
+/// The KV key holding the cluster's env-digest key (32 random bytes, created once). Not under a
+/// project prefix, so no project export ever carries it.
+pub const ENV_DIGEST_KEY: &str = "compute/env-digest-key";
+
+/// HMAC-SHA256 (RFC 2104) for a key of at most one block (64 bytes).
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    debug_assert!(key.len() <= 64);
+    use sha2::{Digest, Sha256};
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for (i, b) in key.iter().enumerate() {
+        ipad[i] ^= b;
+        opad[i] ^= b;
+    }
+    let inner = Sha256::new()
+        .chain_update(ipad)
+        .chain_update(msg)
+        .finalize();
+    Sha256::new()
+        .chain_update(opad)
+        .chain_update(inner)
+        .finalize()
+        .into()
+}
+
+/// The cluster's env-digest key: read, or created (create-if-absent compare-and-swap, so two
+/// nodes racing agree on one key).
+pub async fn env_digest_key(kv: &dyn crate::kv::KvStore) -> Option<[u8; 32]> {
+    let parse = |v: &[u8]| -> Option<[u8; 32]> { v.try_into().ok() };
+    if let Ok(Some(v)) = kv.get(ENV_DIGEST_KEY).await {
+        return parse(&v);
+    }
+    let mut fresh = [0u8; 32];
+    getrandom::getrandom(&mut fresh).ok()?;
+    match kv
+        .compare_and_swap(ENV_DIGEST_KEY, None, fresh.to_vec())
+        .await
+    {
+        Ok(true) => Some(fresh),
+        _ => kv
+            .get(ENV_DIGEST_KEY)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| parse(&v)),
     }
 }
 
@@ -5119,6 +5217,20 @@ pub trait ComputeBindingResolver: Send + Sync {
         BTreeSet::new()
     }
 
+    /// Why `bindings` cannot be served to this workload right now — the endpoint they would name
+    /// is not held by boatramp (a shim or relay port another process holds, a relay that is not
+    /// running) — or `None`. A replica whose bindings are unavailable is not launched (it waits,
+    /// with the reason): rendering an endpoint boatramp does not hold would hand the workload's
+    /// credentials to whoever does. Default: always available.
+    async fn unavailable(
+        &self,
+        _project: &str,
+        _workload: &str,
+        _bindings: &[ComputeBinding],
+    ) -> Option<String> {
+        None
+    }
+
     /// Release the shim state for a torn-down replica.
     async fn release(
         &self,
@@ -5270,6 +5382,20 @@ impl ComputeBindingResolver for ChainedBindingResolver {
             out.extend(resolver.shared_servers(default_workloads).await);
         }
         out
+    }
+
+    async fn unavailable(
+        &self,
+        project: &str,
+        workload: &str,
+        bindings: &[ComputeBinding],
+    ) -> Option<String> {
+        for resolver in &self.resolvers {
+            if let Some(why) = resolver.unavailable(project, workload, bindings).await {
+                return Some(why);
+            }
+        }
+        None
     }
 
     async fn release(
@@ -5935,6 +6061,8 @@ pub async fn reconcile_once(
     prober: Option<&dyn ReadinessProber>,
 ) -> Result<ReconcileReport, crate::error::DeployError> {
     let mut report = ReconcileReport::default();
+    // Keys the launched-env records (see `EnvRecord`); none ⇒ no records, no env rotation.
+    let env_key = env_digest_key(deploy.kv().as_ref()).await;
     // Per-backend capabilities (the planner gates scale-to-zero on them).
     let caps: BTreeMap<String, Capabilities> = backends
         .iter()
@@ -6731,11 +6859,13 @@ pub async fn reconcile_once(
         // credential, a moved database endpoint, a changed secret) is relaunched to pick it up —
         // deliberately: one replica of the workload per pass, only once every other replica is
         // ready (see `env_rotation`).
-        if let Some(r) = resolver
+        if let (Some(r), Some(key)) = (resolver, env_key.as_ref())
             && env_follows_bindings(&spec)
+            && env_check_due(&project_name, &workload.name)
             && let Some(ord) = env_rotation(
                 deploy,
                 r,
+                key,
                 project,
                 &project_name,
                 &workload,
@@ -7026,6 +7156,36 @@ pub async fn reconcile_once(
                     }
                     // Resolve declared bindings → env injected into the guest (registers
                     // the shim token for this replica).
+                    // Fail closed on a binding whose endpoint boatramp does not hold (see
+                    // `ComputeBindingResolver::unavailable`): the replica waits, with the reason.
+                    if let Some(r) = resolver
+                        && !spec.bindings.is_empty()
+                        && let Some(why) = r.unavailable(&project_name, &wl, &spec.bindings).await
+                    {
+                        let reason = format!("waiting for its bindings' endpoint: {why}");
+                        tracing::warn!(
+                            project = %project_name,
+                            workload = %wl,
+                            replica,
+                            %why,
+                            "compute: launch deferred — a binding endpoint is not held",
+                        );
+                        report.errors.push(format!("{wl}/{replica}: {reason}"));
+                        persist_launch_failed(
+                            deploy,
+                            project,
+                            &project_name,
+                            &wl,
+                            replica,
+                            node,
+                            &backend,
+                            reason,
+                            &workload.active,
+                            &mut report,
+                        )
+                        .await;
+                        continue;
+                    }
                     let binding_env = match resolver {
                         Some(r) if !spec.bindings.is_empty() => {
                             r.resolve_with_env(
@@ -7142,7 +7302,10 @@ pub async fn reconcile_once(
                                     // values), so a later change of its binding render is noticed.
                                     // Not for a managed database server: its init env only matters
                                     // on first boot.
-                                    if !is_managed_server && env_follows_bindings(&spec) {
+                                    if let Some(key) = env_key.as_ref()
+                                        && !is_managed_server
+                                        && env_follows_bindings(&spec)
+                                    {
                                         let mut env = spec.env.clone();
                                         let _ = fold_binding_env(&mut env, &binding_env);
                                         if let Err(e) = deploy
@@ -7150,7 +7313,7 @@ pub async fn reconcile_once(
                                                 project,
                                                 &wl,
                                                 replica,
-                                                &EnvRecord::of(&env),
+                                                &EnvRecord::of(key, &env),
                                             )
                                             .await
                                         {
@@ -7887,6 +8050,35 @@ fn unrendered_env(
         .collect()
 }
 
+/// How often one workload's bindings are re-rendered to look for an env change (a render can
+/// cost database round-trips; a change is acted on after two looks, so within about a minute).
+#[cfg(not(test))]
+const ENV_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const ENV_CHECK_INTERVAL: std::time::Duration = std::time::Duration::ZERO;
+
+/// Whether `(project, workload)` is due an env-change look (at most one per [`ENV_CHECK_INTERVAL`]).
+fn env_check_due(project: &str, workload: &str) -> bool {
+    static LAST: std::sync::Mutex<BTreeMap<(String, String), std::time::Instant>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (project.to_string(), workload.to_string());
+    let now = std::time::Instant::now();
+    if last
+        .get(&key)
+        .is_some_and(|t| now.duration_since(*t) < ENV_CHECK_INTERVAL)
+    {
+        return false;
+    }
+    if last.len() > 65_536 {
+        last.clear();
+    }
+    last.insert(key, now);
+    true
+}
+
 /// Decide which running replica of `workload` (if any) to relaunch this pass because its
 /// binding-rendered env differs from the one it was launched with.
 ///
@@ -7903,6 +8095,7 @@ fn unrendered_env(
 async fn env_rotation(
     deploy: &DeployStore,
     resolver: &dyn ComputeBindingResolver,
+    key: &[u8; 32],
     project: ProjectRef<'_>,
     project_name: &str,
     workload: &ComputeWorkload,
@@ -7948,7 +8141,7 @@ async fn env_rotation(
         }
         let mut env = spec.env.clone();
         let _ = fold_binding_env(&mut env, &rendered);
-        let current = EnvRecord::of(&env);
+        let current = EnvRecord::of(key, &env);
         let record = match deploy
             .replica_env_record(project, &workload.name, replica)
             .await
@@ -8473,6 +8666,123 @@ mod tests {
         for _ in 0..4 {
             assert!(pass().await.unwrap().env_rotated.is_empty());
         }
+    }
+
+    /// A binding whose endpoint boatramp does not hold (a shim or relay port another process
+    /// holds) keeps the replica from launching — with the reason on the replica — until it is held.
+    #[tokio::test]
+    async fn a_replica_waits_while_its_binding_endpoint_is_not_held() {
+        struct Held(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl ComputeBindingResolver for Held {
+            async fn resolve(
+                &self,
+                _p: &str,
+                _w: &str,
+                _r: u32,
+                _b: &[ComputeBinding],
+            ) -> Vec<(String, String)> {
+                vec![("BOATRAMP_KV_URL".into(), "http://10.0.0.1:18093".into())]
+            }
+            async fn unavailable(
+                &self,
+                _p: &str,
+                _w: &str,
+                _b: &[ComputeBinding],
+            ) -> Option<String> {
+                (!self.0.load(std::sync::atomic::Ordering::SeqCst))
+                    .then(|| "the kv-shim cannot listen on 10.0.0.1:18093".to_string())
+            }
+            async fn release(&self, _p: &str, _w: &str, _r: u32, _b: &[ComputeBinding]) {}
+        }
+        let policy = BackendPolicy::default();
+        let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
+        let bound = ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 64, 80)
+            .kernel("k".repeat(64))
+            .bindings(vec![ComputeBinding::new(BindingKind::Kv)])
+            .build();
+        let hash = deploy.put_compute_spec(&bound).await.unwrap();
+        deploy
+            .set_compute_workload(
+                crate::project::ProjectRef::DEFAULT,
+                &ComputeWorkload {
+                    version: 1,
+                    name: "w".into(),
+                    active: hash,
+                    replicas: 1,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), Arc::new(FakeBackend));
+        let nodes = vec![fake_node()];
+        let resolver = Held(std::sync::atomic::AtomicBool::new(false));
+        let pass = || {
+            reconcile_once(
+                &deploy,
+                &backends,
+                &nodes,
+                &policy,
+                &FixedActivity(WorkloadActivity::Active),
+                Some(&resolver),
+                None,
+                None,
+                None,
+                BinPackTuning::default(),
+                None,
+                None,
+            )
+        };
+        let r = pass().await.unwrap();
+        assert_eq!(r.launched, 0, "not launched while the endpoint is not held");
+        let states = deploy
+            .list_replica_states(crate::project::ProjectRef::DEFAULT, "w")
+            .await
+            .unwrap();
+        match states.first().map(|s| &s.readiness) {
+            Some(Readiness::LaunchFailed { reason }) => {
+                assert!(reason.contains("kv-shim cannot listen"), "{reason}");
+            }
+            other => panic!("expected the reason on the replica, got {other:?}"),
+        }
+        resolver.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            pass().await.unwrap().launched,
+            1,
+            "launched once it is held"
+        );
+    }
+
+    #[test]
+    fn the_env_digest_is_a_keyed_hmac() {
+        // RFC 4231, test case 2.
+        assert_eq!(
+            hex::encode(hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        let env = BTreeMap::from([(
+            "DATABASE_URL".to_string(),
+            "postgres://u:hunter2@h/db".to_string(),
+        )]);
+        let a = EnvRecord::of(&[1; 32], &env);
+        let b = EnvRecord::of(&[2; 32], &env);
+        assert_ne!(a.digest, b.digest, "the digest depends on the cluster key");
+        assert_eq!(a, EnvRecord::of(&[1; 32], &env));
+        assert_eq!(a.keys, vec!["DATABASE_URL".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn the_env_digest_key_is_created_once() {
+        let kv = crate::kv::MemoryKv::new();
+        let a = env_digest_key(&kv).await.expect("created");
+        assert_eq!(env_digest_key(&kv).await, Some(a));
+        assert!(
+            !ENV_DIGEST_KEY.starts_with("project/"),
+            "never exported with a project"
+        );
     }
 
     #[test]

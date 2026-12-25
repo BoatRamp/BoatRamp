@@ -25,7 +25,7 @@ use boatramp_db_relay::control::{self, Request, Response};
 use boatramp_db_relay::policy::{Engine, Guest, Listener, Policy, Server, Tenant};
 use boatramp_storage::ExternalSqlKind;
 use boatramp_storage::tenant_provision::{
-    dynamic_role_name, tenant_db_name, tenant_owner_role_name, tenant_role_name,
+    dynamic_role_name, rls_app_role_name, tenant_db_name, tenant_owner_role_name, tenant_role_name,
 };
 
 use crate::config::{ExternalDatabaseConfig, TenantIsolation};
@@ -224,6 +224,74 @@ async fn verified_tenancies(
     Ok(out)
 }
 
+/// Which shared servers' relay ports the relay is known to listen on (from its last answer). A
+/// consumer is routed to a server only while its port is listed here: a port another process
+/// holds (a squatter that would collect the logins sent to it) or a relay that is not running
+/// gets the consumer no DSN at all (it waits).
+#[derive(Clone, Default, Debug)]
+pub struct RelayAvailability {
+    inner: Arc<std::sync::RwLock<Option<Answered>>>,
+}
+
+/// When the relay last answered, and the servers' ports it listens on.
+type Answered = (std::time::Instant, BTreeSet<u16>);
+
+/// A guest address (and its device) → the replicas claiming it.
+type Claims = BTreeMap<(std::net::IpAddr, Option<String>), BTreeSet<(String, String, u32)>>;
+
+/// How long one relay answer vouches for its ports.
+const AVAILABILITY_TTL: Duration = Duration::from_secs(20);
+
+impl RelayAvailability {
+    /// Record the relay's answer: these ports are listened on.
+    pub fn set(&self, bound: BTreeSet<u16>) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((std::time::Instant::now(), bound));
+    }
+
+    /// Whether the relay listens on `port`, per a recent answer.
+    #[must_use]
+    pub fn is_available(&self, port: u16) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(at, bound)| at.elapsed() <= AVAILABILITY_TTL && bound.contains(&port))
+    }
+
+    /// Always available (tests that run no relay).
+    #[must_use]
+    pub fn always() -> Self {
+        let a = Self::default();
+        a.set((0..=u16::MAX).collect());
+        a
+    }
+}
+
+/// The guests whose address (on its device) exactly one replica claims, each once: an address
+/// claimed by several replicas (a stale record next to a new one) names no one.
+fn drop_ambiguous(mut guests: Vec<Guest>) -> Vec<Guest> {
+    let mut claims: Claims = BTreeMap::new();
+    for g in &guests {
+        claims.entry((g.ip, g.device.clone())).or_default().insert((
+            g.project.clone(),
+            g.workload.clone(),
+            g.replica,
+        ));
+    }
+    guests.retain(|g| {
+        claims
+            .get(&(g.ip, g.device.clone()))
+            .is_some_and(|c| c.len() == 1)
+    });
+    let mut seen = BTreeSet::new();
+    guests.retain(|g| seen.insert((g.ip, g.device.clone())));
+    guests
+}
+
 /// Build the relay policy from control-plane state.
 pub struct PolicyBuilder {
     /// The control-plane store.
@@ -252,19 +320,26 @@ impl PolicyBuilder {
                 continue;
             };
             isolation_in_force &= endpoints.isolation_in_force;
-            for (device, addr) in endpoints.listeners {
+            for (device, addr) in endpoints.listeners.iter().cloned() {
                 listeners.insert(Listener { device, addr });
             }
             for g in backend.relay_guests().await {
+                // A native guest is recognised only on the backend's own listener device.
+                let device = g
+                    .device
+                    .or_else(|| endpoints.listeners.iter().find_map(|(d, _)| d.clone()));
                 guests.push(Guest {
                     ip: g.ip,
-                    device: g.device,
+                    device,
                     project: g.project,
                     workload: g.workload,
                     replica: g.replica,
                 });
             }
         }
+        // An address claimed by more than one replica (a stale record next to a new one) names no
+        // one: drop it rather than pick.
+        let guests = drop_ambiguous(guests);
         let tenancies = verified_tenancies(&self.kv, &self.envelope).await?;
         let states = self
             .deploy
@@ -325,10 +400,11 @@ impl PolicyBuilder {
             if default_bound.contains(&shared.workload) {
                 let mut t = Tenant::default();
                 t.databases.insert(base_db.clone());
-                // Never an empty set (which would admit any login): the binding's user, or the
-                // empty name no real login uses.
+                // The default tenant's logins: the binding's user (the server's own), and the
+                // non-superuser app role under the `rls_session` opt-in.
                 t.users
                     .insert(shared.binding.user.clone().unwrap_or_default());
+                t.users.insert(rls_app_role_name(&base_db));
                 tenants.insert(DEFAULT_PROJECT.to_string(), t);
             }
             servers.insert(
@@ -360,6 +436,9 @@ impl PolicyBuilder {
             generation,
             lease_secs: self.settings.lease.as_secs().max(1),
             isolation_in_force,
+            // The isolation flag is confirmed every tick; it holds for three ticks.
+            isolation_lease_secs: (TICK.as_secs() * 3).max(1),
+            reserve_ports: self.settings.ports.clone().collect(),
             listeners: listeners.into_iter().collect(),
             servers,
             guests,
@@ -416,6 +495,8 @@ pub struct RelaySupervisor {
     draining: tokio::sync::Mutex<Vec<PathBuf>>,
     /// An externally supervised relay's control socket: pushed to, never started or replaced.
     external: Option<PathBuf>,
+    /// The projects' socket root (`transport: unix`), handed to a privilege-dropped relay.
+    socket_root: Option<PathBuf>,
 }
 
 impl RelaySupervisor {
@@ -429,7 +510,15 @@ impl RelaySupervisor {
             current: tokio::sync::Mutex::new(None),
             draining: tokio::sync::Mutex::new(Vec::new()),
             external: None,
+            socket_root: None,
         }
+    }
+
+    /// The projects' socket root the relay serves `transport: unix` sockets under.
+    #[must_use]
+    pub fn with_socket_root(mut self, root: PathBuf) -> Self {
+        self.socket_root = Some(root);
+        self
     }
 
     /// A supervisor for a relay someone else runs (an init-system unit) at `socket`: the node only
@@ -584,11 +673,44 @@ impl RelaySupervisor {
             .map_err(|e| format!("open the relay log: {e}"))?;
         let mut cmd = std::process::Command::new(&self.exe);
         cmd.arg(boatramp_db_relay::SUBCOMMAND)
-            .arg("--control")
-            .arg(socket)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(log);
+        // A node running as root starts the relay unprivileged: uid `nobody` with only
+        // CAP_NET_RAW (interface-bound listeners) and CAP_NET_BIND_SERVICE, reaching its own
+        // directories (handed over to that uid) through descriptors opened before the drop.
+        #[cfg(target_os = "linux")]
+        let dropped = match (&self.socket_root, boatramp_db_relay::privdrop::is_root()) {
+            (Some(root), true) => {
+                use boatramp_db_relay::privdrop;
+                use std::os::unix::process::CommandExt;
+                privdrop::hand_over(&self.dir, 0o700, false)
+                    .map_err(|e| format!("hand the relay its directory: {e}"))?;
+                privdrop::hand_over(root, 0o711, true)
+                    .map_err(|e| format!("hand the relay the socket root: {e}"))?;
+                let dir = std::ffi::CString::new(self.dir.as_os_str().as_encoded_bytes())
+                    .map_err(|e| e.to_string())?;
+                let root_c = std::ffi::CString::new(root.as_os_str().as_encoded_bytes())
+                    .map_err(|e| e.to_string())?;
+                let name = socket.file_name().ok_or("relay socket name")?;
+                cmd.arg("--control")
+                    .arg(privdrop::via_fd(privdrop::CONTROL_DIR_FD, Path::new(name)))
+                    .arg("--socket-root")
+                    .arg(root);
+                // SAFETY: `drop_in_child` makes only async-signal-safe syscalls, in the forked
+                // child before exec.
+                unsafe {
+                    cmd.pre_exec(move || privdrop::drop_in_child(&dir, &root_c));
+                }
+                true
+            }
+            _ => false,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let dropped = false;
+        if !dropped {
+            cmd.arg("--control").arg(socket);
+        }
         // Its own session: a node restart (or its process group being signalled) leaves it, and
         // the sessions it carries, running.
         #[cfg(unix)]
@@ -642,11 +764,43 @@ impl RelaySupervisor {
     }
 }
 
+/// Record what a push told about the relay's ports (fail closed): a server port the relay does
+/// not listen on — or every port, without an answer — routes no consumer and raises the
+/// `port_unavailable` alert. Returns the unbound ports.
+pub fn note_push(
+    policy: &Policy,
+    answer: Option<&boatramp_db_relay::control::Response>,
+    availability: &RelayAvailability,
+) -> BTreeSet<u16> {
+    let unbound: BTreeSet<u16> = match answer {
+        Some(answer) => answer.unbound.iter().copied().collect(),
+        None => policy.servers.keys().copied().collect(),
+    };
+    availability.set(
+        policy
+            .servers
+            .keys()
+            .copied()
+            .filter(|p| !unbound.contains(p))
+            .collect(),
+    );
+    boatramp_core::compute::port_claims::set_unbound("database relay", unbound.iter().copied());
+    if !unbound.is_empty() {
+        tracing::error!(
+            ports = ?unbound,
+            "db relay: not listening on these servers' ports (held by another process, or the \
+             relay is down): their consumers get no DSN until it binds"
+        );
+    }
+    unbound
+}
+
 /// Run the relay loop until the process exits: every `tick`, while this node leads, build the
 /// policy and push it; record the relay's counters and forward its audit events.
 pub fn spawn(
     builder: PolicyBuilder,
     supervisor: RelaySupervisor,
+    availability: RelayAvailability,
     is_leader: impl Fn() -> bool + Send + Sync + 'static,
     tick: Duration,
 ) -> tokio::task::JoinHandle<()> {
@@ -670,7 +824,9 @@ pub fn spawn(
             if policy.servers.is_empty() && policy.guests.is_empty() {
                 continue; // nothing to relay on this node
             }
-            match supervisor.push(&policy).await {
+            let push = supervisor.push(&policy).await;
+            note_push(&policy, push.as_ref().ok(), &availability);
+            match push {
                 Ok(answer) => {
                     if let Some(e) = &answer.error {
                         tracing::warn!(%e, "db relay: policy applied with errors");
@@ -824,6 +980,35 @@ mod tests {
         );
         assert_eq!(policy.max_sessions_per_tenant, 8);
         assert_eq!(policy.lease_secs, LEASE.as_secs());
+    }
+
+    #[test]
+    fn an_address_claimed_twice_names_no_one() {
+        let g = |ip: &str, dev: &str, project: &str, replica: u32| Guest {
+            ip: ip.parse().unwrap(),
+            device: Some(dev.to_string()),
+            project: project.to_string(),
+            workload: "web".to_string(),
+            replica,
+        };
+        let kept = drop_ambiguous(vec![
+            g("10.0.0.5", "br", "acme", 0),
+            g("10.0.0.5", "br", "globex", 0),
+            g("10.0.0.6", "br", "acme", 1),
+            g("10.0.0.6", "br", "acme", 1),
+            g("10.0.0.5", "other", "acme", 0),
+        ]);
+        let got: Vec<(String, String)> = kept
+            .iter()
+            .map(|g| (g.ip.to_string(), g.device.clone().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("10.0.0.6".to_string(), "br".to_string()),
+                ("10.0.0.5".to_string(), "other".to_string())
+            ]
+        );
     }
 
     #[tokio::test]

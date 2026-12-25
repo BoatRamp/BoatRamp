@@ -312,8 +312,10 @@ pub fn import_class(key: &str, target: ProjectRef<'_>) -> Option<ImportClass> {
             // keeps its own, so an imported config never revives an old tag.
             // `fnpending` / `wfpending`: the pending-invocation / pending-run hint indexes — the
             // target rebuilds them from the imported invocation and run records.
-            "compute_state" | "compute_placement" | "metering" | "dnsmanaged" | "siterev"
-            | "fnpending" | "wfpending" => Some(ImportClass::Runtime),
+            // `compute_env`: the launched-env records (keyed digests); the target re-adopts its
+            // own render.
+            "compute_state" | "compute_placement" | "compute_env" | "metering" | "dnsmanaged"
+            | "siterev" | "fnpending" | "wfpending" => Some(ImportClass::Runtime),
             "site"
             | "current"
             | "alias"
@@ -1362,6 +1364,75 @@ pub trait ProjectExport: Send + Sync {
 mod tests {
     use super::*;
     use crate::kv::KvDumpEntry;
+
+    /// Every `project/<p>/<family>/…` family the workspace writes (outside tests) has an import
+    /// class: an unclassified family makes import refuse every bundle that carries it, and its
+    /// records would otherwise travel with an export unvetted.
+    #[test]
+    fn every_project_family_the_code_writes_is_classified() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut families = std::collections::BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if p.is_dir() {
+                    if !matches!(
+                        name,
+                        "target" | "tests" | "benches" | "examples" | "node_modules"
+                    ) {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || !p.to_string_lossy().contains("/src/") {
+                    continue;
+                }
+                let Ok(src) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                // Production code only: stop at the unit-test module.
+                let code = src
+                    .split("#[cfg(test)]\nmod tests")
+                    .next()
+                    .unwrap_or_default();
+                let mut rest = code;
+                while let Some(at) = rest.find("\"project/{") {
+                    rest = &rest[at + 10..];
+                    let Some(close) = rest.find('}') else { break };
+                    let var = &rest[..close];
+                    let after = &rest[close + 1..];
+                    if var.contains(['"', ' ', '\n']) || !after.starts_with('/') {
+                        continue;
+                    }
+                    let family: String = after[1..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_lowercase() || *c == '_' || *c == '-')
+                        .collect();
+                    if !family.is_empty() {
+                        families.insert(family);
+                    }
+                }
+            }
+        }
+        assert!(
+            families.contains("compute_env"),
+            "the scan finds the families: {families:?}"
+        );
+        let target = ProjectRef::new("acme");
+        let unclassified: Vec<&String> = families
+            .iter()
+            .filter(|f| import_class(&format!("project/acme/{f}/x"), target).is_none())
+            .collect();
+        assert!(
+            unclassified.is_empty(),
+            "unclassified project families: {unclassified:?}"
+        );
+    }
 
     fn e(key: &str, value: &[u8]) -> KvDumpEntry {
         KvDumpEntry {

@@ -345,6 +345,24 @@ pub(crate) fn held_records_firing(
             } else {
                 ""
             };
+            // A port boatramp must hold for compute guests and does not, same registry.
+            if let Some(owner) =
+                source.strip_prefix(boatramp_core::health_alert::PORT_UNAVAILABLE_SOURCE)
+            {
+                return FiringCondition {
+                    signal: signal::PORT_UNAVAILABLE,
+                    subject: owner.to_string(),
+                    severity: AlertSeverity::Critical,
+                    current_value: keys.len() as f64,
+                    threshold: 0.0,
+                    message: format!(
+                        "{owner} does not hold port(s) {}{more} — another process holds them, or \
+                         it is not running; workloads whose bindings would name them are not \
+                         launched until it does",
+                        shown.join(", "),
+                    ),
+                };
+            }
             // A compute workload whose binding env vars collide rides the same registry.
             if let Some(workload) =
                 source.strip_prefix(boatramp_core::health_alert::COMPUTE_ENV_COLLISION_SOURCE)

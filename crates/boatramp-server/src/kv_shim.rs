@@ -440,7 +440,7 @@ pub async fn spawn_kv_shim(
     let shim =
         KvShim::new().with_max_value_bytes(max_value_bytes.unwrap_or(DEFAULT_MAX_VALUE_BYTES));
     let router = shim.router();
-    match tokio::net::TcpListener::bind(bind).await {
+    match crate::shim_port::claim("kv-shim", bind).await {
         Ok(listener) => {
             // TCP_NODELAY: the shim serves small control responses (GET/PUT/DELETE) to the guest's
             // `kv` binding over keep-alive; Nagle would add a ~40 ms delayed-ACK stall to each.
@@ -454,9 +454,14 @@ pub async fn spawn_kv_shim(
             });
             tracing::info!(%bind, %base_url, "compute kv-shim listening");
         }
-        Err(err) => {
-            tracing::warn!(%bind, error = %err, "compute kv-shim bind failed; kv bindings disabled");
-            return None;
+        Err(why) => {
+            // Fail closed: a workload bound to kv is not launched while the port is not held
+            // (whoever holds it would receive the workload's token).
+            tracing::error!(%bind, %why, "compute kv-shim: port not held; kv-bound workloads wait");
+            return Some(Arc::new(crate::shim_port::Unavailable::new(
+                boatramp_core::compute::BindingKind::Kv,
+                why,
+            )));
         }
     }
     // The store is the control plane's: each project's incarnation is mixed into its tokens.
@@ -978,6 +983,66 @@ mod tests {
                 .is_unspecified()
         );
         assert!(crate::shim_bind_addr("http://").is_none());
+    }
+
+    /// A shim port another process already holds: the shim renders no URL or token, reports its
+    /// bindings unavailable (so a workload bound to it is not launched), and records the port as
+    /// not held (the `port_unavailable` alert). Once it can bind, it is available again.
+    #[tokio::test]
+    async fn a_held_shim_port_blocks_bound_workloads_instead_of_handing_out_its_url() {
+        use boatramp_core::compute::{BindingKind, port_claims};
+        let squatter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = squatter.local_addr().unwrap();
+        let store: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let resolver = spawn_kv_shim(
+            Some(store.clone()),
+            Some(format!("http://{addr}")),
+            None,
+            None,
+        )
+        .await
+        .expect("a resolver that refuses, not none");
+        let bindings = vec![ComputeBinding::new(BindingKind::Kv)];
+        assert!(
+            resolver
+                .resolve("acme", "web", 0, &bindings)
+                .await
+                .is_empty(),
+            "no URL or token for a port boatramp does not hold"
+        );
+        let why = resolver.unavailable("acme", "web", &bindings).await;
+        assert!(
+            why.as_deref()
+                .is_some_and(|w| w.contains(&addr.to_string())),
+            "{why:?}"
+        );
+        assert!(
+            resolver
+                .unavailable("acme", "web", &[ComputeBinding::new(BindingKind::Blob)])
+                .await
+                .is_none(),
+            "other kinds are not affected"
+        );
+        assert!(port_claims::unbound("kv-shim").contains(&addr.port()));
+        assert!(
+            boatramp_core::health_alert::held_records::snapshot()
+                .contains_key("port-unavailable/kv-shim"),
+            "the alert source is raised"
+        );
+        drop(squatter);
+        let resolver = spawn_kv_shim(Some(store), Some(format!("http://{addr}")), None, None)
+            .await
+            .unwrap();
+        assert!(
+            resolver
+                .unavailable("acme", "web", &bindings)
+                .await
+                .is_none()
+        );
+        assert!(
+            port_claims::unbound("kv-shim").is_empty(),
+            "held again: the alert clears"
+        );
     }
 
     /// **Live serve-path gate** (PLAN-compute-managed-resources Phase 3, marker

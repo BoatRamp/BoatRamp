@@ -647,6 +647,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
             Some(crate::managed_db_dsn::RelayDsn {
                 domain: c.dns_domain.clone(),
                 ports: crate::config::parse_db_relay_ports(&c.db_relay_ports)?,
+                availability: crate::db_relay::RelayAvailability::default(),
             })
         });
     #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
@@ -686,12 +687,14 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                 None => crate::db_relay::RelaySupervisor::new(
                     data_dir.join("compute").join("db-relay"),
                     exe,
-                ),
+                )
+                .with_socket_root(crate::db_relay::socket_root(data_dir)),
             };
             let gate = is_leader.clone();
             Some(crate::db_relay::spawn(
                 builder,
                 supervisor,
+                relay.availability.clone(),
                 move || gate(),
                 crate::db_relay::TICK,
             ))

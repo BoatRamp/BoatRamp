@@ -442,7 +442,12 @@ pub(crate) fn mysql_input_unhardened(argv: &[String]) -> bool {
         .flat_map(|a| a.split(|c: char| c.is_whitespace() || c == '\'' || c == '"'))
         .filter(|t| !t.is_empty())
         .collect();
-    tokens.contains(&"mysql")
+    // The client by its basename (`/usr/bin/mysql` too), and MariaDB's own client name.
+    let runs_mysql = tokens.iter().any(|t| {
+        let base = t.rsplit('/').next().unwrap_or(t);
+        base == "mysql" || base == "mariadb"
+    });
+    runs_mysql
         && !(tokens.contains(&MYSQL_NO_CLIENT_COMMANDS) && tokens.contains(&MYSQL_NO_LOCAL_INFILE))
 }
 
@@ -755,6 +760,21 @@ mod tests {
             "pg_restore".into(),
             "-d".into(),
             "x".into()
+        ]));
+        // By basename, and MariaDB's client name.
+        assert!(mysql_input_unhardened(&[
+            "/usr/bin/mysql".into(),
+            "-h".into(),
+            "db".into()
+        ]));
+        assert!(mysql_input_unhardened(&[
+            "mariadb".into(),
+            "--binary-mode".into()
+        ]));
+        assert!(!mysql_input_unhardened(&[
+            "/usr/bin/mariadb".into(),
+            "--binary-mode".into(),
+            "--local-infile=0".into()
         ]));
     }
 

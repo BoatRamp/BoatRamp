@@ -345,6 +345,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         deploy.clone(),
         BTreeSet::new(),
     );
+    let availability = boatramp_node::db_relay::RelayAvailability::default();
     let dsn = ManagedDbDsnResolver::wrap(
         None,
         databases.clone(),
@@ -356,6 +357,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
     .with_db_relay(Some(RelayDsn {
         domain: "boatramp.internal".into(),
         ports: PORTS,
+        availability: availability.clone(),
     }));
     let builder = PolicyBuilder {
         deploy: deploy.clone(),
@@ -372,15 +374,19 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         },
     };
     let relay_dir = tempfile::tempdir().expect("relay dir");
-    let supervisor = RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone());
+    // As the node does: the relay starts unprivileged (this gate runs as root).
+    let supervisor = RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
+        .with_socket_root(boatramp_core::compute::db_socket_root(&data_dir));
     let generation = std::sync::atomic::AtomicU64::new(0);
     let push = || async {
         let g = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let policy = builder.build(g).await.expect("build the relay policy");
-        supervisor
+        let answer = supervisor
             .push(&policy)
             .await
-            .expect("push the relay policy")
+            .expect("push the relay policy");
+        boatramp_node::db_relay::note_push(&policy, Some(&answer), &availability);
+        answer
     };
     // Replicas the reconcile relaunched because their rendered env changed: none should be, since
     // every consumer launches only once its DSN renders.
@@ -520,6 +526,27 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             &format!("INSERT INTO probe VALUES ('{PROJECT_B}')"),
         )?;
         eprintln!("== both tenants wrote through the relay ==");
+        // 0b. The relay runs as `nobody` with only CAP_NET_RAW + CAP_NET_BIND_SERVICE.
+        let relay_pid = push().await.pid;
+        let status = std::fs::read_to_string(format!("/proc/{relay_pid}/status"))
+            .map_err(|e| format!("relay status: {e}"))?;
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|v| v.split_whitespace().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let cap_eff = field("CapEff:")
+            .first()
+            .map(|v| u64::from_str_radix(v, 16).unwrap_or(u64::MAX));
+        if field("Uid:").iter().any(|u| *u != "65534")
+            || cap_eff != Some((1 << 10) | (1 << 13))
+            || field("NoNewPrivs:").first() != Some(&"1")
+        {
+            return Err(format!("the relay is not dropped:\n{status}"));
+        }
+        eprintln!("== the relay runs unprivileged ==");
         // 1b. The unix-socket tenant wrote over its socket; its socket directory is read-only in
         //     its container and absent from a tcp tenant's; the host reads D's row through D's
         //     socket (the relay counts a connection on it as D's).

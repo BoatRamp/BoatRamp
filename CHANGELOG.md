@@ -11,6 +11,10 @@ versions.
 
 - **`boatramp-container`:** `sandbox::VolumeMount` gains `read_only`.
 
+- **`boatramp-core`:** `compute::ComputeBindingResolver` gains `unavailable` (default: always
+  available); `compute::EnvRecord::of` takes the cluster's env-digest key; new
+  `compute::port_claims`, `compute::env_digest_key`, `health_alert::signal::PORT_UNAVAILABLE`.
+
 - **`boatramp-core`:** `compute::ReconcileReport` gains `env_rotated` (replicas relaunched because
   their binding-rendered env changed). New: `compute::EnvRecord`, `compute::replica_env_key`,
   `DeployStore::replica_env_record` / `set_replica_env_record`; `delete_replica_state` also removes
@@ -32,7 +36,10 @@ versions.
   A binding with `transport: unix` reaches it over its project's Unix socket instead (mounted
   read-only at `/run/boatramp/db`; container backends with a local daemon; `{{sql.socket}}`).
   Export/import one-shots join the shared server's own network for their run (only that network,
-  the client image resolved to its ID, swept if a node died mid-run).
+  the client image resolved to its ID, swept if a node died mid-run). The relay holds its whole
+  port range from the start; a server port it cannot hold gets its consumers no DSN and raises the
+  `port_unavailable` alert. A node running as root starts the relay as `nobody` with only
+  `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`.
   `compute.db_relay` (default on), `compute.db_relay_max_sessions_per_tenant` (256),
   `compute.db_relay_socket` (an externally supervised relay); NixOS: `services.boatramp.dbRelay`
   runs it as the `boatramp-db-relay` unit and opens `dbRelayPorts` on the compute bridges.
@@ -45,6 +52,12 @@ versions.
   variable names of the launch render are stored. A replica started before this release adopts
   its current render; managed database servers are never relaunched this way. The reconcile
   report lists the relaunched replicas (`env_rotated`).
+
+- **A binding endpoint boatramp does not hold fails closed.** A binding shim whose port another
+  process holds (or a shared database whose relay port the relay does not hold) renders no URL,
+  DSN or token: a workload bound to it is not launched — it waits, with the reason in
+  `compute status` — and the `port_unavailable` alert names the owner and the port. One mechanism
+  for the shims and the relay (`compute::port_claims`, `ComputeBindingResolver::unavailable`).
 
 ## [0.79.0] — 2026-12-25
 

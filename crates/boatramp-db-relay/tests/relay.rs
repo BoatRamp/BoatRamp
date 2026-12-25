@@ -115,6 +115,8 @@ fn policy(port: u16, upstream: SocketAddr, engine: Engine, guest_project: &str) 
             replica: 0,
         }],
         sockets: Vec::new(),
+        isolation_lease_secs: 0,
+        reserve_ports: Vec::new(),
         max_sessions_per_tenant: 0,
     }
 }
@@ -284,6 +286,122 @@ async fn non_tenants_unknown_sources_stale_policies_and_missing_isolation_are_re
     assert_eq!(refused(&relay, "?", "stale-policy"), 1);
 }
 
+/// The isolation flag holds only for its own (short) lease: once it runs out, TCP admissions
+/// stop even while the policy itself is still fresh.
+#[tokio::test]
+async fn the_isolation_flag_expires_before_the_policy() {
+    let upstream = pg_server().await;
+    let port = free_port();
+    let relay = Relay::new();
+    let ok = startup("acme_rt", "app_acme");
+    let mut p = policy(port, upstream, Engine::Postgres, "acme");
+    p.isolation_lease_secs = 1;
+    relay.apply(p).unwrap();
+    assert!(round_trip(port, &ok).await);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(!round_trip(port, &ok).await, "the isolation lease ran out");
+    assert_eq!(refused(&relay, "?", "isolation-not-in-force"), 1);
+}
+
+/// An empty allowed set admits nothing (fail closed).
+#[tokio::test]
+async fn an_empty_login_set_refuses() {
+    let upstream = pg_server().await;
+    let port = free_port();
+    let relay = Relay::new();
+    let mut p = policy(port, upstream, Engine::Postgres, "acme");
+    let t = p
+        .servers
+        .get_mut(&port)
+        .unwrap()
+        .tenants
+        .get_mut("acme")
+        .unwrap();
+    t.users.clear();
+    relay.apply(p).unwrap();
+    assert!(!round_trip(port, &startup("acme_rt", "app_acme")).await);
+    assert_eq!(refused(&relay, "acme", "foreign-login"), 1);
+}
+
+/// The relay holds the whole reserved range; a server port another process already holds is
+/// reported unbound (so the node routes nothing to it).
+#[tokio::test]
+async fn the_range_is_held_and_a_squatted_port_is_reported() {
+    let upstream = pg_server().await;
+    let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = squatter.local_addr().unwrap().port();
+    let free = free_port();
+    let spare = free_port();
+    let relay = Relay::new();
+    let mut p = policy(free, upstream, Engine::Postgres, "acme");
+    let server = p.servers.get(&free).unwrap().clone();
+    p.servers.insert(taken, server);
+    p.reserve_ports = vec![free, taken, spare];
+    assert!(relay.apply(p).is_err(), "the squatted port is an error");
+    assert_eq!(relay.unbound_ports(), vec![taken]);
+    // The spare reserved port is held: nobody else can bind it now.
+    assert!(std::net::TcpListener::bind(("127.0.0.1", spare)).is_err());
+    // And refuses: no server behind it.
+    assert!(!round_trip(spare, &startup("acme_rt", "app_acme")).await);
+    assert!(round_trip(free, &startup("acme_rt", "app_acme")).await);
+    drop(squatter);
+}
+
+/// A refused Postgres login never costs the server a connection: the opening is checked before
+/// the relay dials it.
+#[tokio::test]
+async fn a_refused_postgres_login_never_dials_the_server() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = l.local_addr().unwrap();
+    let dialled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = dialled.clone();
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = l.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let port = free_port();
+    let relay = Relay::new();
+    relay
+        .apply(policy(port, upstream, Engine::Postgres, "acme"))
+        .unwrap();
+    assert!(!round_trip(port, &startup("acme_rt", "app_beta")).await);
+    // An idle client that never sends its opening does not either.
+    let _idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(dialled.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Cancel requests are rate-limited per project.
+#[tokio::test]
+async fn cancel_requests_are_rate_limited() {
+    let upstream = pg_server().await;
+    let port = free_port();
+    let relay = Relay::new();
+    relay
+        .apply(policy(port, upstream, Engine::Postgres, "acme"))
+        .unwrap();
+    let mut cancel = 16u32.to_be_bytes().to_vec();
+    cancel.extend_from_slice(&80_877_102u32.to_be_bytes());
+    cancel.extend_from_slice(&[0u8; 8]);
+    let mut held = Vec::new();
+    for _ in 0..30 {
+        if let Ok(mut c) = TcpStream::connect(("127.0.0.1", port)).await {
+            let _ = c.write_all(&cancel).await;
+            held.push(c);
+        }
+    }
+    let mut limited = 0;
+    for _ in 0..50 {
+        limited = refused(&relay, "acme", "cancel-rate");
+        if limited >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(limited >= 5, "{:?}", relay.stats());
+}
+
 #[tokio::test]
 async fn a_removed_tenancy_resets_its_open_sessions() {
     let upstream = pg_server().await;
@@ -417,6 +535,7 @@ async fn a_newer_relay_takes_over_the_port_while_the_old_one_drains() {
     new.apply(policy(port, upstream, Engine::Postgres, "acme"))
         .unwrap();
     old.drain();
+    old.listeners_closed().await;
     for _ in 0..5 {
         assert!(round_trip(port, &startup("acme_rt", "app_acme")).await);
     }
@@ -439,7 +558,7 @@ async fn the_control_socket_pushes_policies_and_reports() {
     let sock = dir.path().join("relay.sock");
     let path = sock.clone();
     tokio::spawn(async move {
-        boatramp_db_relay::run(&path, "test").await.unwrap();
+        boatramp_db_relay::run(&path, "test", None).await.unwrap();
     });
     for _ in 0..50 {
         if sock.exists() {

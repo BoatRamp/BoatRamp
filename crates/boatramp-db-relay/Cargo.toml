@@ -28,6 +28,10 @@ serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The relay's privilege drop (setres*id, capset, prctl) in the forked child.
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true, features = [
   "rt-multi-thread",

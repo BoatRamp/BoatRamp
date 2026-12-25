@@ -279,6 +279,15 @@ impl ComputeBindingResolver for RenderStageResolver {
         self.inner.shared_servers(default_workloads).await
     }
 
+    async fn unavailable(
+        &self,
+        project: &str,
+        workload: &str,
+        bindings: &[ComputeBinding],
+    ) -> Option<String> {
+        self.inner.unavailable(project, workload, bindings).await
+    }
+
     async fn release(
         &self,
         project: &str,

@@ -113,6 +113,9 @@ pub struct RelayDsn {
     pub domain: String,
     /// The relay port range (`compute.db_relay_ports`).
     pub ports: std::ops::RangeInclusive<u16>,
+    /// Which ports the relay listens on (a consumer of a server whose port it does not hold gets
+    /// no DSN).
+    pub availability: crate::db_relay::RelayAvailability,
 }
 
 /// A managed-DB `sql` binding resolved to its runtime + migration connection parts.
@@ -249,6 +252,12 @@ impl ManagedDbDsnResolver {
             && let Some(server) = cfg.compute.as_deref().filter(|c| !c.is_empty())
         {
             let port = crate::db_relay::relay_port(&self.kv, server, &relay.ports).await?;
+            if !relay.availability.is_available(port) {
+                return Err(format!(
+                    "the database relay does not hold port {port} for shared server {server:?} \
+                     (another process holds it, or the relay is not running): no DSN until it does"
+                ));
+            }
             if binding.uses_unix_socket() {
                 // The project's socket directory, mounted at DB_SOCKET_DIR in its containers.
                 let engine = if matches!(runtime.kind, ExternalSqlKind::Postgres) {
@@ -432,6 +441,47 @@ impl ComputeBindingResolver for ManagedDbDsnResolver {
     ) -> SurfaceContribution {
         self.contribution(project, workload, replica, bindings, workload_env)
             .await
+    }
+
+    async fn unavailable(
+        &self,
+        project: &str,
+        workload: &str,
+        bindings: &[ComputeBinding],
+    ) -> Option<String> {
+        // A `tenant: shared` binding reaches its server through the relay: unavailable while the
+        // relay does not hold the server's port.
+        if let Some(relay) = &self.relay {
+            for binding in bindings.iter().filter(|b| b.kind == BindingKind::Sql) {
+                let Ok(Some(cfg)) =
+                    resolve_binding(&self.databases, &self.deploy, project, &binding.name).await
+                else {
+                    continue;
+                };
+                if !matches!(cfg.tenant, crate::config::TenantIsolation::Shared)
+                    || !cfg.is_managed_credential()
+                {
+                    continue;
+                }
+                let Some(server) = cfg.compute.as_deref().filter(|c| !c.is_empty()) else {
+                    continue;
+                };
+                match crate::db_relay::relay_port(&self.kv, server, &relay.ports).await {
+                    Ok(port) if relay.availability.is_available(port) => {}
+                    Ok(port) => {
+                        return Some(format!(
+                            "the database relay does not hold port {port} for shared server \
+                             {server:?} (another process holds it, or the relay is not running)"
+                        ));
+                    }
+                    Err(e) => return Some(e),
+                }
+            }
+        }
+        match &self.shim {
+            Some(shim) => shim.unavailable(project, workload, bindings).await,
+            None => None,
+        }
     }
 
     async fn shared_servers(
@@ -1091,6 +1141,41 @@ mod tests {
             Some(static_url.as_str()),
             "a replica with no minted role keeps the static Runtime credential"
         );
+    }
+
+    /// A shared server whose relay port the relay does not hold (a squatter on it, or no relay)
+    /// renders no DSN at all; once the relay holds it, the DSN names the relay.
+    #[tokio::test]
+    async fn no_relay_dsn_while_the_relay_does_not_hold_the_port() {
+        let (resolver, kv, envelope) = shared_resolver();
+        provision_acme_shared(&kv, &envelope).await;
+        let availability = crate::db_relay::RelayAvailability::default();
+        let resolver = resolver.with_db_relay(Some(RelayDsn {
+            domain: "boatramp.internal".into(),
+            ports: 20300..=20310,
+            availability: availability.clone(),
+        }));
+        let binding = [sql_binding("app")];
+        let env = BTreeMap::new();
+        let render = || resolver.resolve_with_env("acme", "simertec", 0, &binding, &env);
+        assert!(
+            get(&render().await, "BOATRAMP_SQL_URL").is_none(),
+            "no answer from the relay yet: no DSN"
+        );
+        let port = crate::db_relay::relay_port(&kv, "pg", &(20300..=20310))
+            .await
+            .unwrap();
+        availability.set(std::collections::BTreeSet::from([port + 1]));
+        assert!(
+            get(&render().await, "BOATRAMP_SQL_URL").is_none(),
+            "another port held, not this one: no DSN"
+        );
+        availability.set(std::collections::BTreeSet::from([port]));
+        let url = render().await;
+        let url = get(&url, "BOATRAMP_SQL_URL")
+            .expect("the relay holds the port")
+            .to_string();
+        assert!(url.contains(&format!(":{port}/")), "{url}");
     }
 
     /// Tenancy: two projects get DISTINCT DSNs (different per-tenant workload host).

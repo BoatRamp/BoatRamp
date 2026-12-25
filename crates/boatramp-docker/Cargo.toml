@@ -32,6 +32,9 @@ serde.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "io-util", "net"] }
 # Operator-facing diagnostics for the background log forwarder (attach/reconnect).
 tracing.workspace = true
+# One-shot owner labels (a digest of the data dir; a per-process instance id).
+sha2.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 # `docker_live` integration test (self-skips without a daemon) needs a runtime.

@@ -18,6 +18,8 @@ use crate::proto::{self, Opening};
 
 /// How long the relay waits for the server's TCP connect and for a client's opening.
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most Postgres cancel requests one project may send per second.
+const CANCELS_PER_SECOND: u32 = 20;
 /// The most audit events kept between two pushes (older ones are dropped and counted).
 const AUDIT_CAP: usize = 1024;
 
@@ -84,6 +86,8 @@ pub enum Refusal {
     Protocol,
     /// The client asked to log in as another tenant's database or user.
     Identity,
+    /// Too many cancel requests from the project.
+    CancelRate,
 }
 
 impl Refusal {
@@ -99,6 +103,7 @@ impl Refusal {
             Self::Upstream => "upstream-unreachable",
             Self::Protocol => "protocol",
             Self::Identity => "foreign-login",
+            Self::CancelRate => "cancel-rate",
         }
     }
 }
@@ -167,6 +172,10 @@ struct State {
     stats: BTreeMap<(String, String), TenantStats>,
     audit: VecDeque<AuditEvent>,
     audit_dropped: u64,
+    /// Per project: the start of the current one-second window and its cancel requests.
+    cancels: BTreeMap<String, (Instant, u32)>,
+    /// Listener tasks a drain stopped, until they have closed.
+    closing: Vec<JoinHandle<()>>,
 }
 
 /// The relay. Cheap to clone (shared state).
@@ -174,6 +183,9 @@ struct State {
 pub struct Relay {
     state: Arc<Mutex<State>>,
     draining: Arc<AtomicBool>,
+    /// A dropped relay reaches the projects' socket root through a directory descriptor: socket
+    /// paths under `.0` are opened under `.1` instead.
+    socket_root_via: Option<Arc<(PathBuf, PathBuf)>>,
 }
 
 struct Admission {
@@ -188,6 +200,24 @@ impl Relay {
     /// A relay with no policy (it accepts nothing until the first push).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reach socket paths under `root` through `via` (a directory descriptor's procfs path).
+    #[must_use]
+    pub fn with_socket_root_via(mut self, root: PathBuf, via: PathBuf) -> Self {
+        self.socket_root_via = Some(Arc::new((root, via)));
+        self
+    }
+
+    /// Where the relay opens the socket at `path`.
+    fn socket_at(&self, path: &std::path::Path) -> PathBuf {
+        match &self.socket_root_via {
+            Some(m) => match path.strip_prefix(&m.0) {
+                Ok(rest) => m.1.join(rest),
+                Err(_) => path.to_path_buf(),
+            },
+            None => path.to_path_buf(),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -263,14 +293,14 @@ impl Relay {
         for path in stale_unix {
             if let Some(bound) = st.unix.remove(&path) {
                 bound.stop.notify_one();
-                remove_own_socket(&path, bound.file);
+                remove_own_socket(&self.socket_at(&path), bound.file);
             }
         }
         for (path, (project, port)) in wanted_unix {
             if st.unix.contains_key(&path) {
                 continue;
             }
-            match bind_unix(&path) {
+            match bind_unix(&self.socket_at(&path)) {
                 Ok((listener, file)) => {
                     let relay = self.clone();
                     let stop = Arc::new(Notify::new());
@@ -286,13 +316,19 @@ impl Relay {
                 Err(e) => errors.push(format!("listen on {}: {e}", path.display())),
             }
         }
+        // Every server's port and every reserved port of the range, on every listener address.
+        let ports: std::collections::BTreeSet<u16> = policy
+            .servers
+            .keys()
+            .copied()
+            .chain(policy.reserve_ports.iter().copied())
+            .collect();
         let wanted: Vec<(Option<String>, IpAddr, u16)> = policy
             .listeners
             .iter()
             .flat_map(|l| {
-                policy
-                    .servers
-                    .keys()
+                ports
+                    .iter()
                     .map(move |port| (l.device.clone(), l.addr, *port))
             })
             .collect();
@@ -346,8 +382,18 @@ impl Relay {
         for (_, bound) in std::mem::take(&mut st.unix) {
             bound.stop.notify_one();
         }
-        for (_, (_, stop)) in std::mem::take(&mut st.listeners) {
+        for (_, (handle, stop)) in std::mem::take(&mut st.listeners) {
             stop.notify_one();
+            st.closing.push(handle);
+        }
+    }
+
+    /// Wait until the listeners a drain stopped have closed (each first takes what already
+    /// queued on it). From then on, new connections reach only a newer relay.
+    pub async fn listeners_closed(&self) {
+        let handles = std::mem::take(&mut self.lock().closing);
+        for h in handles {
+            let _ = h.await;
         }
     }
 
@@ -359,6 +405,38 @@ impl Relay {
     /// The number of open sessions.
     pub fn sessions(&self) -> usize {
         self.lock().sessions.len()
+    }
+
+    /// Whether `project` may send another Postgres cancel request now (at most
+    /// [`CANCELS_PER_SECOND`] per project per second: a cancel needs a backend's secret, which
+    /// this keeps from being brute-forced).
+    fn cancel_allowed(&self, project: &str) -> bool {
+        let mut st = self.lock();
+        let now = Instant::now();
+        let entry = st.cancels.entry(project.to_string()).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= CANCELS_PER_SECOND
+    }
+
+    /// The servers' ports this relay does NOT listen on at every listener address (another
+    /// process holds it, or binding failed): the node must not route consumers to them.
+    pub fn unbound_ports(&self) -> Vec<u16> {
+        let st = self.lock();
+        st.policy
+            .servers
+            .keys()
+            .copied()
+            .filter(|port| {
+                st.policy.listeners.is_empty()
+                    || st.policy.listeners.iter().any(|l| {
+                        !st.listeners
+                            .contains_key(&(l.device.clone(), l.addr, *port))
+                    })
+            })
+            .collect()
     }
 
     /// The bound Unix sockets, for diagnostics and tests.
@@ -477,8 +555,17 @@ impl Relay {
         }
         let identity = match who {
             Who::Addr { device, peer } => {
-                // A source address is trustworthy only while the isolation behind it holds.
-                if !policy.isolation_in_force {
+                // A source address is trustworthy only while the isolation behind it holds, as
+                // last confirmed within its own (short) lease.
+                let isolation_lease = if policy.isolation_lease_secs > 0 {
+                    policy.isolation_lease_secs
+                } else {
+                    policy.lease_secs
+                };
+                let isolation_fresh = st
+                    .pushed_at
+                    .is_some_and(|at| at.elapsed() <= Duration::from_secs(isolation_lease));
+                if !policy.isolation_in_force || !isolation_fresh {
                     return refuse(Refusal::Isolation, None);
                 }
                 let Some(identity) = policy.identify(device.as_deref(), peer.ip()) else {
@@ -604,22 +691,29 @@ impl Relay {
         who: &Who,
         a: &Admission,
     ) -> Result<(), Refusal> {
-        let mut upstream = dial(&a.server.upstream).await.ok_or(Refusal::Upstream)?;
         let mut uninspected = false;
-        match a.server.engine {
+        let mut upstream = match a.server.engine {
             Engine::Postgres => {
+                // The client speaks first: read and check its opening BEFORE the server is
+                // dialled, so a refused or idle client never costs the server a connection.
                 let (raw, opening) =
                     tokio::time::timeout(STEP_TIMEOUT, proto::read_pg_opening(client))
                         .await
                         .map_err(|_| Refusal::Protocol)?
                         .map_err(|_| Refusal::Protocol)?;
                 check_login(&a.tenant, &opening)?;
+                if opening == Opening::PgCancel && !self.cancel_allowed(&a.identity.project) {
+                    return Err(Refusal::CancelRate);
+                }
+                let mut upstream = dial(&a.server.upstream).await.ok_or(Refusal::Upstream)?;
                 upstream
                     .write_all(&raw)
                     .await
                     .map_err(|_| Refusal::Upstream)?;
+                upstream
             }
             Engine::Mysql => {
+                let mut upstream = dial(&a.server.upstream).await.ok_or(Refusal::Upstream)?;
                 let greeting =
                     tokio::time::timeout(STEP_TIMEOUT, proto::read_mysql_packet(&mut upstream))
                         .await
@@ -640,8 +734,9 @@ impl Relay {
                     .write_all(&first)
                     .await
                     .map_err(|_| Refusal::Upstream)?;
+                upstream
             }
-        }
+        };
         {
             let mut st = self.lock();
             let project = a.identity.project.clone();
@@ -689,8 +784,8 @@ impl Relay {
 
 /// Whether the opening logs in as one of the tenant's own identities.
 fn check_login(tenant: &Tenant, opening: &Opening) -> Result<(), Refusal> {
-    let allowed =
-        |set: &std::collections::BTreeSet<String>, v: &str| set.is_empty() || set.contains(v);
+    // An empty allowed set admits nothing (fail closed): the node always names the logins.
+    let allowed = |set: &std::collections::BTreeSet<String>, v: &str| set.contains(v);
     match opening {
         Opening::PgStartup(params) => {
             let user = params.get("user").ok_or(Refusal::Protocol)?;

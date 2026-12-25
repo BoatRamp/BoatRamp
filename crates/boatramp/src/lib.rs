@@ -496,17 +496,25 @@ async fn async_main() -> Result<(), CliError> {
     // A re-exec'd `boatramp __db-relay --control <socket>` is the host-side database relay
     // process the node supervises (detached, so its sessions outlive a node restart).
     if std::env::args().nth(1).as_deref() == Some(boatramp_db_relay::SUBCOMMAND) {
-        let mut args = std::env::args().skip(2);
-        let control = match (args.next().as_deref(), args.next()) {
-            (Some("--control"), Some(path)) => std::path::PathBuf::from(path),
-            _ => {
-                return Err(CliError::DbRelay(format!(
-                    "usage: boatramp {} --control <socket>",
-                    boatramp_db_relay::SUBCOMMAND
-                )));
-            }
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let usage = || {
+            CliError::DbRelay(format!(
+                "usage: boatramp {} --control <socket> [--socket-root <dir>]",
+                boatramp_db_relay::SUBCOMMAND
+            ))
         };
-        return boatramp_db_relay::run(&control, env!("CARGO_PKG_VERSION"))
+        let mut control = None;
+        let mut socket_root = None;
+        let mut it = args.iter();
+        while let Some(flag) = it.next() {
+            match (flag.as_str(), it.next()) {
+                ("--control", Some(path)) => control = Some(std::path::PathBuf::from(path)),
+                ("--socket-root", Some(path)) => socket_root = Some(std::path::PathBuf::from(path)),
+                _ => return Err(usage()),
+            }
+        }
+        let control = control.ok_or_else(usage)?;
+        return boatramp_db_relay::run(&control, env!("CARGO_PKG_VERSION"), socket_root.as_deref())
             .await
             .map_err(|e| CliError::DbRelay(e.to_string()));
     }

@@ -14,7 +14,21 @@ tenant's network, and without trusting anything a tenant controls.
   adopts it after a restart when protocol and version match; otherwise it starts a new one and
   drains the old. Under an init system the relay is its own service and the node only pushes to
   its socket (`compute.db_relay_socket`); the NixOS module does this (`boatramp-db-relay`,
-  `restartIfChanged = false`, `CAP_NET_RAW` only, hardened sandbox).
+  `restartIfChanged = false`, `CAP_NET_RAW` + `CAP_NET_BIND_SERVICE` only, hardened sandbox).
+  A node running as root starts its detached relay unprivileged (see `privdrop`): in the forked
+  child, before `exec`, it opens the relay's two directories as descriptors, reduces the bounding
+  set, becomes `nobody`, and raises only those two capabilities into the ambient set
+  (`no_new_privs` set). The directories are handed to that uid beforehand and reached through the
+  descriptors, so the data directory above them keeps its permissions.
+- **The relay holds its whole port range** (`Policy.reserve_ports`) on every listener address
+  from its first policy; a port with no server refuses. Each answer reports the servers' ports it
+  does not hold (`unbound`); the node routes no consumer to those (no DSN is rendered, so the
+  consumer waits) and raises the `port_unavailable` alert. This is what defeats a local
+  process squatting a relay port to collect logins (Postgres cleartext / MySQL clear-password
+  requests). A range below 1024 additionally keeps unprivileged processes off it. The binding
+  shims' ports follow the same rule through the same mechanism (`compute::port_claims` records
+  what an owner does not hold and raises the alert; the owner's resolver reports its bindings
+  `unavailable`, and the reconcile launches no replica whose bindings are unavailable).
 - **The policy is leader-built.** Only the leader node computes and pushes it (from the deploy
   store's replica states, the verified tenancy records and the backends' guest registries), so a
   follower never pushes a divergent view.
@@ -31,15 +45,20 @@ In order, each step refusing (and counting the reason) on failure:
 
 1. **Fresh policy** — pushed within its lease (`stale-policy`).
 2. **Trustworthy identity** — see below; for TCP, the isolation that makes source addresses
-   trustworthy must be in force (`isolation-not-in-force`, `unknown-source`).
+   trustworthy must be in force, as confirmed within its own short lease (three ticks, so a
+   wipe stops admissions within seconds even if pushes stall) (`isolation-not-in-force`,
+   `unknown-source`).
 3. **A server behind the port** (`no-server`) and **the project a tenant of it**
    (`not-a-tenant`).
 4. **Session cap** per project and server (`session-cap`).
 5. **The login is the tenant's own** (`foreign-login`), read from the first bytes before any byte
    reaches the server. Postgres: the startup `user` and `database` against the tenant's role
-   names and database; MySQL: the handshake `user`. A tenant's allowed sets are never empty (an
-   empty set would admit any value).
-6. **Splice** (`upstream-unreachable` if the server cannot be dialled). Authentication (SCRAM)
+   names (runtime, owner, per-replica dynamic roles; for the default tenant the server's user and
+   the `rls_session` app role) and database — read before the server is even dialled; MySQL: the
+   handshake `user`. An empty allowed set refuses everything.
+6. **Cancel requests** — at most 20 per project per second (`cancel-rate`): a cancel carries a
+   32-bit backend secret, which this keeps from being brute-forced.
+7. **Splice** (`upstream-unreachable` if the server cannot be dialled). Authentication (SCRAM)
    stays between client and server; the relay never sees a password.
 
 A Postgres `SSLRequest` / GSS request is answered `N` by the relay itself (managed servers serve
@@ -62,9 +81,11 @@ pushes with a dropped-event count.
     (`SO_BINDTODEVICE`), with strict reverse-path filtering where the kernel allows. Labels alone
     never place a container in a project (an image can carry any label), and a one-shot is never a
     guest.
-  - **native:** the address the node allocated to that replica, made trustworthy by the per-port
-    anti-spoof rules. While the isolation tables are not in force (a flush), nothing is admitted;
-    the policy re-checks this live, not only at the next apply.
+  - **native:** the address the node allocated to that replica, arriving on the bridge the
+    listener is bound to, made trustworthy by the per-port anti-spoof rules. "In force" means the
+    isolation tables AND every present guest port's `brl2-<port>` table are installed; it is
+    re-checked live when the policy is built, not only at the next apply. An address claimed by
+    more than one replica (a stale record next to a new one) is dropped from the guest set.
   - **remote, rootless or Desktop docker:** its bridges are not visible here, so there is no
     relay for it at all.
 - **Unix (`transport: unix`):** the socket the connection arrived on.
@@ -124,6 +145,15 @@ What makes the direct join safe:
    `standard_conforming_strings` and NUL-bearing values refused, so no decoded value can start a
    `\!` or `\copy … program` line. The apply role is a fresh non-superuser confined to the shadow.
 
+## Env records and shim tokens
+
+The env-change relaunch keeps, per replica, an HMAC-SHA256 of its rendered env under a cluster key
+(`compute/env-digest-key`, created once), never the values, so the record is no offline oracle for
+a weak secret. The records are node-runtime state (`compute_env`, never exported or imported; a
+test checks that every `project/<p>/<family>` the code writes has an import class). The binding
+shims' token key is persisted per node, sealed with the `[secrets]` envelope, so a node restart
+neither invalidates running replicas' tokens nor changes their rendered env.
+
 ## Consumers, upgrades and env changes
 
 - A consumer is launched only once its DSN renders (its tenancy exists); until then it waits, with
@@ -142,11 +172,15 @@ docker daemon asking for `transport: unix` (refused at launch).
 
 ## Residual risks (accepted)
 
-- **MySQL TLS and `COM_CHANGE_USER`.** A MySQL client that starts TLS hides its login, and a
-  session can change user after the checked login. Either still needs the other user's password,
-  and the server's grants confine it; such sessions are counted (`uninspected`).
+- **MySQL logins are mostly not inspected.** The stock `mysql` image serves TLS, and clients use it
+  when offered; any handshake with `CLIENT_SSL` (also a full-length one carrying a decoy user)
+  is treated as hiding its login. For MySQL the relay therefore enforces source identity and
+  tenancy, and the server enforces the login (password, grants); a session can also change user
+  after login (`COM_CHANGE_USER`), under the same server checks. Such sessions are counted
+  (`uninspected`). Stripping TLS from the greeting was rejected: without TLS, MySQL 8's default
+  `caching_sha2_password` needs an RSA key exchange many clients refuse.
 - **Postgres cancel requests** are forwarded without a login check (they carry no login); acting
-  on another session needs its 32-bit backend secret.
+  on another session needs its 32-bit backend secret, and they are rate-limited per project.
 - **Unix sockets on a host without the NixOS module's `0750` data directory**: a local user who can
   traverse the data directory and knows a project name can reach that project's sockets; the
   login and the database grants still apply.
