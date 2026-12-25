@@ -309,6 +309,15 @@ versions.
 
 ### Changed
 
+- **A compute replica whose env template nothing renders is not launched; it waits.** Previously a
+  `{{…}}` value no binding resolver could fill (a managed database consumer launched while its
+  server was still starting, an unavailable `{{secret.*}}`, a template no binding provides) was
+  launched with the literal template and kept it for its whole life. The launch is now deferred
+  and retried every reconcile pass; the replica shows the reason (`waiting for env template(s) to
+  render: <VARS>`) in `compute status` / `db status`, and a WARN names the variables. A workload
+  whose env legitimately contains `{{…}}` text for its own use is now held too: escape it or set
+  it outside the spec env.
+
 - **`function init --lang rust|js` scaffolds an SDK project** (`boatramp-sdk` / `@boatramp/sdk`
   at the CLI's version, two routes, an off-host test) instead of a raw `wasi:http` component with
   a copied WIT tree. `--sdk-path <checkout>` builds against a boatramp checkout's SDK. The Python

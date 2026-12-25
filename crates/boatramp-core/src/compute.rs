@@ -6622,6 +6622,43 @@ pub async fn reconcile_once(
                     if let Some(m) = managed_db {
                         launch_env.extend(m.managed_db_env(&project_name, &wl).await);
                     }
+                    // Fail closed on an env template nothing rendered (a managed database's
+                    // tenancy not provisioned yet because its server is still starting, an
+                    // unavailable secret): the workload would otherwise start with the literal
+                    // `{{…}}` and keep it for its whole life. Deferred to the next pass instead,
+                    // which retries the render.
+                    let unrendered = unrendered_env(&spec.env, &launch_env);
+                    if !unrendered.is_empty() {
+                        let reason = format!(
+                            "waiting for env template(s) to render: {} (a managed database whose \
+                             tenancy is not provisioned yet, an unavailable secret, or a template \
+                             no binding provides); retried every pass",
+                            unrendered.join(", ")
+                        );
+                        tracing::warn!(
+                            project = %project_name,
+                            workload = %wl,
+                            replica,
+                            vars = ?unrendered,
+                            "compute: launch deferred — env template not rendered",
+                        );
+                        report.errors.push(format!("{wl}/{replica}: {reason}"));
+                        // Visible in `compute status` / `db status` as the replica's reason.
+                        persist_launch_failed(
+                            deploy,
+                            project,
+                            &project_name,
+                            &wl,
+                            replica,
+                            node,
+                            &backend,
+                            reason,
+                            &workload.active,
+                            &mut report,
+                        )
+                        .await;
+                        continue;
+                    }
                     // A managed DB also gets a privilege strategy (rootless user or a
                     // cap allowlist) so its stock image can init on a shared-kernel
                     // backend; applied to the launch spec only, and only where the
@@ -7373,6 +7410,18 @@ async fn launch_one(
     .await
 }
 
+/// The operator env keys whose value is a template (`{{…}}`) that no resolved launch value
+/// replaces: launching would hand the guest the literal template.
+fn unrendered_env(
+    env: &std::collections::BTreeMap<String, String>,
+    launch_env: &[(String, String)],
+) -> Vec<String> {
+    env.iter()
+        .filter(|(k, v)| is_env_template(v) && !launch_env.iter().any(|(lk, _)| lk == *k))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 /// Launch one replica from an ALREADY-MATERIALIZED artifact, returning its observed state. This
 /// is the half of a launch that runs AFTER the (now decoupled) image pull: fold the resolved
 /// binding env into the spec, apply any managed-DB privilege, launch on the backend, and probe
@@ -7741,6 +7790,24 @@ mod tests {
         );
         assert_eq!(compute_volume_scope("a", "b-c"), "a@b-c");
         assert_eq!(compute_volume_scope("a-b", "c"), "a-b@c");
+    }
+
+    #[test]
+    fn an_unrendered_env_template_is_named_and_a_rendered_one_is_not() {
+        let env = std::collections::BTreeMap::from([
+            ("DATABASE_URL".to_string(), "{{sql.dsn}}".to_string()),
+            ("TOKEN".to_string(), "{{ secret.api }}".to_string()),
+            ("PLAIN".to_string(), "x{{}}y".to_string()),
+            ("MODE".to_string(), "prod".to_string()),
+        ]);
+        assert_eq!(
+            unrendered_env(&env, &[("DATABASE_URL".into(), "postgres://h/db".into())]),
+            vec!["TOKEN".to_string()]
+        );
+        assert_eq!(
+            unrendered_env(&env, &[]),
+            vec!["DATABASE_URL".to_string(), "TOKEN".to_string()]
+        );
     }
 
     #[test]
@@ -10483,6 +10550,108 @@ mod tests {
             matches!(states[0].readiness, Readiness::LaunchFailed { .. }),
             "the durable reason survives the observe-loop refresh: {:?}",
             states[0].readiness
+        );
+    }
+
+    /// A replica whose `{{…}}` env template no resolver renders yet is NOT launched (it would
+    /// keep the literal template for life): the pass records a durable reason naming the
+    /// variable, and once the binding renders, the next pass launches it with the value.
+    #[tokio::test]
+    async fn a_replica_waits_for_its_env_template_to_render() {
+        struct LateDsn(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl ComputeBindingResolver for LateDsn {
+            async fn resolve(
+                &self,
+                _project: &str,
+                _workload: &str,
+                _replica: u32,
+                _bindings: &[ComputeBinding],
+            ) -> Vec<(String, String)> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    vec![("DATABASE_URL".into(), "postgres://db/app".into())]
+                } else {
+                    Vec::new()
+                }
+            }
+            async fn release(
+                &self,
+                _project: &str,
+                _workload: &str,
+                _replica: u32,
+                _bindings: &[ComputeBinding],
+            ) {
+            }
+        }
+        let policy = BackendPolicy::default();
+        let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
+        let templated = ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 128, 80)
+            .kernel("k".repeat(64))
+            .env(BTreeMap::from([(
+                "DATABASE_URL".to_string(),
+                "{{sql.dsn}}".to_string(),
+            )]))
+            .bindings(vec![ComputeBinding::new(BindingKind::Sql)])
+            .build();
+        let hash = deploy.put_compute_spec(&templated).await.unwrap();
+        deploy
+            .set_compute_workload(
+                crate::project::ProjectRef::DEFAULT,
+                &ComputeWorkload {
+                    version: 1,
+                    name: "w".into(),
+                    active: hash,
+                    replicas: 1,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), Arc::new(FakeBackend));
+        let nodes = vec![fake_node()];
+        let resolver = LateDsn(std::sync::atomic::AtomicBool::new(false));
+        let pass = || {
+            reconcile_once(
+                &deploy,
+                &backends,
+                &nodes,
+                &policy,
+                &FixedActivity(WorkloadActivity::Active),
+                Some(&resolver),
+                None,
+                None,
+                None,
+                BinPackTuning::default(),
+                None,
+                None,
+            )
+        };
+        let r = pass().await.unwrap();
+        assert_eq!(r.launched, 0, "an unrendered template is never launched");
+        assert!(
+            r.errors.iter().any(|e| e.contains("DATABASE_URL")),
+            "the report names the variable: {:?}",
+            r.errors
+        );
+        let states = deploy
+            .list_replica_states(crate::project::ProjectRef::DEFAULT, "w")
+            .await
+            .unwrap();
+        match states.first().map(|s| &s.readiness) {
+            Some(Readiness::LaunchFailed { reason }) => assert!(
+                reason.contains("waiting for env template") && reason.contains("DATABASE_URL"),
+                "{reason}"
+            ),
+            other => panic!("expected the waiting reason on the replica, got {other:?}"),
+        }
+        resolver.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = pass().await.unwrap();
+        assert_eq!(
+            r.launched, 1,
+            "launched once the template renders: {:?}",
+            r.errors
         );
     }
 
