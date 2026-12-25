@@ -228,7 +228,9 @@ versions.
   reading a bundle's SQL on stdin interpreted client commands (`\!`/`system`, `connect`, `tee`), so
   a bundle could run commands inside the one-shot container, on both the native and docker
   backends. Every `mysql` client that reads SQL from stdin now runs with `--binary-mode`, which
-  passes statements to the server and fails the run on a client command.
+  passes statements to the server and fails the run on a client command. Because a binary-mode
+  client silently skips a line that starts with a NUL byte, any input carrying a NUL is refused
+  before it runs (a dump or binlog member never contains one).
 
 - **Two `(project, workload)` pairs could share a container identity.** Replica ids join names with
   `-`, so crafted names collided, sharing the cgroup, interface and hostname (one tenant's stop or
@@ -306,6 +308,11 @@ versions.
   exist yet is fine: the publish claims it).
 
 ### Fixed
+
+- **A transient registry error no longer fails a docker image pull.** A registry 5xx relayed by
+  the daemon (for example a `502 Bad Gateway` on the manifest `HEAD`), a gateway timeout or a reset
+  connection is retried up to four times with backoff; not-found, unauthorized and denied are
+  final at once.
 
 - **Smaller isolation fixes:** a veth named by the pre-0.79 digest is reused only while the very
   container that owns it is live; a very recent instance-id claim whose workload is not written yet
