@@ -1,0 +1,29 @@
+//! **The boatramp database relay** — how compute guests reach a `tenant: shared` managed
+//! database server without the server ever joining a tenant's network.
+//!
+//! A guest connects to `<server>.shared.<domain>:<relay port>`, which resolves to the host (the
+//! bridge gateway on the native backend, `host-gateway` on docker). The relay identifies the guest
+//! by its source address (and, on docker, the bridge it arrived on — the backends' anti-spoof and
+//! reverse-path filters make that trustworthy), checks that the guest's project holds a tenancy
+//! on the server behind that port and that the login it asks for is its own, then splices the
+//! connection to the server. Authentication (SCRAM) stays end to end: the relay never sees a
+//! password.
+//!
+//! The node pushes the whole [`Policy`](policy::Policy) over a control socket every tick; a policy
+//! older than its lease, or one saying the isolation is not in force, admits nothing new. When a
+//! project loses its tenancy, its open sessions are reset. The relay runs as its own process
+//! (`boatramp __db-relay`) so sessions outlive a node restart; a newer relay takes over the ports
+//! (`SO_REUSEPORT`) while the older one drains.
+
+pub mod control;
+pub mod policy;
+pub mod proto;
+pub mod relay;
+
+pub use policy::{Engine, Guest, Listener, Policy, Server, Tenant};
+pub use relay::{AuditEvent, Relay, TenantStats};
+
+/// The relay process: serve `control` (a Unix socket path) until drained and idle.
+pub async fn run(control: &std::path::Path, version: &str) -> std::io::Result<()> {
+    control::serve(Relay::new(), control, version).await
+}

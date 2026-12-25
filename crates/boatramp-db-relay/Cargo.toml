@@ -1,0 +1,42 @@
+[package]
+name = "boatramp-db-relay"
+version.workspace = true
+readme.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The host-side database relay for boatramp compute: guests reach a shared managed Postgres/MySQL server through it, each connection authorised by the guest's source identity and its project's tenancy, then spliced end to end (authentication stays between client and server)."
+
+[dependencies]
+tokio = { workspace = true, features = [
+  "net",
+  "io-util",
+  "sync",
+  "time",
+  "rt",
+  "macros",
+] }
+socket2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "io-util",
+  "time",
+] }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,189 @@
+//! The policy the node pushes to the relay: who may reach which shared server, where to listen,
+//! and how fresh the decision has to be.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
+
+use serde::{Deserialize, Serialize};
+
+/// The project name the node uses for its own operator one-shots (export/import clients): they
+/// may reach every shared server, as the operator, never a tenant's identity check.
+pub const OPERATOR_PROJECT: &str = "@operator";
+
+/// The database engine behind a relay port (decides how the first bytes are inspected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// Postgres: the client speaks first (startup packet).
+    Postgres,
+    /// MySQL: the server speaks first (greeting), then the client's handshake response.
+    Mysql,
+}
+
+/// The login identities a tenant may present on its server: the Postgres startup `database` /
+/// `user`, the MySQL handshake `user`. An empty set allows any value (no check).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tenant {
+    /// Allowed database names.
+    #[serde(default)]
+    pub databases: BTreeSet<String>,
+    /// Allowed user names.
+    #[serde(default)]
+    pub users: BTreeSet<String>,
+}
+
+/// One shared server, reached on one relay port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Server {
+    /// The server workload (for metrics and the audit log).
+    pub name: String,
+    /// Its engine.
+    pub engine: Engine,
+    /// Its live endpoints (`address:port` the relay dials, in order).
+    pub upstream: Vec<SocketAddr>,
+    /// The projects allowed to reach it, with the identities each may log in as.
+    pub tenants: BTreeMap<String, Tenant>,
+}
+
+/// Where the relay accepts guests: an address (with every server's relay port), optionally bound
+/// to one interface so a connection is accepted only when it arrived on that interface.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Listener {
+    /// The interface the listener is bound to (`SO_BINDTODEVICE`), when set.
+    pub device: Option<String>,
+    /// The local address.
+    pub addr: IpAddr,
+}
+
+/// A guest the relay recognises by source address (and the interface it arrived on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    /// Its address.
+    pub ip: IpAddr,
+    /// The interface its connections arrive on; `None` matches any.
+    pub device: Option<String>,
+    /// Its project.
+    pub project: String,
+    /// Its workload.
+    pub workload: String,
+    /// Its replica.
+    pub replica: u32,
+}
+
+/// The whole picture, replaced atomically on every push.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    /// Monotonic per node process (diagnostics only).
+    pub generation: u64,
+    /// A policy older than this many seconds (no push since) accepts nothing new.
+    pub lease_secs: u64,
+    /// Whether the isolation that makes source addresses trustworthy is in force; while false,
+    /// nothing new is accepted.
+    pub isolation_in_force: bool,
+    /// Where to accept.
+    pub listeners: Vec<Listener>,
+    /// Relay port → the server behind it.
+    pub servers: BTreeMap<u16, Server>,
+    /// The guests recognised by source address.
+    pub guests: Vec<Guest>,
+    /// The most concurrent sessions one project may hold to one server (0 ⇒ unlimited).
+    pub max_sessions_per_tenant: u32,
+}
+
+/// Who a connection is, as the relay identified it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Identity {
+    /// The project.
+    pub project: String,
+    /// The workload.
+    pub workload: String,
+    /// The replica.
+    pub replica: u32,
+}
+
+impl Policy {
+    /// The guest behind `ip` arriving on `device` (a device-bound guest matches only its device).
+    pub fn identify(&self, device: Option<&str>, ip: IpAddr) -> Option<Identity> {
+        let ip = canonical(ip);
+        self.guests
+            .iter()
+            .find(|g| {
+                canonical(g.ip) == ip
+                    && g.device
+                        .as_deref()
+                        .is_none_or(|d| device.is_some_and(|got| got == d))
+            })
+            .map(|g| Identity {
+                project: g.project.clone(),
+                workload: g.workload.clone(),
+                replica: g.replica,
+            })
+    }
+
+    /// Whether `project` may still reach the server on `port` (revocation check).
+    pub fn allows(&self, port: u16, project: &str) -> bool {
+        self.servers
+            .get(&port)
+            .is_some_and(|s| s.tenants.contains_key(project))
+    }
+}
+
+/// An IPv4-mapped IPv6 address as its IPv4 form (a dual-stack listener reports those).
+pub fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guest(ip: &str, device: Option<&str>, project: &str) -> Guest {
+        Guest {
+            ip: ip.parse().unwrap(),
+            device: device.map(str::to_string),
+            project: project.into(),
+            workload: "web".into(),
+            replica: 0,
+        }
+    }
+
+    #[test]
+    fn a_guest_is_identified_by_address_and_its_interface() {
+        let p = Policy {
+            guests: vec![
+                guest("10.0.0.5", None, "acme"),
+                guest("172.18.0.2", Some("boatramp-aaaaaa"), "beta"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            p.identify(None, "10.0.0.5".parse().unwrap())
+                .unwrap()
+                .project,
+            "acme"
+        );
+        // IPv4-mapped form is the same guest.
+        assert_eq!(
+            p.identify(None, "::ffff:10.0.0.5".parse().unwrap())
+                .unwrap()
+                .project,
+            "acme"
+        );
+        assert_eq!(
+            p.identify(Some("boatramp-aaaaaa"), "172.18.0.2".parse().unwrap())
+                .unwrap()
+                .project,
+            "beta"
+        );
+        // The same address arriving on another interface is nobody.
+        assert!(
+            p.identify(Some("boatramp-bbbbbb"), "172.18.0.2".parse().unwrap())
+                .is_none()
+        );
+        assert!(p.identify(None, "172.18.0.2".parse().unwrap()).is_none());
+        assert!(p.identify(None, "10.0.0.6".parse().unwrap()).is_none());
+    }
+}

@@ -57,6 +57,9 @@ members = [
   # cross-platform (only tokio + tracing), so the remote-Docker client does not drag
   # in the native self-jail sandbox's Linux-only tree just to reuse the sink.
   "crates/boatramp-guestlog",
+  # The host-side database relay (`boatramp __db-relay`): compute guests reach a shared managed
+  # database through it, authorised per source identity and tenancy.
+  "crates/boatramp-db-relay",
   "crates/boatramp-docker",
   "crates/boatramp-vz",
   # The Kubernetes compute backend (mailroom #26): managed compute as native k8s
@@ -170,6 +173,7 @@ boatramp-firecracker = { path = "crates/boatramp-firecracker", version = "0.79.0
 boatramp-container = { path = "crates/boatramp-container", version = "0.79.0" }
 # The shared guest-log sink both compute backends forward through (one sink, two backends).
 boatramp-guestlog = { path = "crates/boatramp-guestlog", version = "0.79.0" }
+boatramp-db-relay = { path = "crates/boatramp-db-relay", version = "0.79.0" }
 boatramp-docker = { path = "crates/boatramp-docker", version = "0.79.0" }
 boatramp-vz = { path = "crates/boatramp-vz", version = "0.79.0" }
 boatramp-k8s = { path = "crates/boatramp-k8s", version = "0.79.0" }
@@ -225,6 +229,8 @@ include_dir = "0.7"
 # Async Docker Engine API client for the remote-docker compute backend.
 bollard = "0.17"
 thiserror = "2"
+# Listener options the db relay needs (SO_REUSEPORT handover, SO_BINDTODEVICE, linger).
+socket2 = { version = "0.6", features = ["all"] }
 # Named directly (not just as a transitive of sqlx) so the SQL backends can name
 # `log::LevelFilter` to silence sqlx's statement logging (credential DDL must never
 # be logged). Version-pinned to sqlx's own `log` to keep a single crate in the tree.
