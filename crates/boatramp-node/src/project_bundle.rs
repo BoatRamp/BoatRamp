@@ -738,6 +738,11 @@ pub struct MemberMeta {
     pub size: u64,
     /// Hex SHA-256 of the member bytes — verified as the member streams.
     pub sha256: String,
+    /// For a MySQL binlog delta member: the transactions it carries, counted at capture from
+    /// the freshly decoded binlog. The import's replay must execute exactly this many (`0` for a
+    /// window with no writes). `None` for every other member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transactions: Option<u64>,
 }
 
 /// A streaming v2 bundle writer: writes the MANIFEST up front, then appends members ONE AT A
@@ -854,7 +859,11 @@ impl<W: Write> BundleStreamWriter<W> {
                 actual: hashed,
             });
         }
-        let meta = MemberMeta { size, sha256 };
+        let meta = MemberMeta {
+            size,
+            sha256,
+            transactions: None,
+        };
         let meta_json = serde_json::to_vec(&meta)?;
         append_bytes(
             &mut self.builder,
@@ -2379,6 +2388,7 @@ mod tests {
             let meta = MemberMeta {
                 size: 3,
                 sha256: "00".repeat(32), // deliberately wrong
+                transactions: None,
             };
             append_bytes(
                 &mut b,
@@ -2630,6 +2640,7 @@ mod tests {
             let meta = MemberMeta {
                 size: 3,
                 sha256: "00".repeat(32), // deliberately wrong
+                transactions: None,
             };
             append_bytes(
                 &mut b,
@@ -3131,6 +3142,7 @@ mod tests {
                 let meta = MemberMeta {
                     size: *size,
                     sha256: sha.clone(),
+                    transactions: None,
                 };
                 append_bytes(
                     &mut b,

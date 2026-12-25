@@ -26,6 +26,10 @@ versions.
   `MeshControl` gains `protocol_status`, `pin_protocol` and `compact_protocol`, each with a default
   that reports "not supported".
 
+- **`boatramp-node`:** `project_bundle::MemberMeta` gains `transactions: Option<u64>` (a MySQL
+  binlog delta member's recorded transaction count; absent from the serialized meta of every
+  other member).
+
 - **`boatramp-core`:** `secret_store::SecretError` gains `EmptyValue` and is now
   `#[non_exhaustive]` (match it with a wildcard arm).
 
@@ -365,9 +369,13 @@ versions.
   passes statements to the server and fails the run on a client command. Because a binary-mode
   client silently skips a line that starts with a NUL byte, any input carrying a NUL is refused
   before it runs (a dump or binlog member never contains one). A MySQL binlog delta replay is also
-  checked positively: the member must declare at least one transaction, and the replay session
-  must execute exactly the transactions it declares, so an empty, comment-only or
-  comment-hidden member is refused instead of passing on exit 0.
+  checked positively: the export records the member's transaction count (counted from
+  mysqlbinlog's own decode) in the member's meta, and the replay session must execute exactly that
+  many, read back through a probe framed by a fresh random nonce the member cannot know. A member
+  that applies less than it carried (comment-only, comment-hidden, or one that swallows the probe
+  and prints a count of its own) is refused instead of passing on exit 0; a quiet window (no
+  writes) records and replays zero. A binlog delta exported before 0.79 records no count and is
+  refused with a request to re-export.
 
 - **Two `(project, workload)` pairs could share a container identity.** Replica ids join names with
   `-`, so crafted names collided, sharing the cgroup, interface and hostname (one tenant's stop or

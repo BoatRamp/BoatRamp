@@ -1810,7 +1810,7 @@ enum StageJob {
     /// already produced at plan time (an incremental DELTA export of a managed mysql db with
     /// `delta_capture`). Replayed onto the restored base inside the atomic shadow (see
     /// `restore_mysql_true_delta_in_chain`).
-    MysqlBinlogDelta { bytes: Vec<u8> },
+    MysqlBinlogDelta { bytes: Vec<u8>, transactions: u64 },
     /// A libsql/SQLite **changeset** delta member (`libsql/<project>/<site>/default.changeset`) — the
     /// framed SQLite changeset (session diff of the base snapshot vs the current DB), already
     /// produced at plan time (a DELTA export of a capture-eligible libsql site). Replayed onto the
@@ -4099,7 +4099,7 @@ impl NodeProjectExport {
             StageJob::KvDelta { bytes }
             | StageJob::BlobTombstone { bytes }
             | StageJob::PgWalDelta { bytes }
-            | StageJob::MysqlBinlogDelta { bytes }
+            | StageJob::MysqlBinlogDelta { bytes, .. }
             | StageJob::LibsqlChangeset { bytes } => {
                 // A delta member whose bytes were computed + encoded at plan time (the KV
                 // upserts+tombstones / the blob tombstone key list / the drained + framed
@@ -4923,7 +4923,7 @@ impl NodeProjectExport {
                 && db_from_pg_member(&spec.path)
                     .and_then(|d| self.databases.get(d))
                     .is_some_and(Self::pg_capture_eligible);
-            let digest = if capture_base_mysql {
+            let mut digest = if capture_base_mysql {
                 let db = db_from_mysql_member(&spec.path).expect("mysql member path");
                 let cfg = self.databases.get(db).expect("capture-eligible db").clone();
                 self.produce_mysql_capture_base(project, dir, idx, db, &cfg, &stage_dir)
@@ -4951,6 +4951,9 @@ impl NodeProjectExport {
                     }
                 }
             };
+            if let Some(StageJob::MysqlBinlogDelta { transactions, .. }) = jobs.get(&spec.path) {
+                digest.transactions = Some(*transactions);
+            }
             let meta_bytes = serde_json::to_vec(&digest)
                 .map_err(|e| Perr::Other(format!("encode member meta: {e}")))?;
             write_atomic(&meta, &meta_bytes).await?;
@@ -5254,6 +5257,9 @@ impl NodeProjectExport {
                     };
                     if let Some((bytes, cursor)) = binlog_member {
                         any_mysql_true_delta = true;
+                        // Counted HERE, from mysqlbinlog's own fresh decode (trusted), and recorded
+                        // in the member's meta: the import must execute exactly this many.
+                        let transactions = mysql_member_transactions(&bytes);
                         let db = db.expect("binlog_member implies a parsed db");
                         ordered.push((
                             MemberSpec::sidecar(
@@ -5262,7 +5268,10 @@ impl NodeProjectExport {
                                 None,
                             )
                             .with_sql_cursor(cursor),
-                            StageJob::MysqlBinlogDelta { bytes },
+                            StageJob::MysqlBinlogDelta {
+                                bytes,
+                                transactions,
+                            },
                         ));
                         let _ = full_jobs.remove(&spec.path);
                     } else {
@@ -9768,7 +9777,28 @@ impl NodeProjectExport {
                     )));
                 }
                 let member = tokio::fs::read(&member_path).await.map_err(other)?;
-                if let Err(e) = self.mysql_replay_binlog(&plan, &member, stage_dir).await {
+                // The transactions recorded at capture (the member's meta, which the chain
+                // validation has already checked against the member's size + SHA-256).
+                let expected = match self.read_member_meta(dir, *idx).await {
+                    Ok(meta) => meta.transactions,
+                    Err(e) => {
+                        self.mysql_drop_shadow(&plan, stage_dir).await;
+                        return Err(e);
+                    }
+                };
+                let Some(expected) = expected else {
+                    self.mysql_drop_shadow(&plan, stage_dir).await;
+                    return Err(Perr::Other(format!(
+                        "mysql true-delta restore REFUSED: binlog delta member {} records no \
+                         transaction count (exported by a release before 0.79); its replay cannot \
+                         be verified — re-export the chain, or export a full bundle",
+                        member_path.display()
+                    )));
+                };
+                if let Err(e) = self
+                    .mysql_replay_binlog(&plan, &member, expected, stage_dir)
+                    .await
+                {
                     self.mysql_drop_shadow(&plan, stage_dir).await;
                     return Err(e);
                 }
@@ -9905,6 +9935,7 @@ impl NodeProjectExport {
         &self,
         plan: &MysqlShadowPlan,
         member: &[u8],
+        expected: u64,
         stage_dir: &Path,
     ) -> Result<(), Perr> {
         let apply = plan.apply_conn();
@@ -9913,22 +9944,21 @@ impl NodeProjectExport {
         // sink so a refusal is diagnosable (run_ephemeral drops stderr on a non-zero exit).
         let inv = mysql_shadow_invocation(&apply, &plan.shadow_db);
         let merged = merge_stderr_argv(&inv.argv);
-        // POSITIVE CHECK: the member declares its transactions (one `COMMIT` line each, as
-        // mysqlbinlog decodes them); the replay must execute exactly that many. A member that
-        // applies nothing — empty, comments only, a versioned comment the server skips — fails
-        // instead of passing on exit 0. The count is read back in the SAME session from a trailer
-        // boatramp appends after the member (the last such line: a member cannot print it later).
-        let expected = mysql_member_transactions(member);
-        if expected == 0 {
+        // POSITIVE CHECK: the replay must execute exactly the transactions recorded at capture
+        // (`expected`, from the member's meta). The count is read back in the SAME session by a
+        // probe boatramp appends after the member, framed by a fresh random nonce the member
+        // cannot know: a member that swallows the probe (an unterminated comment), or prints a
+        // fake count of its own, leaves no correctly framed count and is refused.
+        let nonce = random_token();
+        if member.windows(nonce.len()).any(|w| w == nonce.as_bytes()) {
             return Err(Perr::Other(format!(
-                "mysql binlog delta for shadow {:?} carries no transaction: an empty or \
-                 comment-only member applies nothing (refused)",
+                "mysql binlog delta for shadow {:?} carries the replay probe's nonce (refused)",
                 plan.shadow_db
             )));
         }
         let member_path = stage_dir.join(format!("mysqlreplay-{}.sql", shadow_suffix()));
         let mut input = member.to_vec();
-        input.extend_from_slice(MYSQL_REPLAY_COMMIT_PROBE.as_bytes());
+        input.extend_from_slice(mysql_replay_probe(&nonce).as_bytes());
         tokio::fs::write(&member_path, &input)
             .await
             .map_err(other)?;
@@ -9947,11 +9977,12 @@ impl NodeProjectExport {
                 diag.trim()
             )));
         }
-        match executed_commits(&diag) {
+        match executed_commits(&diag, &nonce) {
             Some(n) if n == expected => Ok(()),
             got => Err(Perr::Other(format!(
-                "mysql binlog delta replay into shadow {:?} executed {} of the member's {expected} \
-                 transaction(s): refused (the member does not apply what it declares)",
+                "mysql binlog delta replay into shadow {:?} executed {} of the {expected} \
+                 transaction(s) recorded at export: refused (the member does not apply what it \
+                 carried)",
                 plan.shadow_db,
                 got.map_or_else(|| "an unknown number".to_string(), |n| n.to_string())
             ))),
@@ -9959,11 +9990,18 @@ impl NodeProjectExport {
     }
 }
 
-/// The trailer appended after a binlog delta member: the session's commit count, printed last.
-const MYSQL_REPLAY_COMMIT_PROBE: &str = "\nSHOW SESSION STATUS LIKE 'Com_commit';\n";
+/// The probe appended after a binlog delta member: the session's commit count, between two
+/// selects of `nonce` (fresh per replay).
+fn mysql_replay_probe(nonce: &str) -> String {
+    format!(
+        "\nSELECT '{nonce}' AS boatramp_probe;\nSHOW SESSION STATUS LIKE 'Com_commit';\n\
+         SELECT '{nonce}' AS boatramp_probe;\n"
+    )
+}
 
-/// The transactions a decoded binlog member declares: its `COMMIT` lines (mysqlbinlog decodes
-/// each transaction's end as `COMMIT/*!*/;` at the start of a line).
+/// The transactions a binlog member carries, counted AT CAPTURE from mysqlbinlog's own decode
+/// (each transaction ends in a `COMMIT/*!*/;` line). Never applied to an imported member: the
+/// import trusts only the count recorded in the member's meta.
 fn mysql_member_transactions(member: &[u8]) -> u64 {
     member
         .split(|b| *b == b'\n')
@@ -9971,13 +10009,22 @@ fn mysql_member_transactions(member: &[u8]) -> u64 {
         .count() as u64
 }
 
-/// The `Com_commit` value of the LAST `Com_commit\t<n>` line in the replay's output.
-fn executed_commits(output: &str) -> Option<u64> {
-    output
-        .lines()
-        .filter_map(|l| l.trim_end().strip_prefix("Com_commit\t"))
-        .next_back()
-        .and_then(|n| n.trim().parse().ok())
+/// The session's `Com_commit` as printed by [`mysql_replay_probe`]: the output must carry the
+/// nonce on exactly two lines, with exactly one `Com_commit\t<n>` line between them.
+fn executed_commits(output: &str, nonce: &str) -> Option<u64> {
+    let lines: Vec<&str> = output.lines().map(str::trim_end).collect();
+    let at: Vec<usize> = (0..lines.len()).filter(|i| lines[*i] == nonce).collect();
+    if at.len() != 2 || output.matches(nonce).count() != 2 {
+        return None;
+    }
+    let counts: Vec<&str> = lines[at[0] + 1..at[1]]
+        .iter()
+        .filter_map(|l| l.strip_prefix("Com_commit\t"))
+        .collect();
+    match counts.as_slice() {
+        [n] => n.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 // ===========================================================================================
@@ -10431,6 +10478,7 @@ async fn write_member_from_file(
     Ok(project_bundle::MemberMeta {
         size,
         sha256: hex::encode(hasher.finalize()),
+        transactions: None,
     })
 }
 
@@ -10475,6 +10523,7 @@ async fn write_member_from_producer(
     Ok(project_bundle::MemberMeta {
         size,
         sha256: hex::encode(hasher.finalize()),
+        transactions: None,
     })
 }
 
@@ -11350,17 +11399,35 @@ mod tests {
             mysql_member_transactions(b"/*!99999 INSERT INTO t VALUES (1) */;\n"),
             0
         );
-        assert_eq!(
-            executed_commits("Variable_name\tValue\nCom_commit\t2\n"),
-            Some(2)
+        let n = "5f0c2a9e8b7d4c3a1f6e9d8c7b6a5f4e";
+        let ok = format!(
+            "boatramp_probe\n{n}\nVariable_name\tValue\nCom_commit\t2\nboatramp_probe\n{n}\n"
         );
-        // The LAST line wins: a member printing a fake count earlier cannot pass for the trailer.
+        assert_eq!(executed_commits(&ok, n), Some(2));
+        // A quiet window: zero is a real count.
+        let zero = ok.replace("Com_commit\t2", "Com_commit\t0");
+        assert_eq!(executed_commits(&zero, n), Some(0));
+        // A member's own fake count, without the nonce frame, is never read.
+        assert_eq!(executed_commits("Com_commit\t2\n", n), None);
         assert_eq!(
-            executed_commits("Com_commit\t7\nVariable_name\tValue\nCom_commit\t0\n"),
-            Some(0)
+            executed_commits(&format!("Com_commit\t9\n{ok}"), n),
+            Some(2),
+            "only the count inside the nonce frame counts"
         );
-        assert_eq!(executed_commits("ERROR 1064 at line 1"), None);
-        assert!(MYSQL_REPLAY_COMMIT_PROBE.starts_with('\n'));
+        // The probe swallowed (an unterminated comment): no frame, no count.
+        assert_eq!(executed_commits("boatramp_probe\n", n), None);
+        // Half a frame, a frame with two counts, or the nonce seen a third time: refused.
+        assert_eq!(executed_commits(&format!("{n}\nCom_commit\t2\n"), n), None);
+        assert_eq!(
+            executed_commits(
+                &ok.replace("Com_commit\t2\n", "Com_commit\t2\nCom_commit\t2\n"),
+                n
+            ),
+            None
+        );
+        assert_eq!(executed_commits(&format!("x{n}\n{ok}"), n), None);
+        let probe = mysql_replay_probe(n);
+        assert!(probe.starts_with('\n') && probe.matches(n).count() == 2);
     }
 
     #[test]

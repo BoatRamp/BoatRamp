@@ -146,6 +146,13 @@ container in another project gets a DSN it cannot reach, on both backends. Use
 `tenant: single` for a compute-bound managed database outside `default`; cross-project reach is
 planned through a node-side relay in a later release.
 
+### MySQL binlog delta exports from 0.78 cannot be imported
+
+0.79 verifies a MySQL binlog delta on import against the transaction count its export recorded.
+A delta exported by 0.78 records none, so importing a chain that contains one is refused with a
+request to re-export. Full exports and base dumps from 0.78 still import. After upgrading, take
+a fresh base export before the next delta.
+
 ## Upgrading 0.77.x → 0.78.x
 
 0.78 needs no store migration. It does tighten several checks, so some configs,

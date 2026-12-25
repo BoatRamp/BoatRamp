@@ -12299,6 +12299,7 @@ async fn project_export_pg_true_delta_roundtrip_live() {
         let meta = project_bundle::MemberMeta {
             size: crafted.len() as u64,
             sha256: hex::encode(Sha256::digest(&crafted)),
+            transactions: None,
         };
         std::fs::write(
             evil_dir.join(format!("m{pgwal_idx:05}.meta")),
@@ -12986,7 +12987,8 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
     // Build a fresh evil-copy of d1 whose binlog member is overwritten with `bytes` (+ fixed meta so
     // it passes the SHA integrity check and reaches the replay).
     let d1_dir = resumable.join("d1");
-    let make_evil = |name: &str, bytes: &[u8]| {
+    // `transactions`: the count the crafted member's meta records (what the replay must execute).
+    let make_evil = |name: &str, bytes: &[u8], transactions: u64| {
         use sha2::{Digest, Sha256};
         let evil_dir = resumable.join(name);
         let _ = std::fs::remove_dir_all(&evil_dir);
@@ -13001,6 +13003,7 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
         let meta = project_bundle::MemberMeta {
             size: bytes.len() as u64,
             sha256: hex::encode(Sha256::digest(bytes)),
+            transactions: Some(transactions),
         };
         std::fs::write(
             evil_dir.join(format!("m{bin_idx:05}.meta")),
@@ -13020,6 +13023,7 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
     make_evil(
         "evil_garbage",
         b"\x00\x01\x02 not valid binlog SQL at all; )(*&^ DROP TABLE victim; \xff\xfe",
+        1,
     );
     let garbage_res = drv
         .import_resumable("default", "evil_garbage", evil_opts())
@@ -13041,7 +13045,7 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
          DROP TABLE `{live_db}`.victim;\n\
          COMMIT/*!*/;\n"
     );
-    make_evil("evil_wellformed", evil_sql.as_bytes());
+    make_evil("evil_wellformed", evil_sql.as_bytes(), 1);
     let wf_res = drv
         .import_resumable("default", "evil_wellformed", evil_opts())
         .await;
@@ -13058,6 +13062,7 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
     make_evil(
         "evil_comment_only",
         b"/* an exported delta, honest */\n-- nothing here\n/*!99999 INSERT INTO t VALUES (5,'x') */;\n",
+        1,
     );
     let comment_res = drv
         .import_resumable("default", "evil_comment_only", evil_opts())
@@ -13069,13 +13074,29 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
     make_evil(
         "evil_hidden_commit",
         b"/*!99999 BEGIN;\nINSERT INTO t VALUES (6,'y');\nCOMMIT/*!*/; */;\n",
+        1,
     );
     let hidden_res = drv
         .import_resumable("default", "evil_hidden_commit", evil_opts())
         .await;
     assert!(
         hidden_res.is_err(),
-        "a member declaring a transaction it does not execute MUST be refused; got: {hidden_res:?}"
+        "a member that does not execute its recorded transaction MUST be refused; got: {hidden_res:?}"
+    );
+    // --- CRAFTED #4 (SPOOFED COUNT): the member prints a fake commit count of its own, then opens
+    //     a comment that swallows the probe boatramp appends — `mysql` exits 0 and applies nothing.
+    //     Only a count framed by the replay's fresh nonce is read, so it is refused. ---
+    make_evil(
+        "evil_spoofed_count",
+        b"SELECT 'Com_commit', 2;\nCOMMIT/*!*/;\nCOMMIT/*!*/;\n/*\n",
+        2,
+    );
+    let spoof_res = drv
+        .import_resumable("default", "evil_spoofed_count", evil_opts())
+        .await;
+    assert!(
+        spoof_res.is_err(),
+        "a member that swallows the probe and prints its own count MUST be refused; got: {spoof_res:?}"
     );
 
     // After EVERY refused evil import: `t` is still the sentinel (NO swap — distinguishes no-swap
@@ -13238,6 +13259,76 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
         &format!("DROP DATABASE IF EXISTS `{delta_shadow}`;"),
     )
     .await;
+
+    // ===== QUIET WINDOW: a delta over a window with no writes to the app database imports (the
+    // replay executes exactly the count recorded at export; before, a member without COMMIT lines
+    // was refused). =====
+    drv.export_resumable("default", &full, "base_quiet")
+        .await
+        .expect("quiet-window base export");
+    let quiet = ExportOptions {
+        scope: boatramp_core::project_export::BundleScope::Full,
+        managed_restore: boatramp_core::project_export::ManagedRestore::ShadowSwap,
+        include_identity: false,
+        transport_key: None,
+        delta: Some(DeltaRequest {
+            mode: DeltaMode::Incremental,
+            base_reference: "base_quiet".to_string(),
+        }),
+    };
+    drv.export_resumable("default", &quiet, "d_quiet")
+        .await
+        .expect("quiet-window delta export");
+    let q_manifest: project_bundle::StreamManifest =
+        serde_json::from_slice(&std::fs::read(resumable.join("d_quiet").join("MANIFEST")).unwrap())
+            .unwrap();
+    assert_eq!(
+        q_manifest.delta.as_ref().unwrap().sql_strategy,
+        SqlDeltaKind::MysqlBinlogReplay,
+        "the quiet window is still a binlog delta"
+    );
+    let q_idx = q_manifest
+        .members
+        .iter()
+        .position(|m| m.kind == MemberKind::MysqlBinlogDelta)
+        .expect("a binlog delta member");
+    let q_meta: project_bundle::MemberMeta = serde_json::from_slice(
+        &std::fs::read(resumable.join("d_quiet").join(format!("m{q_idx:05}.meta"))).unwrap(),
+    )
+    .unwrap();
+    // A quiet window for the app database still carries the empty BEGIN/COMMIT wrappers
+    // mysqlbinlog keeps for other databases' transactions (and a closing COMMIT of its own); the
+    // count records exactly what the replay will execute, zero included.
+    assert!(
+        q_meta.transactions.is_some(),
+        "a quiet window records its (possibly zero) transaction count: {:?}",
+        q_meta.transactions
+    );
+    drv.import_resumable("default", "d_quiet", evil_opts())
+        .await
+        .expect("a quiet-window delta imports");
+    let (_c, quiet_rows) = mysql_run(
+        backend.as_ref(),
+        image,
+        &admin,
+        Some(&live_db),
+        "SELECT CONCAT(id, ':', v) FROM t ORDER BY id;",
+    )
+    .await;
+    assert_eq!(
+        quiet_rows, "1:alpha\n2:beta2\n4:delta",
+        "a quiet-window import leaves the data as it was"
+    );
+    // And the recorded count is the one the real d1 member carries (3 transactions).
+    let d1_meta: project_bundle::MemberMeta = serde_json::from_slice(
+        &std::fs::read(resumable.join("d1").join(format!("m{bin_idx:05}.meta"))).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        d1_meta.transactions.is_some_and(|n| n >= 1),
+        "the real delta records its transactions: {:?}",
+        d1_meta.transactions
+    );
 
     // ===== SWAP-SAFETY (fix 2, data-preservation): drive the restore to a swap where the shadow is
     // EMPTY while live is non-empty — the swap MUST abort, leaving live INTACT. Reach that state via
@@ -13945,6 +14036,7 @@ async fn project_export_pg_true_delta_chain_live() {
         let meta = project_bundle::MemberMeta {
             size: crafted.len() as u64,
             sha256: hex::encode(Sha256::digest(&crafted)),
+            transactions: None,
         };
         std::fs::write(
             evil_dir.join(format!("m{pgwal_idx:05}.meta")),
@@ -14325,6 +14417,7 @@ async fn project_export_mysql_true_delta_chain_live() {
         let meta = project_bundle::MemberMeta {
             size: evil_sql.len() as u64,
             sha256: hex::encode(Sha256::digest(evil_sql.as_bytes())),
+            transactions: Some(1), // reaches the server, where the grants deny it
         };
         std::fs::write(
             evil_dir.join(format!("m{bin_idx:05}.meta")),
