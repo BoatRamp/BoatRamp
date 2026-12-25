@@ -7,47 +7,104 @@ versions.
 
 ## [Unreleased]
 
-### Breaking changes (public library crates and the guest WIT)
+A minor release. It debuts the first-party handler SDKs (`boatramp-sdk` for Rust,
+`@boatramp/sdk` for TypeScript, and the `boatramp-sdk-build` codegen helper), makes on-demand TLS
+production-ready (renewal, restarts, first handshakes, fair issuance budgets), adds compute
+readiness probes, isolates projects from each other on the native compute bridge and on Docker
+hosts, and introduces a cluster wire protocol. No store migration is needed. Read the upgrade notes
+below, **Breaking changes (operators)**, and the
+[0.78.x → 0.79.x upgrade notes](docs/src/how-to/upgrade-boatramp.md#upgrading-078x--079x) before
+you roll. Coming from 0.77.x, read the 0.78.1 notes too: 0.78 refuses unknown config keys, so run
+the new binary's `boatramp config check --config <path>` against every node's config first.
 
-- **`boatramp-sdk`:** `SqlError` gains `Unsupported`.
+### Upgrade notes
+
+- **Clusters: the wire protocol flips to `1` once every node runs 0.79, and a 0.78 node can then
+  no longer join or be rolled back to without a drain.** A rolling upgrade is safe: the cluster
+  stays on protocol `0` (conditional writes take the older, non-atomic path, logged once per node)
+  until the last node advertises protocol 1. The leader then raises it within seconds, and
+  `boatramp cluster status` shows `protocol: active 1`. From then on a 0.78 joiner is refused with
+  `409` (its token is not spent), and a node rolled back to 0.78 stops at startup with a log-decode
+  error (it applies nothing wrongly). **To downgrade after the raise:**
+  1. Run `boatramp cluster protocol pin 0` against the leader.
+  2. Run `boatramp cluster protocol compact` against each node until it reports `ready`.
+  3. Roll the nodes back one at a time.
+
+  See [The cluster wire protocol](docs/src/how-to/deploy-cluster.md#the-cluster-wire-protocol).
+- **Tenancy is stricter under `multi-tenant`.** Native compute guests of different projects can no
+  longer reach each other by IP; publish a cross-project service through a gateway route. Docker
+  under `multi-tenant` refuses a launch while boatramp's inter-network guard cannot be installed:
+  give the node `nft` and `CAP_NET_ADMIN` on a local docker host, or set
+  `compute.docker_network_guard = "remote-acknowledged"` for a daemon whose bridges this host
+  cannot see. A new workload whose replica ids would collide with another's is refused (`409`).
+- **A `tenant: shared` managed database is reachable from compute containers only in the `default`
+  project.** Use `tenant: single` for a compute-bound managed database elsewhere; handlers in any
+  project are unaffected. Cross-project reach from containers is planned through a node-side relay.
+- **`require_auth` is opt-in.** Managed Postgres DSNs handed to compute containers are unchanged
+  unless a `sql` binding sets `require_auth: true`, because several drivers reject the
+  `require_auth` parameter (the compute guide lists which enforce, ignore or reject it). The managed
+  servers already accept only SCRAM on network connections.
+- **`apply` resolves a site's `path` / `build.output` against the manifest's directory, with no
+  implicit `.`.** A site that relied on `apply` publishing the working directory must set `path`.
+  `apply` keeps the `gateway`, `gateway_caps` and `domains` a manifest's `config` leaves unset;
+  clear them explicitly (`domains: ()`, `gateway: None`). Its token now needs read as well as
+  write on the site config.
+- **Rename any operator trigger whose id starts with `decl-`** before upgrading: the prefix is
+  reserved for deploy-managed (declared) triggers.
+- **Roles are issuer-bound.** Under multi-issuer `issuer_trust`, a bare `role(x)` no longer
+  matches; an app must name the issuers it accepts roles from (`role_issuers`).
+- **A SQL-writing `wasi:http` handler answers only after its commit**, so a failed commit is now a
+  `500` instead of a success the client cannot rely on (see **Fixed**).
+- **Library users:** `reconcile::ApplySite` gains `config_keys`; `raft::WriteOp` gains `Txn` and
+  `WriteOp::MeshAdmit` gains `protocol`; `reconcile::ControlPlane` gains two required methods;
+  `KvStore` gains the defaulted `write_batch_if` (override it for an atomic conditional batch). See
+  **Breaking changes (public library crates and the guest WIT)**.
+- **Guests:** the published WIT is `boatramp:handlers@0.17.0` (additive) and names
+  `wasi:io@0.2.10`; already-deployed guests keep working unchanged.
+
+### Breaking changes (public library crates and the guest WIT)
 
 - **`boatramp-cluster`:** the replicated `raft::WriteOp` gains `Txn { guards, ops }` (a conditional
   transaction; match it in an exhaustive `match`). `WriteOp::MeshAdmit` gains a `protocol` field
   (the joiner's protocol; `0` for none), `WriteResponse` gains `ProtocolRefused`, and
-  `AdmitOutcome` gains `ProtocolTooOld`. New: `raft::ProtocolView`, `ProtocolObserver`,
-  `gated_client_write`, `RaiseRequest` (with `probed`), `protocol::ProtocolProber` (with `HttpProtocolProber` and
-  `OverlayProtocolProber`), `overlay::serve_mesh_gated`, and `with_protocol_view` on the HTTP and
-  overlay forwarders. `node::ClusterNode::admit` takes a trailing
+  `AdmitOutcome` gains `ProtocolTooOld`. `node::ClusterNode::admit` takes a trailing
   `joiner_protocol: u32` (pass `raft::PROTOCOL` for a current joiner), and `BootstrapError` gains
-  `ProtocolTooOld`.
+  `ProtocolTooOld`. New: `raft::ProtocolView`, `ProtocolObserver`, `gated_client_write`,
+  `RaiseRequest` (with `probed`), `protocol::ProtocolProber` (with `HttpProtocolProber` and
+  `OverlayProtocolProber`), `overlay::serve_mesh_gated`, and `with_protocol_view` on the HTTP and
+  overlay forwarders.
 
 - **`boatramp-server`:** `MeshControl::admit` takes a trailing `joiner_protocol: u32`, and
   `JoinOutcome` gains `ProtocolTooOld(String)` (the join route answers it with `409`).
   `MeshControl` gains `protocol_status`, `pin_protocol` and `compact_protocol`, each with a default
   that reports "not supported".
 
-- **`boatramp-core`:** `secret_store::SecretError` gains `EmptyValue` and is now
-  `#[non_exhaustive]` (match it with a wildcard arm).
+- **`boatramp-node`:** `reconcile::ControlPlane` gains the required `get_site_config` (the stored
+  config and its `ETag`) and `put_site_config_if_match` (a conditional write), so `apply` keeps
+  what a manifest's `config` doesn't mention without racing a concurrent change.
+  `reconcile::ApplySite` gains `config_keys` (the `config` keys a manifest wrote, filled by the
+  parser), and `preserve_unset_site_config` takes them. `reconcile::ReconcileError` gains
+  `SiteNeedsContent` (a site that declares `routing`, or a `build` without `output`, but no `path`).
+  `config::ComputeConfig` gains `docker_network_guard`, and `config::OnDemandTlsConfig` gains
+  `handshake_wait_secs`, `renew_check_interval_secs`, `unauthorized_grace_secs`,
+  `max_names_per_zone` and `unserved_expiry_secs` (a struct literal needs them, or
+  `..Default::default()`).
 
-- **`boatramp-core`:** `compute::reconcile_once` takes a trailing
-  `prober: Option<&dyn ReadinessProber>` (pass `None` to keep the old behaviour; a workload that
-  declares a readiness probe is then never marked ready by it), and `ReconcileReport` gains
-  `awaiting_readiness`. A `ReadinessProber` answers `Option<bool>` (`None`: no verdict yet, keep the
-  stored readiness) and must answer promptly — the reconcile pass is serial across tenants.
+- **`boatramp-core`:**
+  - `compute::reconcile_once` takes a trailing `prober: Option<&dyn ReadinessProber>` (pass `None`
+    to keep the old behaviour; a workload that declares a readiness probe is then never marked
+    ready by it), and `ReconcileReport` gains `awaiting_readiness`. A `ReadinessProber` answers
+    `Option<bool>` (`None`: no verdict yet, keep the stored readiness) and must answer promptly —
+    the reconcile pass is serial across tenants.
+  - `DeployError` gains `PreconditionFailed` (HTTP 412).
+  - `secret_store::SecretError` gains `EmptyValue`, and `pgoutput::ReplayError` gains `NulByte`;
+    both are now `#[non_exhaustive]` (match them with a wildcard arm).
+  - `KvStore` gains `write_batch_if(guards, ops)` and `atomic_batch_if()`. Both are defaulted, so
+    existing implementors keep compiling, but the default is best-effort (single-writer only), like
+    the default `compare_and_swap`: a store that can do it atomically should override both.
 
-- **`boatramp-node`:** `reconcile::ControlPlane` gains the required `get_site_config` (the
-  stored config and its `ETag`) and `put_site_config_if_match` (a conditional write), so `apply`
-  keeps what a manifest's `config` doesn't mention without racing a concurrent change.
-
-- **`boatramp-core`:** `DeployError` gains `PreconditionFailed` (HTTP 412).
-
-- **`boatramp-node`:** `reconcile::ApplySite` gains `config_keys` (the `config` keys a manifest
-  wrote, filled by the parser) and `preserve_unset_site_config` takes them.
-
-- **`boatramp-node`:** `reconcile::ReconcileError` gains `SiteNeedsContent` (a site that declares
-  `routing` or a `build` but no content directory).
-
-- **`boatramp-core`:** `pgoutput::ReplayError` gains `NulByte` and is now `#[non_exhaustive]`.
+- **`boatramp-types`:** `function::FunctionConfig` gains `trigger_grants` (a struct literal needs
+  it, or `..Default::default()`).
 
 - **Guest WIT:** `boatramp:handlers` `0.17.0` adds `tenancy.current-principal-issuer()`. The change
   is append-only: already-deployed guests keep working, and a guest that imports it requires a
@@ -61,22 +118,33 @@ versions.
 ### Breaking changes (operators)
 
 - **Clusters: once every node runs 0.79, the cluster switches to wire protocol 1, and from then on
-  a 0.78 node can't join or be rolled back to without a drain.** The leader raises the protocol
-  within seconds of the last node advertising it, and `boatramp cluster status` shows
-  `protocol: active 1`. After that, a 0.78 joiner is refused with `409`, and its token is not
-  spent. A node rolled back to 0.78 stops at startup with a log-decode error; it does not apply
-  anything wrongly. **To downgrade:**
-  1. Run `boatramp cluster protocol pin 0` against the leader.
-  2. Run `boatramp cluster protocol compact` against each node until it reports `ready`.
-  3. Roll the nodes back one at a time.
-
-  See the upgrade guide and
+  a 0.78 node can't join or be rolled back to without a drain.** A 0.78 joiner is refused with
+  `409` (its token is not spent); a node rolled back to 0.78 stops at startup with a log-decode
+  error. The downgrade drain (`cluster protocol pin 0`, then `cluster protocol compact` on each
+  node until `ready`, then roll back one node at a time) is in the **Upgrade notes** above and
   [The cluster wire protocol](docs/src/how-to/deploy-cluster.md#the-cluster-wire-protocol).
 
 - **`apply`: a site's `path` / `build.output` resolve against the manifest file's directory, and
   there is no implicit `.`.** Run from the manifest's directory, a site that sets `path` behaves
   as before. A site that relied on the implicit `.` now publishes nothing (only its `config` is
   applied): set `path` explicitly. A site build now runs in the manifest's directory.
+
+- **`apply` keeps the `gateway`, `gateway_caps` and `domains` a manifest's `config` leaves unset**
+  instead of wiping them; clearing one now takes an explicit `domains: ()` / `gateway: None`. It
+  reads the site config before writing it, so its token needs read as well as write (see
+  **Fixed**).
+
+- **Roles are issuer-bound.** With `verify_caller`, the host now sends the verified issuer-trust
+  verdict alongside the verified claims, in the reserved header
+  `x-boatramp-verified-issuer-trust`.
+  - A bare `role(x)` is honoured only under single-issuer trust.
+  - With multi-issuer trust, the app must name the issuers it accepts roles from
+    (`role_issuers`).
+  - Async-lane personas carry their sealed issuer, which guests read with
+    `tenancy.current-principal-issuer()`.
+
+- **A function webhook whose secret resolves to an empty value is refused at deploy (`400`)**, and
+  an empty project secret can no longer be set (see **Security**).
 
 - **The `decl-` trigger-id prefix is reserved for deploy-managed (declared) triggers.** An
   operator `PUT` or `DELETE` of a trigger whose id starts with `decl-` (`function trigger add` /
@@ -123,75 +191,8 @@ versions.
 
 ### Added
 
-- **Cluster wire protocol** (generic gate for replicated operations older binaries can't decode):
-  - Each node records the protocol its binary supports. The leader asks every member and every
-    trusted node **live**, over the mesh, before raising the active protocol. A node that doesn't
-    answer counts as `0`, so a node rolled back to 0.78 can't be raised past by its stale record.
-  - The raise is replicated, carrying each node's live answer: its apply requires a live answer
-    AND a record of at least the target for every named member and every trusted node, under the
-    ceiling and above the current protocol, at its place in the log. A node that answers below its
-    record has the stale record dropped.
-  - The protocol never goes down on its own.
-  - Writers use a newer operation only when the active protocol allows it. Otherwise they fall
-    back (logged once).
-  - The leader refuses to append an operation newer than its applied protocol (over HTTP, over the
-    overlay mesh, and for its own writes), and the writer falls back. Before deciding, it catches
-    its own apply up to the read index, so a newly elected leader sees a committed pin.
-  - A joiner below the active protocol is refused before its token is spent, and again when its
-    `MeshAdmit` is applied (the entry carries the joiner's protocol, and records it).
-  - A revoked learner is removed from the membership.
-  - Visibility and control: `boatramp cluster status` shows the active protocol and the nodes
-    holding it back; `boatramp cluster protocol show|pin|unpin|compact` and
-    `GET|POST /api/cluster/protocol` (+ `/compact`) cover the downgrade drain.
-  - Protocol 1 adds `Txn`: a guarded batch applied as one Raft entry, so
-    `RaftKv::write_batch_if` is atomic cluster-wide once the protocol is raised.
-  - Tested on real 3-node clusters:
-    - racing writers commit exactly one batch;
-    - a mixed-version cluster replicates only entries a 0.78 replica decodes, then flips after
-      the rolling upgrade;
-    - a rolled-back node holds the protocol down;
-    - an old joiner racing a raise never sees a `Txn`;
-    - a `Txn` after a pin is refused before it is appended;
-    - the drain leaves no undecodable entry in any log.
-- **`KvStore::write_batch_if(guards, ops)`** (library, additive): a conditional batch that
-  applies `ops` all-or-nothing only if every `Guard` (a key and its expected value, or absent)
-  still holds, returning `false` and writing nothing otherwise. `atomic_batch_if()` reports whether
-  a backend does it as one atomic step. `MemoryKv` does it under its lock; SlateDB under an
-  exclusive lock that every other write in the process now takes shared, so no plain write can
-  land on a guarded key between the check and the commit; SQLite, Postgres and MySQL in one
-  transaction, with each guard decided by the same value-predicate statement `compare_and_swap`
-  uses (Postgres/MySQL lock guards in key order, so overlapping batches can't deadlock).
-  `CachedKv`, `CheckpointKv` and the default-scope wrapper forward it. The default
-  implementation is best-effort (single-writer only), like the default `compare_and_swap`; the
-  method is defaulted, so existing implementors keep compiling.
-- **`require_auth: true` on a compute `sql` binding** (opt-in): every managed Postgres DSN it
-  gets (`url_env`, `migration_url_env`, `{{sql.dsn}}`, `{{sql.migration_dsn}}`) ends in
-  `?require_auth=scram-sha-256`, so a client that enforces it refuses a server that cannot prove
-  it knows the password. Off by default because several drivers reject the parameter; the compute
-  guide lists which enforce it (libpq 16+, pgx, postgres.js), ignore it (sqlx, node-postgres,
-  pgjdbc) or reject it (tokio-postgres, libpq 15 and older, asyncpg, lib/pq). The managed servers
-  already accept only SCRAM on network connections; the node-side relay planned for the next
-  release protects every client against impersonation. Also `compute.docker_network_guard`
-  (`BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD`), the `boatramp_docker_network_guard_active{state}`
-  gauge, and the `boatramp_isolation_*` metrics on `/api/metrics` (apply failures, grant revocations,
-  re-applies after a wipe, bridge conntrack missing).
-
-- **`boatramp gateway upstream add --compute <workload>`** declares a compute-backed upstream (the
-  gateway routes to the workload's live replicas) without hand-editing the site config.
-  `gateway ls` shows it as `compute:<workload>`.
-
-- **`boatramp-core`:** `ComputeBackend::sync_isolation` (default no-op), `IsolationView`,
-  `compute_instance_stem`, `EPHEMERAL_TARGET_ENV`, `DeployStore::check_imported_compute_workloads`
-  and `STEM_INDEX_PREFIX`. `boatramp-types` gains `stable_b36_digest` (SHA-256 based),
-  `legacy_stable_b36_digest` / `legacy_clamp_identifier` and `compute::isolation_metrics`;
-  `ComputeBinding` gains `require_auth` (`with_require_auth`, `requires_auth`), and
-  `compute::nft_generation`. `boatramp-docker` gains `with_network_guard_required` and
-  `NETWORK_GUARD_TABLE`, `with_network_guard_mode` and `DockerNetworkGuard`.
-  `boatramp-firecracker` gains `probe_bridge_conntrack`, `IsolationFabric::with_bridge_conntrack`,
-  `stamp_generation` and `generation_of`. `boatramp-types`
-  gains `stable_b36_digest`, `clamp_identifier` and `gateway::active_health_path_ok`.
-
-- **Handler SDKs (P1): `boatramp-sdk` (Rust) and `@boatramp/sdk` (TypeScript).**
+- **First-party handler SDKs: `boatramp-sdk` (Rust) and `@boatramp/sdk` (TypeScript).** Both are
+  published for the first time (crates.io and npm), version-locked to boatramp.
   - Handlers register themselves through `#[handler(route = "…")]` / `handler(…)`, and one component
     can serve many routes with method dispatch.
   - `caller = required` and `authorize = "role(x)"` checks run before the handler body.
@@ -203,15 +204,19 @@ versions.
   - Server-sent events (SSE) and an off-host test harness are included.
   - `boatramp function build` runs the SDK pipeline. It checks that every handler is registered,
     derives the component's `requires` from what the code actually uses and stamps it into the
-    component. Both deploy paths (site route and top-level function) refuse a component whose
-    `requires` the host lacks, and so do rollback and alias.
+    component. The host's `requires` admission (every deploy path, rollback and alias, since 0.78.1)
+    then refuses a component that needs a feature the host lacks.
   - The Rust and TypeScript builders produce the same query arena, and the host's real compiler
     turns it into golden SQL for SQLite, Postgres and MySQL. That chain is gated.
+  - A MySQL engine refusal is its own error kind (Rust `SqlError::Unsupported`, TypeScript
+    `SqlError` kind `"unsupported"`), with a message naming the fix. Two `orm` queries are refused
+    on MySQL: `returning(…)`, and a tenant-scoped upsert the host cannot prove single-tenant. The
+    host still sends these through the existing WIT `syntax` variant (the WIT is append-only).
   - Examples: `sql-counter`, `sql-named`, `orders` and their `-js` twins. See *Write handlers with the
     SDK*.
 
-- **Handler SDKs (P2–P4): every native capability, Connect serving and GraphQL subgraphs.** Both
-  SDKs now wrap the whole `boatramp:handlers` surface — `migrate`, `kv`, `blob`, `messaging`
+- **The SDKs cover every native capability, Connect serving and GraphQL subgraphs.** Both
+  SDKs wrap the whole `boatramp:handlers` surface — `migrate`, `kv`, `blob`, `messaging`
   (publish + consumers), `http` / `http.dynamic`, `email`, `invoke`, `graphql`, `run`, `session`,
   `tcp`, `dns`, tenant `secrets`, `sealed_state`, `capability`, `blob_upload`, `admin`, `egress`,
   `tenancy` and `target_context` — with typed errors that keep every host case and secret types
@@ -283,14 +288,6 @@ versions.
   renewal sweep runs, and `unauthorized_grace_secs` (default 86400) how long a name must stay
   unauthorized before the sweep deletes its stored certificate (see **Fixed**). All three have
   `BOATRAMP_ON_DEMAND_TLS_*` env parity.
-- **`boatramp-server`: `SniPrepare` and `ReloadableTls::with_sni_prepare`.** An async hook the TLS
-  accept loop runs for a connection's SNI after reading its `ClientHello` and before the certificate
-  is chosen (skipped for an `acme-tls/1` validation), so a certificate that needs I/O to become
-  servable can be ready for that handshake. The on-demand engine is its first user.
-- **`boatramp-core`: `CertStore::delete`**, with a no-op default (so existing implementors still
-  compile); `KvCertStore` removes the record. Also `DeployStore::host_issuance_authorization` (the
-  issuance check with lookup errors surfaced instead of folded into "not authorized") and
-  `DeployStore::update_replica_state_if` (a compare-and-swap update of one replica's record).
 
 - **Compute readiness probes (`readiness` on a compute spec).** A replica receives gateway traffic
   only once it is ready, and requests that arrive while it starts are **held** instead of answered
@@ -307,33 +304,99 @@ versions.
   `--readiness-interval-secs`, `--readiness-timeout-secs` and `--readiness-success-threshold`. The
   field is additive and absent from the spec's content hash when unset.
 
+- **`boatramp gateway upstream add --compute <workload>`** declares a compute-backed upstream (the
+  gateway routes to the workload's live replicas) without hand-editing the site config.
+  `gateway ls` shows it as `compute:<workload>`.
+
+- **`require_auth: true` on a compute `sql` binding** (opt-in): every managed Postgres DSN it
+  gets (`url_env`, `migration_url_env`, `{{sql.dsn}}`, `{{sql.migration_dsn}}`) ends in
+  `?require_auth=scram-sha-256`, so a client that enforces it refuses a server that cannot prove
+  it knows the password. Off by default because several drivers reject the parameter; the compute
+  guide lists which enforce it (libpq 16+, pgx, postgres.js), ignore it (sqlx, node-postgres,
+  pgjdbc) or reject it (tokio-postgres, libpq 15 and older, asyncpg, lib/pq). The managed servers
+  already accept only SCRAM on network connections; the node-side relay planned for the next
+  release protects every client against impersonation.
+
+- **`compute.docker_network_guard`** (`BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD`): `auto` (the
+  default) installs the Docker inter-network guard and, under `multi-tenant`, refuses launches
+  while it cannot be installed; `remote-acknowledged` lets launches proceed on a daemon whose
+  bridges this host cannot see (see **Security**). New metrics on `/api/metrics`: the
+  `boatramp_docker_network_guard_active{state}` gauge and the `boatramp_isolation_*` family (apply
+  failures, grant revocations, re-applies after a wipe, bridge conntrack missing).
+
+- **Cluster wire protocol** (generic gate for replicated operations older binaries can't decode):
+  - Each node records the protocol its binary supports. The leader asks every member and every
+    trusted node **live**, over the mesh, before raising the active protocol. A node that doesn't
+    answer counts as `0`, so a node rolled back to 0.78 can't be raised past by its stale record.
+  - The raise is replicated, carrying each node's live answer: its apply requires a live answer
+    AND a record of at least the target for every named member and every trusted node, under the
+    ceiling and above the current protocol, at its place in the log. A node that answers below its
+    record has the stale record dropped.
+  - The protocol never goes down on its own.
+  - Writers use a newer operation only when the active protocol allows it. Otherwise they fall
+    back (logged once).
+  - The leader refuses to append an operation newer than its applied protocol (over HTTP, over the
+    overlay mesh, and for its own writes), and the writer falls back. Before deciding, it catches
+    its own apply up to the read index, so a newly elected leader sees a committed pin.
+  - A joiner below the active protocol is refused before its token is spent, and again when its
+    `MeshAdmit` is applied (the entry carries the joiner's protocol, and records it).
+  - A revoked learner is removed from the membership.
+  - Visibility and control: `boatramp cluster status` shows the active protocol and the nodes
+    holding it back; `boatramp cluster protocol show|pin|unpin|compact` and
+    `GET|POST /api/cluster/protocol` (+ `/compact`) cover the downgrade drain.
+  - Protocol 1 adds `Txn`: a guarded batch applied as one Raft entry, so
+    `RaftKv::write_batch_if` is atomic cluster-wide once the protocol is raised.
+  - Tested on real 3-node clusters:
+    - racing writers commit exactly one batch;
+    - a mixed-version cluster replicates only entries a 0.78 replica decodes, then flips after
+      the rolling upgrade;
+    - a rolled-back node holds the protocol down;
+    - an old joiner racing a raise never sees a `Txn`;
+    - a `Txn` after a pin is refused before it is appended;
+    - the drain leaves no undecodable entry in any log.
+
+- **`KvStore::write_batch_if(guards, ops)`** (library, additive): a conditional batch that
+  applies `ops` all-or-nothing only if every `Guard` (a key and its expected value, or absent)
+  still holds, returning `false` and writing nothing otherwise. `atomic_batch_if()` reports whether
+  a backend does it as one atomic step. `MemoryKv` does it under its lock; SlateDB under an
+  exclusive lock that every other write in the process now takes shared, so no plain write can
+  land on a guarded key between the check and the commit; SQLite, Postgres and MySQL in one
+  transaction, with each guard decided by the same value-predicate statement `compare_and_swap`
+  uses (Postgres/MySQL lock guards in key order, so overlapping batches can't deadlock).
+  `CachedKv`, `CheckpointKv` and the default-scope wrapper forward it. The default
+  implementation is best-effort (single-writer only), like the default `compare_and_swap`; the
+  method is defaulted, so existing implementors keep compiling.
+
+- **Library additions for isolation and digests.** `boatramp-core`:
+  `ComputeBackend::sync_isolation` (default no-op), `IsolationView`, `compute_instance_stem`,
+  `EPHEMERAL_TARGET_ENV`, `DeployStore::check_imported_compute_workloads` and `STEM_INDEX_PREFIX`. `boatramp-types` gains `stable_b36_digest` (SHA-256 based),
+  `legacy_stable_b36_digest` / `legacy_clamp_identifier` and `compute::isolation_metrics`;
+  `ComputeBinding` gains `require_auth` (`with_require_auth`, `requires_auth`), and
+  `compute::nft_generation`. `boatramp-docker` gains `with_network_guard_required` and
+  `NETWORK_GUARD_TABLE`, `with_network_guard_mode` and `DockerNetworkGuard`.
+  `boatramp-firecracker` gains `probe_bridge_conntrack`, `IsolationFabric::with_bridge_conntrack`,
+  `stamp_generation` and `generation_of`. `boatramp-types` also gains `clamp_identifier` and
+  `gateway::active_health_path_ok`.
+
+- **`boatramp-server`: `SniPrepare` and `ReloadableTls::with_sni_prepare`.** An async hook the TLS
+  accept loop runs for a connection's SNI after reading its `ClientHello` and before the certificate
+  is chosen (skipped for an `acme-tls/1` validation), so a certificate that needs I/O to become
+  servable can be ready for that handshake. The on-demand engine is its first user.
+
+- **`boatramp-core`: `CertStore::delete`**, with a no-op default (so existing implementors still
+  compile); `KvCertStore` removes the record. Also `DeployStore::host_issuance_authorization` (the
+  issuance check with lookup errors surfaced instead of folded into "not authorized") and
+  `DeployStore::update_replica_state_if` (a compare-and-swap update of one replica's record).
+
 ### Changed
 
 - **`function init --lang rust|js` scaffolds an SDK project** (`boatramp-sdk` / `@boatramp/sdk`
-  at the CLI's version, two routes, an off-host test) instead of a raw `wasi:http` component with
-  a copied WIT tree. `--sdk-path <checkout>` builds against a boatramp checkout's SDK. The Python
-  template is unchanged. The round-trip gates now deploy and serve both templates.
+  at the CLI's version, two routes; the Rust template also has an off-host test) instead of a raw
+  `wasi:http` component with a copied WIT tree. `--sdk-path <checkout>` builds against a boatramp
+  checkout's SDK. The Python template is unchanged. The round-trip gates now deploy and serve both templates.
 
 - **`boatramp-overlay-client`'s published description says "client library", not "SDK"** ("SDK"
   in boatramp now means the handler SDK). No code change.
-
-- **Roles are issuer-bound.** With `verify_caller`, the host now sends the verified issuer-trust
-  verdict alongside the verified claims, in the new reserved header
-  `x-boatramp-verified-issuer-trust`.
-  - A bare `role(x)` is honoured only under single-issuer trust.
-  - With multi-issuer trust, the app must name the issuers it accepts roles from
-    (`role_issuers`).
-  - Async-lane personas carry their sealed issuer, which guests read with
-    `tenancy.current-principal-issuer()`.
-
-- **The SDKs report a MySQL engine refusal as its own error kind:** Rust `SqlError::Unsupported`,
-  TypeScript `SqlError` with kind `"unsupported"`. Two `orm` queries are refused on MySQL, and the
-  message names the fix:
-  - `returning(…)`;
-  - a tenant-scoped upsert the host cannot prove single-tenant.
-
-  The host still sends these through the existing WIT `syntax` variant (the WIT is append-only),
-  and a host-side golden test pins the message shape.
 
 ### Security
 
@@ -369,8 +432,8 @@ versions.
 
 - **A crafted WAL delta could reach psql's backslash commands.** The true-delta replay feeds
   rendered statements to `psql`, whose line reader stops at a NUL byte, so a NUL could end a quoted
-  literal early. A decoded name or value carrying a NUL is now refused (the import falls back to a
-  full dump).
+  literal early. A decoded name or value carrying a NUL now fails the import before `psql` runs
+  (the shadow is dropped; nothing reaches the live database).
 
 - **The native internal DNS never forwards a name under the internal domain.** A name under
   `compute.dns_domain` that is none of its forms is refused locally instead of being sent upstream,
@@ -470,12 +533,13 @@ versions.
   manifest replaced the stored site config wholesale, so a gateway set with `boatramp gateway
   apply` (and the gateway caps, and the primary domain) vanished on the next `apply` whose
   `config` didn't repeat them. `apply` now keeps the `gateway`, `gateway_caps` and `domains` a
-  manifest's `config` leaves unset; what it sets still wins, and `gateway: {}` clears a gateway
-  explicitly. A field the manifest's `config` writes replaces the stored one even when empty
-  (`domains: ()` detaches every domain, `gateway: None` removes the gateway), and `apply` warns
-  when it keeps stored domains the manifest doesn't write. `apply` now reads the site config first, so its token needs read as well as write,
-  and writes it back conditionally (see the `If-Match` entry).
-  `boatramp-node` gains `ControlPlane::get_site_config` and `reconcile::preserve_unset_site_config`.
+  manifest's `config` leaves unset; what it sets still wins. A field the manifest's `config` writes
+  replaces the stored one even when empty (`domains: ()` detaches every domain, `gateway: None`
+  removes the gateway, `gateway_caps: ()` lifts the caps), and `apply` warns when it keeps stored
+  domains the manifest doesn't write. `apply` now reads the site config first, so its token needs
+  read as well as write, and writes it back conditionally (see the `If-Match` entry).
+  `boatramp-node` gains `ControlPlane::get_site_config` and
+  `reconcile::preserve_unset_site_config`.
 
 - **`apply` no longer publishes the directory it happens to run in.** A site's `path` (and
   `build.output`) resolved against the CLI's working directory, and a site with neither defaulted
@@ -494,25 +558,6 @@ versions.
   deployment (no files, handlers or project gateway), so its routes forward — `/` included. A site
   with neither a deployment nor gateway routes is still a `404`, and redirects, access rules,
   transport and security headers apply as before.
-
-- **One tenant can no longer exhaust the node's on-demand TLS budget.** A DNS-verified zone covers
-  its whole subtree, so a tenant with one verified zone could request certificates for unbounded
-  names, spend the node-wide hourly CA budget (which a budget refusal then negative-cached for every
-  legitimate name), and starve renewals of everyone's certificates. Now:
-  - one project may use at most a quarter of `rate_limit_per_hour`, separately for first issuance
-    and renewals, with a tenth reserved per project even when the rest is spent;
-  - at most `max_names_per_zone` (new key, default 100) distinct names under one DNS-verified zone
-    get certificates, which is logged once per zone, counted on
-    `boatramp_ondemand_refusals_total{reason="zone_cap"}` and shown by `boatramp domain ls`
-    (via the new `GET /api/sites/{site}/domain-ondemand`);
-  - a budget refusal no longer negative-caches the name: it rests for 45 s instead (a waiting first
-    handshake returns at once), and the reserved per-project floors share a ceiling of their own, so
-    the node-wide total is at most twice `rate_limit_per_hour`;
-  - the renewal sweep renews the soonest-expiring certificates first;
-  - a name not served for `unserved_expiry_secs` (new key, default 30 days) is no longer renewed.
-
-  Both keys have `BOATRAMP_ON_DEMAND_TLS_*` env parity. `boatramp-core` gains
-  `DeployStore::host_issuance_authority` / `IssuanceAuthority` and `cert::ondemand_zone_usage`.
 
 - **An orphaned topic no longer floods the log.** The scheduler logged a WARN on every maintenance pass
   (about twice a second) while a topic held claimable messages and no consumer covered it, so one
@@ -564,10 +609,12 @@ versions.
   set or a `[serve.cert_sources]` entry serves, and deletes from the shared store only a certificate
   it issued itself and that is still the stored one (its marker carries the certificate's
   fingerprint); one it found already stored is renewed, and only disowned once unauthorized.
+
 - **A restart no longer fails the first handshake for every on-demand domain.** The in-memory
   certificate cache started empty, so each name's first connection after a restart failed while its
   stored certificate was reloaded. `serve` now loads every stored, still-authorized on-demand
   certificate before the edge accepts connections.
+
 - **On-demand issuance with the default TLS-ALPN-01 challenge works.** The edge advertised the
   `acme-tls/1` protocol only when a control-plane domain used TLS-ALPN-01, so rustls refused the CA's
   validation handshake for every on-demand name and issuance failed. The edge now advertises it
@@ -576,9 +623,30 @@ versions.
   could have been served on it). A handshake offering `acme-tls/1` alongside other protocols is not
   a validation (RFC 8737) and is refused. A cluster or Anycast node still refuses TLS-ALPN-01 for on-demand
   (the challenge certificate is node-local); use DNS-01 there.
+
 - **`--tls acme-dns` no longer requires a static `--acme-domain` on a pure on-demand node.** It
   refuses to start only when there is nothing to serve: no `--acme-domain`, on-demand disabled, and no
   `[serve.cert_sources]` (a node served by its cert sources alone also starts now).
+
+- **One tenant can no longer exhaust the node's on-demand TLS budget.** A DNS-verified zone covers
+  its whole subtree, so a tenant with one verified zone could request certificates for unbounded
+  names, spend the node-wide hourly CA budget (which a budget refusal then negative-cached for every
+  legitimate name), and starve renewals of everyone's certificates. Now:
+  - one project may use at most a quarter of `rate_limit_per_hour`, separately for first issuance
+    and renewals, with a tenth reserved per project even when the rest is spent;
+  - at most `max_names_per_zone` (new key, default 100) distinct names under one DNS-verified zone
+    get certificates, which is logged once per zone, counted on
+    `boatramp_ondemand_refusals_total{reason="zone_cap"}` and shown by `boatramp domain ls`
+    (via the new `GET /api/sites/{site}/domain-ondemand`);
+  - a budget refusal no longer negative-caches the name: it rests for 45 s instead (a waiting first
+    handshake returns at once), and the reserved per-project floors share a ceiling of their own, so
+    the node issues at most twice `rate_limit_per_hour` first certificates an hour, and separately
+    at most as many renewals;
+  - the renewal sweep renews the soonest-expiring certificates first;
+  - a name not served for `unserved_expiry_secs` (new key, default 30 days) is no longer renewed.
+
+  Both keys have `BOATRAMP_ON_DEMAND_TLS_*` env parity. `boatramp-core` gains
+  `DeployStore::host_issuance_authority` / `IssuanceAuthority` and `cert::ondemand_zone_usage`.
 
 - **A `wasi:http` handler that writes SQL answers only after its write is committed.** The handler
   produces its response before it returns, and its transaction commits only after it returns, so a
