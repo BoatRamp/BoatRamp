@@ -1471,6 +1471,24 @@ impl HandlerRuntime {
 
         let deadline = tokio::time::Instant::now() + max_conn_duration;
 
+        // Compile (or find warm) the component BEFORE the connect re-entry, outside the per-re-entry
+        // `reentry_timeout`: that deadline bounds guest processing + its writes, and a cold compile —
+        // CPU-bound, and slower under contention — must not close the first connection after a deploy
+        // or restart as a "stuck guest". Bounded by the connection's absolute deadline instead (and
+        // by the engine's compile gate). Refused here, as the re-entry would be, when the listener
+        // posture is off.
+        let prepared = tokio::select! {
+            res = inner.engine.prepare_session_socket(&hash, &wasm, true) => res.map_err(|e| e.to_string()),
+            () = tokio::time::sleep_until(deadline) => {
+                Err("max_conn_duration elapsed while the component compiled".to_string())
+            }
+        };
+        if let Err(e) = prepared {
+            tracing::warn!(%peer, error = %e, "session listener component not ready at connect; closing");
+            state.shutdown().await;
+            return Ok(());
+        }
+
         // Connect-time dispatch (mailroom cap-req 17): invoke the guest ONCE, BEFORE the first
         // inbound read, with an EMPTY `frames: []` batch — the host's "connect" re-entry for a
         // server-speaks-first protocol (IMAP `* OK` / SMTP `220` / POP3 `+OK`). `resumed` is

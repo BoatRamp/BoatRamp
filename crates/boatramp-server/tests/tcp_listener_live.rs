@@ -86,9 +86,31 @@ const COMPONENT: &str = "tcp/handler.wasm";
 /// deployment CONTAINS `component_wasm` at [`COMPONENT`]. A listener is NODE-level config (not a
 /// route), so the deployment only needs to hold the component file — `dispatch_tcp_connection`
 /// resolves it by (project, site, component path). `seq` keeps the temp blob dir unique per scenario.
-async fn live_runtime(component_wasm: &'static [u8], seq: u32) -> (HandlerRuntime, DeployStore) {
-    live_runtime_with_posture(component_wasm, seq, true).await
+async fn live_runtime(
+    component_wasm: &'static [u8],
+    lane: Lane,
+    seq: u32,
+) -> (HandlerRuntime, DeployStore) {
+    live_runtime_with_posture(component_wasm, seq, true, Some(lane)).await
 }
+
+/// Which listener lane a fixture serves, so [`live_runtime`] can compile it into that lane's cache
+/// before the scenario starts.
+#[derive(Clone, Copy)]
+enum Lane {
+    Tcp,
+    #[cfg(feature = "session")]
+    Session,
+}
+
+/// The first response on a connection whose component is NOT yet compiled includes the cold
+/// Cranelift compile, which is CPU-bound and — in an unoptimized test build, with every other test in
+/// the process compiling at once on a shared runner — has no useful fixed upper bound (≈1-2 s
+/// unloaded, past 5 s under contention). The scenarios therefore start from a WARM cache
+/// ([`live_runtime`] compiles first, waiting on the compile itself rather than a guess), so their
+/// short read budgets measure only the behaviour under test; only the dedicated cold-path gates
+/// wait this long, for the compile.
+const COLD_FIRST_RESPONSE: Duration = Duration::from_secs(120);
 
 /// Like [`live_runtime`] but with the `allow_guest_tcp_listener` posture explicitly set — so a test
 /// can prove the engine-level dispatch gate refuses when the posture is OFF (cap-req 08 MEDIUM-1 /
@@ -97,9 +119,13 @@ async fn live_runtime_with_posture(
     component_wasm: &'static [u8],
     seq: u32,
     allow_tcp_listener: bool,
+    // `Some(lane)`: compile the component into that lane's cache before returning (event-driven
+    // readiness — see [`COLD_FIRST_RESPONSE`]); `None`: leave it cold.
+    warm: Option<Lane>,
 ) -> (HandlerRuntime, DeployStore) {
     let kv = Arc::new(MemoryKv::new());
     let dir = std::env::temp_dir().join(format!("br-tcp-live-{}-{seq}", std::process::id()));
+    let warm_hash = sha256_hex(component_wasm);
     let storage = Arc::new(FsStorage::new(dir));
     let deploy = DeployStore::new(storage.clone(), kv.clone());
 
@@ -145,6 +171,18 @@ async fn live_runtime_with_posture(
     let engine = HandlerEngine::new(Limits::default(), 16)
         .unwrap()
         .with_tcp_listener(allow_tcp_listener);
+    match warm {
+        Some(Lane::Tcp) => engine
+            .prepare_tcp_connection(&warm_hash, component_wasm, true)
+            .await
+            .expect("compile the tcp-connection fixture"),
+        #[cfg(feature = "session")]
+        Some(Lane::Session) => engine
+            .prepare_session_socket(&warm_hash, component_wasm, true)
+            .await
+            .expect("compile the session fixture"),
+        None => {}
+    }
     let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, None);
     (runtime, deploy)
 }
@@ -222,7 +260,7 @@ async fn tcp_listener_live_echo_idle_spin_peerdrop_gate(
 ) {
     // ---- a. ECHO round-trip ----------------------------------------------------------------------
     {
-        let (runtime, deploy) = live_runtime(echo, 1 + off).await;
+        let (runtime, deploy) = live_runtime(echo, Lane::Tcp, 1 + off).await;
         let (handle, addr) = bind_and_serve(
             runtime,
             deploy,
@@ -248,7 +286,7 @@ async fn tcp_listener_live_echo_idle_spin_peerdrop_gate(
 
     // ---- b. IDLE-timeout teardown ----------------------------------------------------------------
     {
-        let (runtime, deploy) = live_runtime(echo, 2 + off).await;
+        let (runtime, deploy) = live_runtime(echo, Lane::Tcp, 2 + off).await;
         // Short idle (500ms); long max so idle is unambiguously the cause.
         let (handle, addr) = bind_and_serve(
             runtime,
@@ -280,7 +318,7 @@ async fn tcp_listener_live_echo_idle_spin_peerdrop_gate(
 
     // ---- c. MAX-DURATION teardown of the SPIN guest (THE HIGH-FIX PROOF) --------------------------
     {
-        let (runtime, deploy) = live_runtime(TCP_SPIN, 3 + off).await;
+        let (runtime, deploy) = live_runtime(TCP_SPIN, Lane::Tcp, 3 + off).await;
         // Long idle (won't fire); short max-duration (1s). The spin guest never yields on its own —
         // only the conn-lane epoch-yield lets the watchdog preempt it at ~max_conn_duration.
         let (handle, addr) = bind_and_serve(
@@ -308,7 +346,7 @@ async fn tcp_listener_live_echo_idle_spin_peerdrop_gate(
 
     // ---- d. PEER-DROP mid-stream -----------------------------------------------------------------
     {
-        let (runtime, deploy) = live_runtime(echo, 4 + off).await;
+        let (runtime, deploy) = live_runtime(echo, Lane::Tcp, 4 + off).await;
         let (handle, addr) = bind_and_serve(
             runtime,
             deploy,
@@ -416,7 +454,7 @@ async fn bind_and_serve_tls(
 async fn tcp_listener_tls_live_terminates_and_refuses_plaintext() {
     // (a) IMPLICIT-TLS echo: the host terminates TLS; the guest echoes the DECRYPTED plaintext.
     {
-        let (runtime, deploy) = live_runtime(TCP_ECHO, 10).await;
+        let (runtime, deploy) = live_runtime(TCP_ECHO, Lane::Tcp, 10).await;
         let (server_cfg, connector) = tls_fixtures();
         let (handle, addr) = bind_and_serve_tls(
             runtime,
@@ -450,7 +488,7 @@ async fn tcp_listener_tls_live_terminates_and_refuses_plaintext() {
     // (b) A PLAINTEXT client to a TLS listener is REFUSED: the handshake fails, the guest is NEVER
     //     dispatched, and no bytes are echoed back (no plaintext fallthrough).
     {
-        let (runtime, deploy) = live_runtime(TCP_ECHO, 11).await;
+        let (runtime, deploy) = live_runtime(TCP_ECHO, Lane::Tcp, 11).await;
         let (server_cfg, _connector) = tls_fixtures();
         let (handle, addr) = bind_and_serve_tls(
             runtime,
@@ -550,7 +588,7 @@ async fn tcp_listener_starttls_live_upgrades_and_refuses_injection() {
 
     // ---- (a) SMTP-shaped full upgrade + pre-upgrade plaintext proof ------------------------------
     {
-        let (runtime, deploy) = live_runtime(TCP_ECHO, 20).await;
+        let (runtime, deploy) = live_runtime(TCP_ECHO, Lane::Tcp, 20).await;
         let (server_cfg, connector) = tls_fixtures();
         let (handle, addr) = bind_and_serve_starttls(
             runtime,
@@ -612,7 +650,7 @@ async fn tcp_listener_starttls_live_upgrades_and_refuses_injection() {
 
     // ---- (a′) IMAP tag-capture upgrade — SAME engine, DIFFERENT config ---------------------------
     {
-        let (runtime, deploy) = live_runtime(TCP_ECHO, 21).await;
+        let (runtime, deploy) = live_runtime(TCP_ECHO, Lane::Tcp, 21).await;
         let (server_cfg, connector) = tls_fixtures();
         let (handle, addr) = bind_and_serve_starttls(
             runtime,
@@ -667,7 +705,7 @@ async fn tcp_listener_starttls_live_upgrades_and_refuses_injection() {
 
     // ---- (c) Injection safety (RFC 3207 §4 / CVE-2011-0411 class) ---------------------------------
     {
-        let (runtime, deploy) = live_runtime(TCP_ECHO, 22).await;
+        let (runtime, deploy) = live_runtime(TCP_ECHO, Lane::Tcp, 22).await;
         let (server_cfg, _connector) = tls_fixtures();
         let (handle, addr) = bind_and_serve_starttls(
             runtime,
@@ -728,7 +766,7 @@ async fn tcp_listener_starttls_live_upgrades_and_refuses_injection() {
 
     // ---- (d) Connect, speak, but never send the trigger ⇒ idle teardown --------------------------
     {
-        let (runtime, deploy) = live_runtime(TCP_ECHO, 23).await;
+        let (runtime, deploy) = live_runtime(TCP_ECHO, Lane::Tcp, 23).await;
         let (server_cfg, _connector) = tls_fixtures();
         let (handle, addr) = bind_and_serve_starttls(
             runtime,
@@ -847,7 +885,7 @@ async fn session_listener_live_reentry_checkpoint_and_instance_release_gate(
         buf
     }
 
-    let (runtime, deploy) = live_runtime(component, 40 + off).await;
+    let (runtime, deploy) = live_runtime(component, Lane::Session, 40 + off).await;
     let base_insts = runtime
         .instance_stats()
         .expect("engine present")
@@ -909,7 +947,8 @@ async fn session_listener_live_reentry_checkpoint_and_instance_release_gate(
     // closed — the guest never runs, so an inbound frame is NOT echoed (belt-and-suspenders behind the
     // bind-site posture gate, matching the connection path).
     {
-        let (runtime_off, deploy_off) = live_runtime_with_posture(component, 41 + off, false).await;
+        let (runtime_off, deploy_off) =
+            live_runtime_with_posture(component, 41 + off, false, None).await;
         let base_off = runtime_off
             .instance_stats()
             .expect("engine present")
@@ -970,7 +1009,7 @@ async fn session_listener_live_reentry_checkpoint_and_instance_release_gate(
 async fn session_listener_live_connect_greeting_before_client_speaks() {
     const GREETING: &[u8] = b"* OK session-greet ready\r\n";
 
-    let (runtime, deploy) = live_runtime(SESSION_GREET, 42).await;
+    let (runtime, deploy) = live_runtime(SESSION_GREET, Lane::Session, 42).await;
     let base_insts = runtime
         .instance_stats()
         .expect("engine present")
@@ -1043,6 +1082,95 @@ async fn session_listener_live_connect_greeting_before_client_speaks() {
     );
 }
 
+/// The FIRST connection to a session listener whose component is not compiled yet (just after a
+/// deploy or a restart) compiles it at connect — and that cold compile is NOT charged to the
+/// per-re-entry processing deadline, which bounds guest work + its writes. Regression gate for the
+/// CI failure where a cold compile under runner contention outran the deadline: the re-entry deadline
+/// here (500 ms) is far above a warm re-entry (milliseconds) but below a cold compile in a test build
+/// (≈1-2 s unloaded), so charging the compile to it would close the connection before the echo. The
+/// client waits [`COLD_FIRST_RESPONSE`] for the first reply, because it includes the compile.
+#[cfg(feature = "session")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_listener_cold_compile_is_not_charged_to_the_reentry_deadline() {
+    let (runtime, deploy) = live_runtime_with_posture(SESSION_ECHO, 43, true, None).await;
+    let (handle, addr) = bind_and_serve_session(
+        runtime.clone(),
+        deploy,
+        Duration::from_millis(500),
+        Duration::from_secs(300),
+    )
+    .await;
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let _ = client.set_nodelay(true);
+    client.write_all(b"hello").await.unwrap();
+    let mut got = vec![0u8; b"echo#1:hello".len()];
+    tokio::time::timeout(COLD_FIRST_RESPONSE, client.read_exact(&mut got))
+        .await
+        .expect("cold session echo did not arrive (the compile took longer than the cold budget)")
+        .expect(
+            "the cold first connection was closed before its echo — was the compile charged to the \
+             re-entry deadline?",
+        );
+    assert_eq!(&got, b"echo#1:hello");
+    drop(client);
+    let (res, _) = await_dispatch(handle, Duration::from_secs(20), "session-cold").await;
+    assert!(
+        res.is_ok(),
+        "cold session connection should end cleanly: {res:?}"
+    );
+    // The timing above is only as sharp as the compile is slow, so also pin WHERE the compile ran:
+    // before the connect re-entry, so every re-entry (connect + the frame) found the component
+    // already compiled — none of them compiled inside its deadline.
+    let session = runtime.instance_stats().expect("engine present").session;
+    assert_eq!(
+        session.instantiations, 2,
+        "the connect re-entry + one frame"
+    );
+    assert_eq!(
+        session.warm_hits, session.instantiations,
+        "every re-entry must find the component compiled (compiled before the connect re-entry, \
+         outside the re-entry deadline): {session:?}"
+    );
+    println!(
+        "SESSION-LISTENER COLD COMPILE OK: the first connection compiled outside the re-entry deadline"
+    );
+}
+
+/// The same property on the tcp-connection lane: a cold compile happens before the connection's idle
+/// clock starts, so even a short `idle_timeout` (500 ms, below a cold compile) never tears the first
+/// connection down before its guest has run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_listener_cold_compile_is_not_charged_to_the_idle_timeout() {
+    let (runtime, deploy) = live_runtime_with_posture(TCP_ECHO, 5, true, None).await;
+    let (handle, addr) = bind_and_serve(
+        runtime,
+        deploy,
+        Duration::from_millis(500),
+        Duration::from_secs(300),
+    )
+    .await;
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let _ = client.set_nodelay(true);
+    let payload = b"cold hello";
+    client.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    tokio::time::timeout(COLD_FIRST_RESPONSE, client.read_exact(&mut got))
+        .await
+        .expect("cold tcp echo did not arrive (the compile took longer than the cold budget)")
+        .expect(
+            "the cold first connection was closed before its echo — was the compile charged to the \
+             idle timeout?",
+        );
+    assert_eq!(&got, payload);
+    client.shutdown().await.unwrap();
+    let (res, _) = await_dispatch(handle, Duration::from_secs(20), "tcp-cold").await;
+    assert!(
+        res.is_ok(),
+        "cold tcp connection should end cleanly: {res:?}"
+    );
+    println!("TCP-LISTENER COLD COMPILE OK: the first connection compiled before its idle clock");
+}
+
 // ===================== cap-req 22: session→connection escalation (promote) =========================
 
 /// Like [`live_runtime`] but with host-mediated `tcp-egress` + private-egress ON (the fake upstreams
@@ -1108,6 +1236,11 @@ async fn live_runtime_egress(
     .with_tcp_egress(true)
     .with_private_egress(true)
     .with_tcp_egress_timeouts(Duration::from_secs(2), Duration::from_secs(10));
+    // Start warm (see [`COLD_FIRST_RESPONSE`]): the promote scenarios time the splice, not the compile.
+    engine
+        .prepare_session_socket(&sha256_hex(component_wasm), component_wasm, true)
+        .await
+        .expect("compile the session fixture");
     let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, None);
     (runtime, deploy)
 }

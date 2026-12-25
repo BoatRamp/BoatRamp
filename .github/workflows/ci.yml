@@ -553,8 +553,9 @@ jobs:
           if [ "$measure_rc" -ne 0 ]; then
             echo "::error::tcp-listener live gate failed during the measurement run (exit $measure_rc)" >&2; exit 1
           fi
-          # 7 = the 5 gates + the Rust-SDK twins of the echo and session-listener gates (P3).
-          grep -qE 'test result: ok\. 7 passed' "$log" \
+          # 9 = the 5 gates + the Rust-SDK twins of the echo and session-listener gates (P3) + the two
+          # cold-compile gates (the first connection compiles outside the idle / re-entry deadlines).
+          grep -qE 'test result: ok\. 9 passed' "$log" \
             || { echo "::error::tcp-listener live gate did not run the expected cases (silent skip or a failure)" >&2; exit 1; }
           for m in 'TCP-LISTENER LIVE OK [raw]' 'TCP-LISTENER LIVE OK [rust-sdk]' 'SESSION-LISTENER LIVE OK [raw]' 'SESSION-LISTENER LIVE OK [rust-sdk]'; do
             grep -qF "$m" "$log" || { echo "::error::tcp-listener live gate never reached its marker: $m" >&2; exit 1; }
@@ -567,6 +568,9 @@ jobs:
             || { echo "::error::tcp-listener live gate never reached its marker: SESSION-LISTENER LIVE OK" >&2; exit 1; }
           grep -qF 'SESSION CONNECT GREETING OK' "$log" \
             || { echo "::error::tcp-listener live gate never reached its marker: SESSION CONNECT GREETING OK" >&2; exit 1; }
+          for m in 'SESSION-LISTENER COLD COMPILE OK' 'TCP-LISTENER COLD COMPILE OK'; do
+            grep -qF "$m" "$log" || { echo "::error::tcp-listener live gate never reached its marker: $m" >&2; exit 1; }
+          done
           echo "tcp-listener live gate: GREEN"
 
       - name: Host health (on failure — infra self-diagnosis)

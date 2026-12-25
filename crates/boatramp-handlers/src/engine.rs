@@ -3823,6 +3823,38 @@ impl HandlerEngine {
         }
     }
 
+    /// Compile (or find warm) a socket-session listener component's pre-instance for `hash` — the
+    /// same posture gate and the same single-flight, compile-gated, off-runtime path
+    /// [`dispatch_session_socket`](Self::dispatch_session_socket) uses — WITHOUT running it. The
+    /// socket-session driver calls this before the connect re-entry, so a cold compile is never
+    /// charged to a re-entry's processing deadline (that deadline bounds guest work and its writes,
+    /// not the compile; under CPU contention a cold compile can take longer than it). Refused, like a
+    /// re-entry, when the inbound-listener posture is off or the listener is not operator-declared.
+    #[cfg(all(feature = "session", feature = "tcp-listener"))]
+    pub async fn prepare_session_socket(
+        &self,
+        hash: &str,
+        wasm: &[u8],
+        listener_declared: bool,
+    ) -> Result<(), HandlerError> {
+        if !tcp_listener_dispatch_decision(self.allow_tcp_listener, listener_declared) {
+            return Err(HandlerError::Internal(
+                "session listener dispatch refused (posture `allow_guest_tcp_listener` is off, or the \
+                 listener is not operator-declared)"
+                    .into(),
+            ));
+        }
+        self.resolve_pre(
+            "session",
+            hash,
+            !wasm.is_empty(),
+            || self.session_lookup(hash),
+            || self.session_pre(hash, wasm),
+        )
+        .await
+        .map(drop)
+    }
+
     /// The session lane's warm-cache HIT check (never compiles). Records the warm hit.
     #[cfg(feature = "session")]
     fn session_lookup(&self, hash: &str) -> Option<session_world::SessionHostPre<HostState>> {
@@ -4120,6 +4152,36 @@ impl HandlerEngine {
             ))),
             Err(trap) => Err(classify(&trap, store.data().oom())),
         }
+    }
+
+    /// Compile (or find warm) a **tcp-connection** listener component's pre-instance for `hash` — the
+    /// same posture gate and the same single-flight, compile-gated, off-runtime path
+    /// [`dispatch_tcp_connection`](Self::dispatch_tcp_connection) uses (which, too, compiles before
+    /// any idle / max-duration clock starts) — WITHOUT running it, so an embedder can warm a
+    /// listener's component ahead of its first connection.
+    #[cfg(feature = "tcp-listener")]
+    pub async fn prepare_tcp_connection(
+        &self,
+        hash: &str,
+        wasm: &[u8],
+        listener_declared: bool,
+    ) -> Result<(), HandlerError> {
+        if !tcp_listener_dispatch_decision(self.allow_tcp_listener, listener_declared) {
+            return Err(HandlerError::Internal(
+                "inbound TCP listener dispatch refused (posture `allow_guest_tcp_listener` is off, \
+                 or the listener is not operator-declared)"
+                    .into(),
+            ));
+        }
+        self.resolve_pre(
+            "tcp-connection",
+            hash,
+            !wasm.is_empty(),
+            || self.tcp_connection_lookup(hash),
+            || self.tcp_connection_pre(hash, wasm),
+        )
+        .await
+        .map(drop)
     }
 
     /// The tcp-connection lane's warm-cache HIT check (never compiles).

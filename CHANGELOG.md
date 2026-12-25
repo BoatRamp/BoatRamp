@@ -785,6 +785,16 @@ the new binary's `boatramp config check --config <path>` against every node's co
 - **`apply --build`'s help says what it does:** it builds, with the project's build command, only
   sites that declare no `build` of their own; a site's own `build` always runs.
 
+- **A session listener's first connection after a deploy or restart is no longer closed while
+  its component compiles.** The socket-session driver compiled the component inside the connect
+  re-entry, so a cold compile slower than the listener's per-re-entry processing deadline (CPU
+  contention makes it slower) closed the connection as a "stuck guest". The component is now
+  compiled before the connect re-entry, bounded by the connection's `max_conn_duration` instead.
+  (The `tcp-connection` lane already compiled before its idle and max-duration clocks start.)
+  `boatramp-handlers` gains `HandlerEngine::prepare_session_socket` and
+  `HandlerEngine::prepare_tcp_connection`, which warm a listener component behind the same posture
+  gate and compile path as a connection.
+
 - **`function rm` no longer leaks a blob trigger's cloud notification pipeline.** Removing a
   function swept its trigger records without retracting the S3→SQS (or other provider) pipeline
   a `blob` trigger had provisioned. Every trigger is now unregistered through the one removal path
