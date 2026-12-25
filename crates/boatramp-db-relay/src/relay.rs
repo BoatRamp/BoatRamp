@@ -2,17 +2,18 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::policy::{Engine, Identity, Policy, Server, Tenant};
+use crate::policy::{Engine, Identity, Policy, Server, Tenant, socket_path};
 use crate::proto::{self, Opening};
 
 /// How long the relay waits for the server's TCP connect and for a client's opening.
@@ -108,6 +109,50 @@ struct Session {
     cancel: Arc<Notify>,
 }
 
+/// Where a connection came from: a source address on a TCP listener, or a project's socket.
+#[derive(Debug, Clone)]
+enum Who {
+    /// A TCP peer, on the listener bound to `device`.
+    Addr {
+        device: Option<String>,
+        peer: SocketAddr,
+    },
+    /// A connection on `project`'s socket at `path`.
+    Socket { project: String, path: PathBuf },
+}
+
+impl Who {
+    fn source(&self) -> String {
+        match self {
+            Self::Addr { peer, .. } => peer.to_string(),
+            Self::Socket { path, .. } => format!("unix:{}", path.display()),
+        }
+    }
+}
+
+/// A client stream the relay can splice and reset.
+trait ClientStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    /// End the connection abruptly (a TCP reset; a Unix socket just closes).
+    fn abort(&self);
+}
+
+impl ClientStream for TcpStream {
+    fn abort(&self) {
+        reset(self);
+    }
+}
+
+impl ClientStream for UnixStream {
+    fn abort(&self) {}
+}
+
+/// A bound Unix socket listener: its task, its stop signal, and the socket file's identity
+/// (device, inode), so only this relay's own file is ever removed.
+struct UnixBound {
+    stop: Arc<Notify>,
+    file: (u64, u64),
+}
+
 /// A listener: the interface it is bound to, its address and port.
 type ListenKey = (Option<String>, IpAddr, u16);
 
@@ -116,6 +161,7 @@ struct State {
     policy: Arc<Policy>,
     pushed_at: Option<Instant>,
     listeners: BTreeMap<ListenKey, (JoinHandle<()>, Arc<Notify>)>,
+    unix: BTreeMap<PathBuf, UnixBound>,
     sessions: BTreeMap<u64, Session>,
     next_id: u64,
     stats: BTreeMap<(String, String), TenantStats>,
@@ -191,6 +237,55 @@ impl Relay {
         if self.draining.load(Ordering::SeqCst) {
             return Ok(());
         }
+        // Unix sockets: one per (project socket directory, server the project may reach).
+        let wanted_unix: BTreeMap<PathBuf, (String, u16)> = policy
+            .sockets
+            .iter()
+            .flat_map(|d| {
+                policy
+                    .servers
+                    .iter()
+                    .filter(|(_, s)| s.tenants.contains_key(&d.project))
+                    .map(move |(port, s)| {
+                        (
+                            socket_path(&d.dir, s.engine, *port),
+                            (d.project.clone(), *port),
+                        )
+                    })
+            })
+            .collect();
+        let stale_unix: Vec<PathBuf> = st
+            .unix
+            .keys()
+            .filter(|p| !wanted_unix.contains_key(*p))
+            .cloned()
+            .collect();
+        for path in stale_unix {
+            if let Some(bound) = st.unix.remove(&path) {
+                bound.stop.notify_one();
+                remove_own_socket(&path, bound.file);
+            }
+        }
+        for (path, (project, port)) in wanted_unix {
+            if st.unix.contains_key(&path) {
+                continue;
+            }
+            match bind_unix(&path) {
+                Ok((listener, file)) => {
+                    let relay = self.clone();
+                    let stop = Arc::new(Notify::new());
+                    let stopped = stop.clone();
+                    let at = path.clone();
+                    tokio::spawn(async move {
+                        relay
+                            .accept_unix(listener, project, at, port, stopped)
+                            .await;
+                    });
+                    st.unix.insert(path, UnixBound { stop, file });
+                }
+                Err(e) => errors.push(format!("listen on {}: {e}", path.display())),
+            }
+        }
         let wanted: Vec<(Option<String>, IpAddr, u16)> = policy
             .listeners
             .iter()
@@ -247,6 +342,10 @@ impl Relay {
     pub fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
         let mut st = self.lock();
+        // The socket files stay: a newer relay has bound its own at the same paths.
+        for (_, bound) in std::mem::take(&mut st.unix) {
+            bound.stop.notify_one();
+        }
         for (_, (_, stop)) in std::mem::take(&mut st.listeners) {
             stop.notify_one();
         }
@@ -260,6 +359,11 @@ impl Relay {
     /// The number of open sessions.
     pub fn sessions(&self) -> usize {
         self.lock().sessions.len()
+    }
+
+    /// The bound Unix sockets, for diagnostics and tests.
+    pub fn listening_sockets(&self) -> Vec<PathBuf> {
+        self.lock().unix.keys().cloned().collect()
     }
 
     /// The bound listeners (address, port, device), for diagnostics and tests.
@@ -290,7 +394,7 @@ impl Relay {
             let relay = self.clone();
             let device = device.clone();
             tokio::spawn(async move {
-                relay.serve(stream, peer, device, port).await;
+                relay.serve(stream, Who::Addr { device, peer }, port).await;
             });
         };
         loop {
@@ -316,11 +420,49 @@ impl Relay {
         }
     }
 
+    async fn accept_unix(
+        self,
+        listener: UnixListener,
+        project: String,
+        path: PathBuf,
+        port: u16,
+        stop: Arc<Notify>,
+    ) {
+        let spawn = |stream: UnixStream| {
+            let relay = self.clone();
+            let who = Who::Socket {
+                project: project.clone(),
+                path: path.clone(),
+            };
+            tokio::spawn(async move {
+                relay.serve(stream, who, port).await;
+            });
+        };
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => spawn(stream),
+                    Err(e) => {
+                        tracing::warn!(%e, path = %path.display(), "db relay: accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                },
+                () = stop.notified() => {
+                    while let Ok(Ok((stream, _))) =
+                        tokio::time::timeout(Duration::from_millis(5), listener.accept()).await
+                    {
+                        spawn(stream);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     /// Decide on a new connection (identity, tenancy, freshness, caps) and register it.
     fn admit(
         &self,
-        device: Option<&str>,
-        peer: SocketAddr,
+        who: &Who,
         port: u16,
     ) -> Result<Admission, (Refusal, Option<Identity>, String)> {
         let mut st = self.lock();
@@ -333,11 +475,28 @@ impl Relay {
         if !fresh_enough {
             return refuse(Refusal::Stale, None);
         }
-        if !policy.isolation_in_force {
-            return refuse(Refusal::Isolation, None);
-        }
-        let Some(identity) = policy.identify(device, peer.ip()) else {
-            return refuse(Refusal::UnknownSource, None);
+        let identity = match who {
+            Who::Addr { device, peer } => {
+                // A source address is trustworthy only while the isolation behind it holds.
+                if !policy.isolation_in_force {
+                    return refuse(Refusal::Isolation, None);
+                }
+                let Some(identity) = policy.identify(device.as_deref(), peer.ip()) else {
+                    return refuse(Refusal::UnknownSource, None);
+                };
+                identity
+            }
+            // The socket's directory is the project's own: the policy must still name it.
+            Who::Socket { project, .. } => {
+                if !policy.sockets.iter().any(|d| d.project == *project) {
+                    return refuse(Refusal::UnknownSource, None);
+                }
+                Identity {
+                    project: project.clone(),
+                    workload: String::new(),
+                    replica: 0,
+                }
+            }
         };
         let Some(server) = policy.servers.get(&port) else {
             return refuse(Refusal::NoServer, Some(identity));
@@ -380,7 +539,7 @@ impl Relay {
         reason: Refusal,
         identity: Option<&Identity>,
         server: &str,
-        peer: SocketAddr,
+        who: &Who,
     ) {
         let project = identity.map_or("?", |i| i.project.as_str()).to_string();
         let mut st = self.lock();
@@ -396,7 +555,7 @@ impl Relay {
                 at: now_secs(),
                 event: "refuse".into(),
                 reason: Some(reason.label().into()),
-                source: peer.to_string(),
+                source: who.source(),
                 project: identity.map(|i| i.project.clone()),
                 workload: identity.map(|i| i.workload.clone()),
                 server: Some(server.to_string()),
@@ -408,31 +567,25 @@ impl Relay {
         self.lock().sessions.remove(&id);
     }
 
-    async fn serve(
-        self,
-        mut client: TcpStream,
-        peer: SocketAddr,
-        device: Option<String>,
-        port: u16,
-    ) {
-        let admission = match self.admit(device.as_deref(), peer, port) {
+    async fn serve<S: ClientStream>(self, mut client: S, who: Who, port: u16) {
+        let admission = match self.admit(&who, port) {
             Ok(a) => a,
             Err((reason, identity, server)) => {
-                self.record_refusal(reason, identity.as_ref(), &server, peer);
-                reset(&client);
+                self.record_refusal(reason, identity.as_ref(), &server, &who);
+                client.abort();
                 return;
             }
         };
         let id = admission.id;
-        let outcome = self.relay_session(&mut client, peer, &admission).await;
+        let outcome = self.relay_session(&mut client, &who, &admission).await;
         if let Err(reason) = outcome {
             self.record_refusal(
                 reason,
                 Some(&admission.identity),
                 &admission.server.name,
-                peer,
+                &who,
             );
-            reset(&client);
+            client.abort();
         }
         self.finish(id);
         let key = (
@@ -445,10 +598,10 @@ impl Relay {
     }
 
     /// Connect the server, check the opening, splice. `Err` is a refusal before the splice.
-    async fn relay_session(
+    async fn relay_session<S: ClientStream>(
         &self,
-        client: &mut TcpStream,
-        peer: SocketAddr,
+        client: &mut S,
+        who: &Who,
         a: &Admission,
     ) -> Result<(), Refusal> {
         let mut upstream = dial(&a.server.upstream).await.ok_or(Refusal::Upstream)?;
@@ -505,7 +658,7 @@ impl Relay {
                     at: now_secs(),
                     event: "accept".into(),
                     reason: None,
-                    source: peer.to_string(),
+                    source: who.source(),
                     project: Some(a.identity.project.clone()),
                     workload: Some(a.identity.workload.clone()),
                     server: Some(a.server.name.clone()),
@@ -517,7 +670,7 @@ impl Relay {
             () = a.cancel.notified() => {
                 // Revoked: reset both ends (never a graceful close the client could mistake for
                 // a server-side shutdown).
-                reset(client);
+                client.abort();
                 reset(&upstream);
                 (0, 0)
             }
@@ -599,6 +752,36 @@ fn bind(device: Option<&str>, addr: SocketAddr) -> std::io::Result<TcpListener> 
     socket.bind(&addr.into())?;
     socket.listen(1024)?;
     TcpListener::from_std(socket.into())
+}
+
+/// A Unix socket listener at `path`, reachable by every uid (the directory is what limits who
+/// can reach it), replacing a stale socket file left there; returns it with the file's identity.
+fn bind_unix(path: &std::path::Path) -> std::io::Result<(UnixListener, (u64, u64))> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "a non-socket file is in the way",
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    let meta = std::fs::metadata(path)?;
+    Ok((listener, (meta.dev(), meta.ino())))
+}
+
+/// Remove the socket file at `path` if it is still the one this relay bound.
+fn remove_own_socket(path: &std::path::Path, file: (u64, u64)) {
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == file) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn server_name(policy: &Policy, port: u16) -> String {

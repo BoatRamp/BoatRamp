@@ -1234,6 +1234,23 @@ directly. A MySQL client that starts TLS hides its login from the relay: the ses
 checked for source and tenancy but not for the user, and is counted in
 `boatramp_db_relay_uninspected_total`.
 
+**Over a Unix socket instead (`transport: unix`).** A binding can reach the relay without any
+network path:
+
+```ron
+bindings: [ ( kind: sql, name: "app", transport: unix ) ]
+```
+
+The workload's container then gets its project's socket directory mounted read-only at
+`/run/boatramp/db`; it holds one socket per shared server the project is a tenant of
+(`.s.PGSQL.<port>` / `.s.MYSQL.<port>`). The injected DSNs point at it (Postgres
+`postgres://user:pass@/db?host=%2Frun%2Fboatramp%2Fdb&port=<port>`, MySQL
+`mysql://user:pass@localhost/db?socket=/run/boatramp/db/.s.MYSQL.<port>`), and `{{sql.socket}}`
+is the socket path for composing your own. A connection on the socket counts as the project's
+(the directory is mounted only into that project's containers, and nothing in it is writable from
+a container); the login is still checked. Container backends with a local daemon only: a microVM,
+or a docker daemon on another host, refuses the launch.
+
 **Fail-closed cases.** If the relay is not running, containers cannot reach the shared server
 (there is no other path). A remote docker daemon, rootless docker or Docker Desktop has bridges
 the node cannot see, so the node runs no relay for it and its containers get no reach.

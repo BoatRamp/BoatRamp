@@ -1322,6 +1322,15 @@ impl NodeProjectExport {
         stdout_path: &Path,
     ) -> Result<i32, Perr> {
         let backend = self.require_backend()?;
+        // Every `mysql` fed input runs with both hardenings (no client commands, no local file
+        // reads): bundle content must never turn the client into a reader of its container.
+        if stdin_path.is_some() && crate::pg_client::mysql_input_unhardened(argv) {
+            return Err(Perr::Other(
+                "refusing to feed input to a mysql client without --binary-mode and \
+                 --local-infile=0"
+                    .into(),
+            ));
+        }
         // A binary-mode `mysql` skips a line starting with a NUL byte (it would hide statements, or
         // make an invalid member a silent success): such input is refused before it runs.
         if let Some(inp) = stdin_path

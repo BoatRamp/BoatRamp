@@ -56,6 +56,8 @@ const SUPERUSER: &str = "app";
 const PROJECT_A: &str = "rlya";
 const PROJECT_B: &str = "rlyb";
 const PROJECT_C: &str = "rlyc";
+/// A tenant reaching the server over its project's Unix socket (`transport: unix`).
+const PROJECT_D: &str = "rlyd";
 const CLIENT: &str = "client";
 const DOMAIN: &str = "boatramp.internal";
 const PORTS: std::ops::RangeInclusive<u16> = 15432..=15440;
@@ -132,6 +134,28 @@ fn client_spec(me: &str) -> ComputeSpec {
 }
 
 /// A workload of project C with no binding (no tenancy): it may only knock on the relay.
+/// A `transport: unix` client: its DSNs name the project's socket, mounted read-only.
+fn unix_client_spec() -> ComputeSpec {
+    let mut env = BTreeMap::new();
+    env.insert("DATABASE_URL".into(), "{{sql.dsn}}".into());
+    env.insert("MIGRATION_URL".into(), "{{sql.migration_dsn}}".into());
+    let script = r#"
+until psql "$MIGRATION_URL" -v ON_ERROR_STOP=1 -qc "CREATE TABLE IF NOT EXISTS probe(who text, v text)"; do sleep 2; done
+until psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qc "INSERT INTO probe VALUES ('rlyd', 'unix-write')"; do sleep 2; done
+if touch /run/boatramp/db/planted 2>/dev/null; then echo rw > /tmp/mount; else echo ro > /tmp/mount; fi
+sleep infinity
+"#;
+    ComputeSpec::builder(RootSource::Image("postgres:16".into()), 1, 128, 0)
+        .entrypoint(vec!["bash".into(), "-c".into(), script.into()])
+        .env(env)
+        .bindings(vec![
+            ComputeBinding::new(BindingKind::Sql)
+                .with_name(BINDING)
+                .with_transport(Some(boatramp_core::compute::SqlTransport::Unix)),
+        ])
+        .build()
+}
+
 fn stranger_spec() -> ComputeSpec {
     ComputeSpec::builder(RootSource::Image("postgres:16".into()), 1, 128, 0)
         .entrypoint(vec!["sleep".into(), "infinity".into()])
@@ -226,10 +250,12 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
     let bin =
         PathBuf::from(std::env::var("BOATRAMP_BIN").expect("BOATRAMP_BIN: the boatramp binary"));
     let (upstream_ip, upstream_queries) = start_fake_upstream();
+    let data_dir = tempfile::tempdir().expect("data dir");
     let docker = Arc::new(
         DockerBackend::connect()
             .expect("connect to the docker daemon")
             .with_network_guard_required(true)
+            .with_data_dir(data_dir.path())
             .with_internal_dns_domain(DOMAIN)
             .with_dns_servers(vec![upstream_ip.clone()]),
     );
@@ -258,7 +284,7 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
     );
     let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
     let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
-    create_projects(&deploy, &[PROJECT_A, PROJECT_B, PROJECT_C]).await;
+    create_projects(&deploy, &[PROJECT_A, PROJECT_B, PROJECT_C, PROJECT_D]).await;
     let databases = BTreeMap::from([(BINDING.to_string(), shared_binding())]);
     auto_register_managed_db_workloads(&deploy, &databases).await;
     let managed_env = ManagedDbEnv::from_config(
@@ -291,6 +317,7 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
             domain: DOMAIN.into(),
             max_sessions_per_tenant: 64,
             lease: Duration::from_secs(20),
+            socket_root: Some(boatramp_core::compute::db_socket_root(data_dir.path())),
         },
     };
     let relay_dir = tempfile::tempdir().expect("relay dir");
@@ -388,6 +415,7 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
         register(&deploy, PROJECT_A, &client_spec(PROJECT_A)).await;
         register(&deploy, PROJECT_B, &client_spec(PROJECT_B)).await;
         register(&deploy, PROJECT_C, &stranger_spec()).await;
+        register(&deploy, PROJECT_D, &unix_client_spec()).await;
         let tenant_db = |p: &str| tenant_db_name(DATABASE, &sanitize_ident(p));
         let ready = |p: &'static str| {
             let deploy = deploy.clone();
@@ -629,6 +657,62 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
                 ));
             }
         }
+        // The one-shot sits on the server's network ALONE (one address, no default bridge), and a
+        // failed one leaves no member behind on that network.
+        {
+            use boatramp_core::compute::ComputeBackend as _;
+            let net = docker.replica_network(&server).await.unwrap_or_default();
+            let mut out = futures::io::Cursor::new(Vec::new());
+            docker
+                .run_ephemeral(
+                    "postgres:16",
+                    &["hostname".to_string(), "-I".to_string()],
+                    &[(boatramp_docker::EPHEMERAL_NETWORK_ENV.to_string(), net.clone())],
+                    None,
+                    &mut out,
+                )
+                .await
+                .map_err(|e| format!("one-shot: {e}"))?;
+            let addrs = String::from_utf8_lossy(out.get_ref()).split_whitespace().count();
+            if addrs != 1 {
+                return Err(format!(
+                    "the one-shot has {addrs} addresses (expected only the server network's): {}",
+                    String::from_utf8_lossy(out.get_ref())
+                ));
+            }
+            let mut out = futures::io::Cursor::new(Vec::new());
+            let code = docker
+                .run_ephemeral(
+                    "postgres:16",
+                    &["false".to_string()],
+                    &[(boatramp_docker::EPHEMERAL_NETWORK_ENV.to_string(), net.clone())],
+                    None,
+                    &mut out,
+                )
+                .await
+                .map_err(|e| format!("one-shot: {e}"))?;
+            if code == 0 {
+                return Err("the failing one-shot exited 0".into());
+            }
+            let mut members = Vec::new();
+            for _ in 0..20 {
+                let o = std::process::Command::new("docker")
+                    .args(["network", "inspect", &net, "--format", "{{range .Containers}}{{.Name}} {{end}}"])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                members = String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                if members.iter().all(|m| !m.starts_with("boatramp-ephemeral-")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            if members.len() != 1 || members.iter().any(|m| m.starts_with("boatramp-ephemeral-")) {
+                return Err(format!("the server network keeps other members after one-shots: {members:?}"));
+            }
+        }
         eprintln!("== an export one-shot reaches the shared server on its own network ==");
         // 6. The shared name never reached the upstream resolver (a control name did).
         let control = "control-probe.boatramp-gate.example";
@@ -727,6 +811,57 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
             return Err("A's session was cut when B's tenancy went".into());
         }
         eprintln!("== a removed tenancy loses its open session within a tick ==");
+        // 8b. The unix-socket tenant wrote its own database over its socket; the socket directory
+        //     is read-only in its container and absent from a tcp tenant's.
+        let mut unix_ok = false;
+        for _ in 0..60 {
+            tick().await;
+            if query(&superuser(&deploy, &su_pw, &tenant_db(PROJECT_D)), "SELECT who, v FROM probe")
+                .await
+                .is_ok_and(|r| r == vec![vec!["rlyd".to_string(), "unix-write".to_string()]])
+            {
+                unix_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !unix_ok {
+            let answer = push().await;
+            eprintln!("relay sockets: {:?}; stats: {:?}; audit: {:?}", answer.listening, answer.stats, answer.audit);
+            if let Some(d) = handle_of(PROJECT_D).await
+                && let Ok(o) = std::process::Command::new("docker")
+                    .args(["logs", "--tail", "20", d.backend_ref.split('@').next().unwrap_or_default()])
+                    .output()
+            {
+                eprintln!(
+                    "rlyd logs:\n{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+            }
+            return Err("the unix-socket tenant never wrote its database".into());
+        }
+        let d = handle_of(PROJECT_D).await.ok_or("no unix client in D")?;
+        let mount = docker
+            .exec(&d, &sh("cat /tmp/mount; printenv DATABASE_URL"), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mount = String::from_utf8_lossy(&mount.stdout).to_string();
+        if !mount.starts_with("ro") || !mount.contains("host=%2Frun%2Fboatramp%2Fdb") {
+            return Err(format!("unix tenant: mount/DSN {mount:?}"));
+        }
+        let peek = docker
+            .exec(&a, &sh("test -e /run/boatramp/db && echo present || echo absent"), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        if String::from_utf8_lossy(&peek.stdout).trim() != "absent" {
+            return Err("a tcp tenant's container has a socket directory".into());
+        }
+        let socket_dir = boatramp_core::compute::db_socket_root(data_dir.path());
+        if !socket_dir.join(PROJECT_D).exists() || socket_dir.join(PROJECT_D).join("planted").exists() {
+            return Err("the unix tenant's socket directory is missing or was written to".into());
+        }
+        eprintln!("== a unix-socket tenant writes its own database over its read-only socket ==");
         // 9. Zero foreign rows.
         for p in [PROJECT_A, PROJECT_B] {
             let rows = query(

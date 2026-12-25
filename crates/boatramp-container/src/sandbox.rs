@@ -21,6 +21,9 @@ pub struct VolumeMount {
     pub source: String,
     /// Absolute in-guest mount point.
     pub mount: String,
+    /// Mount it read-only (the project's database socket directory).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// A mount set up inside the sandbox before `pivot_root`/exec.
@@ -518,6 +521,7 @@ mod tests {
         plan.volumes.push(VolumeMount {
             source: "/srv/data/db".into(),
             mount: "/data".into(),
+            read_only: false,
         });
         let json = serde_json::to_string(&plan).unwrap();
         assert!(

@@ -52,6 +52,21 @@ pub struct RelaySettings {
     pub max_sessions_per_tenant: u32,
     /// How long a pushed policy stays valid without a newer push.
     pub lease: Duration,
+    /// The host directory holding each project's socket directory (`<root>/<project>`) for
+    /// `transport: unix` bindings; `None` serves no sockets.
+    pub socket_root: Option<std::path::PathBuf>,
+}
+
+/// The host directory holding the projects' database socket directories.
+#[must_use]
+pub fn socket_root(data_dir: &std::path::Path) -> std::path::PathBuf {
+    boatramp_core::compute::db_socket_root(data_dir)
+}
+
+/// A project's socket directory under `root` (mounted at `DB_SOCKET_DIR` in its containers).
+#[must_use]
+pub fn project_socket_dir(root: &std::path::Path, project: &str) -> std::path::PathBuf {
+    root.join(project)
 }
 
 pub use crate::config::parse_db_relay_ports as parse_port_range;
@@ -285,22 +300,22 @@ impl PolicyBuilder {
                 let mut t = Tenant::default();
                 // The credential key carries the tenant's sanitized identity, the input of every
                 // derived name.
+                // The logins the tenant's DSNs carry (both engines; for MySQL the user is the only
+                // identity the relay can read): its runtime and owner roles and the per-replica
+                // dynamic roles of its guests.
                 for ident in idents {
                     t.databases.insert(tenant_db_name(&base_db, ident));
-                    if engine == Engine::Mysql {
-                        t.users.insert(tenant_role_name(&shared.workload, ident));
+                    t.users.insert(tenant_role_name(&shared.workload, ident));
+                    t.users
+                        .insert(tenant_owner_role_name(&shared.workload, ident));
+                    for g in guests.iter().filter(|g| &g.project == project) {
+                        let instance = boatramp_core::compute::compute_instance_id(
+                            &g.project,
+                            &g.workload,
+                            g.replica,
+                        );
                         t.users
-                            .insert(tenant_owner_role_name(&shared.workload, ident));
-                        // The per-replica dynamic users of this project's guests.
-                        for g in guests.iter().filter(|g| &g.project == project) {
-                            let instance = boatramp_core::compute::compute_instance_id(
-                                &g.project,
-                                &g.workload,
-                                g.replica,
-                            );
-                            t.users
-                                .insert(dynamic_role_name(&shared.workload, ident, &instance));
-                        }
+                            .insert(dynamic_role_name(&shared.workload, ident, &instance));
                     }
                 }
                 tenants.insert(project.clone(), t);
@@ -310,11 +325,10 @@ impl PolicyBuilder {
             if default_bound.contains(&shared.workload) {
                 let mut t = Tenant::default();
                 t.databases.insert(base_db.clone());
-                if engine == Engine::Mysql
-                    && let Some(user) = shared.binding.user.clone()
-                {
-                    t.users.insert(user);
-                }
+                // Never an empty set (which would admit any login): the binding's user, or the
+                // empty name no real login uses.
+                t.users
+                    .insert(shared.binding.user.clone().unwrap_or_default());
                 tenants.insert(DEFAULT_PROJECT.to_string(), t);
             }
             servers.insert(
@@ -327,6 +341,21 @@ impl PolicyBuilder {
                 },
             );
         }
+        // Every tenant project gets its socket directory (its sockets exist only for the servers
+        // it may reach; a container mounts it only when one of its bindings asks for `unix`).
+        let sockets = match &self.settings.socket_root {
+            Some(root) => servers
+                .values()
+                .flat_map(|s: &Server| s.tenants.keys())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|project| boatramp_db_relay::SocketDir {
+                    dir: project_socket_dir(root, project),
+                    project: project.clone(),
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         Ok(Policy {
             generation,
             lease_secs: self.settings.lease.as_secs().max(1),
@@ -334,6 +363,7 @@ impl PolicyBuilder {
             listeners: listeners.into_iter().collect(),
             servers,
             guests,
+            sockets,
             max_sessions_per_tenant: self.settings.max_sessions_per_tenant,
         })
     }
@@ -764,9 +794,21 @@ mod tests {
                 domain: "boatramp.internal".into(),
                 max_sessions_per_tenant: 8,
                 lease: LEASE,
+                socket_root: Some(PathBuf::from("/srv/dbsock")),
             },
         };
         let policy = builder.build(1).await.unwrap();
+        // Each tenant project gets its socket directory, and nothing else does.
+        let dirs: Vec<(String, PathBuf)> = policy
+            .sockets
+            .iter()
+            .map(|d| (d.project.clone(), d.dir.clone()))
+            .collect();
+        assert_eq!(
+            dirs,
+            vec![("acme".to_string(), PathBuf::from("/srv/dbsock/acme"))],
+            "one socket directory per tenant project, none for a leftover credential"
+        );
         let server = policy.servers.values().next().expect("the shared server");
         assert_eq!(server.name, "pg");
         assert_eq!(server.engine, Engine::Postgres);

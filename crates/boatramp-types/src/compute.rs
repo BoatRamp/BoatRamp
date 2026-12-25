@@ -704,6 +704,26 @@ pub struct ComputeBinding {
     /// client that enforces it (libpq 16+, pgx, postgres.js). Omitted from the wire when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_auth: Option<bool>,
+    /// For a `sql` binding to a `tenant: shared` managed database: how the workload reaches the
+    /// node's database relay. `None` / `tcp` (the default): the relay port on the bridge gateway,
+    /// by `<server>.shared.<domain>`. `unix`: a Unix socket in a per-project directory mounted at
+    /// [`DB_SOCKET_DIR`] in the container (no network path at all; container backends only).
+    /// Omitted from the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<SqlTransport>,
+}
+
+/// Where a `transport: unix` workload finds its database sockets.
+pub const DB_SOCKET_DIR: &str = "/run/boatramp/db";
+
+/// How a workload reaches a shared managed database through the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SqlTransport {
+    /// TCP to the relay port on the bridge gateway.
+    Tcp,
+    /// A Unix socket in the project's socket directory, mounted at [`DB_SOCKET_DIR`].
+    Unix,
 }
 
 /// The managed-resource kinds a [`ComputeBinding`] may name. `Sql`/`Kv`/`Blob`/`Messaging` each
@@ -740,7 +760,21 @@ impl ComputeBinding {
             migration_url_env: None,
             site: None,
             require_auth: None,
+            transport: None,
         }
+    }
+
+    /// Choose how this binding reaches a shared managed database (see
+    /// [`transport`](Self::transport)).
+    #[must_use]
+    pub fn with_transport(mut self, transport: Option<SqlTransport>) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Whether this binding reaches its shared database over the project's Unix socket.
+    pub fn uses_unix_socket(&self) -> bool {
+        self.kind == BindingKind::Sql && self.transport == Some(SqlTransport::Unix)
     }
 
     /// Opt this binding's managed Postgres DSNs into (`Some(true)`) `require_auth=scram-sha-256`
@@ -3068,6 +3102,7 @@ mod tests {
             migration_url_env: None,
             site: None,
             require_auth: None,
+            transport: None,
         }];
         assert_ne!(a.id(), b.id(), "a declared binding changes the id");
         assert!(serde_json::to_string(&b).unwrap().contains("bindings"));
@@ -3118,6 +3153,7 @@ mod tests {
             migration_url_env: None,
             site: None,
             require_auth: None,
+            transport: None,
         };
         assert_eq!(sql.url_env(), "BOATRAMP_SQL_URL");
         let custom = ComputeBinding {
@@ -3127,6 +3163,7 @@ mod tests {
             migration_url_env: None,
             site: None,
             require_auth: None,
+            transport: None,
         };
         assert_eq!(custom.url_env(), "ANALYTICS_URL");
         // The migration/DDL env var defaults to `<url_env>_MIGRATION`, or an explicit override.
@@ -3139,6 +3176,7 @@ mod tests {
             migration_url_env: Some("ANALYTICS_DDL_URL".into()),
             site: None,
             require_auth: None,
+            transport: None,
         };
         assert_eq!(explicit.migration_url_env(), "ANALYTICS_DDL_URL");
     }
@@ -3163,6 +3201,7 @@ mod tests {
             migration_url_env: None,
             site: None,
             require_auth: None,
+            transport: None,
         };
         assert_eq!(invoke.url_env(), "BOATRAMP_INVOKE_URL");
         // Every kind's stable tag is distinct (the shim token HMAC relies on this).
@@ -3197,6 +3236,7 @@ mod tests {
             migration_url_env: None,
             site: None,
             require_auth: None,
+            transport: None,
         }];
         assert_ne!(a.id(), b.id(), "a declared invoke binding changes the id");
         assert!(serde_json::to_string(&b).unwrap().contains("invoke"));

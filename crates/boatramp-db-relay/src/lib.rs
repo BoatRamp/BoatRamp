@@ -20,7 +20,7 @@ pub mod policy;
 pub mod proto;
 pub mod relay;
 
-pub use policy::{Engine, Guest, Listener, Policy, Server, Tenant};
+pub use policy::{Engine, Guest, Listener, Policy, Server, SocketDir, Tenant, socket_path};
 
 /// The hidden `boatramp` subcommand that runs the relay process
 /// (`boatramp __db-relay --control <socket>`).

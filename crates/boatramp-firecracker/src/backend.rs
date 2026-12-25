@@ -240,6 +240,15 @@ impl ComputeBackend for VmmBackend {
     }
 
     async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
+        // A microVM cannot share the host's Unix sockets: a `transport: unix` binding is for
+        // container backends only.
+        if boatramp_core::compute::wants_db_sockets(&req.spec) {
+            return Err(BackendError::Launch(
+                "a sql binding with `transport: unix` is not available to microVMs (the relay's \
+                 sockets are host files); use the default tcp transport"
+                    .into(),
+            ));
+        }
         let (rootfs_path, kernel_path) = match &req.artifact {
             Artifact::VmImages {
                 rootfs_path,

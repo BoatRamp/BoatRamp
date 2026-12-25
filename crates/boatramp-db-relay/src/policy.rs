@@ -3,12 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-
-/// The project name the node uses for its own operator one-shots (export/import clients): they
-/// may reach every shared server, as the operator, never a tenant's identity check.
-pub const OPERATOR_PROJECT: &str = "@operator";
 
 /// The database engine behind a relay port (decides how the first bytes are inspected).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +52,26 @@ pub struct Listener {
     pub addr: IpAddr,
 }
 
+/// A per-project socket directory: the relay serves every server the project may reach as a
+/// Unix socket in it (`.s.PGSQL.<port>` / `.s.MYSQL.<port>`), and a connection on one of them
+/// is that project's (the directory is mounted only into the project's own containers).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SocketDir {
+    /// The host directory.
+    pub dir: PathBuf,
+    /// The project it belongs to.
+    pub project: String,
+}
+
+/// The socket file of the server on relay `port` in a socket directory.
+#[must_use]
+pub fn socket_path(dir: &Path, engine: Engine, port: u16) -> PathBuf {
+    dir.join(match engine {
+        Engine::Postgres => format!(".s.PGSQL.{port}"),
+        Engine::Mysql => format!(".s.MYSQL.{port}"),
+    })
+}
+
 /// A guest the relay recognises by source address (and the interface it arrived on).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Guest {
@@ -86,6 +103,9 @@ pub struct Policy {
     pub servers: BTreeMap<u16, Server>,
     /// The guests recognised by source address.
     pub guests: Vec<Guest>,
+    /// The per-project socket directories (the `transport: unix` bindings).
+    #[serde(default)]
+    pub sockets: Vec<SocketDir>,
     /// The most concurrent sessions one project may hold to one server (0 ⇒ unlimited).
     pub max_sessions_per_tenant: u32,
 }

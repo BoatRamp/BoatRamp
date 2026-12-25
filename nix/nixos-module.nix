@@ -336,6 +336,12 @@ in
     # path, created + owned before start.
     systemd.tmpfiles.rules = [
       "d '${cfg.dataDir}' 0750 ${cfg.user} ${cfg.group} - -"
+    ]
+    ++ lib.optionals (cfg.dbRelay && (cfg.compute || shimEnv != [ ])) [
+      # The projects' database socket directories (`transport: unix` bindings): the relay
+      # creates its sockets here; each project's directory is mounted into its containers.
+      "d '${cfg.dataDir}/compute' 0750 ${cfg.user} ${cfg.group} - -"
+      "d '${cfg.dataDir}/compute/dbsock' 0755 ${cfg.user} ${cfg.group} - -"
     ];
 
     systemd.services.boatramp = {
@@ -472,6 +478,8 @@ in
         RuntimeDirectory = "boatramp-db-relay";
         RuntimeDirectoryMode = "0700";
         RuntimeDirectoryPreserve = true;
+        # The projects' socket directories (`transport: unix`).
+        ReadWritePaths = [ "${cfg.dataDir}/compute/dbsock" ];
         # Interface-bound listeners (one per compute bridge).
         AmbientCapabilities = [ "CAP_NET_RAW" ];
         CapabilityBoundingSet = [ "CAP_NET_RAW" ];

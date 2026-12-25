@@ -3307,6 +3307,36 @@ pub fn replica_state_key(project: &str, workload: &str, replica: u32) -> String 
     format!("project/{project}/compute_state/{workload}/{replica}")
 }
 
+/// The host directory holding each project's database socket directory (`<root>/<project>`,
+/// mounted at [`DB_SOCKET_DIR`] in a container whose `sql` binding uses `transport: unix`).
+#[must_use]
+pub fn db_socket_root(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("compute").join("dbsock")
+}
+
+/// Whether a spec asks for its project's database socket directory.
+#[must_use]
+pub fn wants_db_sockets(spec: &ComputeSpec) -> bool {
+    spec.bindings.iter().any(ComputeBinding::uses_unix_socket)
+}
+
+/// Create a project's database socket directory (root-owned, `0755`: traversable by a
+/// container's mapped uid; the relay's sockets in it are what a guest may connect to).
+pub fn ensure_db_socket_dir(
+    data_dir: &std::path::Path,
+    project: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = db_socket_root(data_dir).join(project);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(
+        db_socket_root(data_dir),
+        std::fs::Permissions::from_mode(0o755),
+    )?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    Ok(dir)
+}
+
 /// The key of a replica's launched-env record ([`EnvRecord`]): outside the `compute_state/`
 /// prefix, so replica-state listings never see it.
 pub fn replica_env_key(project: &str, workload: &str, replica: u32) -> String {
@@ -8441,6 +8471,32 @@ mod tests {
         for _ in 0..4 {
             assert!(pass().await.unwrap().env_rotated.is_empty());
         }
+    }
+
+    #[test]
+    fn a_unix_transport_binding_asks_for_the_socket_directory() {
+        let tcp = ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 64, 80)
+            .bindings(vec![ComputeBinding::new(BindingKind::Sql)])
+            .build();
+        assert!(!wants_db_sockets(&tcp));
+        let unix = ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 64, 80)
+            .bindings(vec![
+                ComputeBinding::new(BindingKind::Sql).with_transport(Some(SqlTransport::Unix)),
+            ])
+            .build();
+        assert!(wants_db_sockets(&unix));
+        let json = serde_json::to_string(&unix.bindings[0]).unwrap();
+        assert!(json.contains("\"transport\":\"unix\""), "{json}");
+        // A spec without a transport keeps its wire form (and so its id).
+        assert!(
+            !serde_json::to_string(&tcp.bindings[0])
+                .unwrap()
+                .contains("transport")
+        );
+        assert_eq!(
+            db_socket_root(std::path::Path::new("/var/lib/boatramp")),
+            std::path::PathBuf::from("/var/lib/boatramp/compute/dbsock")
+        );
     }
 
     #[test]

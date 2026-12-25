@@ -350,7 +350,14 @@ fn jail_and_exec(plan: &SandboxPlan) -> Result<Infallible, WorkerError> {
     // container-init behavior — and required for checkpoint: CRIU refuses to dump a
     // task whose session leader is outside its pid namespace.
     nix::unistd::setsid().map_err(|e| WorkerError::Syscall("setsid", e))?;
-    pivot_into_root(&plan.root, &plan.volumes)?;
+    // A volume under one of the standard mounts (`/run`, `/tmp`, …) would be hidden by that
+    // mount: bind it after them, from the host tree still reachable at `/.put_old`.
+    let (late, early): (Vec<VolumeMount>, Vec<VolumeMount>) = plan
+        .volumes
+        .iter()
+        .cloned()
+        .partition(|v| under_standard_mount(&v.mount, &plan.mounts));
+    pivot_into_root(&plan.root, &early)?;
     // Mount `/proc`, `/sys`, … *before* detaching the old root. In a user
     // namespace the kernel's `mount_too_revealing` guard permits a fresh procfs/
     // sysfs mount only when a fully-visible reference of that fstype already exists
@@ -358,6 +365,17 @@ fn jail_and_exec(plan: &SandboxPlan) -> Result<Infallible, WorkerError> {
     // it (its `/.put_old/proc` etc.). Detaching it first (the old order) left no
     // reference → `mount proc -> /proc` failed with EPERM.
     apply_mounts(&plan.mounts)?;
+    let late: Vec<VolumeMount> = late
+        .into_iter()
+        .map(|v| VolumeMount {
+            source: Path::new("/.put_old")
+                .join(v.source.trim_start_matches('/'))
+                .display()
+                .to_string(),
+            ..v
+        })
+        .collect();
+    bind_volumes(Path::new("/"), &late)?;
     // Populate the fresh `/dev` tmpfs with the standard device nodes a stock image needs,
     // while the host `/dev` is still reachable at `/.put_old`.
     populate_dev()?;
@@ -652,6 +670,14 @@ fn detach_old_root() -> Result<(), WorkerError> {
 /// bind), creating the in-rootfs target if missing. Runs **before** `pivot_root`
 /// while the host source paths are still reachable; after the pivot the volume
 /// is visible at its in-guest `mount`.
+/// Whether `mount` lies under the target of one of `mounts` (so it must be bound after them).
+fn under_standard_mount(mount: &str, mounts: &[Mount]) -> bool {
+    let m = Path::new(mount);
+    mounts
+        .iter()
+        .any(|s| s.target != "/" && m.starts_with(&s.target) && m != Path::new(&s.target))
+}
+
 fn bind_volumes(root: &Path, volumes: &[VolumeMount]) -> Result<(), WorkerError> {
     for v in volumes {
         // Join the (absolute) in-guest mount onto the new root.
@@ -668,6 +694,20 @@ fn bind_volumes(root: &Path, volumes: &[VolumeMount]) -> Result<(), WorkerError>
             None::<&str>,
         )
         .map_err(|e| WorkerError::Syscall("bind-volume", e))?;
+        if v.read_only {
+            // Keep the source mount's locked flags (a user namespace refuses to clear them).
+            let locked = nix::sys::statvfs::statvfs(&target)
+                .map(|st| locked_mount_flags(st.flags()))
+                .unwrap_or_else(|_| MsFlags::empty());
+            nix::mount::mount(
+                None::<&str>,
+                &target,
+                None::<&str>,
+                MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY | locked,
+                None::<&str>,
+            )
+            .map_err(|e| WorkerError::Syscall("remount volume ro", e))?;
+        }
     }
     Ok(())
 }
@@ -827,6 +867,27 @@ fn exit_code(status: WaitStatus) -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_volume_under_a_standard_mount_is_bound_after_it() {
+        let mounts = vec![
+            Mount {
+                source: "tmpfs".into(),
+                target: "/run".into(),
+                fstype: "tmpfs".into(),
+                flags: vec![],
+            },
+            Mount {
+                source: "proc".into(),
+                target: "/proc".into(),
+                fstype: "proc".into(),
+                flags: vec![],
+            },
+        ];
+        assert!(super::under_standard_mount("/run/boatramp/db", &mounts));
+        assert!(!super::under_standard_mount("/data", &mounts));
+        assert!(!super::under_standard_mount("/running", &mounts));
+    }
 
     #[test]
     fn a_read_only_remount_keeps_the_locked_flags() {

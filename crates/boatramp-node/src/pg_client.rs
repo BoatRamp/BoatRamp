@@ -430,6 +430,22 @@ pub(crate) fn input_must_be_nul_free(argv: &[String]) -> bool {
     argv.iter().any(|a| a.contains(MYSQL_NO_CLIENT_COMMANDS))
 }
 
+/// Disables the client's `LOAD DATA LOCAL INFILE` (a crafted input could otherwise read a file
+/// off the one-shot client container and send it to the server).
+pub(crate) const MYSQL_NO_LOCAL_INFILE: &str = "--local-infile=0";
+
+/// Whether a client `argv` (possibly wrapped in `sh -c`) that is fed input runs a `mysql` client
+/// without both input hardenings ([`MYSQL_NO_CLIENT_COMMANDS`], [`MYSQL_NO_LOCAL_INFILE`]).
+pub(crate) fn mysql_input_unhardened(argv: &[String]) -> bool {
+    let tokens: Vec<&str> = argv
+        .iter()
+        .flat_map(|a| a.split(|c: char| c.is_whitespace() || c == '\'' || c == '"'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.contains(&"mysql")
+        && !(tokens.contains(&MYSQL_NO_CLIENT_COMMANDS) && tokens.contains(&MYSQL_NO_LOCAL_INFILE))
+}
+
 /// Build the `mysql` invocation for an IMPORT (reads the SQL dump from stdin). Host/port/
 /// user are explicit ([`conn_args`](MysqlConnection::conn_args)) so the client connects
 /// over TCP, not the local socket. A FULL bundle's dump carries its own `USE <db>` (from
@@ -440,6 +456,7 @@ pub fn mysql_restore_invocation(conn: &MysqlConnection, data_only: bool) -> SqlI
     let mut argv = vec!["mysql".to_string()];
     argv.extend(conn.conn_args());
     argv.push(conn.connect_timeout_arg());
+    argv.push(MYSQL_NO_LOCAL_INFILE.to_string());
     argv.push(MYSQL_NO_CLIENT_COMMANDS.to_string());
     if data_only {
         argv.push(conn.database.clone());
@@ -668,7 +685,7 @@ pub fn mysql_shadow_invocation(conn: &MysqlConnection, shadow_db: &str) -> SqlIn
     let mut argv = vec!["mysql".to_string()];
     argv.extend(conn.conn_args());
     argv.push(conn.connect_timeout_arg());
-    argv.push("--local-infile=0".to_string());
+    argv.push(MYSQL_NO_LOCAL_INFILE.to_string());
     argv.push(MYSQL_NO_CLIENT_COMMANDS.to_string());
     argv.push(shadow_db.to_string());
     SqlInvocation {
@@ -689,6 +706,7 @@ pub fn mysql_admin_invocation(conn: &MysqlConnection) -> SqlInvocation {
     argv.push(conn.connect_timeout_arg());
     argv.push("-N".to_string());
     argv.push("--batch".to_string());
+    argv.push(MYSQL_NO_LOCAL_INFILE.to_string());
     argv.push(MYSQL_NO_CLIENT_COMMANDS.to_string());
     SqlInvocation {
         argv,
@@ -698,6 +716,48 @@ pub fn mysql_admin_invocation(conn: &MysqlConnection) -> SqlInvocation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_mysql_client_fed_input_is_hardened_also_when_wrapped_in_sh() {
+        let conn = MysqlConnection {
+            host: "db".into(),
+            port: 3306,
+            user: "u".into(),
+            password: "p".into(),
+            database: "app".into(),
+            connect_timeout_secs: 5,
+            ephemeral_network: None,
+        };
+        for inv in [
+            mysql_restore_invocation(&conn, false),
+            mysql_restore_invocation(&conn, true),
+            mysql_shadow_invocation(&conn, "app__shadow"),
+            mysql_admin_invocation(&conn),
+        ] {
+            assert!(!mysql_input_unhardened(&inv.argv), "{:?}", inv.argv);
+            let quoted: Vec<String> = inv.argv.iter().map(|a| format!("'{a}'")).collect();
+            let wrapped = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!("exec {} 2>&1", quoted.join(" ")),
+            ];
+            assert!(!mysql_input_unhardened(&wrapped), "{wrapped:?}");
+        }
+        assert!(mysql_input_unhardened(&[
+            "mysql".into(),
+            "--binary-mode".into()
+        ]));
+        assert!(mysql_input_unhardened(&[
+            "sh".into(),
+            "-c".into(),
+            "exec 'mysql' '-h' 'db' 2>&1".into()
+        ]));
+        assert!(!mysql_input_unhardened(&[
+            "pg_restore".into(),
+            "-d".into(),
+            "x".into()
+        ]));
+    }
+
     use super::*;
 
     /// Every `mysql` client that reads SQL from stdin refuses client commands (`\!` would run a

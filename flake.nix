@@ -2380,6 +2380,7 @@
                   (a (
                     relayUnit.restartIfChanged == false
                   ) "relay: a configuration switch leaves the relay (and its sessions) running")
+                  (a (lib.elem "/var/lib/boatramp/compute/dbsock" relayUnit.serviceConfig.ReadWritePaths) "relay: it may create the projects' database sockets")
                 ];
               in
               assert lib.all (x: x) assertions;

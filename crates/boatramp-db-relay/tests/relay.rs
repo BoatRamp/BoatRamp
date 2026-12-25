@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use boatramp_db_relay::{Engine, Guest, Listener, Policy, Relay, Server, Tenant};
+use boatramp_db_relay::{
+    Engine, Guest, Listener, Policy, Relay, Server, SocketDir, Tenant, socket_path,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -112,6 +114,7 @@ fn policy(port: u16, upstream: SocketAddr, engine: Engine, guest_project: &str) 
             workload: "web".into(),
             replica: 0,
         }],
+        sockets: Vec::new(),
         max_sessions_per_tenant: 0,
     }
 }
@@ -170,6 +173,78 @@ async fn a_tenant_reaches_its_own_database_and_nothing_else() {
     let acme = stats.iter().find(|s| s.project == "acme").unwrap();
     assert_eq!(acme.accepted, 1);
     assert_eq!(acme.refused.get("foreign-login"), Some(&2));
+}
+
+/// `transport: unix`: a tenant project gets a socket per server it may reach in its own
+/// directory; a connection on it is that project's (and still has its login checked); a
+/// non-tenant project gets none; a removed tenancy removes the socket and resets its sessions.
+#[tokio::test]
+async fn a_project_socket_is_that_project_s_and_follows_its_tenancy() {
+    let upstream = pg_server().await;
+    let port = free_port();
+    let root = tempfile::tempdir().unwrap();
+    let mut p = policy(port, upstream, Engine::Postgres, "acme");
+    p.guests.clear();
+    p.sockets = vec![
+        SocketDir {
+            dir: root.path().join("acme"),
+            project: "acme".into(),
+        },
+        SocketDir {
+            dir: root.path().join("beta"),
+            project: "beta".into(),
+        },
+    ];
+    let relay = Relay::new();
+    relay.apply(p.clone()).unwrap();
+    let acme = socket_path(&root.path().join("acme"), Engine::Postgres, port);
+    let beta = socket_path(&root.path().join("beta"), Engine::Postgres, port);
+    assert!(acme.exists(), "a tenant's socket");
+    assert!(
+        !beta.exists(),
+        "no socket for a project that is not a tenant"
+    );
+    let unix_round_trip = |path: std::path::PathBuf, opening: Vec<u8>| async move {
+        let Ok(mut c) = tokio::net::UnixStream::connect(&path).await else {
+            return false;
+        };
+        if c.write_all(&opening).await.is_err() || c.write_all(b"ping").await.is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 4];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), c.read_exact(&mut buf)).await,
+            Ok(Ok(_))
+        ) && &buf == b"pong"
+    };
+    assert!(unix_round_trip(acme.clone(), startup("acme_rt", "app_acme")).await);
+    assert!(
+        !unix_round_trip(acme.clone(), startup("acme_rt", "app_beta")).await,
+        "the login is still checked on a socket"
+    );
+    assert_eq!(refused(&relay, "acme", "foreign-login"), 1);
+    // An open session on the socket, then the tenancy goes: the socket is removed and the
+    // session reset.
+    let mut held = tokio::net::UnixStream::connect(&acme).await.unwrap();
+    held.write_all(&startup("acme_rt", "app_acme"))
+        .await
+        .unwrap();
+    held.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    held.read_exact(&mut buf).await.unwrap();
+    let mut revoked = p.clone();
+    revoked.servers.get_mut(&port).unwrap().tenants.clear();
+    relay.apply(revoked).unwrap();
+    assert!(!acme.exists(), "the socket goes with the tenancy");
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        held.write_all(b"ping").await.is_err() || held.read(&mut buf).await.map_or(true, |n| n == 0)
+    })
+    .await;
+    assert_eq!(
+        ended.ok(),
+        Some(true),
+        "the open session on the socket was reset"
+    );
 }
 
 #[tokio::test]

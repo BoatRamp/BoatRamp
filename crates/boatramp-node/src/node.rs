@@ -676,6 +676,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                     domain: relay.domain.clone(),
                     max_sessions_per_tenant: c.db_relay_max_sessions_per_tenant,
                     lease: crate::db_relay::LEASE,
+                    socket_root: Some(crate::db_relay::socket_root(data_dir)),
                 },
             };
             let supervisor = match &c.db_relay_socket {

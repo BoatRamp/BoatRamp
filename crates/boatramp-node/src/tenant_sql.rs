@@ -4800,6 +4800,7 @@ impl NodeTenantSqlResolver {
                     password,
                     database: names.database,
                     require_auth: false,
+                    socket: None,
                 });
             }
         }
@@ -4906,6 +4907,7 @@ impl NodeTenantSqlResolver {
             password,
             database: names.database,
             require_auth: false,
+            socket: None,
         })
     }
 }
@@ -4951,6 +4953,9 @@ pub(crate) struct SqlConnParts {
     /// Postgres only: append `require_auth=scram-sha-256` (a client that enforces it refuses a
     /// server that does not prove it knows the password). Off unless the binding opts in.
     pub require_auth: bool,
+    /// The Unix socket path the database is reached at instead of `host:port` (a `transport:
+    /// unix` binding: the project's relay socket in the container), `None` for TCP.
+    pub socket: Option<String>,
 }
 
 /// The query a managed Postgres DSN carries when the binding opts in.
@@ -4961,6 +4966,9 @@ impl SqlConnParts {
     /// percent-encoded. The one place a DSN string is assembled — reuses the handler
     /// runtime's [`build_url`](boatramp_storage::sql_compute::build_url).
     pub(crate) fn dsn(&self) -> String {
+        if let Some(socket) = &self.socket {
+            return self.socket_dsn(socket);
+        }
         let url = boatramp_storage::sql_compute::build_url(
             self.kind,
             &self.user,
@@ -4977,9 +4985,76 @@ impl SqlConnParts {
     }
 }
 
+impl SqlConnParts {
+    /// The DSN of a socket connection. Postgres: libpq's `host=<dir>` + `port` (the socket is
+    /// `<dir>/.s.PGSQL.<port>`). MySQL: the common `?socket=<path>` form.
+    fn socket_dsn(&self, socket: &str) -> String {
+        let enc = |v: &str| -> String {
+            v.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect()
+        };
+        match self.kind {
+            ExternalSqlKind::Postgres => {
+                let dir = std::path::Path::new(socket)
+                    .parent()
+                    .map_or_else(String::new, |d| d.to_string_lossy().into_owned());
+                let mut q = format!("host={}&port={}", enc(&dir), self.port);
+                if self.require_auth {
+                    q.push('&');
+                    q.push_str(PG_REQUIRE_AUTH);
+                }
+                format!(
+                    "postgres://{}:{}@/{}?{q}",
+                    enc(&self.user),
+                    enc(&self.password),
+                    enc(&self.database)
+                )
+            }
+            _ => format!(
+                "mysql://{}:{}@localhost/{}?socket={}",
+                enc(&self.user),
+                enc(&self.password),
+                enc(&self.database),
+                enc(socket)
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_socket_dsn_names_the_socket_not_a_host() {
+        let mut parts = SqlConnParts {
+            kind: ExternalSqlKind::Postgres,
+            host: "/run/boatramp/db".into(),
+            port: 15432,
+            user: "app_rt".into(),
+            password: "p@ss word".into(),
+            database: "appdb_acme".into(),
+            require_auth: true,
+            socket: Some("/run/boatramp/db/.s.PGSQL.15432".into()),
+        };
+        assert_eq!(
+            parts.dsn(),
+            "postgres://app_rt:p%40ss%20word@/appdb_acme?host=%2Frun%2Fboatramp%2Fdb&port=15432&require_auth=scram-sha-256"
+        );
+        parts.kind = ExternalSqlKind::Mysql;
+        parts.socket = Some("/run/boatramp/db/.s.MYSQL.15433".into());
+        assert_eq!(
+            parts.dsn(),
+            "mysql://app_rt:p%40ss%20word@localhost/appdb_acme?socket=%2Frun%2Fboatramp%2Fdb%2F.s.MYSQL.15433"
+        );
+    }
 
     // ---- tenant_key ------------------------------------------------------
 

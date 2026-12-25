@@ -75,6 +75,7 @@ use boatramp_core::deploy::DeployStore;
 use boatramp_core::envelope::KeyEnvelope;
 use boatramp_core::kv::KvStore;
 use boatramp_core::secret_store::SecretStore;
+use boatramp_storage::ExternalSqlKind;
 
 use crate::config::ExternalDatabaseConfig;
 use crate::dynamic_creds::resolve_dynamic_credential;
@@ -248,11 +249,32 @@ impl ManagedDbDsnResolver {
             && let Some(server) = cfg.compute.as_deref().filter(|c| !c.is_empty())
         {
             let port = crate::db_relay::relay_port(&self.kv, server, &relay.ports).await?;
-            let host = boatramp_core::compute::shared_db_host(server, &relay.domain);
-            runtime.host.clone_from(&host);
-            runtime.port = port;
-            migration.host = host;
-            migration.port = port;
+            if binding.uses_unix_socket() {
+                // The project's socket directory, mounted at DB_SOCKET_DIR in its containers.
+                let engine = if matches!(runtime.kind, ExternalSqlKind::Postgres) {
+                    boatramp_db_relay::Engine::Postgres
+                } else {
+                    boatramp_db_relay::Engine::Mysql
+                };
+                let socket = boatramp_db_relay::socket_path(
+                    std::path::Path::new(boatramp_core::compute::DB_SOCKET_DIR),
+                    engine,
+                    port,
+                )
+                .to_string_lossy()
+                .into_owned();
+                for parts in [&mut runtime, &mut migration] {
+                    parts.host = boatramp_core::compute::DB_SOCKET_DIR.to_string();
+                    parts.port = port;
+                    parts.socket = Some(socket.clone());
+                }
+            } else {
+                let host = boatramp_core::compute::shared_db_host(server, &relay.domain);
+                runtime.host.clone_from(&host);
+                runtime.port = port;
+                migration.host = host;
+                migration.port = port;
+            }
         }
         // `require_auth=scram-sha-256` only when this binding opts in.
         runtime.require_auth = binding.requires_auth();
@@ -515,6 +537,9 @@ fn register_parts(
     vars.insert(format!("{ns}.password"), runtime.password.clone());
     vars.insert(format!("{ns}.database"), runtime.database.clone());
     vars.insert(format!("{ns}.dsn"), runtime.dsn());
+    if let Some(socket) = &runtime.socket {
+        vars.insert(format!("{ns}.socket"), socket.clone());
+    }
     vars.insert(format!("{ns}.migration_user"), migration.user.clone());
     vars.insert(
         format!("{ns}.migration_password"),

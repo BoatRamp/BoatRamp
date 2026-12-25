@@ -56,6 +56,8 @@ const DATABASE: &str = "appdb";
 const PROJECT_A: &str = "rlna";
 const PROJECT_B: &str = "rlnb";
 const PROJECT_C: &str = "rlnc";
+/// A tenant reaching the server over its project's Unix socket (`transport: unix`).
+const PROJECT_D: &str = "rlnd";
 const CLIENT: &str = "client";
 const IMAGE: &str = "pgvector/pgvector:pg16";
 const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 1);
@@ -137,11 +139,39 @@ fn spec(bound: bool) -> ComputeSpec {
     b.build()
 }
 
+/// A `transport: unix` client: writes its own database over its project's socket, then records
+/// whether the socket directory is writable.
+fn unix_spec() -> ComputeSpec {
+    let env = BTreeMap::from([
+        ("DATABASE_URL".to_string(), "{{sql.dsn}}".to_string()),
+        (
+            "MIGRATION_URL".to_string(),
+            "{{sql.migration_dsn}}".to_string(),
+        ),
+    ]);
+    let script = r#"
+until psql "$MIGRATION_URL" -v ON_ERROR_STOP=1 -qc "CREATE TABLE IF NOT EXISTS probe(who text, v text)"; do sleep 2; done
+until psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qc "INSERT INTO probe VALUES ('rlnd', 'unix-write')"; do sleep 2; done
+if touch /run/boatramp/db/planted 2>/dev/null; then echo rw > /tmp/mount; else echo ro > /tmp/mount; fi
+exec perl -e 'use IO::Socket::INET; my $s = IO::Socket::INET->new(LocalPort => 8080, Listen => 16, ReuseAddr => 1) or die; my @held; while (my $c = $s->accept) { push @held, $c }'
+"#;
+    ComputeSpec::builder(RootSource::Image(IMAGE.into()), 1, 128, 8080)
+        .entrypoint(vec!["bash".into(), "-c".into(), script.into()])
+        .env(env)
+        .bindings(vec![
+            ComputeBinding::new(BindingKind::Sql)
+                .with_name(BINDING)
+                .with_transport(Some(boatramp_core::compute::SqlTransport::Unix)),
+        ])
+        .build()
+}
+
 async fn register(deploy: &DeployStore, project: &str, bound: bool) {
-    let id = deploy
-        .put_compute_spec(&spec(bound))
-        .await
-        .expect("store spec");
+    register_spec(deploy, project, &spec(bound)).await;
+}
+
+async fn register_spec(deploy: &DeployStore, project: &str, spec: &ComputeSpec) {
+    let id = deploy.put_compute_spec(spec).await.expect("store spec");
     deploy
         .set_compute_workload(
             ProjectRef::new(project),
@@ -293,7 +323,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         kv.clone(),
     );
     let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
-    for name in [PROJECT_A, PROJECT_B, PROJECT_C] {
+    for name in [PROJECT_A, PROJECT_B, PROJECT_C, PROJECT_D] {
         deploy
             .put_project(&boatramp_core::project::Project {
                 version: 1,
@@ -338,6 +368,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             domain: "boatramp.internal".into(),
             max_sessions_per_tenant: 64,
             lease: Duration::from_secs(20),
+            socket_root: Some(boatramp_core::compute::db_socket_root(&data_dir)),
         },
     };
     let relay_dir = tempfile::tempdir().expect("relay dir");
@@ -402,6 +433,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         register(&deploy, PROJECT_A, true).await;
         register(&deploy, PROJECT_B, true).await;
         register(&deploy, PROJECT_C, false).await;
+        register_spec(&deploy, PROJECT_D, &unix_spec()).await;
         let mut up = false;
         for _ in 0..120 {
             reconcile().await;
@@ -484,6 +516,90 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             &format!("INSERT INTO probe VALUES ('{PROJECT_B}')"),
         )?;
         eprintln!("== both tenants wrote through the relay ==");
+        // 1b. The unix-socket tenant wrote over its socket; its socket directory is read-only in
+        //     its container and absent from a tcp tenant's; the host reads D's row through D's
+        //     socket (the relay counts a connection on it as D's).
+        let d = cid(PROJECT_D, CLIENT);
+        let d_dir = boatramp_core::compute::db_socket_root(&data_dir).join(PROJECT_D);
+        let mut unix_ok = false;
+        for _ in 0..60 {
+            reconcile().await;
+            push().await;
+            if let (Ok(pid), Some(mig)) = (pid_of(&d), env_of(&d, "MIGRATION_URL"))
+                && std::fs::read_to_string(format!("/proc/{pid}/root/tmp/mount")).is_ok()
+            {
+                let host_url = mig.replace(
+                    "host=%2Frun%2Fboatramp%2Fdb",
+                    &format!("host={}", d_dir.display()),
+                );
+                let out = std::process::Command::new("psql")
+                    .args([
+                        host_url.as_str(),
+                        "-qtAc",
+                        "SELECT who || ':' || v FROM probe",
+                    ])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if String::from_utf8_lossy(&out.stdout).trim() == "rlnd:unix-write" {
+                    unix_ok = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !unix_ok {
+            let answer = push().await;
+            eprintln!("relay: {:?} {:?}", answer.listening, answer.audit);
+            eprintln!(
+                "D: {:?} pid={:?} url={:?}",
+                deploy
+                    .list_replica_states(ProjectRef::new(PROJECT_D), CLIENT)
+                    .await
+                    .map(|v| v
+                        .iter()
+                        .map(|s| (s.phase, s.readiness.clone(), s.healthy))
+                        .collect::<Vec<_>>()),
+                pid_of(&d),
+                env_of(&d, "DATABASE_URL")
+            );
+            if let Ok(pid) = pid_of(&d) {
+                let ls = std::process::Command::new("ls")
+                    .args(["-lan", &format!("/proc/{pid}/root/run/boatramp/db")])
+                    .output();
+                eprintln!(
+                    "D sees: {:?}",
+                    ls.map(|o| String::from_utf8_lossy(&o.stdout).to_string()
+                        + &String::from_utf8_lossy(&o.stderr))
+                );
+            }
+            if let Ok(entries) = std::fs::read_dir(data_dir.join("compute").join("logs")) {
+                for e in entries.flatten() {
+                    if e.file_name().to_string_lossy().contains(PROJECT_D) {
+                        let log = std::fs::read_to_string(e.path()).unwrap_or_default();
+                        let tail: Vec<&str> = log.lines().rev().take(15).collect();
+                        eprintln!(
+                            "D log {}:\n{}",
+                            e.path().display(),
+                            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                        );
+                    }
+                }
+            }
+            return Err("the unix-socket tenant never wrote its database".into());
+        }
+        let pid_d = pid_of(&d)?;
+        let pid_a = pid_of(&a)?;
+        let mount =
+            std::fs::read_to_string(format!("/proc/{pid_d}/root/tmp/mount")).unwrap_or_default();
+        if mount.trim() != "ro" || d_dir.join("planted").exists() {
+            return Err(format!(
+                "the unix tenant's socket directory was writable ({mount:?})"
+            ));
+        }
+        if Path::new(&format!("/proc/{pid_a}/root/run/boatramp/db")).exists() {
+            return Err("a tcp tenant's container has a socket directory".into());
+        }
+        eprintln!("== a unix-socket tenant writes its own database over its read-only socket ==");
         // 2. A foreign login (A's credential, B's database) and a non-tenant are refused at the
         //    relay.
         let b_db = b_mig
@@ -611,6 +727,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         (PROJECT_A, CLIENT),
         (PROJECT_B, CLIENT),
         (PROJECT_C, CLIENT),
+        (PROJECT_D, CLIENT),
     ] {
         if let Ok(states) = deploy.list_replica_states(ProjectRef::new(p), w).await {
             for s in states {

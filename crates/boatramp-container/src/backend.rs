@@ -2779,6 +2779,7 @@ impl ContainerBackend {
             mounts.push(VolumeMount {
                 source: dir.display().to_string(),
                 mount: vol.mount.clone(),
+                read_only: false,
             });
         }
         Ok(mounts)
@@ -3096,6 +3097,16 @@ impl ContainerBackend {
             plan.apply_image_config(&image_cfg.env, &image_cfg.workdir);
         }
         plan.volumes = self.stage_volumes(&scope, &req.spec, &mapping).await?;
+        // `transport: unix`: the project's database socket directory, read-only.
+        if boatramp_core::compute::wants_db_sockets(&req.spec) {
+            let dir = boatramp_core::compute::ensure_db_socket_dir(&self.data_dir, &req.project)
+                .map_err(|e| BackendError::Launch(format!("database socket directory: {e}")))?;
+            plan.volumes.push(VolumeMount {
+                source: dir.display().to_string(),
+                mount: boatramp_core::compute::DB_SOCKET_DIR.to_string(),
+                read_only: true,
+            });
+        }
         // Point the guest at boatramp's internal DNS on the bridge gateway (when the
         // resolver is enabled), scoped to this container's project so a bare peer name
         // resolves within the tenant. Written per-container by the worker (the staged

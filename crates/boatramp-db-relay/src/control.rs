@@ -123,6 +123,12 @@ async fn handle(
                 .listening()
                 .into_iter()
                 .map(|(d, a, p)| format!("{}|{a}:{p}", d.unwrap_or_default()))
+                .chain(
+                    relay
+                        .listening_sockets()
+                        .into_iter()
+                        .map(|p| format!("unix|{}", p.display())),
+                )
                 .collect(),
             stats: relay.stats(),
             audit,

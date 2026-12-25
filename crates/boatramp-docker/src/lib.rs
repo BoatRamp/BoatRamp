@@ -259,6 +259,8 @@ pub struct DockerBackend {
     shared_servers: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// The DNS servers workload containers forward external names to (`None` ⇒ the daemon's).
     dns_servers: Option<Vec<String>>,
+    /// One-shot containers this process is running right now (the stale sweep leaves them).
+    ephemeral_in_flight: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 /// The discard-only IPv6 address (RFC 6666 `100::/64`) a shared server's name also maps to.
@@ -392,6 +394,7 @@ impl DockerBackend {
             internal_domain: boatramp_core::compute::DEFAULT_INTERNAL_DNS_DOMAIN.to_string(),
             shared_servers: std::sync::Arc::default(),
             dns_servers: None,
+            ephemeral_in_flight: std::sync::Arc::default(),
         })
     }
 
@@ -415,6 +418,7 @@ impl DockerBackend {
             internal_domain: boatramp_core::compute::DEFAULT_INTERNAL_DNS_DOMAIN.to_string(),
             shared_servers: std::sync::Arc::default(),
             dns_servers: None,
+            ephemeral_in_flight: std::sync::Arc::default(),
         }
     }
 
@@ -604,6 +608,46 @@ impl DockerBackend {
                      restart, and its consumers reach it through the relay meanwhile"
                 );
             }
+        }
+    }
+
+    /// Remove one-shot containers that are not running and not this process's own in-flight run
+    /// (a node that died between a one-shot's create and its start, or whose daemon lost the
+    /// auto-remove): they would otherwise stay attached to a project's or a shared server's
+    /// network.
+    async fn sweep_stale_ephemerals(&self) {
+        let Ok(list) = self
+            .docker
+            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+                all: true,
+                filters: HashMap::from([(
+                    "label".to_string(),
+                    vec![format!("{EPHEMERAL_LABEL}=true")],
+                )]),
+                ..Default::default()
+            }))
+            .await
+        else {
+            return;
+        };
+        let in_flight = self
+            .ephemeral_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for c in list {
+            let name = c
+                .names
+                .as_ref()
+                .and_then(|n| n.first())
+                .map(|n| n.trim_start_matches('/').to_string())
+                .unwrap_or_default();
+            if name.is_empty() || in_flight.contains(&name) || c.state.as_deref() == Some("running")
+            {
+                continue;
+            }
+            tracing::info!(container = %name, state = ?c.state, "docker: removing a stale one-shot");
+            self.force_remove_container(&name).await;
         }
     }
 
@@ -1973,7 +2017,27 @@ impl ComputeBackend for DockerBackend {
         }
         host_config.extra_hosts = Some(extra_hosts);
         // Attach the spec's persistent volumes (validated; bind dirs created).
-        let mounts = self.stage_volumes(&req.spec).await?;
+        let mut mounts = self.stage_volumes(&req.spec).await?;
+        // `transport: unix`: the project's database socket directory, read-only. Only a daemon
+        // on this host sees the directory the relay serves.
+        if boatramp_core::compute::wants_db_sockets(&req.spec) {
+            if !self.daemon_is_local().await {
+                return Err(BackendError::Launch(
+                    "a sql binding with `transport: unix` needs a docker daemon on this host \
+                     (the relay's sockets are local files); use the default tcp transport"
+                        .into(),
+                ));
+            }
+            let dir = boatramp_core::compute::ensure_db_socket_dir(&self.data_dir, &req.project)
+                .map_err(|e| BackendError::Launch(format!("database socket directory: {e}")))?;
+            mounts.push(Mount {
+                target: Some(boatramp_core::compute::DB_SOCKET_DIR.to_string()),
+                source: Some(dir.to_string_lossy().into_owned()),
+                typ: Some(MountTypeEnum::BIND),
+                read_only: Some(true),
+                ..Default::default()
+            });
+        }
         if !mounts.is_empty() {
             host_config.mounts = Some(mounts);
         }
@@ -2220,6 +2284,7 @@ impl ComputeBackend for DockerBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = view.shared_servers.clone();
         self.warn_legacy_server_placement().await;
+        self.sweep_stale_ephemerals().await;
         self.enforce_network_guard().await
     }
 
@@ -2244,6 +2309,10 @@ impl ComputeBackend for DockerBackend {
         let mut out = Vec::new();
         for c in listed {
             let labels = c.labels.unwrap_or_default();
+            // A one-shot is never a guest (its image's labels could claim anything).
+            if labels.contains_key(EPHEMERAL_LABEL) {
+                continue;
+            }
             let (Some(project), Some(workload), Some(replica)) = (
                 labels.get("boatramp.project"),
                 labels.get("boatramp.workload"),
@@ -2258,6 +2327,12 @@ impl ComputeBackend for DockerBackend {
                 .and_then(|n| n.networks)
                 .unwrap_or_default()
             {
+                // A guest is recognised only on ITS project's network: labels (which an image can
+                // also carry) never place a container in a project whose network boatramp did not
+                // attach it to.
+                if network != project_network_name(project) {
+                    continue;
+                }
                 let (Some(bridge), Some(ip)) = (
                     nets.get(&network),
                     ep.ip_address
@@ -2638,6 +2713,11 @@ impl ComputeBackend for DockerBackend {
         // images (pgvector/mysql); a private client image is a documented follow-up —
         // thread the operator auth here when one is wanted. Anonymous for now.
         let reference = self.pull_image(image, None).await?;
+        // Run exactly what was pulled: the image ID, not a tag that could move in between.
+        let reference = match self.docker.inspect_image(&reference).await {
+            Ok(img) => img.id.unwrap_or(reference),
+            Err(_) => reference,
+        };
 
         // Hardened one-shot: dropped caps, read-only root, no-new-privileges, PID cap,
         // auto-removed on exit, and NO published port — it only needs network egress to
@@ -2665,6 +2745,16 @@ impl ComputeBackend for DockerBackend {
             }
         });
 
+        // A shared database server's own network: the one-shot joins THAT network alone (no
+        // default-bridge attachment, nothing else), so it reaches the one server and nothing
+        // beyond it.
+        let server_network = ephemeral_network
+            .as_deref()
+            .filter(|n| n.starts_with(SERVER_NETWORK_PREFIX))
+            .map(str::to_string);
+        if let Some(net) = &server_network {
+            host_config.network_mode = Some(net.clone());
+        }
         let env_strings: Vec<String> = env_pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
         // No `networking_config` at create: the one-shot comes up on the daemon's DEFAULT network
         // (NAT egress), then — when a per-project network was hinted — is ALSO connected to that
@@ -2683,10 +2773,24 @@ impl ComputeBackend for DockerBackend {
             attach_stderr: Some(true),
             open_stdin: Some(has_stdin),
             stdin_once: Some(has_stdin),
+            // Found again by the stale-one-shot sweep (a node that died between create and
+            // start leaves a never-started one-shot attached to its network).
+            labels: Some(HashMap::from([(
+                EPHEMERAL_LABEL.to_string(),
+                "true".to_string(),
+            )])),
             ..Default::default()
         };
 
         let name = ephemeral_container_name();
+        self.ephemeral_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.clone());
+        let _in_flight = InFlightGuard {
+            set: self.ephemeral_in_flight.clone(),
+            name: name.clone(),
+        };
         let created = self
             .docker
             .create_container(
@@ -2710,7 +2814,10 @@ impl ComputeBackend for DockerBackend {
         // code, so this is not a guest-tenancy seam; per-project WORKLOAD confinement (the launch
         // path) is unchanged. Connect before start so the interface is present when the client
         // runs; a failure here means the DB is unreachable, so force-remove + surface it.
-        if let Some(net) = &ephemeral_network {
+        if let Some(net) = ephemeral_network
+            .as_ref()
+            .filter(|_| server_network.is_none())
+        {
             // Create-if-absent with the SAME labels as the launch path (managed + project), so an
             // operator's project-scoped GC/identification finds this network whether a one-shot or
             // a workload launch won the create race. `net` is always `project_network_name(..)`-
@@ -3171,6 +3278,24 @@ where
 }
 
 /// A unique, daemon-safe container name for a one-shot ephemeral run.
+/// The label every one-shot container carries.
+const EPHEMERAL_LABEL: &str = "boatramp.ephemeral";
+
+/// Removes a one-shot's name from the in-flight set when its run ends (any exit path).
+struct InFlightGuard {
+    set: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    name: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.name);
+    }
+}
+
 fn ephemeral_container_name() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
