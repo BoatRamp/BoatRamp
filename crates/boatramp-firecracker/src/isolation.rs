@@ -24,8 +24,10 @@
 //!   services guests use — the internal DNS (53/udp+tcp) and ICMP on the gateway address, and the
 //!   declared TCP service ports (the binding shims, the public edge) — or as a reply to a
 //!   connection the host opened; everything else is dropped. A packet DNAT'ed from the bridge back
-//!   into it (a hairpin through the host) is dropped (a plain routed hairpin is already stopped by
-//!   the bridge table's input chain); bridge-to-bridge traffic otherwise passes, because with
+//!   into it (a hairpin through the host) is dropped unless both guests are in the same project;
+//!   such a same-project hairpin is source-NATed to the gateway so its replies come back through
+//!   the host (a plain routed hairpin is already stopped by the bridge table's input chain);
+//!   bridge-to-bridge traffic otherwise passes, because with
 //!   `br_netfilter` loaded (any docker host) BRIDGED frames between two guests reach this hook
 //!   too, and their filtering is the bridge table's job. IPv6 from
 //!   the bridge to the host beyond neighbour discovery. A packet the host ROUTES INTO the bridge
@@ -229,6 +231,13 @@ pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> Strin
         }
         let mut addr_sets = String::new();
         let mut hairpins = String::new();
+        // The accepted hairpin is also source-NATed to the gateway. Without that, the reply
+        // (guest → guest, one subnet) is BRIDGED straight back, never passes the host's
+        // conntrack, and keeps the destination guest's own address as its source; the client
+        // expects the published address, so it resets the connection. That is every host
+        // without `br_netfilter` (no docker), the native default. The masquerade sends the
+        // reply back through the host, where conntrack reverses both translations.
+        let mut hairpin_nat = String::new();
         for (i, ports) in projects.values().enumerate() {
             let addrs: BTreeSet<String> = ports
                 .iter()
@@ -246,7 +255,20 @@ pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> Strin
             hairpins.push_str(&format!(
                 "        iifname {br} oifname {br} ct status dnat ip saddr @a{i} ip daddr @a{i} accept\n"
             ));
+            hairpin_nat.push_str(&format!(
+                "        iifname {br} oifname {br} ct status dnat ip saddr @a{i} ip daddr @a{i} masquerade\n"
+            ));
         }
+        let hairpin_nat = if hairpin_nat.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\x20   chain iso_hairpin_nat {{\n\
+                 \x20       type nat hook postrouting priority 100; policy accept;\n\
+                 {hairpin_nat}\
+                 \x20   }}\n"
+            )
+        };
         out.push_str(&format!(
             "table inet {HOST_TABLE} {{\n\
              {addr_sets}\
@@ -276,6 +298,7 @@ pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> Strin
              \x20       oifname {br} ct state established,related accept\n\
              \x20       oifname {br} counter drop\n\
              \x20   }}\n\
+             {hairpin_nat}\
              }}\n"
         ));
     }
@@ -843,6 +866,17 @@ mod tests {
         );
         let same = s.find("ip saddr @a0 ip daddr @a0 accept").unwrap();
         assert!(same < s.find("ct status dnat counter drop").unwrap());
+        // The same-project hairpin is source-NATed to the gateway (its reply would otherwise be
+        // bridged straight back without the reverse DNAT); a cross-project pair never is.
+        assert!(s.contains(
+            "    chain iso_hairpin_nat {\n        type nat hook postrouting priority 100; policy accept;\n"
+        ));
+        for i in [0, 1] {
+            assert!(s.contains(&format!(
+                "iifname \"br-boatramp\" oifname \"br-boatramp\" ct status dnat ip saddr @a{i} ip daddr @a{i} masquerade"
+            )));
+        }
+        assert_eq!(s.matches("masquerade").count(), 2, "{s}");
         // Bridged frames reach this hook under br_netfilter: they pass (the bridge table filters
         // them), before the catch-all drop of host-routed traffic.
         let bridged = s

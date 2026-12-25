@@ -605,7 +605,11 @@ versions.
   names the replica (recorded at boot for the one persisted replica that clamps to it, never for
   an ambiguous id); a guest reaching a host-published port that forwards to a guest of its own
   project works (a same-project DNAT hairpin), while one forwarding to another project's guest is
-  still dropped.
+  still dropped. The hairpin is source-NATed to the gateway, so the reply comes back through the
+  host and is translated back: without that, on a host without `br_netfilter` (no docker, the
+  native default) the reply was bridged straight to the client with the wrong source address and
+  the connection never opened. The NixOS module puts `conntrack` on the service's path for
+  native compute.
 
 - **A `tenant: shared` database declared in a non-default project's manifest initializes.** Its
   derived server is registered under `default`, where the declaration was not found, so the server
