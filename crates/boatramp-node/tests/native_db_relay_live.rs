@@ -61,7 +61,7 @@ const IMAGE: &str = "pgvector/pgvector:pg16";
 const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 1);
 const PORTS: std::ops::RangeInclusive<u16> = 15432..=15440;
 const LISTENER: &str = "use IO::Socket::INET; my $s = IO::Socket::INET->new(LocalPort => 8080, \
-     Listen => 16, ReuseAddr => 1) or die \"listen: $!\"; while (my $c = $s->accept) { close $c }";
+     Listen => 16, ReuseAddr => 1) or die \"listen: $!\"; my @held; while (my $c = $s->accept) { push @held, $c }";
 
 struct RevEnvelope;
 #[async_trait]

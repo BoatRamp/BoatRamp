@@ -1170,8 +1170,20 @@ impl NodeProjectExport {
         // caller-owned DB with the caller's own credential; it cannot be redirected at a foreign
         // tenant. Any future "custom DB host override" / content-derived DSN MUST re-examine the
         // docker backend's dual-attach, since it would turn the one-shot into a cross-tenant pivot.
-        let ephemeral_network = (backend.id() == "docker")
-            .then(|| boatramp_docker::project_network_name(&target.endpoint_project));
+        // The network the replica actually runs on (a shared server runs on its OWN network, not
+        // the default project's), falling back to the project network.
+        let ephemeral_network = if backend.id() == "docker" {
+            Some(
+                backend
+                    .replica_network(&replica.handle)
+                    .await
+                    .unwrap_or_else(|| {
+                        boatramp_docker::project_network_name(&target.endpoint_project)
+                    }),
+            )
+        } else {
+            None
+        };
         Ok(SqlEndpoint {
             host,
             port: replica.endpoint.port,

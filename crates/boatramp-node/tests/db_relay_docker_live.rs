@@ -89,7 +89,7 @@ fn shared_binding() -> ExternalDatabaseConfig {
 /// table in its OWN tenant database, read back by the test as the superuser.
 const CLIENT_SCRIPT: &str = r#"
 set -u
-perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalPort => 7000, Listen => 8, ReuseAddr => 1) or exit 1; while ($c = $s->accept) { close $c }' &
+perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalPort => 7000, Listen => 8, ReuseAddr => 1) or exit 1; while ($c = $s->accept) { push @held, $c }' &
 own() { psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc "$1"; }
 ddl() { psql "$MIGRATION_URL" -v ON_ERROR_STOP=1 -qtAc "$1"; }
 rec() { own "INSERT INTO outcome VALUES ('$1', '$2') ON CONFLICT (k) DO UPDATE SET v = excluded.v"; }
@@ -588,6 +588,48 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
             ));
         }
         eprintln!("== a non-tenant is refused at the relay ==");
+        // 5b. A project export/import one-shot (boatramp's own client) reaches the shared server
+        //     directly, by joining the server's own network for its run.
+        {
+            use boatramp_core::compute::ComputeBackend as _;
+            let net = docker
+                .replica_network(&server)
+                .await
+                .ok_or("the shared server reports no network to join")?;
+            if !net.starts_with("boatramp-srv-") {
+                return Err(format!("the shared server runs on {net:?}, not its own network"));
+            }
+            let ip = docker
+                .replica_direct_host(&server)
+                .await
+                .ok_or("no direct address for the shared server")?;
+            let mut out = futures::io::Cursor::new(Vec::new());
+            let code = docker
+                .run_ephemeral(
+                    "postgres:16",
+                    &[
+                        "pg_isready".to_string(),
+                        "-h".to_string(),
+                        ip.clone(),
+                        "-p".to_string(),
+                        "5432".to_string(),
+                        "-t".to_string(),
+                        "10".to_string(),
+                    ],
+                    &[(boatramp_docker::EPHEMERAL_NETWORK_ENV.to_string(), net.clone())],
+                    None,
+                    &mut out,
+                )
+                .await
+                .map_err(|e| format!("one-shot: {e}"))?;
+            if code != 0 {
+                return Err(format!(
+                    "an export one-shot on {net} did not reach the shared server at {ip}: exit {code}, {}",
+                    String::from_utf8_lossy(out.get_ref())
+                ));
+            }
+        }
+        eprintln!("== an export one-shot reaches the shared server on its own network ==");
         // 6. The shared name never reached the upstream resolver (a control name did).
         let control = "control-probe.boatramp-gate.example";
         let _ = docker

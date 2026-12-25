@@ -2715,10 +2715,11 @@ impl ComputeBackend for DockerBackend {
             // operator's project-scoped GC/identification finds this network whether a one-shot or
             // a workload launch won the create race. `net` is always `project_network_name(..)`-
             // shaped, so recover the project by stripping the fixed prefix.
-            let project = net
-                .strip_prefix(PROJECT_NETWORK_PREFIX)
-                .unwrap_or(net.as_str());
-            let _ = self.ensure_project_network(project).await;
+            // A shared database server's own network already exists (its server runs on it);
+            // never create one for it here.
+            if let Some(project) = net.strip_prefix(PROJECT_NETWORK_PREFIX) {
+                let _ = self.ensure_project_network(project).await;
+            }
             if let Err(e) = self
                 .docker
                 .connect_network(
@@ -2898,6 +2899,18 @@ impl ComputeBackend for DockerBackend {
                 Err(BackendError::Other(format!("{e}; stderr: {tail}")))
             }
         }
+    }
+
+    async fn replica_network(&self, handle: &InstanceHandle) -> Option<String> {
+        // The container's PRIMARY network (where boatramp attached it at launch): a shared
+        // database server's own network, or the project network.
+        let name = decode_ref(&handle.backend_ref)
+            .map(|(n, _, _)| n)
+            .unwrap_or_else(|| container_name(&handle.project, &handle.workload, handle.replica));
+        let info = self.docker.inspect_container(&name, None).await.ok()?;
+        info.host_config.and_then(|h| h.network_mode).filter(|m| {
+            m.starts_with(PROJECT_NETWORK_PREFIX) || m.starts_with(SERVER_NETWORK_PREFIX)
+        })
     }
 
     async fn replica_direct_host(&self, handle: &InstanceHandle) -> Option<String> {
