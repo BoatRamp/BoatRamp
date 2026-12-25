@@ -662,8 +662,9 @@ scalar below, including `challenge`, is env-settable; see
 Stored, still-authorized certificates are loaded from the store into memory when `serve` starts,
 before the edge accepts connections. The engine never issues, loads, renews or deletes a
 certificate for a name the static `--acme-domain` set or a [`serve.cert_sources`](#servecert_sources-v0770)
-entry serves. Under `--tls acme-dns` with on-demand enabled, `--acme-domain` is optional: a node
-can serve purely on-demand (`--tls acme` still requires one). With the default `tls-alpn-01` challenge the edge advertises `acme-tls/1` and answers a
+entry serves. On-demand issuance runs only under `--tls acme-dns`; there, with it enabled,
+`--acme-domain` is optional and a node can serve purely on-demand. Under `--tls acme`,
+`--acme-domain` is required and this section is inert (`serve` logs a `WARN` when it is enabled). With the default `tls-alpn-01` challenge the edge advertises `acme-tls/1` and answers a
 validation handshake only with an in-flight challenge certificate. A cluster (or an Anycast posture)
 refuses `tls-alpn-01` here: set `challenge: "dns-01"`.
 

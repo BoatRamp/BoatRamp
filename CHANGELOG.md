@@ -64,6 +64,10 @@ the new binary's `boatramp config check --config <path>` against every node's co
 
 ### Breaking changes (public library crates and the guest WIT)
 
+- **`boatramp-firecracker`:** `isolation::IsolationFabric::admit` takes a trailing
+  `addr: Option<Ipv4Addr>`, the guest's address, which joins its project's hairpin set at admission
+  (pass `None` when it isn't known yet). `boatramp-container` passes it.
+
 - **`boatramp-cluster`:** the replicated `raft::WriteOp` gains `Txn { guards, ops }` (a conditional
   transaction; match it in an exhaustive `match`). `WriteOp::MeshAdmit` gains a `protocol` field
   (the joiner's protocol; `0` for none), `WriteResponse` gains `ProtocolRefused`, and
@@ -196,6 +200,10 @@ the new binary's `boatramp config check --config <path>` against every node's co
   project. Existing workloads are not touched.
 
 ### Added
+
+- **`boatramp-firecracker`:** `isolation::conntrack_flush_args(ip)` returns the `conntrack -D`
+  invocations a released guest address is flushed with: original source and destination, and reply
+  source and destination.
 
 - **First-party handler SDKs: `boatramp-sdk` (Rust) and `@boatramp/sdk` (TypeScript).** Both are
   published for the first time (crates.io and npm), version-locked to boatramp.
@@ -413,7 +421,8 @@ the new binary's `boatramp config check --config <path>` against every node's co
 - **`boatramp_cert_renewals_total` gains `source` and `kind` labels and counts on-demand
   certificates.** It counted only the static `--acme-domain` set, so certificates the on-demand
   engine issued or renewed never showed. Now every CA-issued certificate counts, labelled
-  `source="static"|"on_demand"` and `kind="issue"|"renewal"` (all four series always exported). A
+  `source="static"|"on_demand"` and `kind="issue"|"renewal"` (all four series always exported;
+  `renewal` means a certificate had been issued for the name before, valid or expired). A
   query on the bare metric name still sums them; a dashboard that expected one unlabelled series
   should aggregate with `sum()`.
 

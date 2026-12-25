@@ -46,9 +46,9 @@ impl CertSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CertOrderKind {
-    /// No certificate was stored for the name.
+    /// No certificate had been issued for the name before.
     Issue = 0,
-    /// A stored certificate was renewed.
+    /// A certificate had been issued for the name before (valid or expired).
     Renewal = 1,
 }
 
@@ -198,7 +198,7 @@ impl ServerMetrics {
         out.push_str(
             "# HELP boatramp_cert_renewals_total TLS certificates the ACME CA issued, by engine \
              (source: static = the --acme-domain set, on_demand = the per-SNI engine) and kind \
-             (issue = first certificate for the name, renewal = replacing a stored one).\n\
+             (issue = first certificate for the name, renewal = a certificate had been issued for it before, valid or expired).\n\
              # TYPE boatramp_cert_renewals_total counter\n",
         );
         for source in [CertSource::Static, CertSource::OnDemand] {
