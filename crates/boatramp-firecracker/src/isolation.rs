@@ -510,6 +510,18 @@ impl IsolationFabric {
         self.lock().in_force
     }
 
+    /// Check NOW that the applied tables are still installed and complete (a wipe since the last
+    /// tick is seen at once, not at the next apply); records and returns the answer.
+    pub async fn verify(&self) -> bool {
+        let applied = self.apply_lock.lock().await.clone();
+        let ok = match applied {
+            Some(script) => in_force(&self.nft, &script).await,
+            None => false,
+        };
+        self.lock().in_force = ok;
+        ok
+    }
+
     /// The bridge subnet this fabric guards (CIDR).
     pub fn subnet(&self) -> &str {
         &self.subnet

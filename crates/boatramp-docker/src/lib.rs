@@ -1106,16 +1106,32 @@ fn shared_names_in(value: &str, domain: &str) -> Vec<String> {
 /// `all.rp_filter` is loose keeps it loose — the relay's per-bridge listeners and per-bridge
 /// guest identities hold regardless).
 fn set_strict_rp_filter(bridge: &str) {
-    let path = Path::new("/proc/sys/net/ipv4/conf")
-        .join(bridge)
-        .join("rp_filter");
-    if std::fs::read_to_string(&path).is_ok_and(|v| v.trim() != "1")
-        && std::fs::write(&path, "1").is_err()
-    {
+    let conf = Path::new("/proc/sys/net/ipv4/conf");
+    let path = conf.join(bridge).join("rp_filter");
+    let read = |p: &Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+    };
+    if read(&path) != Some(1) && std::fs::write(&path, "1").is_err() {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::warn!(%bridge, "docker: cannot set rp_filter=1 on a boatramp bridge");
         }
+    }
+    // The kernel applies max(all, interface): say once what is actually in effect.
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let effective = read(&conf.join("all").join("rp_filter"))
+            .unwrap_or(0)
+            .max(read(&path).unwrap_or(0));
+        tracing::info!(
+            %bridge,
+            effective,
+            "docker: reverse-path filtering on boatramp bridges (1 = strict; 2 = loose, set by \
+             net.ipv4.conf.all.rp_filter): the database relay's per-bridge listeners and per-network \
+             guest identities hold either way"
+        );
     }
 }
 

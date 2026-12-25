@@ -1744,7 +1744,7 @@ impl ComputeBackend for ContainerBackend {
                 Some(self.bridge.clone()),
                 std::net::IpAddr::V4(self.gateway),
             )],
-            self.antispoof == AntiSpoof::Enforced && self.isolation.in_force(),
+            self.antispoof == AntiSpoof::Enforced && self.isolation.verify().await,
         ))
     }
 

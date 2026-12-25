@@ -58,6 +58,20 @@ let
   shimPorts = lib.sort (a: b: a < b) (lib.unique (derivedPorts ++ cfg.computeShimPorts));
   # The env that configures the server's shims from the SAME `computeShimUrls`.
   shimEnv = lib.mapAttrsToList (k: v: "BOATRAMP_COMPUTE_${lib.toUpper k}_SHIM_URL=${v}") shimUrls;
+  # The host-side database relay: its own unit (so its sessions outlive a restart of the server),
+  # reached by the server over this control socket.
+  dbRelaySocket = "/run/boatramp-db-relay/control.sock";
+  dbRelayRange = lib.splitString "-" cfg.dbRelayPorts;
+  dbRelayEnv =
+    if cfg.dbRelay then
+      [
+        "BOATRAMP_COMPUTE_DB_RELAY=true"
+        "BOATRAMP_COMPUTE_DB_RELAY_PORTS=${cfg.dbRelayPorts}"
+        "BOATRAMP_COMPUTE_DB_RELAY_SOCKET=${dbRelaySocket}"
+      ]
+    else
+      [ "BOATRAMP_COMPUTE_DB_RELAY=false" ];
+  serviceEnv = shimEnv ++ lib.optionals (cfg.compute || shimEnv != [ ]) dbRelayEnv;
 in
 {
   options.services.boatramp = {
@@ -181,6 +195,26 @@ in
       '';
     };
 
+    dbRelay = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Run the host-side database relay as its own unit (`boatramp-db-relay`): compute guests
+        reach a `tenant: shared` managed database through it, each connection authorised by the
+        guest's identity and its project's tenancy. Its own unit (not a child of the server)
+        keeps open database sessions alive across a restart of `boatramp`, and it is not
+        restarted on a configuration switch (it serves sessions with the binary it started
+        with; restart it in a maintenance window to upgrade it). The relay ports are admitted
+        on the boatramp compute bridges only.
+      '';
+    };
+
+    dbRelayPorts = lib.mkOption {
+      type = lib.types.strMatching "[0-9]+-[0-9]+";
+      default = "15432-15531";
+      description = "The relay's port range (`compute.db_relay_ports`), one port per shared server.";
+    };
+
     computeTrustBridges = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -245,25 +279,28 @@ in
       # bridges. The off-node boundary is UNCHANGED either way — the rule is still
       # interface-scoped to the boatramp bridges and port-scoped to the shim ports, so an
       # off-node peer on the LAN/public interface is still default-DROPped.
-      (lib.mkIf (cfg.computeTrustBridges || shimPorts != [ ]) (
+      (lib.mkIf (cfg.computeTrustBridges || shimPorts != [ ] || (cfg.dbRelay && cfg.compute)) (
         let
           useNft = config.networking.nftables.enable;
           trust = cfg.computeTrustBridges;
           # nftables: a port-scoped `tcp dport { … }`, else a bare-protocol match.
           # `meta l4proto tcp` — NOT a bare `tcp`, which is not a valid nft match (it
           # needs a header field) and fails `checkRuleset` at nixos-rebuild.
+          # The relay's port range (when it runs) rides the same bridge-scoped rule.
+          relayNft = lib.optional cfg.dbRelay cfg.dbRelayPorts;
+          relayIpt = lib.optional cfg.dbRelay (lib.concatStringsSep ":" dbRelayRange);
           nftMatch =
             if trust then
               "meta l4proto tcp"
             else
-              "tcp dport { ${lib.concatMapStringsSep ", " toString shimPorts} }";
+              "tcp dport { ${lib.concatStringsSep ", " ((map toString shimPorts) ++ relayNft)} }";
           nftRule = ifaceSel: "${ifaceSel} ${nftMatch} accept";
           # iptables: `-p tcp -m multiport --dports 8083,8084` when scoped, else `-p tcp`.
           iptMatch =
             if trust then
               "-p tcp"
             else
-              "-p tcp -m multiport --dports ${lib.concatMapStringsSep "," toString shimPorts}";
+              "-p tcp -m multiport --dports ${lib.concatStringsSep "," ((map toString shimPorts) ++ relayIpt)}";
           iptRule = iface: "iptables -A nixos-fw -i ${iface} ${iptMatch} -j nixos-fw-accept";
           iptDel =
             iface: "iptables -D nixos-fw -i ${iface} ${iptMatch} -j nixos-fw-accept 2>/dev/null || true";
@@ -405,8 +442,55 @@ in
       # relaxation. Merged via `//` so it composes with any other serviceConfig env; empty
       # `shimEnv` (no `computeShimUrls`) ⇒ no `Environment` key at all (unchanged — the RON
       # config, if any, stands).
-      // lib.optionalAttrs (shimEnv != [ ]) {
-        Environment = shimEnv;
+      // lib.optionalAttrs (serviceEnv != [ ]) {
+        Environment = serviceEnv;
+      }
+      // lib.optionalAttrs (cfg.dbRelay && (cfg.compute || shimEnv != [ ])) {
+        # The relay's control socket (connecting to it needs write access to its directory).
+        ReadWritePaths = [
+          cfg.dataDir
+          "/run/boatramp-db-relay"
+        ];
+      };
+    };
+
+    # The database relay, as its own unit: a restart of the server (or of its sandbox) never
+    # drops the database sessions the relay carries; a configuration switch leaves it running.
+    systemd.services.boatramp-db-relay = lib.mkIf (cfg.dbRelay && (cfg.compute || shimEnv != [ ])) {
+      description = "boatramp database relay (compute guests to shared managed databases)";
+      wantedBy = [ "multi-user.target" ];
+      before = [ "boatramp.service" ];
+      after = [ "network.target" ];
+      restartIfChanged = false;
+      serviceConfig = {
+        Type = "exec";
+        ExecStart = "${lib.getExe cfg.package} __db-relay --control ${dbRelaySocket}";
+        Restart = "always";
+        RestartSec = "1s";
+        User = cfg.user;
+        Group = cfg.group;
+        RuntimeDirectory = "boatramp-db-relay";
+        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = true;
+        # Interface-bound listeners (one per compute bridge).
+        AmbientCapabilities = [ "CAP_NET_RAW" ];
+        CapabilityBoundingSet = [ "CAP_NET_RAW" ];
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        SystemCallArchitectures = "native";
       };
     };
   };

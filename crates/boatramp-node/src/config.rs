@@ -1218,6 +1218,7 @@ const COMPUTE_ENV_VARS: &[&str] = &[
     "BOATRAMP_COMPUTE_DB_RELAY",
     "BOATRAMP_COMPUTE_DB_RELAY_PORTS",
     "BOATRAMP_COMPUTE_DB_RELAY_MAX_SESSIONS_PER_TENANT",
+    "BOATRAMP_COMPUTE_DB_RELAY_SOCKET",
     "BOATRAMP_COMPUTE_KERNEL_SIGNING_PUBKEYS",
     "BOATRAMP_COMPUTE_KERNEL_ALLOWED_HASHES",
     "BOATRAMP_COMPUTE_INTERNAL_DNS",
@@ -1752,6 +1753,11 @@ pub struct ComputeConfig {
     /// The most concurrent relay sessions one project may hold to one shared server (`0` ⇒
     /// unlimited). Default `256`.
     pub db_relay_max_sessions_per_tenant: u32,
+    /// The control socket of an externally supervised relay (the NixOS module's
+    /// `boatramp-db-relay` unit): the node pushes it the policy but never starts, adopts by
+    /// version, or replaces a relay itself. Unset (default): the node runs the relay as a detached
+    /// child process.
+    pub db_relay_socket: Option<String>,
     /// Wall-clock backstop (seconds) for one project export/import client run
     /// (`run_ephemeral`: a `pg_dump`/`pg_restore` container). `0` (default) keeps the
     /// backend's generous built-in default (6h). Raise it for a very large migration so
@@ -2226,6 +2232,7 @@ impl Default for ComputeConfig {
             db_relay: true,
             db_relay_ports: DEFAULT_DB_RELAY_PORTS.to_string(),
             db_relay_max_sessions_per_tenant: 256,
+            db_relay_socket: None,
             docker_ephemeral_timeout_secs: 0,
             sql_shim_url: None,
             blob_shim_url: None,

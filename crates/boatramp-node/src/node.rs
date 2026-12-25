@@ -678,10 +678,15 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                     lease: crate::db_relay::LEASE,
                 },
             };
-            let supervisor = crate::db_relay::RelaySupervisor::new(
-                data_dir.join("compute").join("db-relay"),
-                exe,
-            );
+            let supervisor = match &c.db_relay_socket {
+                Some(socket) => {
+                    crate::db_relay::RelaySupervisor::external(std::path::PathBuf::from(socket))
+                }
+                None => crate::db_relay::RelaySupervisor::new(
+                    data_dir.join("compute").join("db-relay"),
+                    exe,
+                ),
+            };
             let gate = is_leader.clone();
             Some(crate::db_relay::spawn(
                 builder,

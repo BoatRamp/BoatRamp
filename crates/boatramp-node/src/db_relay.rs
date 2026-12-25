@@ -25,7 +25,7 @@ use boatramp_db_relay::control::{self, Request, Response};
 use boatramp_db_relay::policy::{Engine, Guest, Listener, Policy, Server, Tenant};
 use boatramp_storage::ExternalSqlKind;
 use boatramp_storage::tenant_provision::{
-    dynamic_role_name, sanitize_ident, tenant_db_name, tenant_owner_role_name, tenant_role_name,
+    dynamic_role_name, tenant_db_name, tenant_owner_role_name, tenant_role_name,
 };
 
 use crate::config::{ExternalDatabaseConfig, TenantIsolation};
@@ -283,13 +283,14 @@ impl PolicyBuilder {
             let mut tenants = BTreeMap::new();
             for (project, idents) in tenancies.get(&shared.workload).into_iter().flatten() {
                 let mut t = Tenant::default();
+                // The credential key carries the tenant's sanitized identity, the input of every
+                // derived name.
                 for ident in idents {
-                    let ident = sanitize_ident(ident);
-                    t.databases.insert(tenant_db_name(&base_db, &ident));
+                    t.databases.insert(tenant_db_name(&base_db, ident));
                     if engine == Engine::Mysql {
-                        t.users.insert(tenant_role_name(&shared.workload, &ident));
+                        t.users.insert(tenant_role_name(&shared.workload, ident));
                         t.users
-                            .insert(tenant_owner_role_name(&shared.workload, &ident));
+                            .insert(tenant_owner_role_name(&shared.workload, ident));
                         // The per-replica dynamic users of this project's guests.
                         for g in guests.iter().filter(|g| &g.project == project) {
                             let instance = boatramp_core::compute::compute_instance_id(
@@ -298,7 +299,7 @@ impl PolicyBuilder {
                                 g.replica,
                             );
                             t.users
-                                .insert(dynamic_role_name(&shared.workload, &ident, &instance));
+                                .insert(dynamic_role_name(&shared.workload, ident, &instance));
                         }
                     }
                 }
@@ -380,6 +381,11 @@ pub struct RelaySupervisor {
     exe: PathBuf,
     version: String,
     current: tokio::sync::Mutex<Option<PathBuf>>,
+    /// Relays handed over and draining: they still get every policy (a revocation must reset
+    /// their open sessions too) until they exit.
+    draining: tokio::sync::Mutex<Vec<PathBuf>>,
+    /// An externally supervised relay's control socket: pushed to, never started or replaced.
+    external: Option<PathBuf>,
 }
 
 impl RelaySupervisor {
@@ -391,7 +397,25 @@ impl RelaySupervisor {
             exe,
             version: env!("CARGO_PKG_VERSION").to_string(),
             current: tokio::sync::Mutex::new(None),
+            draining: tokio::sync::Mutex::new(Vec::new()),
+            external: None,
         }
+    }
+
+    /// A supervisor for a relay someone else runs (an init-system unit) at `socket`: the node only
+    /// pushes it the policy; a relay of another protocol is refused (the init system upgrades it).
+    pub fn external(socket: PathBuf) -> Self {
+        let mut s = Self::new(PathBuf::new(), PathBuf::new());
+        s.external = Some(socket);
+        s
+    }
+
+    /// The relay version this supervisor requires (default: this binary's); a running relay of
+    /// another version is handed over from.
+    #[must_use]
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
     }
 
     fn current_file(&self) -> PathBuf {
@@ -406,6 +430,21 @@ impl RelaySupervisor {
     /// a previous node process left running (adopted, sessions untouched), or a new one (taking
     /// over from an older relay, which is told to drain once the new one holds the ports).
     async fn ensure(&self, policy: &Policy) -> Result<PathBuf, String> {
+        if let Some(socket) = &self.external {
+            return match Self::status(socket).await {
+                Some(s) if s.protocol == control::PROTOCOL => Ok(socket.clone()),
+                Some(s) => Err(format!(
+                    "the database relay at {} speaks protocol {} (this node: {})",
+                    socket.display(),
+                    s.protocol,
+                    control::PROTOCOL
+                )),
+                None => Err(format!(
+                    "the database relay at {} does not answer (is its unit running?)",
+                    socket.display()
+                )),
+            };
+        }
         let mut current = self.current.lock().await;
         if let Some(path) = current.as_ref()
             && Self::status(path).await.is_some()
@@ -422,6 +461,24 @@ impl RelaySupervisor {
         let previous = std::fs::read_to_string(self.current_file())
             .ok()
             .map(|p| PathBuf::from(p.trim()));
+        // Relays a previous node process handed over from may still be draining: keep pushing
+        // them the policy (revocations) until they exit.
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            let mut draining = self.draining.lock().await;
+            for path in entries.flatten().map(|e| e.path()) {
+                let is_relay = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("relay-") && n.ends_with(".sock"));
+                if is_relay
+                    && Some(&path) != previous.as_ref()
+                    && !draining.contains(&path)
+                    && Self::status(&path).await.is_some_and(|s| s.draining)
+                {
+                    draining.push(path);
+                }
+            }
+        }
         let mut old = None;
         if let Some(prev) = previous {
             match Self::status(&prev).await {
@@ -481,6 +538,7 @@ impl RelaySupervisor {
                 "db relay: handing over to a newer relay; the old one drains"
             );
             let _ = control::request(&path, &Request::Drain).await;
+            self.draining.lock().await.push(path);
         }
         std::fs::write(self.current_file(), socket.to_string_lossy().as_bytes())
             .map_err(|e| format!("record the relay socket: {e}"))?;
@@ -516,6 +574,26 @@ impl RelaySupervisor {
     /// Push `policy` (starting or adopting the relay as needed); the relay's answer.
     pub async fn push(&self, policy: &Policy) -> Result<Response, String> {
         let socket = self.ensure(policy).await?;
+        // Draining relays still apply revocations to the sessions they carry; one that has exited
+        // (its last session ended) is forgotten.
+        {
+            let mut draining = self.draining.lock().await;
+            let mut alive = Vec::new();
+            for path in draining.drain(..) {
+                if control::request(
+                    &path,
+                    &Request::Push {
+                        policy: Box::new(policy.clone()),
+                    },
+                )
+                .await
+                .is_ok()
+                {
+                    alive.push(path);
+                }
+            }
+            *draining = alive;
+        }
         match control::request(
             &socket,
             &Request::Push {
@@ -621,6 +699,89 @@ mod tests {
         assert_eq!(parse_port_range("3000-2000"), None);
         assert_eq!(parse_port_range("0-10"), None);
         assert_eq!(parse_port_range("x"), None);
+    }
+
+    struct RevEnvelope;
+    #[async_trait::async_trait]
+    impl KeyEnvelope for RevEnvelope {
+        async fn wrap(&self, p: &[u8]) -> Result<Vec<u8>, boatramp_core::envelope::EnvelopeError> {
+            Ok(p.iter().rev().copied().collect())
+        }
+        async fn unwrap(
+            &self,
+            w: &[u8],
+        ) -> Result<Vec<u8>, boatramp_core::envelope::EnvelopeError> {
+            Ok(w.iter().rev().copied().collect())
+        }
+    }
+
+    /// The policy names exactly the database each tenant's DSN logs in to (the same derivation
+    /// as provisioning), and only tenancies minted by the project's current incarnation.
+    #[tokio::test]
+    async fn the_policy_names_each_tenant_s_own_database_and_nothing_foreign() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::managed_sql::create_test_projects(&kv, &["acme", "globex"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let deploy = DeployStore::new(
+            Arc::new(boatramp_storage::FsStorage::new(dir.path().to_path_buf())),
+            kv.clone(),
+        );
+        let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
+        let binding = ExternalDatabaseConfig {
+            kind: "postgres".into(),
+            compute: Some("pg".into()),
+            database: Some("appdb".into()),
+            user: Some("app".into()),
+            tenant: TenantIsolation::Shared,
+            ..Default::default()
+        };
+        let names = |project: &str| {
+            crate::tenant_sql::tenant_names(TenantIsolation::Shared, "pg", "appdb", project, false)
+        };
+        // acme: a tenancy minted by its current incarnation (as provisioning does).
+        let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+        let acme_ident = boatramp_storage::tenant_provision::sanitize_ident("acme");
+        creds
+            .mint("acme", &format!("pg/{acme_ident}"), true)
+            .await
+            .unwrap();
+        // globex: a leftover key with no valid ownership marker.
+        let globex_ident = boatramp_storage::tenant_provision::sanitize_ident("globex");
+        kv.put(
+            &format!("managed-sql-cred/globex/pg/{globex_ident}"),
+            b"sealed".to_vec(),
+        )
+        .await
+        .unwrap();
+        let builder = PolicyBuilder {
+            deploy,
+            kv: kv.clone(),
+            envelope,
+            databases: BTreeMap::from([("app".to_string(), binding)]),
+            backends: BackendRegistry::new(),
+            settings: RelaySettings {
+                ports: 20100..=20110,
+                domain: "boatramp.internal".into(),
+                max_sessions_per_tenant: 8,
+                lease: LEASE,
+            },
+        };
+        let policy = builder.build(1).await.unwrap();
+        let server = policy.servers.values().next().expect("the shared server");
+        assert_eq!(server.name, "pg");
+        assert_eq!(server.engine, Engine::Postgres);
+        assert_eq!(
+            server.tenants.keys().collect::<Vec<_>>(),
+            vec!["acme"],
+            "a leftover credential is no tenancy"
+        );
+        assert_eq!(
+            server.tenants["acme"].databases,
+            BTreeSet::from([names("acme").database]),
+            "the database the tenant's DSN names"
+        );
+        assert_eq!(policy.max_sessions_per_tenant, 8);
+        assert_eq!(policy.lease_secs, LEASE.as_secs());
     }
 
     #[tokio::test]

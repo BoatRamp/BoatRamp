@@ -2229,6 +2229,7 @@
                     shimPorts ? [ ],
                     trustBridges ? false,
                     nftables ? false,
+                    dbRelay ? false,
                   }:
                   (inputs.nixpkgs.lib.nixosSystem {
                     system = "x86_64-linux";
@@ -2243,6 +2244,7 @@
                           computeShimUrls = shimUrls;
                           computeShimPorts = shimPorts;
                           computeTrustBridges = trustBridges;
+                          inherit dbRelay;
                           # Stub package so reading the generated unit (serviceConfig.Environment)
                           # evaluates without the boatramp overlay — this is a pure eval, never built.
                           package = pkgs.writeShellScriptBin "boatramp" "";
@@ -2305,6 +2307,15 @@
                   compute = false;
                   shimUrls = shims;
                 };
+                # The database relay (its own unit, its port range on the compute bridges).
+                relayArgs = {
+                  compute = true;
+                  dbRelay = true;
+                };
+                relayIpt = fwOf relayArgs;
+                relayNft = fwOf (relayArgs // { nftables = true; });
+                relayEnv = envOf relayArgs;
+                relayUnit = (cfgOf relayArgs).systemd.services.boatramp-db-relay;
                 # Compute OFF, nothing set.
                 offIpt = fwOf { compute = false; };
                 offEnv = envOf { compute = false; };
@@ -2352,6 +2363,14 @@
                   (a (!has emptyNft.extraInputRules "boatramp") "empty: no shim config ⇒ no nft compute rule")
                   (a (!has offIpt.extraCommands "boatramp") "no-compute: firewall must not touch the compute bridges")
                   (a (offEnv == [ ]) "no-compute, nothing set: no shim env ⇒ no serviceConfig.Environment")
+                  # --- The database relay: its range on the bridges, its unit, its socket ---
+                  (a (has relayIpt.extraCommands "-i boatramp-+ -p tcp -m multiport --dports 15432:15531") "relay(ipt): the relay range on the boatramp bridges")
+                  (a (has relayNft.extraInputRules ''iifname "br-boatramp" tcp dport { 15432-15531 } accept'') "relay(nft): the relay range on br-boatramp")
+                  (a (lib.elem "BOATRAMP_COMPUTE_DB_RELAY_SOCKET=/run/boatramp-db-relay/control.sock" relayEnv) "relay: the server is told the relay unit's socket")
+                  (a (has relayUnit.serviceConfig.ExecStart "__db-relay --control /run/boatramp-db-relay/control.sock") "relay: its own unit runs the relay")
+                  (a (
+                    relayUnit.restartIfChanged == false
+                  ) "relay: a configuration switch leaves the relay (and its sessions) running")
                 ];
               in
               assert lib.all (x: x) assertions;

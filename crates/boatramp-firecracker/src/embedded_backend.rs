@@ -1127,7 +1127,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
         // trustworthy while the isolation tables are in force.
         Some(boatramp_core::compute::RelayEndpoints::new(
             vec![(Some(self.bridge.clone()), std::net::IpAddr::V4(gateway))],
-            self.isolation.in_force(),
+            self.isolation.verify().await,
         ))
     }
 

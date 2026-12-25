@@ -1,0 +1,18 @@
+stderr: psql: error: connection to server at "‹redacted›" (172.18.0.1), port 15432 failed: Connection refused
+stderr: 	Is the server running on that host and accepting TCP/IP connections?
+stderr: connection to server at "‹redacted›" (100::1), port 15432 failed: Network is unreachable
+stderr: 	Is the server running on that host and accepting TCP/IP connections?
+stderr: psql: error: connection to server at "‹redacted›" (172.18.0.1), port 15432 failed: Connection refused
+stderr: 	Is the server running on that host and accepting TCP/IP connections?
+stderr: connection to server at "‹redacted›" (100::1), port 15432 failed: Network is unreachable
+stderr: 	Is the server running on that host and accepting TCP/IP connections?
+stderr: psql: error: connection to server at "‹redacted›" (172.18.0.1), port 15432 failed: Connection refused
+stderr: 	Is the server running on that host and accepting TCP/IP connections?
+stderr: connection to server at "‹redacted›" (100::1), port 15432 failed: Network is unreachable
+stderr: 	Is the server running on that host and accepting TCP/IP connections?
+stderr: psql: error: connection to server at "‹redacted›" (172.18.0.1), port 15432 failed: server closed the connection unexpectedly
+stderr: 	This probably means the server terminated abnormally
+stderr: 	before or while processing the request.
+stderr: psql: error: connection to server at "‹redacted›" (172.18.0.1), port 15432 failed: server closed the connection unexpectedly
+stderr: 	This probably means the server terminated abnormally
+stderr: 	before or while processing the request.
