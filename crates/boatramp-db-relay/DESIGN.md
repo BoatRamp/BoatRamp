@@ -6,42 +6,84 @@ tenant's network, and without trusting anything a tenant controls.
 ## Shape
 
 - **One relay process per node** (`boatramp __db-relay`), separate from the server process so a
-  node restart keeps every session. The node pushes the whole `Policy` over a 0600 control socket
-  every tick (2 s) with a 20 s lease; a stale policy admits nothing. A newer relay version takes
-  over the TCP ports (`SO_REUSEPORT`) while the older one drains; draining relays keep receiving
-  policies, so a revocation still reaches the sessions they carry.
+  node restart keeps every session. The node pushes the whole `Policy` over a `0600` control
+  socket every tick (2 s) with a 20 s lease; a stale policy admits nothing. A newer relay version
+  takes over the TCP ports (`SO_REUSEPORT`) while the older one drains; draining relays keep
+  receiving policies, so a revocation still reaches the sessions they carry.
+- **Who runs it.** By default the node starts it as a detached child (its own process group) and
+  adopts it after a restart when protocol and version match; otherwise it starts a new one and
+  drains the old. Under an init system the relay is its own service and the node only pushes to
+  its socket (`compute.db_relay_socket`); the NixOS module does this (`boatramp-db-relay`,
+  `restartIfChanged = false`, `CAP_NET_RAW` only, hardened sandbox).
+- **The policy is leader-built.** Only the leader node computes and pushes it (from the deploy
+  store's replica states, the verified tenancy records and the backends' guest registries), so a
+  follower never pushes a divergent view.
 - **One stable port per shared server** from `compute.db_relay_ports`, persisted (compare-and-
   swap) and never reassigned: running consumers carry it in their environment.
-- **The server runs on its own network** (docker: `boatramp-srv-<alias>`; native: a `default`
-  guest the per-project isolation tables wall off). No tenant container is ever attached to it.
+- **The server runs on its own network** (docker: `boatramp-srv-<alias>`, publishing no host port,
+  reached at its own address; native: a `default` guest the per-project isolation tables wall
+  off). No tenant container is ever attached to it. A server an older release left on the default
+  project's network is not force-relaunched: it moves at its next restart, and the node warns.
+
+## The per-connection decision
+
+In order, each step refusing (and counting the reason) on failure:
+
+1. **Fresh policy** — pushed within its lease (`stale-policy`).
+2. **Trustworthy identity** — see below; for TCP, the isolation that makes source addresses
+   trustworthy must be in force (`isolation-not-in-force`, `unknown-source`).
+3. **A server behind the port** (`no-server`) and **the project a tenant of it**
+   (`not-a-tenant`).
+4. **Session cap** per project and server (`session-cap`).
+5. **The login is the tenant's own** (`foreign-login`), read from the first bytes before any byte
+   reaches the server. Postgres: the startup `user` and `database` against the tenant's role
+   names and database; MySQL: the handshake `user`. A tenant's allowed sets are never empty (an
+   empty set would admit any value).
+6. **Splice** (`upstream-unreachable` if the server cannot be dialled). Authentication (SCRAM)
+   stays between client and server; the relay never sees a password.
+
+A Postgres `SSLRequest` / GSS request is answered `N` by the relay itself (managed servers serve
+plaintext on their private network), so the startup packet is always readable; a client that
+insists on TLS (`sslmode=require`) fails, as it would against the server directly.
+
+**Revocation.** Every push recomputes the tenancies; an open session whose project lost its
+tenancy is reset (TCP RST) within one tick, also on a draining relay.
+
+**Observability.** Per `(project, server)`: accepted, refused by reason, revoked, open sessions,
+bytes, uninspected (MySQL TLS); exported as `boatramp_db_relay_*` metrics. Every accept, refusal
+and revocation is an audit event (tracing target `boatramp::db_relay::audit`), bounded between
+pushes with a dropped-event count.
 
 ## Who a connection is
 
-- **TCP:** the source address, matched against the node's view of its guests: on docker, a
-  container boatramp launched (labels) on the bridge the connection arrived on (each listener is
-  bound to one bridge with `SO_BINDTODEVICE`; strict reverse-path filtering where the kernel
-  allows); on the native backend, the address the node allocated to that replica, made
-  trustworthy by the per-port anti-spoof rules. While the native isolation tables are not in
-  force, nothing is admitted.
-- **Unix (`transport: unix`):** the socket the connection arrived on. Each project has its own
-  directory `<data_dir>/compute/dbsock/<project>`; the relay serves `.s.PGSQL.<port>` /
-  `.s.MYSQL.<port>` in it only for the servers the project is a tenant of. The directory is
-  mounted read-only at `/run/boatramp/db` into that project's containers only (the root holding
-  the projects' directories is `0711`, so it cannot be listed; the data directory above it is
-  `0750` on the NixOS module): the backend derives
-  the mount source from the launch's own project (the reconcile's key), never from the spec, and a
-  project name cannot contain a path separator. The directory is root-owned `0755`, the sockets
-  `0666`: a container's mapped uid can connect but cannot create, remove or replace anything in
-  it (the mount is read-only even for a host-root container). There is no shared volume that can
-  alias it (volumes live under `compute/volumes/`), and the relay never follows a symlink when it
-  replaces a stale socket (`symlink_metadata`, sockets only) and only ever removes a file whose
-  device and inode are the ones it bound. Peer credentials are not used: under user namespaces
-  they say nothing reliable about the project, the path does.
-- Either way the **login** is checked before a byte reaches the server: Postgres startup `user`
-  (when the policy names users) and `database`, MySQL handshake `user`. A MySQL client that starts
-  TLS hides its login; it is checked for identity and tenancy only and counted as uninspected.
-  Postgres `SSLRequest` is answered `N` by the relay itself (managed servers serve plaintext on
-  their private network), so the startup packet is always readable.
+- **TCP:** the source address, matched against the node's view of its guests.
+  - **docker:** a container boatramp launched (its `boatramp.*` labels) *on its own project's
+    network*, arriving on that network's bridge. Each listener is bound to one bridge
+    (`SO_BINDTODEVICE`), with strict reverse-path filtering where the kernel allows. Labels alone
+    never place a container in a project (an image can carry any label), and a one-shot is never a
+    guest.
+  - **native:** the address the node allocated to that replica, made trustworthy by the per-port
+    anti-spoof rules. While the isolation tables are not in force (a flush), nothing is admitted;
+    the policy re-checks this live, not only at the next apply.
+  - **remote, rootless or Desktop docker:** its bridges are not visible here, so there is no
+    relay for it at all.
+- **Unix (`transport: unix`):** the socket the connection arrived on.
+  - Each project has its own directory `<data_dir>/compute/dbsock/<project>`; the relay serves
+    `.s.PGSQL.<port>` / `.s.MYSQL.<port>` in it only for the servers the project is a tenant of,
+    and removes a socket when the tenancy goes.
+  - The directory is mounted read-only at `/run/boatramp/db` into that project's containers only.
+    The backend derives the mount source from the launch's own project (the reconcile's key),
+    never from the spec, and a project name cannot contain a path separator.
+  - Permissions: the root holding the projects' directories is `0711` (it cannot be listed;
+    `0700` is not possible because the native backend's user-namespaced worker must pass through
+    it); each project directory `0755`; sockets `0666`. A container can connect but cannot create,
+    remove or replace anything there: the mount is read-only even for a host-root container. The
+    NixOS module's data directory above it is `0750`.
+  - No shared volume can alias it (volumes live under `compute/volumes/`). The relay never follows
+    a symlink when it replaces a stale socket (`symlink_metadata`, sockets only) and only removes
+    a file whose device and inode are the ones it bound.
+  - Peer credentials are not used: under user namespaces they say nothing reliable about the
+    project; the path does.
 
 ## Export/import one-shots: direct, not through the relay
 
@@ -66,24 +108,57 @@ What makes the direct join safe:
    that moves in between cannot swap what runs. (An operator who wants a fixed client pins the
    override by digest.)
 2. **It joins that one network alone.** For a server-network target the one-shot's only network
-   is the server's (`network_mode`), with no default-bridge attachment.
+   is the server's (`network_mode`), with no default-bridge attachment. The node asks for the
+   network the replica actually runs on (`ComputeBackend::replica_network`), never a name built
+   from tenant input.
 3. **Every exit path removes it.** `auto_remove` on a normal exit; a forced removal on every
    create/attach/start/guard failure; the run's backstop timeout removes it; and the docker
    backend's per-tick sweep removes any one-shot (label `boatramp.ephemeral`) that is not running
-   and not in flight in this process — the case of a node that died between create and start. A
-   live gate checks that a failed one-shot leaves no member on the server network.
+   and not in flight in this process — the case of a node that died between create and start.
 4. **Bundle content cannot turn the client into a pivot.** Every `mysql` fed input runs with
    `--binary-mode` (no client commands; input carrying a NUL is refused first) and
    `--local-infile=0` (no client-side file reads); the driver refuses to feed input to a `mysql`
-   without both. Untrusted Postgres dumps are applied by `pg_restore` (which has no client
-   commands); the WAL-delta replay feeds `psql` a script boatramp renders itself, with every value
-   a quoted literal under `standard_conforming_strings` and NUL-bearing values refused, so no
-   decoded value can start a `\!` or `\copy … program` line. The apply role is a fresh
-   non-superuser confined to the shadow.
+   without both, also when wrapped in `sh -c`. Untrusted Postgres dumps are applied by
+   `pg_restore` (which has no client commands); the WAL-delta replay feeds `psql` a script
+   boatramp renders itself, with every value a quoted literal under
+   `standard_conforming_strings` and NUL-bearing values refused, so no decoded value can start a
+   `\!` or `\copy … program` line. The apply role is a fresh non-superuser confined to the shadow.
+
+## Consumers, upgrades and env changes
+
+- A consumer is launched only once its DSN renders (its tenancy exists); until then it waits, with
+  the reason on the replica.
+- A running replica whose rendered binding env changes (a credential rotation, a server that
+  moved, a DSN that now goes through the relay) is relaunched by the reconcile, one replica of a
+  workload at a time and only once the others are ready (see `compute::EnvRecord`). Replicas
+  started by a release without that record adopt their current render; after an upgrade from
+  0.79, operators restart a shared database's existing consumers once (upgrade notes).
 
 ## Fail-closed cases
 
 The relay down (no other path exists), a policy past its lease, the native isolation tables
-wiped, a docker daemon whose bridges this node cannot see (remote, rootless, Docker Desktop: no
-relay at all), a microVM or a remote docker daemon asking for `transport: unix` (refused at
-launch).
+wiped, a docker daemon whose bridges this node cannot see (no relay at all), a microVM or a remote
+docker daemon asking for `transport: unix` (refused at launch).
+
+## Residual risks (accepted)
+
+- **MySQL TLS and `COM_CHANGE_USER`.** A MySQL client that starts TLS hides its login, and a
+  session can change user after the checked login. Either still needs the other user's password,
+  and the server's grants confine it; such sessions are counted (`uninspected`).
+- **Postgres cancel requests** are forwarded without a login check (they carry no login); acting
+  on another session needs its 32-bit backend secret.
+- **Unix sockets on a host without the NixOS module's `0750` data directory**: a local user who can
+  traverse the data directory and knows a project name can reach that project's sockets; the
+  login and the database grants still apply.
+
+## Tests
+
+- `tests/relay.rs`: admission, logins, caps, revocation, handover, drain, the control socket, the
+  unix socket's identity and revocation (loopback, no root).
+- `boatramp-node` `db_relay_docker_live` (docker-in-docker): tenants through the relay, foreign
+  logins and non-tenants refused and metered, the shared name never leaving the host, an export
+  one-shot on the server network alone leaving no member behind, sessions across a node restart
+  and a relay handover, revocation within a tick, a unix tenant on a read-only socket, the server
+  never initiating (also after a ruleset flush) and relaunching after one.
+- `native_db_relay_live` (native bridge, root): the same on the native backend, plus admissions
+  stopping while the isolation tables are wiped, and no consumer ever relaunched for a changed env.
