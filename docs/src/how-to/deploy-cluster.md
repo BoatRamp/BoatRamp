@@ -175,7 +175,7 @@ protocol** makes sure no such operation reaches the log until every node can rea
 | Protocol | Release | Adds |
 | --- | --- | --- |
 | 0 | ≤ 0.78 | (baseline; a 0.78 node advertises nothing) |
-| 1 | 0.79 | conditional transactions: a guarded batch of writes applies as one atomic step cluster-wide |
+| 1 | 0.79 | conditional transactions: a guarded batch of writes applies as one atomic step cluster-wide (every site-config write, including `apply`, `boatramp gateway` and domain attach) |
 
 ```sh
 boatramp cluster protocol show --server https://10.0.0.1:8080

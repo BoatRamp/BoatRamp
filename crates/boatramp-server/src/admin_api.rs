@@ -333,7 +333,7 @@ pub(super) async fn get_site_config(
     {
         Ok((config, revision)) => {
             let config = config.unwrap_or_default();
-            let etag = boatramp_core::deploy::site_config_etag(&config, revision);
+            let etag = boatramp_core::deploy::site_config_etag(&config, &revision);
             let mut response = Json(config).into_response();
             if let Ok(value) = axum::http::HeaderValue::from_str(&etag) {
                 response

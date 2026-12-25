@@ -1626,6 +1626,172 @@ mod tests {
         }
     }
 
+    /// A 3-node real mesh cluster whose gate has raised the protocol (so conditional batches go as
+    /// one `Txn`), with a `DeployStore` per node over its own `RaftKv` — three control planes, three
+    /// claim locks, one replicated store.
+    async fn site_cluster() -> (
+        BTreeMap<NodeId, ClusterNode>,
+        BTreeMap<NodeId, boatramp_core::deploy::DeployStore>,
+    ) {
+        let meshes = mesh_cluster(3);
+        let mut listeners = Vec::new();
+        let mut peers = BTreeMap::new();
+        for id in 1..=3u64 {
+            let (listener, url) = mesh_listener();
+            peers.insert(id, url);
+            listeners.push((id, listener));
+        }
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let mut nodes = BTreeMap::new();
+        for (id, listener) in listeners {
+            let node = build_node(ClusterParams {
+                node_id: id,
+                peers: peers.clone(),
+                voters: BTreeSet::new(),
+                durable_kv: Arc::new(MemoryKv::new()),
+                storage: storage.clone(),
+                mesh: meshes[&id].clone(),
+                cluster_write_capability: None,
+                extra_observers: Vec::new(),
+                transport: MeshTransport::Http,
+            })
+            .await
+            .unwrap();
+            serve_over_tls(listener, node.router.clone(), &meshes[&id]);
+            nodes.insert(id, node);
+        }
+        nodes[&1].bootstrap().await.unwrap();
+        for id in 1..=3u64 {
+            let mut active = 0;
+            for _ in 0..600 {
+                active = nodes[&id].kv.active_protocol().await;
+                if active == crate::raft::PROTOCOL {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                active,
+                crate::raft::PROTOCOL,
+                "node {id} sees the raised protocol"
+            );
+        }
+        let stores = nodes
+            .iter()
+            .map(|(id, node)| {
+                let kv: Arc<dyn boatramp_core::kv::KvStore> = node.kv.clone();
+                (
+                    *id,
+                    boatramp_core::deploy::DeployStore::new(storage.clone(), kv),
+                )
+            })
+            .collect();
+        (nodes, stores)
+    }
+
+    /// GATE — on a real 3-node raft cluster, concurrent read-modify-write site-config edits from
+    /// every node (each its own control plane) are never lost: each edit is one guarded `Txn`, and a
+    /// lost guard recomputes from the newer config. And three nodes holding the same `If-Match` tag
+    /// race: exactly one commits.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn site_config_edits_from_every_node_are_never_lost() {
+        use boatramp_core::DeployError;
+        use boatramp_core::config::SiteConfig;
+        use boatramp_core::deploy::site_config_etag;
+        use boatramp_core::project::ProjectRef;
+        let (nodes, stores) = site_cluster().await;
+        let project = ProjectRef::DEFAULT;
+        stores[&1]
+            .set_site_config(project, "web", &SiteConfig::default())
+            .await
+            .unwrap();
+        let edits = (1..=3u64).map(|id| {
+            let store = stores[&id].clone();
+            async move {
+                for k in 0..4 {
+                    store
+                        .update_handlers_egress_overlay(
+                            project,
+                            "web",
+                            &format!("n{id}-{k}"),
+                            vec![format!("h{id}-{k}.example")],
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        futures::future::join_all(edits).await;
+        for id in 1..=3u64 {
+            let mut count = 0;
+            for _ in 0..200 {
+                let cfg = stores[&id]
+                    .get_site_config(project, "web")
+                    .await
+                    .unwrap()
+                    .unwrap_or_default();
+                count = cfg.handlers.map_or(0, |h| h.egress_allow.len());
+                if count == 12 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(count, 12, "node {id}: every edit from every node survives");
+        }
+
+        // The same tag, three nodes, one winner.
+        let (current, revision) = stores[&1]
+            .site_config_and_revision(project, "web")
+            .await
+            .unwrap();
+        let tag = site_config_etag(&current.clone().unwrap_or_default(), &revision);
+        for id in 2..=3u64 {
+            for _ in 0..200 {
+                let (_, r) = stores[&id]
+                    .site_config_and_revision(project, "web")
+                    .await
+                    .unwrap();
+                if r == revision {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        let puts = (1..=3u64).map(|id| {
+            let store = stores[&id].clone();
+            let tag = tag.clone();
+            let mut config = current.clone().unwrap_or_default();
+            config.access.trusted_proxies = vec![format!("10.{id}.0.0/16")];
+            async move {
+                let egress = config
+                    .handlers
+                    .as_ref()
+                    .map(|h| h.egress_allow.clone())
+                    .unwrap_or_default();
+                store
+                    .set_site_config_cooperative_if_match(project, "web", &config, &egress, &tag)
+                    .await
+            }
+        });
+        let results = futures::future::join_all(puts).await;
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "exactly one If-Match writer commits: {results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .all(|r| r.is_ok() || matches!(r, Err(DeployError::PreconditionFailed(_)))),
+            "the losers get 412: {results:?}"
+        );
+
+        for (_, node) in nodes {
+            node.raft.shutdown().await.unwrap();
+        }
+    }
+
     /// **Dynamic join, end-to-end, with no peer map.** A founder comes up alone
     /// (`cluster init`), then a *fresh* node — built in joiner mode (its own id is
     /// NOT in its peer directory) — is admitted by the founder and replicates the

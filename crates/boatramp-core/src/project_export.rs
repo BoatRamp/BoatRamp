@@ -308,7 +308,9 @@ pub fn import_class(key: &str, target: ProjectRef<'_>) -> Option<ImportClass> {
         let family = rest.split('/').next().unwrap_or_default();
         return match family {
             "current-principal" | "domainverify" => Some(ImportClass::Security),
-            "compute_state" | "compute_placement" | "metering" | "dnsmanaged" => {
+            // `siterev`: a site's write-revision record (its `If-Match` tag source) — the target
+            // keeps its own, so an imported config never revives an old tag.
+            "compute_state" | "compute_placement" | "metering" | "dnsmanaged" | "siterev" => {
                 Some(ImportClass::Runtime)
             }
             "site"

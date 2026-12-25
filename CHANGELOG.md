@@ -413,14 +413,29 @@ versions.
 
 ### Fixed
 
-- **Site-config writes can be made conditional.** `GET /api/sites/{site}/config` now returns an
-  `ETag`, and a `PUT` with `If-Match` lands only if the config is unchanged since (`412`
-  otherwise); a `PUT` without it is unconditional, as before. The check holds across control-plane
-  nodes: a conditional write commits by advancing the site config's revision with a
-  compare-and-swap in the replicated store, so two nodes holding the same tag can't both win (on a
-  storage backend without a linearizable compare-and-swap it is atomic per node only). `apply` and `boatramp gateway` use
-  it: they re-read and redo their change on a concurrent edit (up to five times) instead of
-  overwriting it.
+- **Site-config writes are atomic, and can be made conditional.**
+  - `GET /api/sites/{site}/config` now returns an `ETag`. A `PUT` with `If-Match` lands only if
+    the config is unchanged since (`412` otherwise). A `PUT` without it is unconditional, as before.
+  - Every site-config write is ONE conditional batch: the config, its pointer, the tenant
+    contexts, the domain index and the site's revision. That covers `PUT /config`, `apply`,
+    `boatramp gateway`, domain attach and detach, context removal, the runtime egress overlay and
+    site delete.
+  - The batch is guarded on every key the write read, at the value it read. A concurrent write,
+    on any node, either lands first and is built on, or fails the commit; the write then
+    recomputes from a fresh read. So no update is lost, and a reader can't see a new revision
+    with old content.
+  - Domain claims are guarded on the claimed keys themselves, so two nodes can no longer attach
+    one host to two sites.
+  - An unconditional write that keeps losing to concurrent writes returns `409`: retry it.
+  - The revision starts from a random epoch, so a deleted and re-created site never reissues an
+    old `ETag`. A per-write nonce lets a write recognize its own commit after an ambiguous
+    forwarded retry, instead of reporting a false `412`.
+  - Atomic on single-node stores (memory, SlateDB, SQLite/Postgres/MySQL), and on a cluster
+    once its wire protocol is `1` (best-effort before that, during a rolling upgrade from 0.78).
+  - `apply` and `boatramp gateway` re-read and redo their change on a concurrent edit (up to five
+    times) instead of overwriting it.
+  - The revision record is node-local state: `project export` doesn't carry it, and an import
+    drops it.
 
 - **`apply` no longer wipes a gateway it doesn't mention.** A site's `config:` in an `apply`
   manifest replaced the stored site config wholesale, so a gateway set with `boatramp gateway

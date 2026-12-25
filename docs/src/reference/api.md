@@ -198,7 +198,7 @@ counterparts are identical but scoped to `:project`.
 | `GET` | `/api/sites/:site/deployments/:id` | Get one deployment. |
 | `POST` | `/api/sites/:site/deployments/:id/activate` | Make a deployment the live one. |
 | `GET` | `/api/sites/:site/current` | The currently active deployment. |
-| `GET`/`PUT` | `/api/sites/:site/config` | Read / replace the [site config](./siteconfig.md). The `GET` returns an `ETag`; a `PUT` with `If-Match: <that ETag>` lands only if the config is unchanged since (`412 Precondition Failed` otherwise: re-read and retry), checked atomically across control-plane nodes. A `PUT` without `If-Match` is unconditional. `If-Match` can't be combined with `?replace_contexts=true`. |
+| `GET`/`PUT` | `/api/sites/:site/config` | Read / replace the [site config](./siteconfig.md). The `GET` returns an `ETag`; a `PUT` with `If-Match: <that ETag>` lands only if the config is unchanged since (`412 Precondition Failed` otherwise: re-read and retry), checked atomically across control-plane nodes. A `PUT` without `If-Match` is unconditional. If concurrent writes keep landing first, it returns `409 Conflict`: retry the request. `409` is also the answer when a host in the config belongs to another site. Every site-config write is one atomic step, including on a cluster once its [wire protocol](../how-to/deploy-cluster.md#the-cluster-wire-protocol) is `1`. A site that is deleted and re-created never reissues an old `ETag`. `If-Match` can't be combined with `?replace_contexts=true`. |
 | `PUT`/`DELETE` | `/api/sites/:site/aliases/:name` | Manage named aliases. |
 | `GET` | `/api/sites/:site/aliases` | List aliases. |
 

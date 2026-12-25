@@ -75,6 +75,8 @@ re-keying (a migration — see [Upgrade a store to project scoping](../how-to/up
 | `project/<proj>/history/<site>` | the site's activation log |
 | `project/<proj>/alias/<site>/<name>` | a named alias → deployment id |
 | `project/<proj>/site/<site>` | **mutable pointer** → the hash of the site's current `SiteConfig` |
+| `project/<proj>/sitecontexts/<site>` | the site's per-host tenant context map (written with the pointer) |
+| `project/<proj>/siterev/<site>` | the site's write revision, `<epoch>:<n>:<nonce>` (the `ETag` source; every site-config write advances it in the same atomic batch; node-local: not exported) |
 | `project/<proj>/domainverify/<site>/<host>` | a pending domain-ownership challenge |
 | `project/<proj>/dnsmanaged/<site>/…` | managed-DNS reconciliation state |
 | `project/<proj>/functions/<name>` | a function's metadata (current version pointer) |
@@ -104,6 +106,9 @@ every node (and a restart) converges. See
 | `mesh/addr/<node>` | a member's advisory mesh URL (routing; the TLS re-authenticates by key) |
 | `mesh/revoked/<pubkey>` | a durable **revocation tombstone** — a fresh token can't re-admit this key until un-revoked (F6) |
 | `mesh/join/used/<jti>` | a spent single-use join-token handle (makes admission single-use) |
+| `cluster/protocol/node/<node>` | a node's advertised wire protocol `{protocol, version, boot_ts_ms}` |
+| `cluster/protocol/active` | the cluster's active wire protocol (raised by the leader; see [The cluster wire protocol](../how-to/deploy-cluster.md#the-cluster-wire-protocol)) |
+| `cluster/protocol/ceiling` | an operator protocol ceiling (`cluster protocol pin`), for a downgrade |
 
 ### Messaging (handler `wasi:messaging`)
 

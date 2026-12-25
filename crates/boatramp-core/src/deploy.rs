@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use crate::config::SiteConfig;
 use crate::domain_verify::{DomainVerification, VerificationMethod};
 use crate::error::DeployError;
-use crate::kv::{KvStore, WriteOp};
+use crate::kv::{Guard, KvStore, WriteOp};
 use crate::project::{DomainOwner, ProjectRef};
 use crate::site::SiteName;
 use crate::{ByteStream, GetObject, PutMeta, Storage, StorageError};
@@ -1738,11 +1738,9 @@ impl DeployStore {
     /// mapped to a *different* site is refused with [`DeployError::Conflict`]
     /// rather than silently overwritten. Without this, any site-writer could
     /// point another site's live domain at their own site (last-writer-wins
-    /// takeover). The read-check and the write are serialized by a process-local
-    /// lock so they can't be interleaved across an `await`. This is airtight on a
-    /// single node; a Raft cluster holds it per node, and a cross-node claim race
-    /// would additionally need a consensus-level conditional apply — a documented
-    /// follow-up, not reachable in the dominant single-node topology.
+    /// takeover). Each claimed key is in the write's commit guard at the value the
+    /// check read, so the check and the write are one atomic step — across cluster
+    /// nodes too (see [`write_site_config_locked`](Self::write_site_config_locked)).
     pub async fn set_site_config(
         &self,
         project: ProjectRef<'_>,
@@ -1750,7 +1748,8 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, false, None, false, false)
+        let desired = |_: Option<&SiteConfig>| Ok(Some(config.clone()));
+        self.write_site_config_locked(project, site, SiteWrite::new(&desired))
             .await
     }
 
@@ -1761,8 +1760,9 @@ impl DeployStore {
     /// merely-*declared* alias the incoming config drops is pruned (manifest-authoritative). The
     /// verification store is the ownership oracle: apply owns declared aliases, the domain-attach
     /// lifecycle owns verified ones. Per-host `contexts` are runtime state in their **own** store
-    /// (see [`set_site_config_locked`](Self::set_site_config_locked)) and are preserved regardless
-    /// of this flag — this flag governs ONLY the alias oracle. Removal stays explicit (`domain rm`).
+    /// (see [`write_site_config_locked`](Self::write_site_config_locked)) and are preserved
+    /// regardless of this flag — this flag governs ONLY the alias oracle. Removal stays explicit
+    /// (`domain rm`).
     pub async fn set_site_config_cooperative(
         &self,
         project: ProjectRef<'_>,
@@ -1770,19 +1770,20 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, true, None, false, false)
+        let desired = |_: Option<&SiteConfig>| Ok(Some(config.clone()));
+        self.write_site_config_locked(project, site, SiteWrite::new(&desired).cooperative())
             .await
     }
 
     /// [`set_site_config_cooperative`](Self::set_site_config_cooperative) with an egress-overlay
     /// PRECONDITION (PLAN-egress-runtime-authz #12, review LOW-3): the whole-config write lands ONLY if
-    /// the stored `handlers.egress_allow` still equals `expected` — read INSIDE the domain-claim lock,
-    /// so there is no read→write TOCTOU. The control-plane `put_site_config` makes its egress change-
-    /// detect + facet-authz decision against the overlay it read, then passes that overlay here; a
-    /// concurrent edit that changed the stored overlay in the window makes this return
-    /// [`DeployError::Conflict`] (the caller re-reads + retries) instead of silently clobbering the
-    /// concurrent edit or writing under a stale authz decision. A non-egress concurrent edit does not
-    /// change `egress_allow`, so it never conflicts here.
+    /// the stored `handlers.egress_allow` still equals `expected` — checked against the same read the
+    /// write's commit guard covers, so there is no read→write TOCTOU, across nodes too. The
+    /// control-plane `put_site_config` makes its egress change-detect + facet-authz decision against
+    /// the overlay it read, then passes that overlay here; a concurrent edit that changed the stored
+    /// overlay makes this return [`DeployError::Conflict`] (the caller re-reads + retries) instead of
+    /// silently clobbering the concurrent edit or writing under a stale authz decision. A non-egress
+    /// concurrent edit does not change `egress_allow`, so it never conflicts here.
     pub async fn set_site_config_cooperative_if_egress_unchanged(
         &self,
         project: ProjectRef<'_>,
@@ -1791,14 +1792,23 @@ impl DeployStore {
         expected: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, true, Some(expected), false, false)
-            .await
+        let desired = |_: Option<&SiteConfig>| Ok(Some(config.clone()));
+        self.write_site_config_locked(
+            project,
+            site,
+            SiteWrite::new(&desired)
+                .cooperative()
+                .expect_egress(expected),
+        )
+        .await
     }
 
     /// [`set_site_config_cooperative_if_egress_unchanged`](Self::set_site_config_cooperative_if_egress_unchanged)
     /// with an optimistic-concurrency precondition: the write lands only if the stored site config
-    /// still has the [`site_config_etag`] `expected_etag` (the one a `GET` returned) — checked under
-    /// the same lock as the write, so nothing can change in between. A mismatch is
+    /// still has the [`site_config_etag`] `expected_etag` (the one a `GET` returned). The tag is
+    /// checked against the read the write's commit guard covers, and the guard (the site's revision,
+    /// pointer, contexts and domain keys) makes the check and the commit one atomic step — across
+    /// nodes too. A mismatch, or a write that lands in between, is
     /// [`DeployError::PreconditionFailed`]; the caller re-reads, re-merges and retries.
     pub async fn set_site_config_cooperative_if_match(
         &self,
@@ -1809,89 +1819,29 @@ impl DeployStore {
         expected_etag: &str,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        let stale = || {
-            DeployError::PreconditionFailed(format!(
-                "site {site:?}: its config changed since it was read"
-            ))
-        };
-        let (current, revision) = self.site_config_and_revision(project, site).await?;
-        if site_config_etag(&current.unwrap_or_default(), revision) != expected_etag {
-            return Err(stale());
-        }
-        // The commit gate, atomic across nodes: swap the exact revision the tag was read at. Another
-        // node's write since (conditional or not) has advanced it, and this swap then fails.
-        if !self
-            .kv
-            .compare_and_swap(
-                &keys::site_revision(project, site),
-                revision_bytes(revision).as_deref(),
-                revision.saturating_add(1).to_string().into_bytes(),
-            )
-            .await?
-        {
-            return Err(stale());
-        }
-        self.set_site_config_locked(
+        let desired = |_: Option<&SiteConfig>| Ok(Some(config.clone()));
+        self.write_site_config_locked(
             project,
             site,
-            config,
-            true,
-            Some(expected_egress),
-            false,
-            true,
+            SiteWrite::new(&desired)
+                .cooperative()
+                .expect_egress(expected_egress)
+                .expect_etag(expected_etag),
         )
         .await
     }
 
-    /// A site's stored config (with its contexts overlay) and its revision, read revision FIRST — so
-    /// a write landing in between yields a tag that no longer matches (a spurious retry, never a
-    /// lost update).
+    /// A site's stored config (with its contexts overlay) and its revision tag (see
+    /// [`site_config_etag`]), read revision FIRST — so a write landing in between yields a tag that
+    /// no longer matches (a spurious retry, never a lost update).
     pub async fn site_config_and_revision(
         &self,
         project: ProjectRef<'_>,
         site: &str,
-    ) -> Result<(Option<SiteConfig>, u64), DeployError> {
-        let revision = self.site_revision(project, site).await?;
+    ) -> Result<(Option<SiteConfig>, String), DeployError> {
+        let revision = self.kv.get(&keys::site_revision(project, site)).await?;
         let config = self.get_site_config(project, site).await?;
-        Ok((config, revision))
-    }
-
-    /// The site's current [`keys::site_revision`] (0 when never written).
-    async fn site_revision(&self, project: ProjectRef<'_>, site: &str) -> Result<u64, DeployError> {
-        Ok(self
-            .kv
-            .get(&keys::site_revision(project, site))
-            .await?
-            .and_then(|v| String::from_utf8(v).ok())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0))
-    }
-
-    /// Advance the site's revision by one with a compare-and-swap (retried against concurrent
-    /// writers), so every write invalidates outstanding `If-Match` tags on every node.
-    async fn advance_site_revision(
-        &self,
-        project: ProjectRef<'_>,
-        site: &str,
-    ) -> Result<(), DeployError> {
-        let key = keys::site_revision(project, site);
-        for _ in 0..64 {
-            let current = self.site_revision(project, site).await?;
-            if self
-                .kv
-                .compare_and_swap(
-                    &key,
-                    revision_bytes(current).as_deref(),
-                    current.saturating_add(1).to_string().into_bytes(),
-                )
-                .await?
-            {
-                return Ok(());
-            }
-        }
-        Err(DeployError::Conflict(format!(
-            "site {site:?}: its config is being written too often to commit"
-        )))
+        Ok((config, revision_tag(revision.as_deref())))
     }
 
     /// The REPAIR path for a stored per-host tenant-context record this build cannot decode — every
@@ -1920,8 +1870,17 @@ impl DeployStore {
             }
             Err(e) => return Err(e),
         }
-        self.set_site_config_locked(project, site, config, true, Some(expected), true, false)
-            .await
+        let desired = |_: Option<&SiteConfig>| Ok(Some(config.clone()));
+        self.write_site_config_locked(
+            project,
+            site,
+            SiteWrite::new(&desired)
+                .cooperative()
+                .expect_egress(expected)
+                .replace_contexts()
+                .repair_undecodable_contexts(),
+        )
+        .await
     }
 
     /// The site's stored config body WITHOUT the per-host context overlay (`None` when unset) — for
@@ -1952,61 +1911,160 @@ impl DeployStore {
         hosts: Vec<String>,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        // Read the CURRENT config inside the lock (get_site_config is lockless — it is also called by
-        // `set_site_config_locked` under this same held lock), so no concurrent write lands in the
-        // read→write window.
-        let mut config = self
-            .get_site_config(project, site)
-            .await?
-            .unwrap_or_default();
-        if hosts.is_empty() {
-            // De-register. Only write if there was actually an entry to remove (else no-op — never
-            // materialize a handlers block just to clear nothing).
-            let removed = config
-                .handlers
-                .as_mut()
-                .is_some_and(|h| h.egress_allow.remove(workload).is_some());
-            if !removed {
-                return Ok(());
+        // The edit is computed from the config the write itself reads (and its commit guard covers),
+        // so a concurrent write — from this node or another — is never clobbered: a lost guard
+        // recomputes the edit from the newer config.
+        let desired = |old: Option<&SiteConfig>| {
+            let mut config = old.cloned().unwrap_or_default();
+            if hosts.is_empty() {
+                // De-register. Only write if there was actually an entry to remove (else no-op —
+                // never materialize a handlers block just to clear nothing).
+                let removed = config
+                    .handlers
+                    .as_mut()
+                    .is_some_and(|h| h.egress_allow.remove(workload).is_some());
+                if !removed {
+                    return Ok(None);
+                }
+            } else {
+                config
+                    .handlers
+                    .get_or_insert_with(Default::default)
+                    .egress_allow
+                    .insert(workload.to_string(), hosts.clone());
             }
-        } else {
-            config
-                .handlers
-                .get_or_insert_with(Default::default)
-                .egress_allow
-                .insert(workload.to_string(), hosts);
-        }
-        self.set_site_config_locked(project, site, &config, true, None, false, false)
+            Ok(Some(config))
+        };
+        self.write_site_config_locked(project, site, SiteWrite::new(&desired).cooperative())
             .await
     }
 
-    /// [`set_site_config`](Self::set_site_config) assuming the domain-claim lock
-    /// is **already held** — so [`attach_verified_domain`](Self::attach_verified_domain)
-    /// can extend a config under the same lock without re-entering it (the lock
-    /// is not reentrant).
-    // Each flag is an orthogonal precondition/mode of the one locked write path; a params struct
-    // would only move the fan-out.
-    #[allow(clippy::too_many_arguments)]
-    async fn set_site_config_locked(
+    /// The one site-config write path (every `set_site_config*` variant, domain attach/detach, the
+    /// egress overlay, context removal), with the domain-claim lock **already held** (it serializes
+    /// writers on this node; the lock is not reentrant).
+    ///
+    /// Each attempt reads the site's state — its revision FIRST, then its pointer, contexts and the
+    /// domain keys it claims or releases — computes the whole write from that read (`desired`, the
+    /// contexts merge, the cooperative alias re-add, the claim checks, the stale-domain deletes), and
+    /// commits it as ONE conditional batch ([`KvStore::write_batch_if`]) guarded on every key it
+    /// read at the exact value read. The batch also advances the revision. So a concurrent write —
+    /// on this node or another — either lands before the read (and is built on) or fails this
+    /// commit, which then recomputes from a fresh read; nothing is lost. After
+    /// [`SITE_WRITE_ATTEMPTS`] lost commits the write gives up with [`DeployError::Conflict`] (HTTP
+    /// `409` — retry). An `If-Match` write never retries: a lost commit is
+    /// [`DeployError::PreconditionFailed`] (`412`).
+    ///
+    /// Atomic where the store's conditional batch is ([`KvStore::atomic_batch_if`]): single-node
+    /// stores, and a cluster once its wire protocol supports it (see `boatramp cluster status`).
+    async fn write_site_config_locked(
         &self,
         project: ProjectRef<'_>,
         site: &str,
-        config: &SiteConfig,
-        cooperative: bool,
-        // PLAN-egress-runtime-authz #12 (review LOW-3): when `Some`, a precondition — the stored
-        // `handlers.egress_allow` (read below, under the lock) MUST still equal this, else
-        // [`DeployError::Conflict`]. Closes the control-plane put_site_config read→write TOCTOU on the
-        // egress overlay (a stale authz decision / a clobbered concurrent egress edit). `None` ⇒ no check.
-        expected_egress: Option<&std::collections::BTreeMap<String, Vec<String>>>,
-        // `true` ⇒ the incoming `domains.contexts` is the COMPLETE per-host tenant-context map (a full
-        // overwrite): the stored map is replaced, not merged — and an UNDECODABLE stored map is the
-        // one thing this write may discard (it is the repair path for a corrupt contexts record,
-        // which otherwise blocks every write to the site's config).
-        replace_contexts: bool,
-        // `true` ⇒ the caller already advanced the site's revision (the `If-Match` commit gate);
-        // otherwise this write advances it.
-        revision_claimed: bool,
+        write: SiteWrite<'_>,
     ) -> Result<(), DeployError> {
+        for attempt in 0..SITE_WRITE_ATTEMPTS {
+            // Retries read through to the authoritative store (a cached or lagging read would just
+            // lose the guard again).
+            let Some(plan) = self
+                .plan_site_write(project, site, &write, attempt > 0)
+                .await?
+            else {
+                return Ok(());
+            };
+            if self.commit_site_write(plan).await? {
+                // The domain index changed — drop cached `Host` resolutions built against the
+                // old generation so the new/removed mappings take effect on the next request.
+                self.bump_domain_epoch();
+                return Ok(());
+            }
+            if write.expected_etag.is_some() {
+                return Err(site_config_changed(site));
+            }
+        }
+        Err(DeployError::Conflict(format!(
+            "site {site:?}: its config kept changing under concurrent writes; retry the write"
+        )))
+    }
+
+    /// Read `key` for a write's commit guard: a plain read first, a fresh (linearizable) one on a
+    /// retry.
+    async fn read_for_write(&self, key: &str, fresh: bool) -> Result<Option<Vec<u8>>, DeployError> {
+        Ok(if fresh {
+            self.kv.get_fresh(key).await?
+        } else {
+            self.kv.get(key).await?
+        })
+    }
+
+    /// The config body a site pointer value names (`None` for a dangling pointer).
+    async fn site_config_body_at(&self, pointer: &[u8]) -> Result<Option<SiteConfig>, DeployError> {
+        let hash = String::from_utf8_lossy(pointer).into_owned();
+        match self.kv.get(&keys::site_config_blob(&hash)).await? {
+            Some(bytes) => Ok(Some(SiteConfig::from_json(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// One attempt's plan for [`write_site_config_locked`](Self::write_site_config_locked): the
+    /// guarded batch, or `None` when `desired` has nothing to write.
+    async fn plan_site_write(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+        write: &SiteWrite<'_>,
+        fresh: bool,
+    ) -> Result<Option<SiteWritePlan>, DeployError> {
+        let rev_key = keys::site_revision(project, site);
+        let pointer_key = keys::site_pointer(project, site);
+        let contexts_key = keys::site_contexts(project, site);
+        // The revision first: a write landing between these reads fails the guard below (a retry,
+        // never a lost update).
+        let rev_raw = self.read_for_write(&rev_key, fresh).await?;
+        let pointer_raw = self.read_for_write(&pointer_key, fresh).await?;
+        let contexts_raw = self.read_for_write(&contexts_key, fresh).await?;
+        let body = match &pointer_raw {
+            Some(pointer) => self.site_config_body_at(pointer).await?,
+            None => None,
+        };
+        let stored_contexts: Result<Option<BTreeMap<String, String>>, DeployError> = contexts_raw
+            .as_deref()
+            .map(|raw| {
+                serde_json::from_slice(raw).map_err(|_| DeployError::UndecodableRecords {
+                    what: format!("site {site:?} tenant contexts"),
+                    keys: vec![contexts_key.clone()],
+                })
+            })
+            .transpose();
+        // The current config ONCE (its `domains.contexts` overlaid from the context store). Reused
+        // for the context base, the alias oracle, and the stale-domain-key deletes below.
+        let old = match (body, stored_contexts) {
+            (Some(mut body), Ok(Some(ctx))) => {
+                body.domains.contexts = ctx;
+                Some(body)
+            }
+            // No config (a context map without one contributes nothing to a new config's base,
+            // like the read path), or no context map.
+            (None, Ok(Some(_))) => None,
+            (body, Ok(None)) => body,
+            // Repair path: an undecodable context record is discarded (the write replaces it).
+            (body, Err(DeployError::UndecodableRecords { .. }))
+                if write.repair_undecodable_contexts =>
+            {
+                body
+            }
+            (_, Err(e)) => return Err(e),
+        };
+        if let Some(expected) = write.expected_etag
+            && site_config_etag(
+                &old.clone().unwrap_or_default(),
+                &revision_tag(rev_raw.as_deref()),
+            ) != expected
+        {
+            return Err(site_config_changed(site));
+        }
+        let Some(config) = (write.desired)(old.as_ref())? else {
+            return Ok(None);
+        };
         // Validate the gateway on EVERY write, not just the CLI `gateway`/`apply` paths: a raw
         // operator-API PUT or a guest `admin:site` write must not persist a gateway a `gateway apply`
         // would reject (a malformed reserved-path glob, a route referencing a missing upstream, a
@@ -2015,36 +2073,13 @@ impl DeployStore {
             crate::gateway::validate_site_gateway(gw)
                 .map_err(|e| DeployError::Invalid(format!("gateway: {e}")))?;
         }
-        let exists = self
-            .kv
-            .get(&keys::site_pointer(project, site))
-            .await?
-            .is_some();
-        self.ensure_default_scope_name_free(project, site, exists)
+        let config = &config;
+        self.ensure_default_scope_name_free(project, site, pointer_raw.is_some())
             .await?;
         let owner = DomainOwner::new(project.as_str(), site);
-        // The current config ONCE (its `domains.contexts` already overlaid from the context store
-        // by `get_site_config`). Reused for the context base, the alias oracle, and the
-        // stale-domain-key deletes below.
-        let old = if replace_contexts {
-            // Repair path: the body, overlaid with the stored contexts only when they decode (they
-            // are being replaced wholesale anyway).
-            let mut body = self.get_site_config_body(project, site).await?;
-            match self.get_site_contexts(project, site).await {
-                Ok(Some(ctx)) => {
-                    if let Some(b) = body.as_mut() {
-                        b.domains.contexts = ctx;
-                    }
-                }
-                Ok(None) => {}
-                // Undecodable: discarded — the write below replaces it with the incoming map.
-                Err(DeployError::UndecodableRecords { .. }) => {}
-                Err(e) => return Err(e),
-            }
-            body
-        } else {
-            self.get_site_config(project, site).await?
-        };
+        let cooperative = write.cooperative;
+        let replace_contexts = write.replace_contexts;
+        let expected_egress = write.expected_egress;
 
         // LOW-3 egress precondition: fail-closed CONFLICT if the stored egress overlay changed since the
         // caller read it (under THIS lock, so the check + the write are one critical section). Only the
@@ -2142,14 +2177,19 @@ impl DeployStore {
         // Refuse any host/wildcard already claimed by another (project, site) before
         // writing anything (the hijack guard). A host this site already owns, or one
         // that is unclaimed, passes.
+        // Each claimed key joins the commit guard at the exact value read, so a cross-node claim
+        // race can't end with two sites holding one host: the second commit's guard fails.
+        let mut guards: BTreeMap<String, Guard> = BTreeMap::new();
         for host in config.domains.exact_hosts() {
-            self.ensure_host_claimable(&keys::domain(host), host, &owner)
-                .await?;
+            let key = keys::domain(host);
+            let held = self.claimable_host(&key, host, &owner, fresh).await?;
+            guards.insert(key.clone(), Guard::new(key, held));
         }
         for wildcard in &config.domains.wildcards {
             if let Some(suffix) = wildcard.strip_prefix("*.") {
-                self.ensure_host_claimable(&keys::wildcard(suffix), wildcard, &owner)
-                    .await?;
+                let key = keys::wildcard(suffix);
+                let held = self.claimable_host(&key, wildcard, &owner, fresh).await?;
+                guards.insert(key.clone(), Guard::new(key, held));
             }
         }
 
@@ -2158,13 +2198,21 @@ impl DeployStore {
 
         let mut ops = Vec::new();
         if let Some(old) = &old {
+            let mut released = Vec::new();
             for host in old.domains.exact_hosts() {
-                ops.push(WriteOp::Delete(keys::domain(host)));
+                released.push(keys::domain(host));
             }
             for wildcard in &old.domains.wildcards {
                 if let Some(suffix) = wildcard.strip_prefix("*.") {
-                    ops.push(WriteOp::Delete(keys::wildcard(suffix)));
+                    released.push(keys::wildcard(suffix));
                 }
+            }
+            for key in released {
+                if !guards.contains_key(&key) {
+                    let held = self.read_for_write(&key, fresh).await?;
+                    guards.insert(key.clone(), Guard::new(key.clone(), held));
+                }
+                ops.push(WriteOp::Delete(key));
             }
         }
 
@@ -2219,46 +2267,63 @@ impl DeployStore {
                 ops.push(WriteOp::Put(keys::wildcard(suffix), bytes));
             }
         }
-        // Every write advances the site's revision (an outstanding `If-Match` tag from any node is
-        // then stale), unless the conditional path already did as its commit gate.
-        if !revision_claimed {
-            self.advance_site_revision(project, site).await?;
-        }
-        // Crown-jewel (C2): this batch carries the per-host tenant→domain binding
-        // (`sitecontexts/*`, NOT in the content-addressed blob) — an imperatively-written security
-        // binding — alongside the site pointer + domain routing indexes. Advance the frontier
-        // synchronously so an acked domain attach / context binding survives a crash.
-        self.kv.write_batch_checkpointed(ops).await?;
-        // The domain index changed — drop cached `Host` resolutions built against the
-        // old generation so the new/removed mappings take effect on the next request.
-        self.bump_domain_epoch();
-        Ok(())
+        // The revision advances with every write: a fresh epoch when the site has none (so a
+        // deleted-and-recreated site never reuses an old tag), and a per-write nonce (so a write
+        // can recognize its own commit after an ambiguous retry).
+        let new_revision = next_site_revision(rev_raw.as_deref());
+        ops.push(WriteOp::Put(rev_key.clone(), new_revision.clone()));
+        guards.insert(rev_key.clone(), Guard::new(rev_key.clone(), rev_raw));
+        guards.insert(pointer_key.clone(), Guard::new(pointer_key, pointer_raw));
+        guards.insert(contexts_key.clone(), Guard::new(contexts_key, contexts_raw));
+        Ok(Some(SiteWritePlan {
+            guards: guards.into_values().collect(),
+            ops,
+            rev_key,
+            new_revision,
+        }))
     }
 
-    /// Error with [`DeployError::Conflict`] if index `key` (a `domain/<host>` or
-    /// `wildcard/<suffix>` entry) is already held by an owner other than `owner`.
-    /// `label` is the host as written, for the message. Must be called with the
-    /// domain-claim lock held. The stored value is a tolerant
-    /// [`DomainOwner`] (a bare-string legacy value reads as the `default` project).
-    async fn ensure_host_claimable(
+    /// Commit one site-write plan. `true` when it landed — including when the conditional batch
+    /// reports a lost guard but the revision now carries THIS plan's nonce (a retried forward
+    /// re-applied a write that had already committed, and the duplicate lost its own guard).
+    async fn commit_site_write(&self, plan: SiteWritePlan) -> Result<bool, DeployError> {
+        let landed = self.kv.write_batch_if(&plan.guards, plan.ops).await?
+            || self.kv.get_fresh(&plan.rev_key).await?.as_deref()
+                == Some(plan.new_revision.as_slice());
+        if landed {
+            // Crown-jewel (C2): this batch carries the per-host tenant→domain binding
+            // (`sitecontexts/*`, NOT in the content-addressed blob) — an imperatively-written
+            // security binding — alongside the site pointer + domain routing indexes. Advance the
+            // frontier synchronously so an acked domain attach / context binding survives a crash.
+            self.kv.checkpoint().await?;
+        }
+        Ok(landed)
+    }
+
+    /// The value `key` holds if `owner` may claim it (unclaimed, or already `owner`'s), else
+    /// [`DeployError::Conflict`]. `label` is the host as written, for the message. The stored value
+    /// is a tolerant [`DomainOwner`] (a bare-string legacy value reads as the `default` project).
+    async fn claimable_host(
         &self,
         key: &str,
         label: &str,
         owner: &DomainOwner,
-    ) -> Result<(), DeployError> {
-        if let Some(bytes) = self.kv.get(key).await? {
-            let held = DomainOwner::from_bytes(&bytes);
+        fresh: bool,
+    ) -> Result<Option<Vec<u8>>, DeployError> {
+        let held = self.read_for_write(key, fresh).await?;
+        if let Some(bytes) = &held {
+            let held_by = DomainOwner::from_bytes(bytes);
             // Ownership is `(project, site)`; the per-host context tag is metadata the SAME owner
             // attaches, so compare ownership only — else a host conflicts with itself once its
             // stored index value carries a context tag (the v0.4.22 cooperative-apply 409).
-            if !held.same_owner(owner) {
+            if !held_by.same_owner(owner) {
                 return Err(DeployError::Conflict(format!(
                     "{label} is already attached to site `{}` in project `{}`",
-                    held.site, held.project
+                    held_by.site, held_by.project
                 )));
             }
         }
-        Ok(())
+        Ok(held)
     }
 
     /// Resolve a request `Host` to its owning `(project, site)`: exact match first,
@@ -3645,25 +3710,27 @@ impl DeployStore {
         let _claim = self.domain_claim_lock.lock().await;
         // 1. Clear the host from routing FIRST, non-cooperatively (the exact stripped config lands;
         //    the still-present verification record can NOT re-preserve it, unlike a cooperative apply).
-        let mut config = self
-            .get_site_config(project, site.as_str())
-            .await?
-            .unwrap_or_default();
-        let mut changed = false;
-        if config.domains.primary.as_deref() == Some(host) {
-            config.domains.primary = None;
-            changed = true;
-        }
-        let before = config.domains.aliases.len();
-        config.domains.aliases.retain(|alias| alias != host);
-        changed |= config.domains.aliases.len() != before;
-        let before = config.domains.wildcards.len();
-        config.domains.wildcards.retain(|wildcard| wildcard != host);
-        changed |= config.domains.wildcards.len() != before;
-        if changed {
-            self.set_site_config_locked(project, site.as_str(), &config, false, None, false, false)
-                .await?;
-        }
+        //    Computed from the config the write reads, so a concurrent write is never clobbered.
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        let desired = |old: Option<&SiteConfig>| {
+            let mut config = old.cloned().unwrap_or_default();
+            let mut differs = false;
+            if config.domains.primary.as_deref() == Some(host) {
+                config.domains.primary = None;
+                differs = true;
+            }
+            let before = config.domains.aliases.len();
+            config.domains.aliases.retain(|alias| alias != host);
+            differs |= config.domains.aliases.len() != before;
+            let before = config.domains.wildcards.len();
+            config.domains.wildcards.retain(|wildcard| wildcard != host);
+            differs |= config.domains.wildcards.len() != before;
+            changed.store(differs, std::sync::atomic::Ordering::Relaxed);
+            Ok(differs.then_some(config))
+        };
+        self.write_site_config_locked(project, site.as_str(), SiteWrite::new(&desired))
+            .await?;
+        let changed = changed.into_inner();
         // 2. Drop the ownership-verification record (lock already held). Ordered AFTER the routing
         //    clear so the happy path never leaves the host unverified-but-still-routing.
         let removed = self
@@ -3712,32 +3779,35 @@ impl DeployStore {
         // attach (to this site or another) can't interleave between our read and
         // the index write. `set_site_config_locked` runs under the same lock.
         let _claim = self.domain_claim_lock.lock().await;
-        let mut config = self
-            .get_site_config(project, site.as_str())
-            .await?
-            .unwrap_or_default();
-        let domains = &mut config.domains;
-        if let Some(suffix) = host.strip_prefix("*.") {
-            let wildcard = format!("*.{}", suffix.trim_end_matches('.').to_ascii_lowercase());
-            if !domains.wildcards.contains(&wildcard) {
-                domains.wildcards.push(wildcard);
+        // Computed from the config the write reads (and its commit guard covers), so a concurrent
+        // write is built on, never clobbered.
+        let written = std::sync::Mutex::new(None);
+        let desired = |old: Option<&SiteConfig>| {
+            let mut config = old.cloned().unwrap_or_default();
+            let domains = &mut config.domains;
+            if let Some(suffix) = host.strip_prefix("*.") {
+                let wildcard = format!("*.{}", suffix.trim_end_matches('.').to_ascii_lowercase());
+                if !domains.wildcards.contains(&wildcard) {
+                    domains.wildcards.push(wildcard);
+                }
+            } else {
+                let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                if domains.primary.is_none() {
+                    domains.primary = Some(host);
+                } else if domains.primary.as_deref() != Some(host.as_str())
+                    && !domains.aliases.contains(&host)
+                {
+                    domains.aliases.push(host);
+                }
             }
-        } else {
-            let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-            if domains.primary.is_none() {
-                domains.primary = Some(host);
-            } else if domains.primary.as_deref() != Some(host.as_str())
-                && !domains.aliases.contains(&host)
-            {
-                domains.aliases.push(host);
-            }
-        }
-        // Entry-level write (attach a verified domain): non-cooperative — this path already
-        // read-modified-write the full config, so a merge would be redundant, and it must be able
-        // to reflect the exact `config` it computed.
-        self.set_site_config_locked(project, site.as_str(), &config, false, None, false, false)
+            *written.lock().unwrap() = Some(config.clone());
+            Ok(Some(config))
+        };
+        // Entry-level write (attach a verified domain): non-cooperative — it must be able to
+        // reflect the exact config it computed.
+        self.write_site_config_locked(project, site.as_str(), SiteWrite::new(&desired))
             .await?;
-        Ok(config)
+        Ok(written.into_inner().unwrap().unwrap_or_default())
     }
 
     /// Remove a host's tenant **context** binding (v0.4.23) — the explicit removal path for the
@@ -3753,38 +3823,102 @@ impl DeployStore {
         host: &str,
     ) -> Result<bool, DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        let Some(mut ctx) = self.get_site_contexts(project, site).await? else {
-            return Ok(false);
-        };
-        if ctx.remove(host).is_none() {
-            return Ok(false);
+        if self
+            .kv
+            .get(&keys::site_pointer(project, site))
+            .await?
+            .is_none()
+        {
+            return self
+                .remove_unconfigured_site_context(project, site, host)
+                .await;
         }
-        // Persist the context removal FIRST, so the re-projection below (which reads the store back
-        // through `get_site_config`) sees it gone and cannot union it back in. Crown-jewel (C2): the
-        // per-host tenant→domain binding is a security binding — frontier-sync it in BOTH branches
-        // (the re-projection below may checkpoint again; idempotent + dirty-gated, so that is free).
-        if ctx.is_empty() {
-            self.kv
-                .delete_checkpointed(&keys::site_contexts(project, site))
-                .await?;
-        } else {
-            self.kv
-                .put_durable_checkpointed(
-                    &keys::site_contexts(project, site),
-                    serde_json::to_vec(&ctx)?,
+        // Drop the host from the context map the write reads (and its commit guard covers), and
+        // re-project: the effective context map is now exactly the host-free map (a full replace),
+        // so the host's routing-index value is re-stamped without the tag — all in one batch.
+        let removed = std::sync::atomic::AtomicBool::new(false);
+        let desired = |old: Option<&SiteConfig>| {
+            let Some(mut config) = old.cloned() else {
+                return Ok(None);
+            };
+            let gone = config.domains.contexts.remove(host).is_some();
+            removed.store(gone, std::sync::atomic::Ordering::Relaxed);
+            Ok(gone.then_some(config))
+        };
+        self.write_site_config_locked(project, site, SiteWrite::new(&desired).replace_contexts())
+            .await?;
+        Ok(removed.into_inner())
+    }
+
+    /// [`remove_site_context`](Self::remove_site_context) for a site with a context map but no
+    /// config: rewrite the map alone, guarded on the revision, pointer and map like any site write.
+    async fn remove_unconfigured_site_context(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+        host: &str,
+    ) -> Result<bool, DeployError> {
+        let rev_key = keys::site_revision(project, site);
+        let pointer_key = keys::site_pointer(project, site);
+        let contexts_key = keys::site_contexts(project, site);
+        for attempt in 0..SITE_WRITE_ATTEMPTS {
+            let fresh = attempt > 0;
+            let rev_raw = self.read_for_write(&rev_key, fresh).await?;
+            let pointer_raw = self.read_for_write(&pointer_key, fresh).await?;
+            let contexts_raw = self.read_for_write(&contexts_key, fresh).await?;
+            if pointer_raw.is_some() {
+                // A config appeared: the configured path re-projects the routing index too.
+                let desired = |old: Option<&SiteConfig>| {
+                    Ok(old.cloned().and_then(|mut config| {
+                        config.domains.contexts.remove(host).map(|_| config)
+                    }))
+                };
+                self.write_site_config_locked(
+                    project,
+                    site,
+                    SiteWrite::new(&desired).replace_contexts(),
                 )
                 .await?;
+                return Ok(true);
+            }
+            let Some(raw) = &contexts_raw else {
+                return Ok(false);
+            };
+            let mut ctx: BTreeMap<String, String> =
+                serde_json::from_slice(raw).map_err(|_| DeployError::UndecodableRecords {
+                    what: format!("site {site:?} tenant contexts"),
+                    keys: vec![contexts_key.clone()],
+                })?;
+            if ctx.remove(host).is_none() {
+                return Ok(false);
+            }
+            let new_revision = next_site_revision(rev_raw.as_deref());
+            let ops = vec![
+                if ctx.is_empty() {
+                    WriteOp::Delete(contexts_key.clone())
+                } else {
+                    WriteOp::Put(contexts_key.clone(), serde_json::to_vec(&ctx)?)
+                },
+                WriteOp::Put(rev_key.clone(), new_revision.clone()),
+            ];
+            let plan = SiteWritePlan {
+                guards: vec![
+                    Guard::new(rev_key.clone(), rev_raw),
+                    Guard::new(pointer_key.clone(), None),
+                    Guard::new(contexts_key.clone(), contexts_raw),
+                ],
+                ops,
+                rev_key: rev_key.clone(),
+                new_revision,
+            };
+            if self.commit_site_write(plan).await? {
+                self.bump_domain_epoch();
+                return Ok(true);
+            }
         }
-        // Re-project by re-writing the current config through the locked path (lock already held):
-        // its effective context map is now the host-free store, so the host's routing-index value
-        // is re-stamped without the tag. If the site has no config, just drop cached resolutions.
-        if let Some(cfg) = self.get_site_config(project, site).await? {
-            self.set_site_config_locked(project, site, &cfg, false, None, false, false)
-                .await?;
-        } else {
-            self.bump_domain_epoch();
-        }
-        Ok(true)
+        Err(DeployError::Conflict(format!(
+            "site {site:?}: its config kept changing under concurrent writes; retry the write"
+        )))
     }
 
     /// Point a named alias (`staging`, `preview-pr-42`, …) at a deployment id.
@@ -6796,50 +6930,84 @@ impl DeployStore {
     ) -> Result<(), DeployError> {
         use crate::kv::WriteOp;
         // Hold the domain-claim lock so a concurrent attach can't race the routing
-        // deletes and leave a dangling `domain/*` → deleted-site entry.
+        // deletes and leave a dangling `domain/*` → deleted-site entry. Across nodes, the delete is
+        // one conditional batch guarded — like every site-config write — on the revision, pointer,
+        // contexts and the domain keys it releases, so a concurrent write is never half-deleted.
         let _claim = self.domain_claim_lock.lock().await;
-        let mut batch = vec![
-            WriteOp::Delete(keys::site_pointer(project, site)),
-            WriteOp::Delete(keys::current(project, site)),
-            // Sweep the activator-class record (PLAN-system-principal P2) with the pointer, so a
-            // re-created site never inherits a deleted site's System capture.
-            WriteOp::Delete(keys::current_principal(project, site)),
-            WriteOp::Delete(keys::history(project, site)),
-            // The per-host tenant context store (v0.4.23) lives outside the config blob, so it must
-            // be swept here too or a re-created site could inherit a deleted tenant's bindings.
-            WriteOp::Delete(keys::site_contexts(project, site)),
-            WriteOp::Delete(keys::site_revision(project, site)),
-        ];
-        if let Some(config) = self.get_site_config(project, site).await? {
-            for host in config.domains.exact_hosts() {
-                batch.push(WriteOp::Delete(keys::domain(host)));
-            }
-            for wildcard in &config.domains.wildcards {
-                if let Some(suffix) = wildcard.strip_prefix("*.") {
-                    batch.push(WriteOp::Delete(keys::wildcard(suffix)));
+        let rev_key = keys::site_revision(project, site);
+        let pointer_key = keys::site_pointer(project, site);
+        let contexts_key = keys::site_contexts(project, site);
+        for attempt in 0..SITE_WRITE_ATTEMPTS {
+            let fresh = attempt > 0;
+            let rev_raw = self.read_for_write(&rev_key, fresh).await?;
+            let pointer_raw = self.read_for_write(&pointer_key, fresh).await?;
+            let contexts_raw = self.read_for_write(&contexts_key, fresh).await?;
+            let mut guards = vec![
+                Guard::new(rev_key.clone(), rev_raw),
+                Guard::new(pointer_key.clone(), pointer_raw.clone()),
+                Guard::new(contexts_key.clone(), contexts_raw),
+            ];
+            let mut batch = vec![
+                WriteOp::Delete(pointer_key.clone()),
+                WriteOp::Delete(keys::current(project, site)),
+                // Sweep the activator-class record (PLAN-system-principal P2) with the pointer, so a
+                // re-created site never inherits a deleted site's System capture.
+                WriteOp::Delete(keys::current_principal(project, site)),
+                WriteOp::Delete(keys::history(project, site)),
+                // The per-host tenant context store (v0.4.23) lives outside the config blob, so it
+                // must be swept here too or a re-created site could inherit a deleted tenant's
+                // bindings.
+                WriteOp::Delete(contexts_key.clone()),
+                // A re-created site starts a fresh revision epoch (no old tag can match it).
+                WriteOp::Delete(rev_key.clone()),
+            ];
+            let config = match &pointer_raw {
+                Some(pointer) => self.site_config_body_at(pointer).await?,
+                None => None,
+            };
+            if let Some(config) = config {
+                let mut released = Vec::new();
+                for host in config.domains.exact_hosts() {
+                    released.push(keys::domain(host));
+                }
+                for wildcard in &config.domains.wildcards {
+                    if let Some(suffix) = wildcard.strip_prefix("*.") {
+                        released.push(keys::wildcard(suffix));
+                    }
+                }
+                for key in released {
+                    let held = self.read_for_write(&key, fresh).await?;
+                    guards.push(Guard::new(key.clone(), held));
+                    batch.push(WriteOp::Delete(key));
                 }
             }
+            for key in self
+                .kv
+                .list_prefix(&keys::alias_prefix(project, site))
+                .await?
+            {
+                batch.push(WriteOp::Delete(key));
+            }
+            for key in self
+                .kv
+                .list_prefix(&keys::domain_verification_prefix(project, site))
+                .await?
+            {
+                batch.push(WriteOp::Delete(key));
+            }
+            // Crown-jewel (C2): deleting a SITE identity (its pointer/history/contexts/domain
+            // bindings + ownership proofs) must be durable-past-frontier so it cannot resurrect
+            // after a crash.
+            if self.kv.write_batch_if(&guards, batch).await? {
+                self.kv.checkpoint().await?;
+                // Freed hosts must stop resolving to this site — invalidate the resolve cache.
+                self.bump_domain_epoch();
+                return Ok(());
+            }
         }
-        for key in self
-            .kv
-            .list_prefix(&keys::alias_prefix(project, site))
-            .await?
-        {
-            batch.push(WriteOp::Delete(key));
-        }
-        for key in self
-            .kv
-            .list_prefix(&keys::domain_verification_prefix(project, site))
-            .await?
-        {
-            batch.push(WriteOp::Delete(key));
-        }
-        // Crown-jewel (C2): deleting a SITE identity (its pointer/history/contexts/domain bindings +
-        // ownership proofs) must be durable-past-frontier so it cannot resurrect after a crash.
-        self.kv.write_batch_checkpointed(batch).await?;
-        // Freed hosts must stop resolving to this site — invalidate the resolve cache.
-        self.bump_domain_epoch();
-        Ok(())
+        Err(DeployError::Conflict(format!(
+            "site {site:?}: its config kept changing under concurrent writes; retry the delete"
+        )))
     }
 
     /// The deployment id currently serving `site`, if any.
@@ -7240,11 +7408,12 @@ fn leftover_refusal(project: &str, keys: &[String]) -> String {
 }
 
 /// The optimistic-concurrency tag of a site config (`GET /api/sites/{site}/config`'s `ETag`, matched
-/// by the PUT's `If-Match`): its revision ([`keys::site_revision`]) and a hex SHA-256 of its canonical
-/// JSON (object keys sorted), quoted. Any write re-tags (the revision advances), and so does any
-/// change of content.
+/// by the PUT's `If-Match`): its revision tag (from [`DeployStore::site_config_and_revision`]) and a
+/// hex SHA-256 of its canonical JSON (object keys sorted), quoted. Every write re-tags (the revision
+/// advances), and so does any change of content. A site that is deleted and re-created starts a new
+/// random revision epoch, so it never reissues an old tag.
 #[must_use]
-pub fn site_config_etag(config: &SiteConfig, revision: u64) -> String {
+pub fn site_config_etag(config: &SiteConfig, revision: &str) -> String {
     use sha2::Digest as _;
     let canonical = serde_json::to_value(config)
         .and_then(|v| serde_json::to_vec(&v))
@@ -7255,9 +7424,112 @@ pub fn site_config_etag(config: &SiteConfig, revision: u64) -> String {
     )
 }
 
-/// The stored bytes of a revision (`None` for 0 — never written).
-fn revision_bytes(revision: u64) -> Option<Vec<u8>> {
-    (revision > 0).then(|| revision.to_string().into_bytes())
+/// How many times a site-config write recomputes after losing its commit guard to a concurrent
+/// writer before it gives up with [`DeployError::Conflict`] (`409` — retry).
+pub const SITE_WRITE_ATTEMPTS: usize = 8;
+
+/// One site-config write (see `DeployStore::write_site_config_locked`).
+struct SiteWrite<'a> {
+    /// The config to store, computed from the freshly read current one (`None` = nothing to write).
+    desired: &'a DesiredSiteConfig<'a>,
+    /// Keep verified domains the incoming config drops (the whole-config PUT paths).
+    cooperative: bool,
+    /// The stored `handlers.egress_allow` must still equal this.
+    expected_egress: Option<&'a BTreeMap<String, Vec<String>>>,
+    /// The incoming `domains.contexts` is the complete map (replace, not merge).
+    replace_contexts: bool,
+    /// An undecodable stored context record is discarded instead of refusing the write.
+    repair_undecodable_contexts: bool,
+    /// The stored config must still carry this [`site_config_etag`] (`If-Match`).
+    expected_etag: Option<&'a str>,
+}
+
+/// Computes a site write's config from the current one (`None` = nothing to write).
+type DesiredSiteConfig<'a> =
+    dyn Fn(Option<&SiteConfig>) -> Result<Option<SiteConfig>, DeployError> + Send + Sync + 'a;
+
+impl<'a> SiteWrite<'a> {
+    fn new(desired: &'a DesiredSiteConfig<'a>) -> Self {
+        Self {
+            desired,
+            cooperative: false,
+            expected_egress: None,
+            replace_contexts: false,
+            repair_undecodable_contexts: false,
+            expected_etag: None,
+        }
+    }
+    fn cooperative(mut self) -> Self {
+        self.cooperative = true;
+        self
+    }
+    fn expect_egress(mut self, expected: &'a BTreeMap<String, Vec<String>>) -> Self {
+        self.expected_egress = Some(expected);
+        self
+    }
+    fn replace_contexts(mut self) -> Self {
+        self.replace_contexts = true;
+        self
+    }
+    fn repair_undecodable_contexts(mut self) -> Self {
+        self.repair_undecodable_contexts = true;
+        self
+    }
+    fn expect_etag(mut self, etag: &'a str) -> Self {
+        self.expected_etag = Some(etag);
+        self
+    }
+}
+
+/// One attempt's guarded batch.
+struct SiteWritePlan {
+    guards: Vec<Guard>,
+    ops: Vec<WriteOp>,
+    rev_key: String,
+    new_revision: Vec<u8>,
+}
+
+fn site_config_changed(site: &str) -> DeployError {
+    DeployError::PreconditionFailed(format!(
+        "site {site:?}: its config changed since it was read"
+    ))
+}
+
+/// The public tag of a stored site revision (`<epoch>:<n>`, without the per-write nonce); `"0"` when
+/// the site has none.
+fn revision_tag(raw: Option<&[u8]>) -> String {
+    let Some(raw) = raw else {
+        return "0".to_string();
+    };
+    let text = String::from_utf8_lossy(raw);
+    let mut parts = text.splitn(3, ':');
+    match (parts.next(), parts.next()) {
+        (Some(epoch), Some(n)) => format!("{epoch}:{n}"),
+        _ => text.into_owned(),
+    }
+}
+
+/// The next stored revision after `raw` (`<epoch>:<n>:<nonce>`): the same epoch with `n + 1`, or a
+/// fresh random epoch when the site has no (readable) revision — so a deleted-and-recreated site
+/// never reuses a tag — and a fresh random nonce.
+fn next_site_revision(raw: Option<&[u8]>) -> Vec<u8> {
+    let current = raw
+        .and_then(|raw| std::str::from_utf8(raw).ok())
+        .and_then(|text| {
+            let mut parts = text.split(':');
+            let epoch = parts.next()?;
+            let n: u64 = parts.next()?.parse().ok()?;
+            (!epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| (epoch.to_string(), n))
+        });
+    let (epoch, n) = current.unwrap_or_else(|| (random_hex(8), 0));
+    format!("{epoch}:{}:{}", n.saturating_add(1), random_hex(8)).into_bytes()
+}
+
+fn random_hex(len: usize) -> String {
+    let mut bytes = vec![0u8; len];
+    getrandom::getrandom(&mut bytes).expect("system RNG");
+    hex::encode(bytes)
 }
 
 /// Who authorizes on-demand certificate issuance for a host
@@ -7280,51 +7552,67 @@ mod tests {
     use crate::ObjectMeta;
     use crate::config::DeployConfig;
 
-    /// Two control-plane nodes (two stores — two separate claim locks — over one shared KV) holding
-    /// the SAME `If-Match` tag: both pass their local content check, but only one can commit. The
-    /// revision compare-and-swap is the cross-node gate; the loser gets `PreconditionFailed`.
+    /// A KV that runs a queued hook (another node's write) just before this node's next conditional
+    /// batch — i.e. after this node read the site's state and computed its write, before it commits.
+    struct Interleave {
+        inner: Arc<crate::kv::MemoryKv>,
+        hooks: std::sync::Mutex<Vec<futures::future::BoxFuture<'static, ()>>>,
+        disarm_guard: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl KvStore for Interleave {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), crate::kv::KvError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), crate::kv::KvError> {
+            self.inner.delete(key).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, crate::kv::KvError> {
+            self.inner.list_prefix(prefix).await
+        }
+        async fn write_batch(&self, ops: Vec<WriteOp>) -> Result<(), crate::kv::KvError> {
+            self.inner.write_batch(ops).await
+        }
+        fn atomic_batch_if(&self) -> bool {
+            true
+        }
+        async fn write_batch_if(
+            &self,
+            guards: &[Guard],
+            ops: Vec<WriteOp>,
+        ) -> Result<bool, crate::kv::KvError> {
+            let hook = self.hooks.lock().unwrap().pop();
+            if let Some(hook) = hook {
+                hook.await;
+            }
+            if self.disarm_guard {
+                // MUTATION seam: commit without the guard (the pre-0.79 shape).
+                self.inner.write_batch(ops).await?;
+                return Ok(true);
+            }
+            self.inner.write_batch_if(guards, ops).await
+        }
+    }
+
+    fn interleaved(shared: &Arc<crate::kv::MemoryKv>) -> Arc<Interleave> {
+        Arc::new(Interleave {
+            inner: shared.clone(),
+            hooks: std::sync::Mutex::new(Vec::new()),
+            disarm_guard: std::env::var("BOATRAMP_SITE_WRITE_MUTATION").as_deref()
+                == Ok("unguarded"),
+        })
+    }
+
+    /// GATE (the review's interleaving) — two control-plane nodes (two stores, two claim locks, one
+    /// shared KV) holding the SAME `If-Match` tag: node B reads and computes its write, node A's
+    /// write lands, then B commits. B must not also commit (412), and A's update stays.
     #[tokio::test]
     async fn if_match_is_atomic_across_two_writers() {
-        use crate::kv::{KvError, MemoryKv, WriteOp};
-        use futures::future::BoxFuture;
-        /// A KV that runs `hook` (another node's write) just before this node's revision swap.
-        struct Interleave {
-            inner: Arc<MemoryKv>,
-            hook: std::sync::Mutex<Option<BoxFuture<'static, ()>>>,
-        }
-        #[async_trait::async_trait]
-        impl KvStore for Interleave {
-            async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
-                self.inner.get(key).await
-            }
-            async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), KvError> {
-                self.inner.put(key, value).await
-            }
-            async fn delete(&self, key: &str) -> Result<(), KvError> {
-                self.inner.delete(key).await
-            }
-            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, KvError> {
-                self.inner.list_prefix(prefix).await
-            }
-            async fn compare_and_swap(
-                &self,
-                key: &str,
-                expected: Option<&[u8]>,
-                new: Vec<u8>,
-            ) -> Result<bool, KvError> {
-                if key.contains("/siterev/") {
-                    let hook = self.hook.lock().unwrap().take();
-                    if let Some(hook) = hook {
-                        hook.await;
-                    }
-                }
-                self.inner.compare_and_swap(key, expected, new).await
-            }
-            async fn write_batch(&self, ops: Vec<WriteOp>) -> Result<(), KvError> {
-                self.inner.write_batch(ops).await
-            }
-        }
-        let shared = Arc::new(MemoryKv::new());
+        let shared = Arc::new(crate::kv::MemoryKv::new());
         let node_a = DeployStore::new(Arc::new(NullStorage), shared.clone());
         let project = ProjectRef::DEFAULT;
         node_a
@@ -7335,17 +7623,13 @@ mod tests {
             .site_config_and_revision(project, "web")
             .await
             .unwrap();
-        let tag = site_config_etag(&current.unwrap_or_default(), revision);
+        let tag = site_config_etag(&current.unwrap_or_default(), &revision);
         let mut from_a = SiteConfig::default();
         from_a.access.trusted_proxies = vec!["10.0.0.0/8".into()];
         let mut from_b = SiteConfig::default();
         from_b.access.trusted_proxies = vec!["192.168.0.0/16".into()];
-        let interleave = Arc::new(Interleave {
-            inner: shared.clone(),
-            hook: std::sync::Mutex::new(None),
-        });
+        let interleave = interleaved(&shared);
         let node_b = DeployStore::new(Arc::new(NullStorage), interleave.clone());
-        // Node A's conditional write lands between node B's content check and B's commit.
         let a_result = Arc::new(std::sync::Mutex::new(None));
         {
             let (node_a, from_a, tag, a_result) = (
@@ -7354,7 +7638,7 @@ mod tests {
                 tag.clone(),
                 a_result.clone(),
             );
-            *interleave.hook.lock().unwrap() = Some(Box::pin(async move {
+            interleave.hooks.lock().unwrap().push(Box::pin(async move {
                 let r = node_a
                     .set_site_config_cooperative_if_match(
                         project,
@@ -7386,7 +7670,7 @@ mod tests {
             .site_config_and_revision(project, "web")
             .await
             .unwrap();
-        let fresh = site_config_etag(&current.unwrap_or_default(), revision);
+        let fresh = site_config_etag(&current.unwrap_or_default(), &revision);
         node_b
             .set_site_config(project, "web", &stored)
             .await
@@ -7403,6 +7687,194 @@ mod tests {
                 .await,
             Err(DeployError::PreconditionFailed(_))
         ));
+    }
+
+    /// GATE — an UNCONDITIONAL read-modify-write can't lose a concurrent update either: node B
+    /// computes its egress-overlay edit, node A's edit (another workload) lands in between, and B's
+    /// commit then loses its guard and recomputes from the newer config — both edits survive.
+    #[tokio::test]
+    async fn an_unconditional_edit_recomputes_over_a_concurrent_write() {
+        let shared = Arc::new(crate::kv::MemoryKv::new());
+        let node_a = DeployStore::new(Arc::new(NullStorage), shared.clone());
+        let project = ProjectRef::DEFAULT;
+        node_a
+            .set_site_config(project, "web", &SiteConfig::default())
+            .await
+            .unwrap();
+        let interleave = interleaved(&shared);
+        let node_b = DeployStore::new(Arc::new(NullStorage), interleave.clone());
+        {
+            let node_a = node_a.clone();
+            interleave.hooks.lock().unwrap().push(Box::pin(async move {
+                node_a
+                    .update_handlers_egress_overlay(project, "web", "a", vec!["a.example".into()])
+                    .await
+                    .unwrap();
+            }));
+        }
+        node_b
+            .update_handlers_egress_overlay(project, "web", "b", vec!["b.example".into()])
+            .await
+            .unwrap();
+        let stored = node_a
+            .get_site_config(project, "web")
+            .await
+            .unwrap()
+            .unwrap();
+        let egress = &stored.handlers.unwrap().egress_allow;
+        assert_eq!(
+            egress.get("a"),
+            Some(&vec!["a.example".to_string()]),
+            "A's edit survives"
+        );
+        assert_eq!(
+            egress.get("b"),
+            Some(&vec!["b.example".to_string()]),
+            "B's edit lands"
+        );
+    }
+
+    /// GATE — a cross-node domain-claim race: two sites on two nodes claim the same host; the
+    /// second commit's guard (the host key at the value it read) fails, its recompute sees the host
+    /// taken, and it is refused — never two owners, never last-writer-wins.
+    #[tokio::test]
+    async fn a_cross_node_domain_claim_race_has_one_owner() {
+        let shared = Arc::new(crate::kv::MemoryKv::new());
+        let node_a = DeployStore::new(Arc::new(NullStorage), shared.clone());
+        let interleave = interleaved(&shared);
+        let node_b = DeployStore::new(Arc::new(NullStorage), interleave.clone());
+        let project = ProjectRef::DEFAULT;
+        let claim = |site_primary: &str| {
+            let mut config = SiteConfig::default();
+            config.domains.primary = Some(site_primary.to_string());
+            config
+        };
+        {
+            let node_a = node_a.clone();
+            let config = claim("shop.example");
+            interleave.hooks.lock().unwrap().push(Box::pin(async move {
+                node_a
+                    .set_site_config(project, "alpha", &config)
+                    .await
+                    .unwrap();
+            }));
+        }
+        let b = node_b
+            .set_site_config(project, "beta", &claim("shop.example"))
+            .await;
+        assert!(
+            matches!(b, Err(DeployError::Conflict(ref m)) if m.contains("already attached")),
+            "the second claimer is refused: {b:?}"
+        );
+        let owner = node_a
+            .resolve_site_by_host("shop.example")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.site, "alpha");
+    }
+
+    /// GATE (retry safety) — a conditional batch that COMMITTED but whose response reports a lost
+    /// guard (a forwarded write retried after a transport error: the duplicate apply fails its own
+    /// guard) is recognized by the revision's per-write nonce and reported as success — not as a
+    /// spurious 412 / 409.
+    #[tokio::test]
+    async fn a_write_that_landed_behind_a_lost_guard_response_is_success() {
+        struct DuplicateApply(Arc<crate::kv::MemoryKv>);
+        #[async_trait::async_trait]
+        impl KvStore for DuplicateApply {
+            async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+                self.0.get(key).await
+            }
+            async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), crate::kv::KvError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), crate::kv::KvError> {
+                self.0.delete(key).await
+            }
+            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, crate::kv::KvError> {
+                self.0.list_prefix(prefix).await
+            }
+            async fn write_batch(&self, ops: Vec<WriteOp>) -> Result<(), crate::kv::KvError> {
+                self.0.write_batch(ops).await
+            }
+            async fn write_batch_if(
+                &self,
+                guards: &[Guard],
+                ops: Vec<WriteOp>,
+            ) -> Result<bool, crate::kv::KvError> {
+                // The first apply commits; the retried duplicate is what answers.
+                assert!(self.0.write_batch_if(guards, ops.clone()).await?);
+                self.0.write_batch_if(guards, ops).await
+            }
+        }
+        let shared = Arc::new(crate::kv::MemoryKv::new());
+        let store = DeployStore::new(
+            Arc::new(NullStorage),
+            Arc::new(DuplicateApply(shared.clone())),
+        );
+        let project = ProjectRef::DEFAULT;
+        store
+            .set_site_config(project, "web", &SiteConfig::default())
+            .await
+            .unwrap();
+        let (current, revision) = store
+            .site_config_and_revision(project, "web")
+            .await
+            .unwrap();
+        let tag = site_config_etag(&current.unwrap_or_default(), &revision);
+        let mut next = SiteConfig::default();
+        next.access.trusted_proxies = vec!["10.0.0.0/8".into()];
+        store
+            .set_site_config_cooperative_if_match(project, "web", &next, &BTreeMap::new(), &tag)
+            .await
+            .expect("the write landed: success, not a precondition failure");
+        let stored = store
+            .get_site_config(project, "web")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.access.trusted_proxies, next.access.trusted_proxies);
+    }
+
+    /// The revision tag: a fresh random epoch for a site with none (so a deleted-and-recreated site
+    /// never reissues an old tag), `n` counting up within it, and a per-write nonce kept out of the
+    /// public tag.
+    #[tokio::test]
+    async fn a_recreated_site_never_reuses_a_tag() {
+        let store = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
+        let project = ProjectRef::DEFAULT;
+        let config = SiteConfig::default();
+        store
+            .set_site_config(project, "web", &config)
+            .await
+            .unwrap();
+        let (_, first) = store
+            .site_config_and_revision(project, "web")
+            .await
+            .unwrap();
+        store
+            .set_site_config(project, "web", &config)
+            .await
+            .unwrap();
+        let (_, second) = store
+            .site_config_and_revision(project, "web")
+            .await
+            .unwrap();
+        let (epoch, n) = first.split_once(':').unwrap();
+        assert_eq!(n, "1");
+        assert_eq!(second, format!("{epoch}:2"), "same epoch, next n, no nonce");
+        store.delete_site(project, "web").await.unwrap();
+        store
+            .set_site_config(project, "web", &config)
+            .await
+            .unwrap();
+        let (_, recreated) = store
+            .site_config_and_revision(project, "web")
+            .await
+            .unwrap();
+        assert!(recreated.ends_with(":1"));
+        assert_ne!(recreated, first, "a new epoch, so the old tag can't match");
     }
 
     /// The per-project guest-log redaction setting round-trips through the deploy store, is
