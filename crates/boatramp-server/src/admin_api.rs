@@ -327,10 +327,13 @@ pub(super) async fn get_site_config(
     Extension(project): axum::extract::Extension<ProjectContext>,
     Path(site): Path<String>,
 ) -> Response {
-    match deploy.get_site_config(project.as_ref(), &site).await {
-        Ok(config) => {
+    match deploy
+        .site_config_and_revision(project.as_ref(), &site)
+        .await
+    {
+        Ok((config, revision)) => {
             let config = config.unwrap_or_default();
-            let etag = boatramp_core::deploy::site_config_etag(&config);
+            let etag = boatramp_core::deploy::site_config_etag(&config, revision);
             let mut response = Json(config).into_response();
             if let Ok(value) = axum::http::HeaderValue::from_str(&etag) {
                 response

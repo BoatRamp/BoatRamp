@@ -362,7 +362,10 @@ versions.
 
 - **Site-config writes can be made conditional.** `GET /api/sites/{site}/config` now returns an
   `ETag`, and a `PUT` with `If-Match` lands only if the config is unchanged since (`412`
-  otherwise); a `PUT` without it is unconditional, as before. `apply` and `boatramp gateway` use
+  otherwise); a `PUT` without it is unconditional, as before. The check holds across control-plane
+  nodes: a conditional write commits by advancing the site config's revision with a
+  compare-and-swap in the replicated store, so two nodes holding the same tag can't both win (on a
+  storage backend without a linearizable compare-and-swap it is atomic per node only). `apply` and `boatramp gateway` use
   it: they re-read and redo their change on a concurrent edit (up to five times) instead of
   overwriting it.
 

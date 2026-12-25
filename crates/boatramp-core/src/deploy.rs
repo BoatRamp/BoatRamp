@@ -731,6 +731,15 @@ pub(crate) mod keys {
         format!("project/{project}/site/{site}")
     }
 
+    /// A site config's **revision**: `project/<proj>/siterev/<site>` → a decimal counter every
+    /// site-config write advances with a compare-and-swap. It is what makes an `If-Match` write
+    /// atomic across control-plane nodes (the claim lock is per process): the conditional write
+    /// commits by swapping the exact revision its tag was read at, so of two writers holding the
+    /// same tag only one can win.
+    pub fn site_revision(project: ProjectRef<'_>, site: &str) -> String {
+        format!("project/{project}/siterev/{site}")
+    }
+
     /// The prefix listing a project's site-config pointers.
     pub fn site_prefix(project: ProjectRef<'_>) -> String {
         format!("project/{project}/site/")
@@ -1741,7 +1750,7 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, false, None, false)
+        self.set_site_config_locked(project, site, config, false, None, false, false)
             .await
     }
 
@@ -1761,7 +1770,7 @@ impl DeployStore {
         config: &SiteConfig,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, true, None, false)
+        self.set_site_config_locked(project, site, config, true, None, false, false)
             .await
     }
 
@@ -1782,7 +1791,7 @@ impl DeployStore {
         expected: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        self.set_site_config_locked(project, site, config, true, Some(expected), false)
+        self.set_site_config_locked(project, site, config, true, Some(expected), false, false)
             .await
     }
 
@@ -1800,17 +1809,89 @@ impl DeployStore {
         expected_etag: &str,
     ) -> Result<(), DeployError> {
         let _claim = self.domain_claim_lock.lock().await;
-        let current = self
-            .get_site_config(project, site)
-            .await?
-            .unwrap_or_default();
-        if site_config_etag(&current) != expected_etag {
-            return Err(DeployError::PreconditionFailed(format!(
+        let stale = || {
+            DeployError::PreconditionFailed(format!(
                 "site {site:?}: its config changed since it was read"
-            )));
+            ))
+        };
+        let (current, revision) = self.site_config_and_revision(project, site).await?;
+        if site_config_etag(&current.unwrap_or_default(), revision) != expected_etag {
+            return Err(stale());
         }
-        self.set_site_config_locked(project, site, config, true, Some(expected_egress), false)
-            .await
+        // The commit gate, atomic across nodes: swap the exact revision the tag was read at. Another
+        // node's write since (conditional or not) has advanced it, and this swap then fails.
+        if !self
+            .kv
+            .compare_and_swap(
+                &keys::site_revision(project, site),
+                revision_bytes(revision).as_deref(),
+                revision.saturating_add(1).to_string().into_bytes(),
+            )
+            .await?
+        {
+            return Err(stale());
+        }
+        self.set_site_config_locked(
+            project,
+            site,
+            config,
+            true,
+            Some(expected_egress),
+            false,
+            true,
+        )
+        .await
+    }
+
+    /// A site's stored config (with its contexts overlay) and its revision, read revision FIRST — so
+    /// a write landing in between yields a tag that no longer matches (a spurious retry, never a
+    /// lost update).
+    pub async fn site_config_and_revision(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+    ) -> Result<(Option<SiteConfig>, u64), DeployError> {
+        let revision = self.site_revision(project, site).await?;
+        let config = self.get_site_config(project, site).await?;
+        Ok((config, revision))
+    }
+
+    /// The site's current [`keys::site_revision`] (0 when never written).
+    async fn site_revision(&self, project: ProjectRef<'_>, site: &str) -> Result<u64, DeployError> {
+        Ok(self
+            .kv
+            .get(&keys::site_revision(project, site))
+            .await?
+            .and_then(|v| String::from_utf8(v).ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// Advance the site's revision by one with a compare-and-swap (retried against concurrent
+    /// writers), so every write invalidates outstanding `If-Match` tags on every node.
+    async fn advance_site_revision(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+    ) -> Result<(), DeployError> {
+        let key = keys::site_revision(project, site);
+        for _ in 0..64 {
+            let current = self.site_revision(project, site).await?;
+            if self
+                .kv
+                .compare_and_swap(
+                    &key,
+                    revision_bytes(current).as_deref(),
+                    current.saturating_add(1).to_string().into_bytes(),
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(DeployError::Conflict(format!(
+            "site {site:?}: its config is being written too often to commit"
+        )))
     }
 
     /// The REPAIR path for a stored per-host tenant-context record this build cannot decode — every
@@ -1839,7 +1920,7 @@ impl DeployStore {
             }
             Err(e) => return Err(e),
         }
-        self.set_site_config_locked(project, site, config, true, Some(expected), true)
+        self.set_site_config_locked(project, site, config, true, Some(expected), true, false)
             .await
     }
 
@@ -1895,7 +1976,7 @@ impl DeployStore {
                 .egress_allow
                 .insert(workload.to_string(), hosts);
         }
-        self.set_site_config_locked(project, site, &config, true, None, false)
+        self.set_site_config_locked(project, site, &config, true, None, false, false)
             .await
     }
 
@@ -1903,6 +1984,9 @@ impl DeployStore {
     /// is **already held** — so [`attach_verified_domain`](Self::attach_verified_domain)
     /// can extend a config under the same lock without re-entering it (the lock
     /// is not reentrant).
+    // Each flag is an orthogonal precondition/mode of the one locked write path; a params struct
+    // would only move the fan-out.
+    #[allow(clippy::too_many_arguments)]
     async fn set_site_config_locked(
         &self,
         project: ProjectRef<'_>,
@@ -1919,6 +2003,9 @@ impl DeployStore {
         // one thing this write may discard (it is the repair path for a corrupt contexts record,
         // which otherwise blocks every write to the site's config).
         replace_contexts: bool,
+        // `true` ⇒ the caller already advanced the site's revision (the `If-Match` commit gate);
+        // otherwise this write advances it.
+        revision_claimed: bool,
     ) -> Result<(), DeployError> {
         // Validate the gateway on EVERY write, not just the CLI `gateway`/`apply` paths: a raw
         // operator-API PUT or a guest `admin:site` write must not persist a gateway a `gateway apply`
@@ -2131,6 +2218,11 @@ impl DeployStore {
                 };
                 ops.push(WriteOp::Put(keys::wildcard(suffix), bytes));
             }
+        }
+        // Every write advances the site's revision (an outstanding `If-Match` tag from any node is
+        // then stale), unless the conditional path already did as its commit gate.
+        if !revision_claimed {
+            self.advance_site_revision(project, site).await?;
         }
         // Crown-jewel (C2): this batch carries the per-host tenant→domain binding
         // (`sitecontexts/*`, NOT in the content-addressed blob) — an imperatively-written security
@@ -3569,7 +3661,7 @@ impl DeployStore {
         config.domains.wildcards.retain(|wildcard| wildcard != host);
         changed |= config.domains.wildcards.len() != before;
         if changed {
-            self.set_site_config_locked(project, site.as_str(), &config, false, None, false)
+            self.set_site_config_locked(project, site.as_str(), &config, false, None, false, false)
                 .await?;
         }
         // 2. Drop the ownership-verification record (lock already held). Ordered AFTER the routing
@@ -3643,7 +3735,7 @@ impl DeployStore {
         // Entry-level write (attach a verified domain): non-cooperative — this path already
         // read-modified-write the full config, so a merge would be redundant, and it must be able
         // to reflect the exact `config` it computed.
-        self.set_site_config_locked(project, site.as_str(), &config, false, None, false)
+        self.set_site_config_locked(project, site.as_str(), &config, false, None, false, false)
             .await?;
         Ok(config)
     }
@@ -3687,7 +3779,7 @@ impl DeployStore {
         // its effective context map is now the host-free store, so the host's routing-index value
         // is re-stamped without the tag. If the site has no config, just drop cached resolutions.
         if let Some(cfg) = self.get_site_config(project, site).await? {
-            self.set_site_config_locked(project, site, &cfg, false, None, false)
+            self.set_site_config_locked(project, site, &cfg, false, None, false, false)
                 .await?;
         } else {
             self.bump_domain_epoch();
@@ -6716,6 +6808,7 @@ impl DeployStore {
             // The per-host tenant context store (v0.4.23) lives outside the config blob, so it must
             // be swept here too or a re-created site could inherit a deleted tenant's bindings.
             WriteOp::Delete(keys::site_contexts(project, site)),
+            WriteOp::Delete(keys::site_revision(project, site)),
         ];
         if let Some(config) = self.get_site_config(project, site).await? {
             for host in config.domains.exact_hosts() {
@@ -7147,15 +7240,24 @@ fn leftover_refusal(project: &str, keys: &[String]) -> String {
 }
 
 /// The optimistic-concurrency tag of a site config (`GET /api/sites/{site}/config`'s `ETag`, matched
-/// by the PUT's `If-Match`): a quoted hex SHA-256 of its canonical JSON (object keys sorted), so equal
-/// configs always tag equal and any change re-tags.
+/// by the PUT's `If-Match`): its revision ([`keys::site_revision`]) and a hex SHA-256 of its canonical
+/// JSON (object keys sorted), quoted. Any write re-tags (the revision advances), and so does any
+/// change of content.
 #[must_use]
-pub fn site_config_etag(config: &SiteConfig) -> String {
+pub fn site_config_etag(config: &SiteConfig, revision: u64) -> String {
     use sha2::Digest as _;
     let canonical = serde_json::to_value(config)
         .and_then(|v| serde_json::to_vec(&v))
         .unwrap_or_default();
-    format!("\"{}\"", hex::encode(sha2::Sha256::digest(&canonical)))
+    format!(
+        "\"{revision}-{}\"",
+        hex::encode(sha2::Sha256::digest(&canonical))
+    )
+}
+
+/// The stored bytes of a revision (`None` for 0 — never written).
+fn revision_bytes(revision: u64) -> Option<Vec<u8>> {
+    (revision > 0).then(|| revision.to_string().into_bytes())
 }
 
 /// Who authorizes on-demand certificate issuance for a host
@@ -7177,6 +7279,131 @@ mod tests {
     use super::*;
     use crate::ObjectMeta;
     use crate::config::DeployConfig;
+
+    /// Two control-plane nodes (two stores — two separate claim locks — over one shared KV) holding
+    /// the SAME `If-Match` tag: both pass their local content check, but only one can commit. The
+    /// revision compare-and-swap is the cross-node gate; the loser gets `PreconditionFailed`.
+    #[tokio::test]
+    async fn if_match_is_atomic_across_two_writers() {
+        use crate::kv::{KvError, MemoryKv, WriteOp};
+        use futures::future::BoxFuture;
+        /// A KV that runs `hook` (another node's write) just before this node's revision swap.
+        struct Interleave {
+            inner: Arc<MemoryKv>,
+            hook: std::sync::Mutex<Option<BoxFuture<'static, ()>>>,
+        }
+        #[async_trait::async_trait]
+        impl KvStore for Interleave {
+            async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+                self.inner.get(key).await
+            }
+            async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), KvError> {
+                self.inner.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), KvError> {
+                self.inner.delete(key).await
+            }
+            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, KvError> {
+                self.inner.list_prefix(prefix).await
+            }
+            async fn compare_and_swap(
+                &self,
+                key: &str,
+                expected: Option<&[u8]>,
+                new: Vec<u8>,
+            ) -> Result<bool, KvError> {
+                if key.contains("/siterev/") {
+                    let hook = self.hook.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook.await;
+                    }
+                }
+                self.inner.compare_and_swap(key, expected, new).await
+            }
+            async fn write_batch(&self, ops: Vec<WriteOp>) -> Result<(), KvError> {
+                self.inner.write_batch(ops).await
+            }
+        }
+        let shared = Arc::new(MemoryKv::new());
+        let node_a = DeployStore::new(Arc::new(NullStorage), shared.clone());
+        let project = ProjectRef::DEFAULT;
+        node_a
+            .set_site_config(project, "web", &SiteConfig::default())
+            .await
+            .unwrap();
+        let (current, revision) = node_a
+            .site_config_and_revision(project, "web")
+            .await
+            .unwrap();
+        let tag = site_config_etag(&current.unwrap_or_default(), revision);
+        let mut from_a = SiteConfig::default();
+        from_a.access.trusted_proxies = vec!["10.0.0.0/8".into()];
+        let mut from_b = SiteConfig::default();
+        from_b.access.trusted_proxies = vec!["192.168.0.0/16".into()];
+        let interleave = Arc::new(Interleave {
+            inner: shared.clone(),
+            hook: std::sync::Mutex::new(None),
+        });
+        let node_b = DeployStore::new(Arc::new(NullStorage), interleave.clone());
+        // Node A's conditional write lands between node B's content check and B's commit.
+        let a_result = Arc::new(std::sync::Mutex::new(None));
+        {
+            let (node_a, from_a, tag, a_result) = (
+                node_a.clone(),
+                from_a.clone(),
+                tag.clone(),
+                a_result.clone(),
+            );
+            *interleave.hook.lock().unwrap() = Some(Box::pin(async move {
+                let r = node_a
+                    .set_site_config_cooperative_if_match(
+                        project,
+                        "web",
+                        &from_a,
+                        &BTreeMap::new(),
+                        &tag,
+                    )
+                    .await;
+                *a_result.lock().unwrap() = Some(r.is_ok());
+            }));
+        }
+        let b = node_b
+            .set_site_config_cooperative_if_match(project, "web", &from_b, &BTreeMap::new(), &tag)
+            .await;
+        assert_eq!(*a_result.lock().unwrap(), Some(true), "node A commits");
+        assert!(
+            matches!(b, Err(DeployError::PreconditionFailed(_))),
+            "node B, holding the same tag, must not also commit: {b:?}"
+        );
+        let stored = node_a
+            .get_site_config(project, "web")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.access.trusted_proxies, from_a.access.trusted_proxies);
+        // An unconditional write from either node also invalidates outstanding tags.
+        let (current, revision) = node_a
+            .site_config_and_revision(project, "web")
+            .await
+            .unwrap();
+        let fresh = site_config_etag(&current.unwrap_or_default(), revision);
+        node_b
+            .set_site_config(project, "web", &stored)
+            .await
+            .unwrap();
+        assert!(matches!(
+            node_a
+                .set_site_config_cooperative_if_match(
+                    project,
+                    "web",
+                    &from_b,
+                    &BTreeMap::new(),
+                    &fresh
+                )
+                .await,
+            Err(DeployError::PreconditionFailed(_))
+        ));
+    }
 
     /// The per-project guest-log redaction setting round-trips through the deploy store, is
     /// project-scoped, and clears back to absent (the node-default shape). An absent record
