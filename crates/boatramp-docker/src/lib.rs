@@ -823,6 +823,17 @@ fn classify_project_network(net: &Network, expected: &str) -> ProjectNetworkBrid
 /// How many times an image pull is attempted when the registry answers with a transient error.
 const PULL_ATTEMPTS: u32 = 4;
 
+/// The longest one image-pull attempt may take before it is abandoned (and retried).
+const PULL_ATTEMPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The error of a pull attempt abandoned at [`PULL_ATTEMPT_DEADLINE`] (retried as transient).
+fn stalled_pull_error() -> String {
+    format!(
+        "pull stalled: no completion within {}s (timed out)",
+        PULL_ATTEMPT_DEADLINE.as_secs()
+    )
+}
+
 /// Whether a daemon pull error is a registry blip worth retrying: a 5xx (or a gateway/timeout
 /// failure) from the registry, never a definite refusal (not found, unauthorized, denied).
 fn is_transient_pull_error(e: &str) -> bool {
@@ -2733,13 +2744,18 @@ impl DockerBackend {
             let mut pull =
                 self.docker
                     .create_image(Some(options.clone()), None, credentials.clone());
-            let mut failed = None;
-            while let Some(step) = pull.next().await {
-                if let Err(e) = step {
-                    failed = Some(e.to_string());
-                    break;
+            // Each attempt has an overall deadline: a registry stream that stalls mid-pull fails the
+            // attempt (and is retried) instead of hanging the deploy.
+            let drained = tokio::time::timeout(PULL_ATTEMPT_DEADLINE, async {
+                while let Some(step) = pull.next().await {
+                    if let Err(e) = step {
+                        return Some(e.to_string());
+                    }
                 }
-            }
+                None
+            })
+            .await;
+            let failed = drained.unwrap_or_else(|_| Some(stalled_pull_error()));
             let Some(e) = failed else { break };
             attempt += 1;
             if attempt >= PULL_ATTEMPTS || !is_transient_pull_error(&e) {
@@ -3898,6 +3914,8 @@ mod tests {
              https://registry-1.docker.io/v2/pgvector/pgvector/manifests/pg16: 502 Bad Gateway"
         ));
         assert!(is_transient_pull_error("net/http: TLS handshake timeout"));
+        // A stalled attempt (the per-attempt deadline) is retried.
+        assert!(is_transient_pull_error(&stalled_pull_error()));
         assert!(!is_transient_pull_error(
             "Docker responded with status code 404: pull access denied for nope, repository does \
              not exist"
