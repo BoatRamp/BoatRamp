@@ -16,6 +16,12 @@ impl Guest for Component {
         let path = request.path_with_query().unwrap_or_default();
         match path.as_str() {
             "/panic" => panic!("boatramp test trap"), // -> HandlerError::Trap
+            "/respond-then-panic" => {
+                // Answer 200 in full, THEN trap: a host that holds the response until the
+                // invocation's SQL commit must turn this into a 500 (the writes rolled back).
+                respond(outparam, b"too early\n");
+                panic!("boatramp test trap after responding");
+            }
             "/loop" => loop {
                 // Spin forever -> the engine's epoch-deadline timeout fires.
                 std::hint::spin_loop();

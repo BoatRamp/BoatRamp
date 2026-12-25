@@ -1384,6 +1384,78 @@ mod sql_commit_failure {
         );
     }
 
+    /// A backend that records whether its transaction was committed or rolled back.
+    #[derive(Default)]
+    struct RecordingBackend {
+        committed: Arc<std::sync::atomic::AtomicBool>,
+        rolled_back: Arc<std::sync::atomic::AtomicBool>,
+    }
+    struct RecordingTx {
+        committed: Arc<std::sync::atomic::AtomicBool>,
+        rolled_back: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl SqlBackend for RecordingBackend {
+        async fn begin(&self) -> Result<Box<dyn SqlTransaction>, SqlError> {
+            Ok(Box::new(RecordingTx {
+                committed: self.committed.clone(),
+                rolled_back: self.rolled_back.clone(),
+            }))
+        }
+    }
+    #[async_trait]
+    impl SqlTransaction for RecordingTx {
+        async fn query(&mut self, _sql: &str, _p: &[SqlValue]) -> Result<SqlRows, SqlError> {
+            Ok(SqlRows {
+                columns: vec![],
+                rows: vec![],
+            })
+        }
+        async fn execute(&mut self, _sql: &str, _p: &[SqlValue]) -> Result<u64, SqlError> {
+            Ok(0)
+        }
+        async fn commit(self: Box<Self>) -> Result<(), SqlError> {
+            self.committed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn rollback(self: Box<Self>) -> Result<(), SqlError> {
+            self.rolled_back
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A guest granted SQL that answers `200` in full and THEN traps: its writes are rolled back,
+    /// so the held response must become a `500` — never the `200` it produced before trapping.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_lane_answers_500_when_the_guest_traps_after_responding() {
+        let engine = engine();
+        let backend = RecordingBackend::default();
+        let committed = backend.committed.clone();
+        let granted = Bindings::new("blog").with_sql("", Arc::new(backend));
+        let response = engine
+            .serve(
+                "http-200-respond-then-trap",
+                HTTP_200,
+                request_path("/respond-then-panic"),
+                granted,
+            )
+            .await
+            .expect("the lane answers");
+        assert_eq!(
+            response.status(),
+            500,
+            "a guest that trapped after responding must not be reported as a success"
+        );
+        let _ = response.into_body().collect().await;
+        assert!(
+            !committed.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing is committed for a trapped invocation"
+        );
+    }
+
     /// A backend whose commit takes a while, recording when it has landed.
     struct SlowCommitBackend {
         committed: Arc<std::sync::atomic::AtomicBool>,
