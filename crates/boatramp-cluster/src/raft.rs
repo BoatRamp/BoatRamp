@@ -2312,6 +2312,12 @@ impl boatramp_core::kv::KvStore for RaftKv {
         Ok(self.state.list_from(prefix, after, limit).await)
     }
 
+    fn seeks_natively(&self) -> bool {
+        // Both applied-state stores seek their ordered maps (the `AppliedState` default would not,
+        // but every production state machine overrides it).
+        true
+    }
+
     async fn write_batch(
         &self,
         ops: Vec<boatramp_core::kv::WriteOp>,

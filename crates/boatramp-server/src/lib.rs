@@ -771,7 +771,11 @@ struct HandlerRuntimeInner {
     /// missing pending markers), keyed `{project}/{function}`. Between full scans the drain reads
     /// only the pending markers. Per node; a restart starts with full scans.
     #[cfg(feature = "handlers")]
-    invocation_full_scans: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    invocation_full_scans: function_runtime::FullScanClock,
+    /// The same, for each workflow's full run scan (its own map: a function and a workflow may
+    /// share a name).
+    #[cfg(feature = "handlers")]
+    workflow_full_scans: function_runtime::FullScanClock,
 }
 
 /// The async-lane shard observability snapshot (B10/B14/B15), mirroring the delivery `DeliveryStats`
@@ -1214,6 +1218,8 @@ impl HandlerRuntime {
                 orphan_maintenance_interval: std::sync::OnceLock::new(),
                 #[cfg(feature = "handlers")]
                 invocation_full_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
+                #[cfg(feature = "handlers")]
+                workflow_full_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
             })),
         }
     }
@@ -12518,6 +12524,8 @@ mod scheduler_pass_cost_tests {
     pub(super) struct CountingKv {
         inner: MemoryKv,
         reads: Mutex<Reads>,
+        /// When set, every listing fails (a backend error part-way through a walk).
+        pub(super) fail_lists: std::sync::atomic::AtomicBool,
     }
 
     impl CountingKv {
@@ -12525,6 +12533,7 @@ mod scheduler_pass_cost_tests {
             Self {
                 inner: MemoryKv::new(),
                 reads: Mutex::new(Reads::default()),
+                fail_lists: std::sync::atomic::AtomicBool::new(false),
             }
         }
         pub(super) fn take(&self) -> Reads {
@@ -12564,6 +12573,9 @@ mod scheduler_pass_cost_tests {
             self.inner.delete(key).await
         }
         async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, KvError> {
+            if self.fail_lists.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(KvError::backend("injected listing failure"));
+            }
             let keys = self.inner.list_prefix(prefix).await?;
             self.note_list(prefix, keys.len());
             Ok(keys)
@@ -12574,6 +12586,9 @@ mod scheduler_pass_cost_tests {
             after: &str,
             limit: usize,
         ) -> Result<Vec<String>, KvError> {
+            if self.fail_lists.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(KvError::backend("injected listing failure"));
+            }
             let keys = self.inner.list_from(prefix, after, limit).await?;
             self.note_list(prefix, keys.len());
             Ok(keys)
@@ -12585,6 +12600,9 @@ mod scheduler_pass_cost_tests {
                 self.note_get(k);
             }
             Ok(rows)
+        }
+        fn seeks_natively(&self) -> bool {
+            self.inner.seeks_natively()
         }
         fn atomic_write_batch(&self) -> bool {
             self.inner.atomic_write_batch()
@@ -12906,6 +12924,68 @@ mod scheduler_pass_cost_tests {
             "the pending invocation was claimed"
         );
         assert_eq!(after.attempts, 1);
+    }
+
+    /// **Gate — the manifest cache fits the active set.** With more active deployments than the
+    /// cache's starting capacity (300 sites), the walk sizes the cache to hold them all, so a
+    /// second idle pass decodes no manifest (a fixed-size LRU or clear-all would miss on every one).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_manifest_cache_holds_more_active_deployments_than_its_start_size() {
+        let fleet = idle_fleet(1, 300, 1, 0, 0, 0).await;
+        let mut state = crate::scheduler::MaintenanceState::default();
+        maintenance_pass(&fleet, &mut state, true).await;
+        fleet.kv.take();
+        maintenance_pass(&fleet, &mut state, false).await;
+        let idle = fleet.kv.take();
+        assert_eq!(idle.gets("manifests"), 0, "{idle:#?}");
+        let (entries, capacity) = fleet.deploy.manifest_cache_usage();
+        assert!(entries >= 300 && capacity >= 600, "{entries}/{capacity}");
+    }
+
+    /// **Gate — a failed walk drops stale coverage.** A walk that errors part-way publishes no
+    /// coverage; the last one is forgotten so the drainer stops parking topics on it (a consumer
+    /// deployed since must not wait out a backoff). The next complete walk publishes it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_walk_forgets_the_coverage() {
+        use std::sync::atomic::Ordering;
+        let fleet = idle_fleet(1, 1, 1, 0, 0, 0).await;
+        let inner = fleet.rt.inner.clone().unwrap();
+        let mut state = crate::scheduler::MaintenanceState::default();
+        maintenance_pass(&fleet, &mut state, false).await;
+        let (generation, coverage) = crate::scheduler::coverage_snapshot(&inner);
+        assert!(coverage.is_some());
+        fleet.kv.fail_lists.store(true, Ordering::Relaxed);
+        maintenance_pass(&fleet, &mut state, false).await;
+        let (after, coverage) = crate::scheduler::coverage_snapshot(&inner);
+        assert!(
+            coverage.is_none(),
+            "stale coverage kept after a failed walk"
+        );
+        assert_ne!(
+            after, generation,
+            "the drainer must see a change (its parks clear)"
+        );
+        fleet.kv.fail_lists.store(false, Ordering::Relaxed);
+        maintenance_pass(&fleet, &mut state, false).await;
+        assert!(crate::scheduler::coverage_snapshot(&inner).1.is_some());
+    }
+
+    /// **Gate — separate full-scan clocks.** A function's full invocation scan does not satisfy
+    /// a same-named workflow's full run scan (or the reverse).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn function_and_workflow_full_scans_keep_separate_clocks() {
+        use crate::function_runtime::{full_scan_due, record_full_scan};
+        let fleet = idle_fleet(1, 0, 0, 0, 0, 0).await;
+        let inner = fleet.rt.inner.clone().unwrap();
+        let p = ProjectRef::new("default");
+        record_full_scan(&inner.invocation_full_scans, p, "same");
+        assert!(!full_scan_due(
+            &inner,
+            &inner.invocation_full_scans,
+            p,
+            "same"
+        ));
+        assert!(full_scan_due(&inner, &inner.workflow_full_scans, p, "same"));
     }
 
     /// Report (not a gate): per-pass reads and wall time on a production-sized idle fleet. Run with

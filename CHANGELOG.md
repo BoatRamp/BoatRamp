@@ -478,12 +478,20 @@ versions.
     `list_from`; `CachedKv` used to fall back to a full prefix scan on every call.
   - The async drain and the workflow executor read a new pending index. It holds one marker per
     queued or running invocation (`project/<p>/fnpending/…`) and per running workflow run
-    (`…/wfpending/…`). The full scan of every record runs once a minute per function or workflow
-    and restores any missing marker. That covers records from an older version, and a crash
-    between a write and its marker. The index is node-runtime state, so `project export` leaves
-    it out and an import rebuilds it.
-  - Decoded manifests are cached by deployment id (a manifest never changes under its id). The
-    scheduler also reads site configs through the existing cache.
+    (`…/wfpending/…`). The full scan of every record runs once a minute per function or workflow,
+    each kind on its own clock, and restores any missing marker. That covers records from an
+    older version, and a crash between a write and its marker. The index is node-runtime state,
+    so `project export` leaves it out and an import rebuilds it.
+  - Decoded manifests are cached by deployment id (a manifest never changes under its id), in an
+    LRU the scheduler sizes to hold every active deployment and background alias. The scheduler
+    also reads site configs through the existing cache.
+  - On a backend without a native `list_from` (the new `KvStore::seeks_natively` is false, as
+    for `CloudflareKv`), the name enumeration lists once instead of seeking. A seek that fails to
+    advance also falls back to the listing.
+  - The pending-marker prune re-reads the record with `get_fresh`, so a lagging cluster follower
+    cannot drop a marker.
+  - A maintenance walk that fails part-way forgets the last coverage, so the drainer stops
+    parking topics on stale coverage.
   - The maintenance loop leaves a full tick idle after a slow pass.
   - The orphan scan, its retention sweep, the orphan gauges and the WARN run once a minute.
   - The drainer leaves out a ready topic that no active consumer covers. It re-checks the topic

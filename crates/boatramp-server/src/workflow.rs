@@ -152,15 +152,15 @@ pub(super) async fn drain_workflow_runs(
     workflow: &boatramp_core::workflow::Workflow,
 ) {
     // Normally only the pending markers (O(pending)); on the slow cadence the full scan of every
-    // run, which also restores any missing marker. Same clock as the async drain (keyed apart).
-    let clock = format!("workflow:{}", workflow.name);
-    let full = crate::function_runtime::full_scan_due(inner, project, &clock);
+    // run, which also restores any missing marker. Its own clock (a function may share the name).
+    let clock = &inner.workflow_full_scans;
+    let full = crate::function_runtime::full_scan_due(inner, clock, project, &workflow.name);
     let listed = if full {
         let listed = deploy
             .reconcile_pending_workflow_runs(project, &workflow.name)
             .await;
         if listed.is_ok() {
-            crate::function_runtime::record_full_scan(inner, project, &clock);
+            crate::function_runtime::record_full_scan(clock, project, &workflow.name);
         }
         listed
     } else {

@@ -82,9 +82,21 @@ fn publish_coverage(inner: &HandlerRuntimeInner, coverage: ConsumerCoverage) -> 
     true
 }
 
+/// Forget the coverage (a walk failed part-way): the drainer then parks nothing and re-probes
+/// every topic until the next complete walk publishes coverage again.
+#[cfg(feature = "handlers")]
+pub(crate) fn invalidate_coverage(inner: &HandlerRuntimeInner) {
+    let mut state = inner.consumer_coverage.lock().unwrap();
+    if state.current.take().is_some() {
+        state.generation = state.generation.wrapping_add(1);
+    }
+}
+
 /// The latest coverage and its generation.
 #[cfg(feature = "handlers")]
-fn coverage_snapshot(inner: &HandlerRuntimeInner) -> (u64, Option<Arc<ConsumerCoverage>>) {
+pub(crate) fn coverage_snapshot(
+    inner: &HandlerRuntimeInner,
+) -> (u64, Option<Arc<ConsumerCoverage>>) {
     let state = inner.consumer_coverage.lock().unwrap();
     (state.generation, state.current.clone())
 }
@@ -448,7 +460,10 @@ impl HandlerRuntime {
                     .await
                     {
                         Ok((_, fired)) => state.cron_handles.extend(fired),
-                        Err(err) => tracing::warn!(%err, "async safety-net pass failed"),
+                        Err(err) => {
+                            tracing::warn!(%err, "async safety-net pass failed");
+                            invalidate_coverage(&inner);
+                        }
                     }
                 }
             }
@@ -538,7 +553,13 @@ pub(crate) async fn run_maintenance_pass(
     .await
     {
         Ok((_, fired)) => state.cron_handles.extend(fired),
-        Err(err) => tracing::warn!(%err, "scheduler tick failed"),
+        Err(err) => {
+            tracing::warn!(%err, "scheduler tick failed");
+            // The walk stopped part-way, so the coverage it would have published is unknown: drop
+            // the last one rather than let the drainer keep parking topics on stale coverage (a
+            // consumer deployed since would wait out a backoff). Re-published by the next walk.
+            invalidate_coverage(inner);
+        }
     }
     reconcile_blob_watchers(inner, deploy, &mut state.blob_watchers, fast_pass).await;
     orphan_due && run_orphan_maintenance(inner, deploy).await
@@ -1028,6 +1049,9 @@ pub(super) async fn run_scheduler_tick(
     // wildcard): a topic that backs a stream legitimately queues while no client is attached, so it
     // is reported at DEBUG (and in the gauges), never warned about as a producer/consumer mismatch.
     let mut declared_stream_topics: Vec<String> = Vec::new();
+    // Active deployments (production + background aliases) this walk visited, so the decoded-
+    // manifest cache can be sized to hold every one of them.
+    let mut active_deployments = 0usize;
     // Fan out over every project: a same-named site/function/workflow in two
     // projects is scheduled independently (its background jobs run under its own
     // tenant, never `default`). For a single default-only store this is one pass.
@@ -1146,6 +1170,7 @@ pub(super) async fn run_scheduler_tick(
                     ));
                 }
             }
+            active_deployments += active.len();
             for (deploy_id, scope, activator_is_system) in active {
                 // Decoded once per deployment id (a manifest is immutable under its id), not on
                 // every tick.
@@ -1615,6 +1640,9 @@ pub(super) async fn run_scheduler_tick(
     // The walk completed: publish what the active consumers cover, for the drainer (to park an
     // uncovered ready topic) and the orphan maintenance pass. A change (a consumer or stream deployed
     // or removed) wakes the drainer so it re-probes its parked topics now, not on their backoff.
+    if maintenance {
+        deploy.reserve_manifest_cache(active_deployments);
+    }
     if maintenance
         && publish_coverage(
             inner,

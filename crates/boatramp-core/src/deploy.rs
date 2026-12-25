@@ -213,8 +213,9 @@ fn invocation_terminal(status: crate::function::InvocationStatus) -> bool {
     )
 }
 
-/// The most decoded manifests [`DeployStore::get_manifest_cached`] keeps before starting over.
-const MANIFEST_CACHE_MAX: usize = 256;
+/// The decoded-manifest cache's starting capacity (an LRU, grown on demand — see
+/// [`DeployStore::reserve_manifest_cache`]).
+const MANIFEST_CACHE_MIN: usize = 256;
 
 /// The control-plane KV key holding the envelope-sealed cluster AOT root (cold-start cap-req
 /// 09). A public wrapper over the `pub(crate)` `keys` module so the serve layer can
@@ -252,8 +253,10 @@ pub struct DeployStoreInner {
     /// Decoded manifests keyed by deployment id (a manifest never changes under its id — the id is
     /// its content hash), for readers that look at the same active deployments over and over: the
     /// scheduler's maintenance walk re-decoded every active manifest (thousands of file entries
-    /// each) on every 500 ms tick. Bounded: cleared when it reaches [`MANIFEST_CACHE_MAX`].
-    manifest_cache: Arc<std::sync::RwLock<std::collections::HashMap<String, Arc<Manifest>>>>,
+    /// each) on every 500 ms tick. An LRU whose capacity a reader that cycles through a known set
+    /// raises to fit it ([`DeployStore::reserve_manifest_cache`]) — a cyclic walk over more entries
+    /// than an LRU holds would otherwise miss on every read.
+    manifest_cache: Arc<std::sync::Mutex<lru::LruCache<String, Arc<Manifest>>>>,
     /// Hot-path cache of small, content-addressed blob *bodies* (the static serve
     /// path), keyed by the immutable content hash. A hit serves a single refcounted
     /// `Bytes` frame — no `open`, no `ReaderStream` per-chunk allocation, no disk
@@ -1026,7 +1029,9 @@ impl DeployStore {
             kv,
             domain_claim_lock: Arc::new(futures::lock::Mutex::new(())),
             site_config_cache: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-            manifest_cache: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            manifest_cache: Arc::new(std::sync::Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MANIFEST_CACHE_MIN).expect("non-zero"),
+            ))),
             blob_body_cache: Arc::new(std::sync::RwLock::new(BlobBodyCache::default())),
             domain_cache: Arc::new(std::sync::RwLock::new(DomainResolveCache::default())),
             domain_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1197,7 +1202,7 @@ impl DeployStore {
     ) -> Result<Option<Arc<Manifest>>, DeployError> {
         if let Some(m) = self
             .manifest_cache
-            .read()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
         {
@@ -1209,13 +1214,35 @@ impl DeployStore {
         let manifest = Arc::new(manifest);
         let mut cache = self
             .manifest_cache
-            .write()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= MANIFEST_CACHE_MAX {
-            cache.clear();
-        }
-        cache.insert(id.to_string(), manifest.clone());
+        cache.put(id.to_string(), manifest.clone());
         Ok(Some(manifest))
+    }
+
+    /// Make the decoded-manifest cache hold at least twice `in_use` entries (never shrinks), so a
+    /// reader that revisits `in_use` deployments every pass (the scheduler: every active deployment
+    /// plus background aliases) keeps them all cached, however many there are.
+    pub fn reserve_manifest_cache(&self, in_use: usize) {
+        let want = in_use.saturating_mul(2).max(MANIFEST_CACHE_MIN);
+        let mut cache = self
+            .manifest_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(want) = std::num::NonZeroUsize::new(want)
+            && want > cache.cap()
+        {
+            cache.resize(want);
+        }
+    }
+
+    /// The decoded-manifest cache's (entries, capacity) — for tests and diagnostics.
+    pub fn manifest_cache_usage(&self) -> (usize, usize) {
+        let cache = self
+            .manifest_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (cache.len(), cache.cap().get())
     }
 
     /// Resolve a deployment-id **prefix** to the one full id it uniquely names
@@ -2535,6 +2562,11 @@ impl DeployStore {
     /// sorts between `{seg}` and `{seg}/…`, is not skipped); landing on an already-seen segment's
     /// sub-key jumps past its whole subtree.
     pub async fn child_segments(&self, prefix: &str) -> Result<Vec<String>, DeployError> {
+        // A backend whose `list_from` is itself a full listing gains nothing from seeking (each
+        // seek would cost a whole scan): list once instead.
+        if !self.kv.seeks_natively() {
+            return self.child_segments_by_listing(prefix).await;
+        }
         // Sorts after any character a key segment can contain, so `{seg}/{PAST}` is past `{seg}/…`.
         const PAST: char = char::MAX;
         let mut seen = BTreeSet::new();
@@ -2546,6 +2578,14 @@ impl DeployStore {
             .into_iter()
             .next()
         {
+            // No-progress guard: a seek must return a key past its cursor. One that does not (a
+            // backend or wrapper whose ordering disagrees with ours) would loop or skip — fall back
+            // to the plain listing, which is always exact.
+            let cursor = format!("{prefix}{after}");
+            if key.as_str() <= cursor.as_str() || !key.starts_with(prefix) {
+                tracing::debug!(%prefix, %key, %cursor, "child_segments: a seek did not advance; listing instead");
+                return self.child_segments_by_listing(prefix).await;
+            }
             let seg = key[prefix.len()..]
                 .split('/')
                 .next()
@@ -2559,6 +2599,22 @@ impl DeployStore {
             }
         }
         seen.remove("");
+        Ok(seen.into_iter().collect())
+    }
+
+    /// [`child_segments`](Self::child_segments) from one full listing of `prefix` — the exact
+    /// fallback for a backend without a native seek.
+    async fn child_segments_by_listing(&self, prefix: &str) -> Result<Vec<String>, DeployError> {
+        let mut seen = BTreeSet::new();
+        for key in self.kv.list_prefix(prefix).await? {
+            if let Some(seg) = key
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.split('/').next())
+                .filter(|seg| !seg.is_empty())
+            {
+                seen.insert(seg.to_string());
+            }
+        }
         Ok(seen.into_iter().collect())
     }
 
@@ -2879,9 +2935,11 @@ impl DeployStore {
                 id,
             ))
             .await?;
+        // A FRESH (linearizable) read: a lagging cluster follower must not see a stale terminal
+        // record and drop the marker of a record a writer just made pending.
         if let Some(bytes) = self
             .kv
-            .get(&crate::function::keys::invocation(
+            .get_fresh(&crate::function::keys::invocation(
                 project.as_str(),
                 function,
                 id,
@@ -3487,9 +3545,10 @@ impl DeployStore {
     ) -> Result<(), DeployError> {
         let marker = crate::workflow::keys::pending(project.as_str(), workflow, id);
         self.kv.delete(&marker).await?;
+        // A FRESH (linearizable) read — see `prune_invocation_pending`.
         if let Some(bytes) = self
             .kv
-            .get(&crate::workflow::keys::run(project.as_str(), workflow, id))
+            .get_fresh(&crate::workflow::keys::run(project.as_str(), workflow, id))
             .await?
             && serde_json::from_slice::<crate::workflow::WorkflowRun>(&bytes)
                 .is_ok_and(|run| !run.is_terminal())
@@ -14659,6 +14718,209 @@ mod pending_index_tests {
                 "prune at step {at} left the pending record unmarked"
             );
         }
+    }
+
+    /// A KV whose plain `get` answers from a stale snapshot (a lagging cluster follower) while
+    /// `get_fresh` answers from the live store.
+    struct LaggingGets {
+        live: Arc<MemoryKv>,
+        stale: MemoryKv,
+    }
+
+    #[async_trait::async_trait]
+    impl KvStore for LaggingGets {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.stale.get(key).await
+        }
+        async fn get_fresh(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.live.get(key).await
+        }
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), crate::kv::KvError> {
+            self.live.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), crate::kv::KvError> {
+            self.live.delete(key).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, crate::kv::KvError> {
+            self.live.list_prefix(prefix).await
+        }
+    }
+
+    /// The prune's re-read is linearizable: on a node whose plain reads lag (still showing the
+    /// record terminal after a writer made it pending again), the marker survives.
+    #[tokio::test]
+    async fn a_prune_on_a_lagging_node_keeps_the_marker_of_a_pending_record() {
+        let live = Arc::new(MemoryKv::new());
+        let stale = MemoryKv::new();
+        let record = crate::function::keys::invocation("acme", "f", "r");
+        let marker = crate::function::keys::pending("acme", "f", "r");
+        stale
+            .put(
+                &record,
+                serde_json::to_vec(&inv("r", InvocationStatus::Succeeded)).unwrap(),
+            )
+            .await
+            .unwrap();
+        live.put(
+            &record,
+            serde_json::to_vec(&inv("r", InvocationStatus::Queued)).unwrap(),
+        )
+        .await
+        .unwrap();
+        live.put(&marker, Vec::new()).await.unwrap();
+        let store = DeployStore::new(
+            Arc::new(super::tests::NullStorage),
+            Arc::new(LaggingGets {
+                live: live.clone(),
+                stale,
+            }),
+        );
+        store
+            .prune_invocation_pending(ProjectRef::new("acme"), "f", "r")
+            .await
+            .unwrap();
+        assert!(
+            live.get(&marker).await.unwrap().is_some(),
+            "a stale read dropped the marker of a pending record"
+        );
+    }
+
+    /// A KV without a native seek (`list_from` is the trait default), counting listings.
+    struct NoSeek {
+        inner: MemoryKv,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl KvStore for NoSeek {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), crate::kv::KvError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), crate::kv::KvError> {
+            self.inner.delete(key).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, crate::kv::KvError> {
+            self.lists
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.list_prefix(prefix).await
+        }
+    }
+
+    /// A KV whose `list_from` ignores the cursor (always the first key) — an ordering it can't
+    /// honour; it claims a native seek.
+    struct StuckSeek(MemoryKv);
+
+    #[async_trait::async_trait]
+    impl KvStore for StuckSeek {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, crate::kv::KvError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), crate::kv::KvError> {
+            self.0.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), crate::kv::KvError> {
+            self.0.delete(key).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, crate::kv::KvError> {
+            self.0.list_prefix(prefix).await
+        }
+        async fn list_from(
+            &self,
+            prefix: &str,
+            _after: &str,
+            limit: usize,
+        ) -> Result<Vec<String>, crate::kv::KvError> {
+            // Yield, so the test's timeout can fire if `child_segments` loops on this.
+            tokio::task::yield_now().await;
+            let mut keys = self.0.list_prefix(prefix).await?;
+            keys.truncate(limit);
+            Ok(keys)
+        }
+        fn seeks_natively(&self) -> bool {
+            true
+        }
+    }
+
+    /// Without a native seek, `child_segments` lists ONCE (not one full listing per seek); with a
+    /// seek that does not advance, it falls back to the listing instead of looping. Both exact.
+    #[tokio::test]
+    async fn child_segments_lists_once_without_a_seek_and_survives_a_stuck_one() {
+        let keys = ["p/a", "p/a/x", "p/b/y", "p/c"];
+        let no_seek = Arc::new(NoSeek {
+            inner: MemoryKv::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let stuck = Arc::new(StuckSeek(MemoryKv::new()));
+        for key in keys {
+            no_seek.put(key, b"v".to_vec()).await.unwrap();
+            stuck.put(key, b"v".to_vec()).await.unwrap();
+        }
+        let store = DeployStore::new(Arc::new(super::tests::NullStorage), no_seek.clone());
+        assert_eq!(store.child_segments("p/").await.unwrap(), ["a", "b", "c"]);
+        assert_eq!(
+            no_seek.lists.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "one listing, not one per seek"
+        );
+        let store = DeployStore::new(Arc::new(super::tests::NullStorage), stuck);
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            store.child_segments("p/"),
+        )
+        .await
+        .expect("a stuck seek must not loop")
+        .unwrap();
+        assert_eq!(got, ["a", "b", "c"]);
+    }
+
+    /// The decoded-manifest cache grows to what its reader revisits: with capacity reserved for
+    /// N deployments, a cyclic walk over N > the initial capacity hits on every revisit.
+    #[tokio::test]
+    async fn the_manifest_cache_holds_every_reserved_deployment() {
+        let kv = Arc::new(MemoryKv::new());
+        let store = store_over(kv.clone());
+        let n = MANIFEST_CACHE_MIN + 44;
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let manifest = Manifest {
+                config: serde_json::from_value(serde_json::json!({"spa": i % 2 == 0}))
+                    .unwrap_or_default(),
+                files: [(
+                    format!("f{i}"),
+                    FileEntry {
+                        hash: "0".repeat(64),
+                        size: 1,
+                        content_type: None,
+                        variants: Default::default(),
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            };
+            let id = manifest.id().unwrap();
+            kv.put(&keys::manifest(&id), manifest.to_bytes().unwrap())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        store.reserve_manifest_cache(n);
+        for id in &ids {
+            store.get_manifest_cached(id).await.unwrap().unwrap();
+        }
+        // Remove the stored manifests: a second cyclic walk must be served entirely from cache.
+        for id in &ids {
+            kv.delete(&keys::manifest(id)).await.unwrap();
+        }
+        for id in &ids {
+            assert!(
+                store.get_manifest_cached(id).await.unwrap().is_some(),
+                "manifest {id} was evicted on a cyclic walk"
+            );
+        }
+        assert!(store.manifest_cache_usage().1 >= n);
     }
 
     /// Workflow runs: the same index — pending runs marked, a terminal run unmarked, the full scan

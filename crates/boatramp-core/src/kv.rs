@@ -219,6 +219,15 @@ pub trait KvStore: Send + Sync {
     /// List all keys beginning with `prefix`.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, KvError>;
 
+    /// Whether [`list_from`](Self::list_from) is a native seek (O(`limit`)) rather than the default
+    /// built from a full [`list_prefix`](Self::list_prefix). A caller that would issue many small
+    /// `list_from`s (a skip-scan) checks this and takes ONE `list_prefix` instead when it is
+    /// `false`. Default `false`; a backend that overrides `list_from` with a seek says `true`, and a
+    /// wrapper forwards its inner store's answer.
+    fn seeks_natively(&self) -> bool {
+        false
+    }
+
     /// List up to `limit` keys under `prefix` that sort **strictly after**
     /// `{prefix}{after}` (an empty `after` starts at the beginning), in key order
     /// — a bounded, resumable range scan. The default rebuilds it from
@@ -633,6 +642,10 @@ impl KvStore for MemoryKv {
             .collect())
     }
 
+    fn seeks_natively(&self) -> bool {
+        true
+    }
+
     fn atomic_write_batch(&self) -> bool {
         // The whole group applies under one mutex (below): other readers see all of it or none of
         // it, and there is no crash boundary within an in-memory store — so its batch is atomic and
@@ -946,6 +959,10 @@ impl KvStore for CachedKv {
         self.inner.list_from(prefix, after, limit).await
     }
 
+    fn seeks_natively(&self) -> bool {
+        self.inner.seeks_natively()
+    }
+
     async fn dump_scan(&self) -> Result<Vec<KvDumpEntry>, KvError> {
         // Forward to the backing store so a dump reads the AUTHORITATIVE values (and real versions,
         // for a SQL inner store), never the LRU — the cache is a read-through mirror, not a source.
@@ -1122,6 +1139,10 @@ impl KvStore for CheckpointKv {
         limit: usize,
     ) -> Result<Vec<String>, KvError> {
         self.inner.list_from(prefix, after, limit).await
+    }
+
+    fn seeks_natively(&self) -> bool {
+        self.inner.seeks_natively()
     }
 
     async fn dump_scan(&self) -> Result<Vec<KvDumpEntry>, KvError> {

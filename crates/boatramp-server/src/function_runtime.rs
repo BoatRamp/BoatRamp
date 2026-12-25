@@ -2513,13 +2513,13 @@ pub(super) async fn drain_function_invocations(
     // Normally read only the pending markers (O(pending)); on the slow cadence, the full scan of
     // every record, which also restores any missing marker (records from an older version, or a
     // crash between a write and its marker).
-    let full = full_scan_due(inner, project, &function.name);
+    let full = full_scan_due(inner, &inner.invocation_full_scans, project, &function.name);
     let listed = if full {
         let listed = deploy
             .reconcile_pending_invocations(project, &function.name)
             .await;
         if listed.is_ok() {
-            record_full_scan(inner, project, &function.name);
+            record_full_scan(&inner.invocation_full_scans, project, &function.name);
         }
         listed
     } else {
@@ -2610,35 +2610,35 @@ pub(super) async fn drain_function_invocations(
     }
 }
 
-/// Whether this function's drain should do its full scan now: never done (successfully) on this
-/// node, or longer ago than the maintenance scan interval.
+/// Per-node clocks of the last FULL scan, keyed `{project}/{name}`, one map per kind (a function
+/// and a workflow may share a name).
+pub(crate) type FullScanClock =
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>;
+
+/// Whether `name`'s full scan is due on `clock`: never done (successfully) on this node, or longer
+/// ago than the maintenance scan interval.
 #[cfg(feature = "handlers")]
 pub(crate) fn full_scan_due(
     inner: &HandlerRuntimeInner,
+    clock: &FullScanClock,
     project: ProjectRef<'_>,
-    function: &str,
+    name: &str,
 ) -> bool {
     let interval = inner.orphan_maintenance_interval();
-    inner
-        .invocation_full_scans
+    clock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&format!("{project}/{function}"))
+        .get(&format!("{project}/{name}"))
         .is_none_or(|at| at.elapsed() >= interval)
 }
 
-/// Record a completed full scan of this function's invocations.
+/// Record a completed full scan of `name` on `clock`.
 #[cfg(feature = "handlers")]
-pub(crate) fn record_full_scan(
-    inner: &HandlerRuntimeInner,
-    project: ProjectRef<'_>,
-    function: &str,
-) {
-    inner
-        .invocation_full_scans
+pub(crate) fn record_full_scan(clock: &FullScanClock, project: ProjectRef<'_>, name: &str) {
+    clock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(format!("{project}/{function}"), std::time::Instant::now());
+        .insert(format!("{project}/{name}"), std::time::Instant::now());
 }
 
 /// The lease TTL (seconds) stamped on a claimed invocation: the async ceiling
