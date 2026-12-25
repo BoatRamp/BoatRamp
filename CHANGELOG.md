@@ -49,9 +49,11 @@ versions.
   from containers is planned through a node-side relay in the next release.
 
 - **Docker under `multi-tenant` refuses a launch while boatramp's inter-network guard cannot be
-  installed** on a local docker host (it needs `nft` and `CAP_NET_ADMIN`, as the native backend
-  already does; NixOS `compute = true` provides both). A remote daemon is logged once, not
-  refused; `single-tenant` only warns. See Security.
+  installed** (a local docker host needs `nft` and `CAP_NET_ADMIN`, as the native backend
+  already does; NixOS `compute = true` provides both). A daemon whose bridges are not visible on
+  this host (a remote daemon, rootless Docker, Docker Desktop) is refused too unless
+  `compute.docker_network_guard = "remote-acknowledged"`; `single-tenant` only warns. See
+  Security.
 
 - **Native compute: traffic routed into the compute bridge from another host interface** (a docker
   network, the uplink, an overlay) reaches no guest except as replies to a guest's own connection.
@@ -77,7 +79,9 @@ versions.
   guide lists which enforce it (libpq 16+, pgx, postgres.js), ignore it (sqlx, node-postgres,
   pgjdbc) or reject it (tokio-postgres, libpq 15 and older, asyncpg, lib/pq). The managed servers
   already accept only SCRAM on network connections; the node-side relay planned for the next
-  release protects every client against impersonation. Also the `boatramp_isolation_*` metrics on `/api/metrics` (apply failures, grant revocations,
+  release protects every client against impersonation. Also `compute.docker_network_guard`
+  (`BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD`), the `boatramp_docker_network_guard_active{state}`
+  gauge, and the `boatramp_isolation_*` metrics on `/api/metrics` (apply failures, grant revocations,
   re-applies after a wipe, bridge conntrack missing).
 
 - **`boatramp gateway upstream add --compute <workload>`** declares a compute-backed upstream (the
@@ -90,7 +94,7 @@ versions.
   `legacy_stable_b36_digest` / `legacy_clamp_identifier` and `compute::isolation_metrics`;
   `ComputeBinding` gains `require_auth` (`with_require_auth`, `requires_auth`), and
   `compute::nft_generation`. `boatramp-docker` gains `with_network_guard_required` and
-  `NETWORK_GUARD_TABLE`.
+  `NETWORK_GUARD_TABLE`, `with_network_guard_mode` and `DockerNetworkGuard`.
   `boatramp-firecracker` gains `probe_bridge_conntrack`, `IsolationFabric::with_bridge_conntrack`,
   `stamp_generation` and `generation_of`. `boatramp-types`
   gains `stable_b36_digest`, `clamp_identifier` and `gateway::active_health_path_ok`.
@@ -306,7 +310,12 @@ versions.
 - **Smaller isolation fixes:** a veth named by the pre-0.79 digest is reused only while the very
   container that owns it is live; a very recent instance-id claim whose workload is not written yet
   counts as live (a concurrent create is not taken over) and the owner check reads fresh;
-  `conntrack -D` failures are logged, and a missing `conntrack` binary once.
+  `conntrack -D` failures are logged, and a missing `conntrack` binary once; a container an
+  older release started under a pre-0.79 id is addressed by that id only when its owner record
+  names the replica (recorded at boot for the one persisted replica that clamps to it, never for
+  an ambiguous id); a guest reaching a host-published port that forwards to a guest of its own
+  project works (a same-project DNAT hairpin), while one forwarding to another project's guest is
+  still dropped.
 
 - **A `tenant: shared` database declared in a non-default project's manifest initializes.** Its
   derived server is registered under `default`, where the declaration was not found, so the server

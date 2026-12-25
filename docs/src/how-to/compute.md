@@ -1205,9 +1205,13 @@ docker network boatramp owns — that drops any new connection forwarded from on
 networks to another. Traffic inside one network, to services on the host (the binding shims)
 and out to the internet is not touched. The guard is checked every reconcile tick and
 re-applied when it is missing or emptied (counted in `boatramp_isolation_reapplied_after_wipe_total`).
-Under `multi-tenant` with a local daemon, a launch is refused while the guard cannot be installed
-(the node needs `nft` and `CAP_NET_ADMIN`); with a remote daemon (another host, Docker Desktop)
-boatramp cannot reach that host's firewall and logs it once; `single-tenant` only warns.
+Under `multi-tenant` a launch is refused while the guard is not in force: on a local daemon the
+node needs `nft` and `CAP_NET_ADMIN`; on a daemon whose bridges are not visible on this host (a
+remote daemon, rootless Docker, Docker Desktop) boatramp cannot install it at all, so launches are
+refused there unless you set `compute.docker_network_guard = "remote-acknowledged"` to vouch that
+host's firewall cannot flush Docker's rules. `single-tenant` only warns. The
+`boatramp_docker_network_guard_active{state}` gauge says which case holds (`active`,
+`required-failing`, `single-tenant-warn`, `remote-acknowledged`).
 
 Each per-project network draws a subnet from the Docker daemon's address pool; a network is
 reclaimed when the project's last workload stops. On a host expected to run **many concurrent

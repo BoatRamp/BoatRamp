@@ -24,6 +24,7 @@ Exported at `/api/metrics`.
 | `boatramp_isolation_grant_revocations_total` | counter | — | Times every export/import grant was dropped (fail closed: the table failed to apply three times in a row). Alert on any increase. |
 | `boatramp_isolation_reapplied_after_wipe_total` | counter | — | Times an isolation table (native or docker guard) was found missing, changed or emptied (a firewall reload, `nft flush ruleset`, `nft flush table`) and re-applied. |
 | `boatramp_isolation_bridge_conntrack_missing` | gauge | — | `1` when bridge connection tracking (`nf_conntrack_bridge`) is unavailable, so export/import grants are off; else `0`. |
+| `boatramp_docker_network_guard_active` | gauge | `state` | `1` for the docker inter-network guard's current state: `active`, `required-failing` (multi-tenant launches are refused), `single-tenant-warn`, `remote-acknowledged`. Present once a docker backend has reported. |
 
 With the `handlers` feature the exporter also renders per-`(site, trigger,
 route)` handler-invocation counters and per-consumer queue-depth and dead-letter

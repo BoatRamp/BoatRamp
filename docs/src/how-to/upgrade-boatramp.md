@@ -116,9 +116,12 @@ Docker keeps projects' networks apart with its own firewall rules, and a firewal
 table (`inet boatramp_dkr_guard`) on the docker host and re-applies it every reconcile tick.
 Under the `multi-tenant` posture with a local docker daemon, a launch is refused while the
 guard cannot be installed, so the node needs `nft` on its path and `CAP_NET_ADMIN` (as the
-native backend already does; on NixOS `compute = true` provides both). A remote daemon (another
-host, Docker Desktop) is logged once and not refused: keep that host's firewall from flushing
-Docker's rules. `single-tenant` only warns.
+native backend already does; on NixOS `compute = true` provides both). A daemon whose bridges are
+not visible on this host (a remote daemon, rootless Docker, Docker Desktop) cannot get the guard:
+under `multi-tenant` its launches are refused unless you set
+`compute.docker_network_guard = "remote-acknowledged"` (only once that host's firewall cannot
+flush Docker's rules). `single-tenant` only warns. Watch
+`boatramp_docker_network_guard_active{state="required-failing"}`.
 
 ### Shared managed databases from compute containers
 
