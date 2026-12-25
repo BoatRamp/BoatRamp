@@ -820,6 +820,42 @@ fn classify_project_network(net: &Network, expected: &str) -> ProjectNetworkBrid
     }
 }
 
+/// How many times an image pull is attempted when the registry answers with a transient error.
+const PULL_ATTEMPTS: u32 = 4;
+
+/// Whether a daemon pull error is a registry blip worth retrying: a 5xx (or a gateway/timeout
+/// failure) from the registry, never a definite refusal (not found, unauthorized, denied).
+fn is_transient_pull_error(e: &str) -> bool {
+    let e = e.to_ascii_lowercase();
+    let definite = [
+        "not found",
+        "unauthorized",
+        "denied",
+        "manifest unknown",
+        "invalid reference",
+    ];
+    if definite.iter().any(|d| e.contains(d)) {
+        return false;
+    }
+    [
+        "500 internal",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway",
+        "status code 500",
+        "status code 502",
+        "status code 503",
+        "status code 504",
+        "timeout",
+        "timed out",
+        "connection reset",
+        "tls handshake",
+        "eof",
+    ]
+    .iter()
+    .any(|t| e.contains(t))
+}
+
 /// The Linux bridge interface of docker network `net`: its [`BRIDGE_NAME_OPT`], or docker's
 /// auto-generated `br-<first 12 hex of the id>`.
 fn network_bridge_name(net: &Network) -> Option<String> {
@@ -2690,16 +2726,37 @@ impl DockerBackend {
         // never in the error path below — a failed pull surfaces the daemon's status
         // message, never the token.
         let credentials = auth.map(docker_credentials);
-        let mut pull = self.docker.create_image(Some(options), None, credentials);
-        while let Some(step) = pull.next().await {
-            // NB: `e` is the daemon's pull error (an HTTP status / manifest message),
-            // which never carries the submitted credential — safe to surface + redacted
-            // of any DSN shape by the shared redactor as defense-in-depth.
-            step.map_err(|e| {
-                BackendError::Materialize(boatramp_core::redact::redact_dsn(&format!(
-                    "pull {reference}: {e}"
-                )))
-            })?;
+        // A registry blip (a 5xx from the registry, relayed by the daemon) is retried with
+        // backoff; a definite answer (not found, unauthorized) is not.
+        let mut attempt = 0u32;
+        loop {
+            let mut pull =
+                self.docker
+                    .create_image(Some(options.clone()), None, credentials.clone());
+            let mut failed = None;
+            while let Some(step) = pull.next().await {
+                if let Err(e) = step {
+                    failed = Some(e.to_string());
+                    break;
+                }
+            }
+            let Some(e) = failed else { break };
+            attempt += 1;
+            if attempt >= PULL_ATTEMPTS || !is_transient_pull_error(&e) {
+                // NB: `e` is the daemon's pull error (an HTTP status / manifest message), which
+                // never carries the submitted credential — safe to surface, redacted of any DSN
+                // shape by the shared redactor as defense in depth.
+                return Err(BackendError::Materialize(
+                    boatramp_core::redact::redact_dsn(&format!("pull {reference}: {e}")),
+                ));
+            }
+            tracing::warn!(
+                reference,
+                attempt,
+                error = %boatramp_core::redact::redact_dsn(&e),
+                "docker: image pull failed transiently; retrying"
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
         }
         Ok(if tag.is_empty() {
             reference.to_string()
@@ -3831,6 +3888,26 @@ mod tests {
             guard_decision(&failed(), false, false),
             (S::SingleTenantWarn, None)
         );
+    }
+
+    #[test]
+    fn a_registry_blip_is_retried_a_definite_refusal_is_not() {
+        assert!(is_transient_pull_error(
+            "Docker responded with status code 500: unknown: failed to resolve reference \
+             \"docker.io/pgvector/pgvector:pg16\": unexpected status from HEAD request to \
+             https://registry-1.docker.io/v2/pgvector/pgvector/manifests/pg16: 502 Bad Gateway"
+        ));
+        assert!(is_transient_pull_error("net/http: TLS handshake timeout"));
+        assert!(!is_transient_pull_error(
+            "Docker responded with status code 404: pull access denied for nope, repository does \
+             not exist"
+        ));
+        assert!(!is_transient_pull_error(
+            "status code 500: manifest unknown: manifest unknown"
+        ));
+        assert!(!is_transient_pull_error(
+            "unauthorized: authentication required"
+        ));
     }
 
     #[test]
