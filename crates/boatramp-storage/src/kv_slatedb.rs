@@ -57,12 +57,17 @@ pub struct SlateKv {
     /// control-plane store, or the R2/S3 key prefix. Pairs with [`store`](Self::store) for
     /// [`kv_gc_online`] / [`kv_physical_stats`].
     root: String,
-    /// Serializes [`compare_and_swap`](KvStore::compare_and_swap) within this writer process (B10):
+    /// Serializes [`compare_and_swap`](KvStore::compare_and_swap) and
+    /// [`write_batch_if`](KvStore::write_batch_if) (held EXCLUSIVELY across the read→compare→write)
+    /// against every other write in this process (held SHARED across the write call), so no plain
+    /// write can land on a guarded key between a guard's read and its commit. Held only until the
+    /// write is in the memtable (visible), never across the durability flush — so it stays cheap.
+    /// Originally (B10):
     /// SlateDB has no read-conditional-write primitive, but it is single-writer (manifest fencing),
     /// so the only concurrent CAS racers are tasks in THIS process. Holding this async mutex across
     /// the get→compare→write makes the CAS linearizable within the writer — the property the
     /// async-lane shard claim needs. Cheap (contended only by the drain's claims, off the hot path).
-    cas_lock: Arc<tokio::sync::Mutex<()>>,
+    cas_lock: Arc<tokio::sync::RwLock<()>>,
     /// **Checkpoint dirty flag** (v0.9.0 KV-recovery, C1): set by every write, cleared by
     /// [`checkpoint`](KvStore::checkpoint). The periodic cadence task's `checkpoint()` skips the
     /// memtable-freeze (and the manifest PUT it entails) when this is `false`, so an IDLE store does
@@ -1019,7 +1024,7 @@ impl SlateKv {
             backend: Backend::Writer(Arc::new(db)),
             store,
             root,
-            cas_lock: Arc::new(tokio::sync::Mutex::new(())),
+            cas_lock: Arc::new(tokio::sync::RwLock::new(())),
             dirty: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1302,7 +1307,7 @@ impl SlateKv {
             // no-op (reclamation is the writer's job), so these are never used to delete here.
             store,
             root: path.to_string(),
-            cas_lock: Arc::new(tokio::sync::Mutex::new(())),
+            cas_lock: Arc::new(tokio::sync::RwLock::new(())),
             dirty: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -1508,25 +1513,27 @@ impl KvStore for SlateKv {
         // put was durable). The control plane needs durable writes — a deploy manifest / current
         // pointer must survive a crash — so we await durability here, preserving 0.13's awaited-put
         // behavior. (`write_batch_relaxed` deliberately does NOT await, for the bus fast path.)
-        self.writer()?
-            .put(key.as_bytes(), &value)
-            .await
-            .map_err(backend)?
-            .await_durable()
-            .await
-            .map_err(backend)?;
+        let handle = {
+            let _shared = self.cas_lock.read().await;
+            self.writer()?
+                .put(key.as_bytes(), &value)
+                .await
+                .map_err(backend)?
+        };
+        handle.await_durable().await.map_err(backend)?;
         self.mark_dirty();
         Ok(())
     }
 
     async fn delete(&self, key: &str) -> Result<(), KvError> {
-        self.writer()?
-            .delete(key.as_bytes())
-            .await
-            .map_err(backend)?
-            .await_durable()
-            .await
-            .map_err(backend)?;
+        let handle = {
+            let _shared = self.cas_lock.read().await;
+            self.writer()?
+                .delete(key.as_bytes())
+                .await
+                .map_err(backend)?
+        };
+        handle.await_durable().await.map_err(backend)?;
         self.mark_dirty();
         Ok(())
     }
@@ -1608,19 +1615,52 @@ impl KvStore for SlateKv {
         // Hold the process-local CAS lock across read→compare→write so no other task in THIS writer
         // interleaves. SlateDB is single-writer, so no other process writes this store — making this
         // a linearizable compare-and-set. A durable `put` (awaited flush) commits the swap.
-        let _guard = self.cas_lock.lock().await;
-        let db = self.writer()?;
-        let current = db.get(key.as_bytes()).await.map_err(backend)?;
-        if current.as_deref() != expected {
-            return Ok(false);
-        }
-        // Durable put (slatedb 0.16 await_durable, as in `put` above): the CAS swap must survive a crash.
-        db.put(key.as_bytes(), &value)
-            .await
-            .map_err(backend)?
-            .await_durable()
-            .await
-            .map_err(backend)?;
+        let handle = {
+            let _exclusive = self.cas_lock.write().await;
+            let db = self.writer()?;
+            let current = db.get(key.as_bytes()).await.map_err(backend)?;
+            if current.as_deref() != expected {
+                return Ok(false);
+            }
+            db.put(key.as_bytes(), &value).await.map_err(backend)?
+        };
+        // Durable (slatedb 0.16 await_durable, as in `put` above): the CAS swap must survive a crash.
+        // Awaited outside the lock — the swap is already visible, so no racer can miss it.
+        handle.await_durable().await.map_err(backend)?;
+        self.mark_dirty();
+        Ok(true)
+    }
+
+    fn atomic_batch_if(&self) -> bool {
+        // Same reasoning as `supports_cas`: the single writer holds `cas_lock` across the guard read,
+        // the compare and the one atomic WriteBatch.
+        matches!(self.backend, Backend::Writer(_))
+    }
+
+    async fn write_batch_if(
+        &self,
+        guards: &[boatramp_core::kv::Guard],
+        ops: Vec<WriteOp>,
+    ) -> Result<bool, KvError> {
+        let handle = {
+            let _exclusive = self.cas_lock.write().await;
+            let db = self.writer()?;
+            for guard in guards {
+                let current = db.get(guard.key.as_bytes()).await.map_err(backend)?;
+                if !guard.holds(current.as_deref()) {
+                    return Ok(false);
+                }
+            }
+            let mut batch = WriteBatch::new();
+            for op in ops {
+                match op {
+                    WriteOp::Put(key, value) => batch.put(key.as_bytes(), &value),
+                    WriteOp::Delete(key) => batch.delete(key.as_bytes()),
+                }
+            }
+            db.write(batch).await.map_err(backend)?
+        };
+        handle.await_durable().await.map_err(backend)?;
         self.mark_dirty();
         Ok(true)
     }
@@ -1635,13 +1675,11 @@ impl KvStore for SlateKv {
                 WriteOp::Delete(key) => batch.delete(key.as_bytes()),
             }
         }
-        self.writer()?
-            .write(batch)
-            .await
-            .map_err(backend)?
-            .await_durable()
-            .await
-            .map_err(backend)?;
+        let handle = {
+            let _shared = self.cas_lock.read().await;
+            self.writer()?.write(batch).await.map_err(backend)?
+        };
+        handle.await_durable().await.map_err(backend)?;
         self.mark_dirty();
         Ok(())
     }
@@ -1667,7 +1705,10 @@ impl KvStore for SlateKv {
         // awaiting it — the relaxed (non-durable) semantics the bus fast path wants (equivalent to
         // 0.13's `WriteOptions { await_durable: false }`). The entries flush on the store's
         // `flush_interval` or when a later durable `write_batch` forces the WAL buffer out.
-        self.writer()?.write(batch).await.map_err(backend)?;
+        {
+            let _shared = self.cas_lock.read().await;
+            self.writer()?.write(batch).await.map_err(backend)?;
+        }
         // Mark dirty so the periodic cadence checkpoint (or a later durable write's checkpoint)
         // freezes these buffered entries to L0 too — bounding the relaxed path's loss window as a
         // side benefit. The ack timing the bus wants is unchanged (this does NOT force a flush now).

@@ -627,6 +627,34 @@ impl KvStore for SqlKv {
         }
     }
 
+    fn atomic_batch_if(&self) -> bool {
+        // The guard is decided by the same value-predicate CAS statement, inside the batch's own
+        // transaction (below) — as linearizable as `compare_and_swap`.
+        true
+    }
+
+    async fn write_batch_if(
+        &self,
+        guards: &[boatramp_core::kv::Guard],
+        ops: Vec<WriteOp>,
+    ) -> Result<bool, KvError> {
+        let (guard_steps, ops) = split_guards(guards, ops);
+        match &self.backing {
+            #[cfg(feature = "sql")]
+            Backing::Sqlite { conn, .. } => {
+                sqlite_write_batch_if(conn, &self.stmts, guard_steps, ops).await
+            }
+            #[cfg(feature = "sql-postgres")]
+            Backing::Postgres(b) => {
+                sqlx_write_batch_if(b.as_ref(), &self.stmts, self.dialect, guard_steps, ops).await
+            }
+            #[cfg(feature = "sql-mysql")]
+            Backing::Mysql(b) => {
+                sqlx_write_batch_if(b.as_ref(), &self.stmts, self.dialect, guard_steps, ops).await
+            }
+        }
+    }
+
     fn supports_cas(&self) -> bool {
         // The single-statement value-predicate CAS below is linearizable w.r.t. the one store each
         // backing targets: a single SQLite database serializes its writers, and a Postgres PRIMARY
@@ -960,6 +988,56 @@ async fn sqlx_apply_cas(
             .map_err(sql_err)?;
     }
     Ok(won)
+}
+
+/// A conditional batch in ONE transaction: the guard decided by the same value-predicate CAS
+/// statement `sqlx_cas` uses (it row-locks the guard), then the rest of the batch; a lost guard rolls
+/// the transaction back.
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+async fn sqlx_write_batch_if(
+    backend: &dyn SqlBackend,
+    stmts: &KvStatements,
+    dialect: Dialect,
+    guards: Vec<GuardStep>,
+    ops: Vec<WriteOp>,
+) -> Result<bool, KvError> {
+    let ts = now_ts();
+    let mut tx = backend.begin().await.map_err(sql_err)?;
+    for g in guards {
+        let won = match sqlx_apply_cas(
+            tx.as_mut(),
+            stmts,
+            dialect,
+            &g.key,
+            g.expected.as_deref(),
+            g.value,
+            ts,
+        )
+        .await
+        {
+            Ok(won) => won,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
+        if !won {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        }
+    }
+    for op in &ops {
+        let res = match op {
+            WriteOp::Put(key, value) => sqlx_apply_put(tx.as_mut(), stmts, key, value, ts).await,
+            WriteOp::Delete(key) => sqlx_apply_delete(tx.as_mut(), stmts, key, ts).await,
+        };
+        if let Err(e) = res {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    }
+    tx.commit().await.map_err(sql_err)?;
+    Ok(true)
 }
 
 #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
@@ -1339,6 +1417,149 @@ async fn sqlite_list_from(
 }
 
 #[cfg(feature = "sql")]
+/// One guard of a conditional batch, as a CAS step: `key` must hold `expected`, and becomes `value`
+/// — the value the batch writes to it (its last `Put` of it, removed from the rest), else its own
+/// expected value (a no-op swap that still decides — and, on the server, locks — the guard). An
+/// expected-absent guard the batch doesn't write is claimed with an empty placeholder (the insert
+/// holds the key's lock to commit) and deleted again in the same transaction, unless the batch
+/// deletes it itself.
+struct GuardStep {
+    key: String,
+    expected: Option<Vec<u8>>,
+    value: Vec<u8>,
+}
+
+fn split_guards(
+    guards: &[boatramp_core::kv::Guard],
+    ops: Vec<WriteOp>,
+) -> (Vec<GuardStep>, Vec<WriteOp>) {
+    let mut rest = ops;
+    let mut steps = Vec::with_capacity(guards.len());
+    for guard in guards {
+        let written = rest.iter().rev().find_map(|op| match op {
+            WriteOp::Put(key, value) if *key == guard.key => Some(value.clone()),
+            _ => None,
+        });
+        let deleted = rest
+            .iter()
+            .any(|op| matches!(op, WriteOp::Delete(key) if *key == guard.key));
+        rest.retain(|op| !matches!(op, WriteOp::Put(key, _) if *key == guard.key));
+        let value = match (written, &guard.expected) {
+            (Some(value), _) => value,
+            (None, Some(expected)) => expected.clone(),
+            (None, None) => {
+                if !deleted {
+                    rest.push(WriteOp::Delete(guard.key.clone()));
+                }
+                Vec::new()
+            }
+        };
+        steps.push(GuardStep {
+            key: guard.key.clone(),
+            expected: guard.expected.clone(),
+            value,
+        });
+    }
+    // Take the guards' row locks in key order, so two conditional batches over overlapping guards
+    // can't deadlock each other on the server.
+    steps.sort_by(|a, b| a.key.cmp(&b.key));
+    (steps, rest)
+}
+
+async fn sqlite_write_batch_if(
+    conn: &AsyncMutex<Connection>,
+    stmts: &KvStatements,
+    guards: Vec<GuardStep>,
+    ops: Vec<WriteOp>,
+) -> Result<bool, KvError> {
+    let conn = lock_clean(conn).await;
+    begin(&conn).await?;
+    let ts = now_ts();
+    let res = async {
+        // Each guard: ONE value-predicate statement decides it (rows-affected), as in `sqlite_cas`.
+        for g in &guards {
+            let won = match &g.expected {
+                Some(expected) => {
+                    conn.execute(
+                        stmts.cas_present,
+                        libsql::params_from_iter([
+                            blob(&g.key),
+                            LibsqlValue::Blob(g.value.clone()),
+                            LibsqlValue::Blob(expected.clone()),
+                        ]),
+                    )
+                    .await
+                    .map_err(kv_err)?
+                        == 1
+                }
+                None => {
+                    conn.execute(
+                        stmts.cas_absent,
+                        libsql::params_from_iter([
+                            blob(&g.key),
+                            LibsqlValue::Blob(g.value.clone()),
+                        ]),
+                    )
+                    .await
+                    .map_err(kv_err)?
+                        == 1
+                }
+            };
+            if !won {
+                return Ok(false);
+            }
+            conn.execute(
+                stmts.append_change,
+                libsql::params_from_iter([blob(&g.key), LibsqlValue::Integer(ts)]),
+            )
+            .await
+            .map_err(kv_err)?;
+        }
+        for op in &ops {
+            match op {
+                WriteOp::Put(key, value) => {
+                    conn.execute(
+                        stmts.upsert,
+                        libsql::params_from_iter([blob(key), LibsqlValue::Blob(value.clone())]),
+                    )
+                    .await
+                    .map_err(kv_err)?;
+                    conn.execute(
+                        stmts.append_change,
+                        libsql::params_from_iter([blob(key), LibsqlValue::Integer(ts)]),
+                    )
+                    .await
+                    .map_err(kv_err)?;
+                }
+                WriteOp::Delete(key) => {
+                    let affected = conn
+                        .execute(stmts.delete, libsql::params_from_iter([blob(key)]))
+                        .await
+                        .map_err(kv_err)?;
+                    if affected > 0 {
+                        conn.execute(
+                            stmts.delete_change,
+                            libsql::params_from_iter([blob(key), LibsqlValue::Integer(ts)]),
+                        )
+                        .await
+                        .map_err(kv_err)?;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+    .await;
+    match res {
+        // A lost guard rolls the transaction back (its earlier guard swaps included).
+        Ok(false) => {
+            conn.execute("ROLLBACK", ()).await.map_err(kv_err)?;
+            Ok(false)
+        }
+        res => finish(&conn, res).await,
+    }
+}
+
 async fn sqlite_write_batch(
     conn: &AsyncMutex<Connection>,
     stmts: &KvStatements,

@@ -95,6 +95,17 @@ versions.
 
 ### Added
 
+- **`KvStore::write_batch_if(guards, ops)`** (library, additive): a conditional batch that
+  applies `ops` all-or-nothing only if every `Guard` (a key and its expected value, or absent)
+  still holds, returning `false` and writing nothing otherwise. `atomic_batch_if()` reports whether
+  a backend does it as one atomic step. `MemoryKv` does it under its lock; SlateDB under an
+  exclusive lock that every other write in the process now takes shared, so no plain write can
+  land on a guarded key between the check and the commit; SQLite, Postgres and MySQL in one
+  transaction, with each guard decided by the same value-predicate statement `compare_and_swap`
+  uses (Postgres/MySQL lock guards in key order, so overlapping batches can't deadlock).
+  `CachedKv`, `CheckpointKv` and the default-scope wrapper forward it. The default
+  implementation is best-effort (single-writer only), like the default `compare_and_swap`; the
+  method is defaulted, so existing implementors keep compiling.
 - **`require_auth: true` on a compute `sql` binding** (opt-in): every managed Postgres DSN it
   gets (`url_env`, `migration_url_env`, `{{sql.dsn}}`, `{{sql.migration_dsn}}`) ends in
   `?require_auth=scram-sha-256`, so a client that enforces it refuses a server that cannot prove

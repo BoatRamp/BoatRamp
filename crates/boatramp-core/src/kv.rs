@@ -23,6 +23,34 @@ use lru::LruCache;
 
 pub use crate::error::KvError;
 
+/// One precondition of a [`KvStore::write_batch_if`]: `key`'s current value must equal `expected`
+/// (`None` = the key must be absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Guard {
+    /// The guarded key.
+    pub key: String,
+    /// Its required current value (`None` = absent).
+    pub expected: Option<Vec<u8>>,
+}
+
+impl Guard {
+    /// A guard requiring `key` to hold exactly `expected` (`None` = absent).
+    #[must_use]
+    pub fn new(key: impl Into<String>, expected: Option<Vec<u8>>) -> Self {
+        Self {
+            key: key.into(),
+            expected,
+        }
+    }
+
+    /// Whether `current` satisfies this guard.
+    #[must_use]
+    pub fn holds(&self, current: Option<&[u8]>) -> bool {
+        current == self.expected.as_deref()
+    }
+}
+
 /// A single write within a [`KvStore::write_batch`].
 #[derive(Debug, Clone)]
 pub enum WriteOp {
@@ -452,6 +480,32 @@ pub trait KvStore: Send + Sync {
         Ok(true)
     }
 
+    /// **Conditional batch** (a transaction): apply `ops` all-or-nothing IFF every guard holds —
+    /// each guard's key currently equals its expected value (`None` = absent); `Ok(false)` (nothing
+    /// written) when any doesn't. A guard is typically also written by `ops` (a revision bump), so
+    /// of two writers that read the same guard value only one can commit — and its whole batch
+    /// lands with it.
+    ///
+    /// The default is **best-effort** (a [`get`](Self::get) per guard, the compare, then a
+    /// [`write_batch`](Self::write_batch)): correct only under a single logical writer, exactly like
+    /// the default [`compare_and_swap`](Self::compare_and_swap). Backends that make the compare and
+    /// the batch one atomic step override it and report [`atomic_batch_if`](Self::atomic_batch_if).
+    async fn write_batch_if(&self, guards: &[Guard], ops: Vec<WriteOp>) -> Result<bool, KvError> {
+        for guard in guards {
+            if !guard.holds(self.get(&guard.key).await?.as_deref()) {
+                return Ok(false);
+            }
+        }
+        self.write_batch(ops).await?;
+        Ok(true)
+    }
+
+    /// Whether [`write_batch_if`](Self::write_batch_if) is atomic with respect to every other
+    /// writer of this store (the compare and the whole batch as one step). The default is `false`.
+    fn atomic_batch_if(&self) -> bool {
+        false
+    }
+
     /// A **durability-relaxed** grouped write: the same atomic group as
     /// [`write_batch`](Self::write_batch), but the backend MAY acknowledge on an
     /// in-memory buffer insert **before** the write is durably persisted (the flush
@@ -625,6 +679,32 @@ impl KvStore for MemoryKv {
             }
         }
         Ok(())
+    }
+
+    fn atomic_batch_if(&self) -> bool {
+        // The compare and the whole batch run under one lock (below).
+        true
+    }
+
+    async fn write_batch_if(&self, guards: &[Guard], ops: Vec<WriteOp>) -> Result<bool, KvError> {
+        let mut map = self.inner.lock().unwrap();
+        if !guards
+            .iter()
+            .all(|g| g.holds(map.get(&g.key).map(Vec::as_slice)))
+        {
+            return Ok(false);
+        }
+        for op in ops {
+            match op {
+                WriteOp::Put(key, value) => {
+                    map.insert(key, value);
+                }
+                WriteOp::Delete(key) => {
+                    map.remove(&key);
+                }
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -912,6 +992,46 @@ impl KvStore for CachedKv {
         self.commit_then_mirror(ops, true).await
     }
 
+    fn atomic_batch_if(&self) -> bool {
+        // The compare runs against the inner store's authoritative value (below), never the LRU.
+        self.inner.atomic_batch_if()
+    }
+
+    async fn write_batch_if(&self, guards: &[Guard], ops: Vec<WriteOp>) -> Result<bool, KvError> {
+        // The compare MUST see the backing store's values (a stale cached guard could let two writers
+        // both commit), so forward the whole conditional batch; mirror it into the cache only once it
+        // committed. A lost compare evicts the cached guards so the next read re-fetches them.
+        if !self.inner.write_batch_if(guards, ops.clone()).await? {
+            let mut cache = self.cache.lock().unwrap();
+            for guard in guards {
+                cache.pop(&guard.key);
+            }
+            return Ok(false);
+        }
+        let mut changed = Vec::with_capacity(ops.len());
+        {
+            let mut cache = self.cache.lock().unwrap();
+            for op in ops {
+                match op {
+                    WriteOp::Put(key, value) => {
+                        changed.push(key.clone());
+                        cache.put(key, Some(value));
+                    }
+                    WriteOp::Delete(key) => {
+                        if Self::negative_cacheable(&key) {
+                            cache.put(key.clone(), None);
+                        } else {
+                            cache.pop(&key);
+                        }
+                        changed.push(key);
+                    }
+                }
+            }
+        }
+        self.announce(changed).await;
+        Ok(true)
+    }
+
     fn invalidate_cache(&self) {
         // Drop every cached entry; the backing store is untouched, so the next
         // read repopulates from it (picking up writes made elsewhere, e.g. by
@@ -1045,6 +1165,19 @@ impl KvStore for CheckpointKv {
         self.inner.checkpoint().await
     }
 
+    fn atomic_batch_if(&self) -> bool {
+        self.inner.atomic_batch_if()
+    }
+
+    async fn write_batch_if(&self, guards: &[Guard], ops: Vec<WriteOp>) -> Result<bool, KvError> {
+        let applied = self.inner.write_batch_if(guards, ops).await?;
+        // Only advance the frontier when the batch actually wrote.
+        if applied {
+            self.inner.checkpoint().await?;
+        }
+        Ok(applied)
+    }
+
     async fn write_batch_relaxed(&self, ops: Vec<WriteOp>) -> Result<(), KvError> {
         // A crown-jewel store must never relax durability: commit DURABLY and checkpoint. (No
         // crown-jewel store calls the relaxed path today; this fail-safe keeps that true if one
@@ -1071,7 +1204,7 @@ impl KvStore for CheckpointKv {
 #[cfg(any(test, feature = "kv-conformance"))]
 #[doc(hidden)]
 pub mod conformance {
-    use super::{KvStore, WriteOp};
+    use super::{Guard, KvStore, WriteOp};
 
     /// A shared **conformance suite** every [`KvStore`] must satisfy identically. Running the
     /// same assertions against multiple backends is what keeps them from drifting (B7): a
@@ -1190,6 +1323,148 @@ pub mod conformance {
             "CAS with the matching expected swaps"
         );
         assert_eq!(store.get("cas/k").await.unwrap(), Some(b"v4".to_vec()));
+
+        // write_batch_if — the same semantics on every backend, atomic or best-effort.
+        let rev = |n: &str| WriteOp::Put("bif/rev".into(), n.as_bytes().to_vec());
+        assert!(
+            store
+                .write_batch_if(
+                    &[Guard::new("bif/rev", None)],
+                    vec![rev("1"), WriteOp::Put("bif/a".into(), b"a1".to_vec())],
+                )
+                .await
+                .unwrap(),
+            "an expected-absent guard commits on an absent key"
+        );
+        assert_eq!(store.get("bif/rev").await.unwrap(), Some(b"1".to_vec()));
+        assert_eq!(store.get("bif/a").await.unwrap(), Some(b"a1".to_vec()));
+        assert!(
+            !store
+                .write_batch_if(
+                    &[Guard::new("bif/rev", Some(b"0".to_vec()))],
+                    vec![rev("9"), WriteOp::Put("bif/a".into(), b"LOST".to_vec())],
+                )
+                .await
+                .unwrap(),
+            "a stale guard commits nothing"
+        );
+        assert_eq!(store.get("bif/rev").await.unwrap(), Some(b"1".to_vec()));
+        assert_eq!(
+            store.get("bif/a").await.unwrap(),
+            Some(b"a1".to_vec()),
+            "no partial write"
+        );
+        assert!(
+            store
+                .write_batch_if(
+                    &[Guard::new("bif/rev", Some(b"1".to_vec()))],
+                    vec![
+                        rev("2"),
+                        WriteOp::Put("bif/b".into(), b"b".to_vec()),
+                        WriteOp::Delete("bif/a".into()),
+                    ],
+                )
+                .await
+                .unwrap(),
+            "the matching guard commits the whole batch"
+        );
+        assert_eq!(store.get("bif/rev").await.unwrap(), Some(b"2".to_vec()));
+        assert_eq!(store.get("bif/a").await.unwrap(), None);
+        assert_eq!(store.get("bif/b").await.unwrap(), Some(b"b".to_vec()));
+        assert!(
+            store
+                .write_batch_if(
+                    &[Guard::new("bif/rev", Some(b"2".to_vec()))],
+                    vec![WriteOp::Put("bif/c".into(), Vec::new())]
+                )
+                .await
+                .unwrap(),
+            "a batch that doesn't write its guard leaves it as it was"
+        );
+        assert_eq!(store.get("bif/rev").await.unwrap(), Some(b"2".to_vec()));
+        assert!(
+            store
+                .write_batch_if(
+                    &[Guard::new("bif/none", None)],
+                    vec![WriteOp::Put("bif/d".into(), b"d".to_vec())]
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get("bif/none").await.unwrap(),
+            None,
+            "the absent guard stays absent"
+        );
+        assert_eq!(store.get("bif/d").await.unwrap(), Some(b"d".to_vec()));
+
+        // Several guards: all must hold — one stale guard commits nothing.
+        store.put("bifm/x", b"x".to_vec()).await.unwrap();
+        assert!(
+            !store
+                .write_batch_if(
+                    &[
+                        Guard::new("bifm/x", Some(b"x".to_vec())),
+                        Guard::new("bifm/absent", Some(b"NOPE".to_vec())),
+                    ],
+                    vec![WriteOp::Put("bifm/out".into(), b"o".to_vec())],
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get("bifm/out").await.unwrap(), None);
+        assert!(
+            store
+                .write_batch_if(
+                    &[
+                        Guard::new("bifm/x", Some(b"x".to_vec())),
+                        Guard::new("bifm/absent", None),
+                    ],
+                    vec![
+                        WriteOp::Put("bifm/out".into(), b"o".to_vec()),
+                        WriteOp::Delete("bifm/x".into()),
+                    ],
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get("bifm/out").await.unwrap(), Some(b"o".to_vec()));
+        assert_eq!(store.get("bifm/x").await.unwrap(), None);
+        assert_eq!(store.get("bifm/absent").await.unwrap(), None);
+
+        // Atomic backends: of many conditional batches racing from the same guard value, exactly one
+        // commits (and only its batch lands).
+        if store.atomic_batch_if() {
+            store.put("bifrace/rev", b"0".to_vec()).await.unwrap();
+            let race_guard = [Guard::new("bifrace/rev", Some(b"0".to_vec()))];
+            let attempts = (0..16u8).map(|i| {
+                store.write_batch_if(
+                    &race_guard,
+                    vec![
+                        WriteOp::Put("bifrace/rev".into(), vec![b'a' + i]),
+                        WriteOp::Put("bifrace/winner".into(), vec![b'a' + i]),
+                    ],
+                )
+            });
+            let results = futures::future::join_all(attempts).await;
+            let wins: Vec<usize> = results
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| *r.as_ref().unwrap())
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                wins.len(),
+                1,
+                "exactly one racing conditional batch commits"
+            );
+            let winner = vec![b'a' + u8::try_from(wins[0]).unwrap()];
+            assert_eq!(
+                store.get("bifrace/rev").await.unwrap(),
+                Some(winner.clone())
+            );
+            assert_eq!(store.get("bifrace/winner").await.unwrap(), Some(winner));
+        }
     }
 }
 

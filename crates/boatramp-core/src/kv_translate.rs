@@ -189,6 +189,18 @@ impl KvStore for DefaultScopeCompatKv {
         self.inner.write_batch(self.down_ops(ops)).await
     }
 
+    async fn write_batch_if(
+        &self,
+        guards: &[crate::kv::Guard],
+        ops: Vec<WriteOp>,
+    ) -> Result<bool, KvError> {
+        let guards: Vec<crate::kv::Guard> = guards
+            .iter()
+            .map(|g| crate::kv::Guard::new(self.down(&g.key), g.expected.clone()))
+            .collect();
+        self.inner.write_batch_if(&guards, self.down_ops(ops)).await
+    }
+
     async fn write_batch_relaxed(&self, ops: Vec<WriteOp>) -> Result<(), KvError> {
         self.inner.write_batch_relaxed(self.down_ops(ops)).await
     }
@@ -215,6 +227,9 @@ impl KvStore for DefaultScopeCompatKv {
     }
     fn supports_cas(&self) -> bool {
         self.inner.supports_cas()
+    }
+    fn atomic_batch_if(&self) -> bool {
+        self.inner.atomic_batch_if()
     }
     fn writer_model(&self) -> WriterModel {
         self.inner.writer_model()
