@@ -64,18 +64,31 @@ const PROJECT_B: &str = "isob";
 const PROJECT_C: &str = "isoc";
 const WEB: &str = "web";
 const CLIENT: &str = "client";
+/// C's workload started after A's second replica is released (it may get that address).
+const REUSE: &str = "reuse";
 const WEB_PORT: u16 = 8080;
 const IMAGE: &str = "pgvector/pgvector:pg16";
 /// The bridge gateway (the default `10.0.0.0/24` subnet's `.1`).
 const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 1);
+/// `br_netfilter`'s switch for bridged IPv4 through the IP hooks, and every knob the gate saves
+/// and restores.
+const BR_NF_IPTABLES: &str = "/proc/sys/net/bridge/bridge-nf-call-iptables";
+const BR_NF_KNOBS: [&str; 3] = [
+    BR_NF_IPTABLES,
+    "/proc/sys/net/bridge/bridge-nf-call-ip6tables",
+    "/proc/sys/net/bridge/bridge-nf-call-arptables",
+];
 /// A host port declared as a guest-reachable host service, and one that is not.
 const HOST_ALLOWED: u16 = 18081;
 const HOST_OTHER: u16 = 18082;
 
-/// A tiny TCP listener (perl is Essential on the Debian-based image): accepts, answers, closes.
-const LISTENER: &str = "use IO::Socket::INET; my $s = IO::Socket::INET->new(LocalPort => 8080, \
-     Listen => 16, ReuseAddr => 1) or die \"listen: $!\"; while (my $c = $s->accept) { print $c \
-     \"ok\\n\"; close $c }";
+/// A tiny TCP listener (perl is Essential on the Debian-based image): accepts and answers, then
+/// keeps each connection open until the client closes it (a forked child per connection), so a
+/// connection the gate holds stays established in conntrack.
+const LISTENER: &str = "use IO::Socket::INET; $SIG{CHLD} = 'IGNORE'; my $s = \
+     IO::Socket::INET->new(LocalPort => 8080, Listen => 16, ReuseAddr => 1) or die \"listen: $!\"; \
+     while (my $c = $s->accept) { print $c \"ok\\n\"; $c->flush; if (!fork) { 1 while <$c>; \
+     exit } close $c }";
 
 struct RevEnvelope;
 #[async_trait]
@@ -309,6 +322,33 @@ async fn ip_of(
         .ok_or_else(|| format!("{project}/{workload}/{replica} is not running"))
 }
 
+/// A child process killed (and reaped) when the guard goes, on every path out of a step.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The tracked connections in which `ip` takes the tuple position `flag` names (`-s`/`-d`:
+/// original source/destination, `-r`/`-q`: reply source/destination), one line each.
+fn conntrack_entries(flag: &str, ip: &str) -> Vec<String> {
+    std::process::Command::new("conntrack")
+        .args(["-L", flag, ip])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn table() -> String {
     std::process::Command::new("nft")
         .args([
@@ -336,14 +376,30 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
     boatramp_container::probe_nft_bridge()
         .expect("this gate needs usable nftables (bridge family)");
     // Bridged frames through the IP hooks too (`br_netfilter`, loaded on any docker host): the
-    // host table must not cut same-project traffic then.
-    let br_nf = Path::new("/proc/sys/net/bridge/bridge-nf-call-iptables");
-    if br_nf.exists() {
+    // host table must not cut same-project traffic then. The gate loads the module when it can, so
+    // the hairpin step below runs both with and without bridged frames in the IP hooks; the
+    // original state is restored (and a module the gate loaded unloaded) at teardown.
+    let br_nf = Path::new(BR_NF_IPTABLES);
+    let br_nf_preloaded = br_nf.exists();
+    let br_nf_loaded_here =
+        !br_nf_preloaded && host(&["modprobe", "br_netfilter"]) && br_nf.exists();
+    let br_nf_saved: Vec<(&str, String)> = BR_NF_KNOBS
+        .iter()
+        .filter_map(|k| Some((*k, std::fs::read_to_string(k).ok()?)))
+        .collect();
+    if br_nf_loaded_here {
+        // A freshly loaded module defaults to filtering bridged frames everywhere; the main body
+        // runs as it would on a host without it, and the hairpin step toggles it.
+        for k in BR_NF_KNOBS {
+            let _ = std::fs::write(k, "0");
+        }
+        eprintln!("br_netfilter loaded by the gate: the hairpin step runs in both modes");
+    } else if br_nf_preloaded {
         std::fs::write(br_nf, "1").expect("enable bridge-nf-call-iptables");
         eprintln!("br_netfilter: bridged frames pass the IP hooks");
     } else {
         eprintln!(
-            "br_netfilter not loaded: the bridged path through the IP hooks is not exercised"
+            "br_netfilter not available: the bridged path through the IP hooks is not exercised"
         );
     }
 
@@ -658,16 +714,141 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
         if !installed {
             return Err("could not install the gate's DNAT rule".into());
         }
-        let published = must_reach("A -> a host-published port forwarding to A (same project)", || {
-            tcp(&a0, &GATEWAY.to_string(), 18100)
-        })
-        .await;
-        let cross = must_block("B -> a host-published port forwarding to A (another project)", || {
-            tcp(&b0, &GATEWAY.to_string(), 18100)
-        });
+        // Both with and without bridged frames in the IP hooks, when the gate can switch it.
+        let modes: Vec<Option<&str>> = if Path::new(BR_NF_IPTABLES).exists() {
+            vec![Some("0"), Some("1")]
+        } else {
+            vec![None]
+        };
+        let mut hairpin = Ok(());
+        for mode in &modes {
+            if let Some(v) = mode {
+                let _ = std::fs::write(BR_NF_IPTABLES, v);
+            }
+            let tag = mode.map_or(String::new(), |v| format!(" (bridge-nf-call-iptables={v})"));
+            hairpin = async {
+                must_reach(
+                    &format!("A -> a host-published port forwarding to A (same project){tag}"),
+                    || tcp(&a0, &GATEWAY.to_string(), 18100),
+                )
+                .await?;
+                must_block(
+                    &format!("B -> a host-published port forwarding to A (another project){tag}"),
+                    || tcp(&b0, &GATEWAY.to_string(), 18100),
+                )
+            }
+            .await;
+            if hairpin.is_err() {
+                break;
+            }
+        }
+        // Back to the main body's mode (off when the gate loaded the module, on otherwise).
+        if Path::new(BR_NF_IPTABLES).exists() {
+            let _ = std::fs::write(BR_NF_IPTABLES, if br_nf_loaded_here { "0" } else { "1" });
+        }
+        if let Err(e) = hairpin {
+            host(&["nft", "delete", "table", "ip", "boatramp_gate_dnat"]);
+            return Err(e);
+        }
+        // 3d. Releasing a guest forgets EVERY tracked connection it was part of — also a hairpin,
+        //     where it appears only as the reply side (the client talks to the gateway, the
+        //     source-NAT makes the gateway the client): otherwise whoever gets the address next
+        //     inherits A's connection.
+        let held = std::process::Command::new("nsenter")
+            .args(["-t", &pid_of(&a0)?.to_string(), "-n", "--"])
+            .args(["timeout", "300", "bash", "-c"])
+            .arg("exec 3<>/dev/tcp/10.0.0.1/18100; sleep 280")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn the held hairpin: {e}"))?;
+        let held = KillOnDrop(held);
+        let mut tracked = false;
+        for _ in 0..60 {
+            if conntrack_entries("-r", &ip_a1)
+                .iter()
+                .any(|l| l.contains("ESTABLISHED") && l.contains("dport=18100"))
+            {
+                tracked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         host(&["nft", "delete", "table", "ip", "boatramp_gate_dnat"]);
-        published?;
-        cross?;
+        if !tracked {
+            return Err(format!(
+                "the held hairpin to {ip_a1} never showed up in conntrack (established, {ip_a1} \
+                 as its reply side)"
+            ));
+        }
+        // Release A's second replica (scale A to one).
+        register(&deploy, PROJECT_A, WEB, 1, false).await;
+        let mut released = false;
+        for _ in 0..60 {
+            reconcile().await;
+            let gone = ip_of(&deploy, PROJECT_A, WEB, 1).await.is_err();
+            if gone && pid_of(&cid(PROJECT_A, WEB, 1)).is_err() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !released {
+            return Err("A's second replica was never released".into());
+        }
+        for flag in ["-s", "-d", "-r", "-q"] {
+            let left = conntrack_entries(flag, &ip_a1);
+            if !left.is_empty() {
+                return Err(format!(
+                    "released address {ip_a1} is still tracked ({flag}): {left:?}"
+                ));
+            }
+        }
+        drop(held);
+        // Another project's guest launched now may be given the released address: it never joins
+        // A's hairpin set and reaches no guest of A.
+        register(&deploy, PROJECT_C, REUSE, 1, false).await;
+        let mut reuse_up = false;
+        for _ in 0..60 {
+            reconcile().await;
+            if running(PROJECT_C, REUSE, 1).await {
+                reuse_up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !reuse_up {
+            return Err("C's reuse workload never came up".into());
+        }
+        let reuse = cid(PROJECT_C, REUSE, 0);
+        let ip_reuse = ip_of(&deploy, PROJECT_C, REUSE, 0).await?;
+        eprintln!(
+            "== released {ip_a1}; C's new guest is {ip_reuse}{} ==",
+            if ip_reuse == ip_a1 { " (the reused address)" } else { "" }
+        );
+        let host_table = std::process::Command::new("nft")
+            .args(["list", "table", "inet", boatramp_container::isolation::HOST_TABLE])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        // Each hairpin address set's elements (nft may wrap a long list over several lines).
+        let shared = host_table.split("elements = {").skip(1).find_map(|rest| {
+            let elements = rest.split('}').next().unwrap_or_default();
+            let set: BTreeSet<&str> = elements
+                .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .filter(|t| !t.is_empty())
+                .collect();
+            (set.contains(ip_a0.as_str()) && set.contains(ip_reuse.as_str()))
+                .then(|| elements.trim().to_string())
+        });
+        if let Some(set) = shared {
+            return Err(format!(
+                "C's guest {ip_reuse} shares a hairpin set with A's {ip_a0}: {{ {set} }}"
+            ));
+        }
+        must_block("C's guest on a released address -> A's container", || {
+            tcp(&reuse, &ip_a0, WEB_PORT)
+        })?;
 
         // 4. The shared server is a `default` guest: no other project reaches it — not even A
         //    once a workload of A is provisioned as its tenant — and it opens nothing to them.
@@ -781,6 +962,7 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
         (PROJECT_A, CLIENT),
         (PROJECT_B, WEB),
         (PROJECT_C, WEB),
+        (PROJECT_C, REUSE),
     ] {
         if let Ok(states) = deploy.list_replica_states(ProjectRef::new(p), w).await {
             for s in states {
@@ -805,12 +987,19 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
         ])
         .status();
     let _ = std::fs::remove_dir_all(&data_dir);
+    for (knob, value) in &br_nf_saved {
+        let _ = std::fs::write(knob, value.trim());
+    }
+    if br_nf_loaded_here {
+        host(&["modprobe", "-r", "br_netfilter"]);
+    }
 
     outcome.expect("per-project isolation on the native bridge");
     println!(
         "NATIVE PROJECT ISOLATION OK: same-project reach, no cross-project TCP or ICMP in either \
          direction, only declared host services on the host, nothing routed in from another \
-         interface, a removed workload leaves the table"
+         interface, a same-project host hairpin works and a cross-project one does not, a released \
+         address keeps no tracked connection, a removed workload leaves the table"
     );
     println!(
         "NATIVE SHARED SERVER + ONE-SHOT ISOLATION OK: a shared managed server is a default-project \
