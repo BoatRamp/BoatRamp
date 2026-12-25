@@ -337,7 +337,27 @@ installed and complete (a firewall reload, `nft flush ruleset` or `nft flush tab
 or empties them) and re-applies them. If the table fails to apply three times in a row,
 every export/import grant is dropped (fail closed) and the node logs an alert. The
 `boatramp_isolation_*` metrics count these events. A released guest address's connection-tracking entries are
-flushed (`conntrack` from conntrack-tools; on NixOS `compute = true` puts it on the path).
+flushed in both directions of every connection, including the ones where the address only
+appears as the replying side (`conntrack` from conntrack-tools; on NixOS `compute = true` puts
+it on the path).
+
+**Host port forwards (DNAT).** boatramp never installs a port forward to a guest itself; the
+supported way to expose a workload is the site gateway (a `compute: "<workload>"` upstream, see
+[Expose a container's HTTP port on a domain](#expose-a-containers-http-port-on-a-domain)). If you
+add your own DNAT rule on the host:
+
+- a guest reaching a host port that forwards to a guest of its **own project** works with
+  nothing but the DNAT rule: boatramp source-NATs that hairpin to the bridge gateway, so the
+  reply comes back through the host (the target guest sees the gateway as the client);
+- a hairpin to a guest of **another project** is dropped;
+- a DNAT to a guest from any interface other than the bridge (the uplink, a docker network, an
+  overlay) is dropped by design: outside traffic reaches guests through the gateway, never by
+  being routed into the bridge.
+
+The hairpin source-NAT is a `nat` chain in the `inet boatramp_iso_host` table, so the kernel
+needs inet-family NAT (Linux 5.2 or newer, with `nf_nat` and `nft_masq`). Where it is missing
+the isolation tables fail to apply, and that fails closed like any other apply failure: launches
+are refused and the node logs an alert.
 
 It follows the anti-spoof posture above: enforced wherever nftables is usable; without
 nftables a `multi-tenant` node refuses every launch anyway; a `single-tenant` / `dev` node
