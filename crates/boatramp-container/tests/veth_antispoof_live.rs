@@ -40,6 +40,12 @@ const PINNED_IP: [u8; 4] = [10, 0, 0, 5];
 const WRONG_MAC: [u8; 6] = [0x02, 0x00, 0xde, 0xad, 0xbe, 0xef];
 const SPOOFED_IP: [u8; 4] = [10, 0, 0, 99];
 const BCAST: [u8; 6] = [0xff; 6];
+// Every frame this gate injects is addressed to this unicast MAC (unique to this gate), and only
+// frames to it are COUNTED: whatever else crosses the port in a shared VM — the interface's own
+// IPv6 neighbour discovery, ARP, other gates' traffic — falls through to an uncounted copy of the
+// same ruleset, so the exact counts below measure only the frames this gate crafted.
+const TEST_DST: [u8; 6] = [0x02, 0x00, 0x00, 0x5e, 0x10, 0x01];
+const TEST_DST_STR: &str = "02:00:00:5e:10:01";
 
 // ≤15-char ifnames. `VM_ID` = `as0` ⇒ host veth `vth-as0`, peer `cth-as0`, and the
 // production anti-spoof table is `brl2-vth-as0` (what `VethNetwork::teardown` deletes).
@@ -49,7 +55,7 @@ const HOST_VETH: &str = "vth-as0";
 const PEER_VETH: &str = "cth-as0";
 // The counter-instrumented twin table used for the behavioural phase (named so its teardown
 // is independent of the production `brl2-vth-as0` table).
-const TWIN: &str = "brl2test-as0";
+const TWIN: &str = "brl2test-vth";
 
 /// Run a command, returning (success, combined-output-for-logs).
 fn run(program: &str, args: &[&str]) -> (bool, String) {
@@ -245,6 +251,11 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
             "link", "add", HOST_VETH, "type", "veth", "peer", "name", PEER_VETH,
         ],
     );
+    // Keep the veth ends' own IPv6 stack quiet (no DAD / router solicitations / MLD through the
+    // port while the gate runs) — the counted rules ignore such frames anyway.
+    for dev in [HOST_VETH, PEER_VETH] {
+        let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{dev}/disable_ipv6"), "1");
+    }
     must("ip", &["link", "set", HOST_VETH, "up"]);
     must("ip", &["link", "set", PEER_VETH, "up"]);
     must("ip", &["link", "set", HOST_VETH, "master", BRIDGE]);
@@ -277,15 +288,24 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
     must(
         "nft",
         &[
-            "add", "rule", "bridge", TWIN, "as", "iifname", &iface, "ether", "saddr", "!=",
-            TEST_MAC, "counter", "name", "c_mac", "drop",
-        ],
-    );
-    must(
-        "nft",
-        &[
-            "add", "rule", "bridge", TWIN, "as", "iifname", &iface, "arp", "saddr", "ip", "!=",
-            TEST_IP, "counter", "name", "c_arpip", "drop",
+            "add",
+            "rule",
+            "bridge",
+            TWIN,
+            "as",
+            "iifname",
+            &iface,
+            "ether",
+            "daddr",
+            TEST_DST_STR,
+            "ether",
+            "saddr",
+            "!=",
+            TEST_MAC,
+            "counter",
+            "name",
+            "c_mac",
+            "drop",
         ],
     );
     must(
@@ -298,6 +318,33 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
             "as",
             "iifname",
             &iface,
+            "ether",
+            "daddr",
+            TEST_DST_STR,
+            "arp",
+            "saddr",
+            "ip",
+            "!=",
+            TEST_IP,
+            "counter",
+            "name",
+            "c_arpip",
+            "drop",
+        ],
+    );
+    must(
+        "nft",
+        &[
+            "add",
+            "rule",
+            "bridge",
+            TWIN,
+            "as",
+            "iifname",
+            &iface,
+            "ether",
+            "daddr",
+            TEST_DST_STR,
             "arp",
             "saddr",
             "ether",
@@ -312,8 +359,24 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
     must(
         "nft",
         &[
-            "add", "rule", "bridge", TWIN, "as", "iifname", &iface, "ip", "saddr", "!=", TEST_IP,
-            "counter", "name", "c_ip", "drop",
+            "add",
+            "rule",
+            "bridge",
+            TWIN,
+            "as",
+            "iifname",
+            &iface,
+            "ether",
+            "daddr",
+            TEST_DST_STR,
+            "ip",
+            "saddr",
+            "!=",
+            TEST_IP,
+            "counter",
+            "name",
+            "c_ip",
+            "drop",
         ],
     );
     must(
@@ -327,6 +390,9 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
             "iifname",
             &iface,
             "ether",
+            "daddr",
+            TEST_DST_STR,
+            "ether",
             "type",
             "!=",
             "{ arp, ip }",
@@ -339,10 +405,44 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
     must(
         "nft",
         &[
-            "add", "rule", "bridge", TWIN, "as", "iifname", &iface, "counter", "name", "c_accept",
+            "add",
+            "rule",
+            "bridge",
+            TWIN,
+            "as",
+            "iifname",
+            &iface,
+            "ether",
+            "daddr",
+            TEST_DST_STR,
+            "counter",
+            "name",
+            "c_accept",
             "accept",
         ],
     );
+    // The uncounted copy for everything not addressed to TEST_DST (background traffic): the same
+    // matches in the same order, so every frame still meets exactly the production ruleset.
+    for matches in [
+        vec!["ether", "saddr", "!=", TEST_MAC],
+        vec!["arp", "saddr", "ip", "!=", TEST_IP],
+        vec!["arp", "saddr", "ether", "!=", TEST_MAC],
+        vec!["ip", "saddr", "!=", TEST_IP],
+        vec!["ether", "type", "!=", "{ arp, ip }"],
+    ] {
+        let mut args = vec![
+            "add",
+            "rule",
+            "bridge",
+            TWIN,
+            "as",
+            "iifname",
+            iface.as_str(),
+        ];
+        args.extend(matches);
+        args.push("drop");
+        must("nft", &args);
+    }
 
     // Cross-check: the production ruleset (what the backend actually installs via the shared
     // primitive) carries the SAME matches, so the twin can't silently drift from it.
@@ -380,35 +480,35 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
         // A: pinned MAC + pinned source IP → ACCEPT.
         (
             "A pinned-IP IPv4",
-            eth(&BCAST, &PINNED_MAC, 0x0800, &ipv4_hdr(&PINNED_IP)),
+            eth(&TEST_DST, &PINNED_MAC, 0x0800, &ipv4_hdr(&PINNED_IP)),
         ),
         // B: wrong source MAC → MAC drop.
         (
             "B wrong-MAC",
-            eth(&BCAST, &WRONG_MAC, 0x0800, &ipv4_hdr(&PINNED_IP)),
+            eth(&TEST_DST, &WRONG_MAC, 0x0800, &ipv4_hdr(&PINNED_IP)),
         ),
         // C: pinned MAC but spoofed source IP → IP drop.
         (
             "C spoofed-IP",
-            eth(&BCAST, &PINNED_MAC, 0x0800, &ipv4_hdr(&SPOOFED_IP)),
+            eth(&TEST_DST, &PINNED_MAC, 0x0800, &ipv4_hdr(&SPOOFED_IP)),
         ),
         // D: ARP with spoofed sender IP → ARP-IP drop.
         (
             "D spoofed-ARP-ip",
             eth(
-                &BCAST,
+                &TEST_DST,
                 &PINNED_MAC,
                 0x0806,
                 &arp_body(&PINNED_MAC, &SPOOFED_IP),
             ),
         ),
         // E: IPv6 ethertype → ethertype drop.
-        ("E IPv6", eth(&BCAST, &PINNED_MAC, 0x86dd, &[0u8; 40])),
+        ("E IPv6", eth(&TEST_DST, &PINNED_MAC, 0x86dd, &[0u8; 40])),
         // F: ARP with pinned sender IP + pinned sender HW → ACCEPT.
         (
             "F pinned-ARP",
             eth(
-                &BCAST,
+                &TEST_DST,
                 &PINNED_MAC,
                 0x0806,
                 &arp_body(&PINNED_MAC, &PINNED_IP),
@@ -418,7 +518,7 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
         (
             "G ARP-wrong-HW",
             eth(
-                &BCAST,
+                &TEST_DST,
                 &PINNED_MAC,
                 0x0806,
                 &arp_body(&WRONG_MAC, &PINNED_IP),
@@ -427,17 +527,28 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
         // VLAN (802.1Q): outer ethertype 0x8100 → ethertype drop.
         (
             "VLAN 802.1Q",
-            eth(&BCAST, &PINNED_MAC, 0x8100, &{
+            eth(&TEST_DST, &PINNED_MAC, 0x8100, &{
                 let mut v = vec![0x00, 0x64, 0x08, 0x00]; // vid=100, inner=IPv4
-                v.extend_from_slice(&ipv4_hdr(&SPOOFED_IP));
+                v.extend_from_slice(&ipv4_hdr(&PINNED_IP));
                 v
             }),
         ),
         // QinQ (802.1ad): outer ethertype 0x88a8 → ethertype drop.
         (
             "QinQ 802.1ad",
-            eth(&BCAST, &PINNED_MAC, 0x88a8, &{
+            eth(&TEST_DST, &PINNED_MAC, 0x88a8, &{
                 let mut v = vec![0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x08, 0x00];
+                v.extend_from_slice(&ipv4_hdr(&PINNED_IP));
+                v
+            }),
+        ),
+        // VLAN (802.1Q) whose inner frame is ALSO spoofed: dropped by whichever rule sees it
+        // first. (The kernel may move the tag into skb metadata on receive, so the inner
+        // ethertype/IP is what the IP rule sees — the pinned-inner VLAN above isolates the tag.)
+        (
+            "VLAN spoofed-inner",
+            eth(&TEST_DST, &PINNED_MAC, 0x8100, &{
+                let mut v = vec![0x00, 0x64, 0x08, 0x00];
                 v.extend_from_slice(&ipv4_hdr(&SPOOFED_IP));
                 v
             }),
@@ -474,10 +585,26 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
         arpether, 1,
         "ARP-wrong-HW frame G must hit the ARP-HW drop once"
     );
-    assert_eq!(ip, 1, "spoofed-source-IP frame C must hit the IP drop once");
+    // The spoofed-inner VLAN frame lands on the IP drop or the ethertype drop (kernel-dependent
+    // tag handling); either way it is dropped. C alone must reach the IP drop; the pinned-inner
+    // VLAN, QinQ and IPv6 must reach the ethertype drop (a tag alone is enough to be dropped).
+    assert!(
+        (1..=2).contains(&ip),
+        "spoofed-source-IP frame C (+ maybe the spoofed-inner VLAN) must hit the IP drop: {ip}"
+    );
+    assert!(
+        (3..=4).contains(&ether),
+        "IPv6 + pinned-inner VLAN + QinQ (+ maybe the spoofed-inner VLAN) must hit the ethertype drop: {ether}"
+    );
     assert_eq!(
-        ether, 3,
-        "IPv6 + VLAN + QinQ must all hit the ethertype drop"
+        ip + ether,
+        5,
+        "C + IPv6 + both VLANs + QinQ are each dropped exactly once by the IP/ethertype rules"
+    );
+    assert_eq!(
+        mac + arpip + arpether + ip + ether + accept,
+        frames.len() as u64,
+        "every crafted frame is counted exactly once (dropped by one rule, or accepted)"
     );
     // The load-bearing invariant: ONLY the two legitimate frames reach accept.
     assert_eq!(
