@@ -164,13 +164,20 @@ Some replicated operations can only be read by newer binaries. A node running an
 can't decode them, and stops with a log-decode error instead of applying them. The **wire
 protocol** makes sure no such operation reaches the log until every node can read it:
 
-- Each node advertises the highest protocol its binary supports.
-- The leader raises the cluster's **active protocol** to the lowest protocol any node advertises.
-  It never lowers it on its own.
+- Each node records the highest protocol its binary supports.
+- Before raising the cluster's **active protocol**, the leader asks every member and every trusted
+  node **live** which protocol it runs now. A node that doesn't answer counts as `0`: it may be
+  down, or running an older binary. So a node rolled back to 0.78 holds the protocol down even
+  though its old record still says `1`.
+- The raise itself is replicated. Each node re-checks it against the replicated records where it
+  sits in the log, so a node admitted just before it still blocks it.
+- The active protocol never goes down on its own.
 - Writers check the active protocol before each write. Until it is high enough, they use the
-  older path every node can read.
+  older path every node can read. The leader also refuses to append a newer operation while the
+  protocol is lower, and the writer then falls back.
 - A joining node whose binary supports less than the active protocol is refused (`409`), and its
-  join token is not spent. Upgrade the node, then join again with the same ticket.
+  join token is not spent. Upgrade the node, then join again with the same ticket. The check is
+  repeated when the admission is applied, so a join racing a raise can't slip in.
 
 | Protocol | Release | Adds |
 | --- | --- | --- |
@@ -183,16 +190,23 @@ boatramp cluster protocol show --server https://10.0.0.1:8080
 
 During a rolling upgrade from 0.78, the protocol stays at `0` until the last node runs 0.79.
 Until then, conditional writes use the best-effort path, which is not atomic. Each node logs one
-`WARN` about it. The leader raises the protocol within a few seconds of the last node
-advertising it.
+`WARN` about it. Two consequences while versions are mixed:
+
+- Concurrent edits of one site's config from different nodes can still overwrite each other.
+- Two nodes racing to attach the **same host to different sites** can both succeed. The domain
+  index then keeps whichever write landed last.
+
+Both are closed once the protocol is `1`. The leader raises it within a few seconds of the last
+node running 0.79.
 
 ### Downgrading after the protocol was raised
 
 Once the protocol is `1`, the Raft logs hold entries a 0.78 binary can't read. Drain them before
 you roll any node back:
 
-1. Pin the protocol to `0`. Writers stop emitting protocol-1 entries at once, and the leader won't
-   raise it again while the pin holds:
+1. Pin the protocol to `0`. Writers stop emitting protocol-1 entries at once. The leader also
+   refuses any such entry before it reaches the log, even from a node that hasn't seen the pin yet,
+   and won't raise the protocol again while the pin holds:
 
    ```sh
    boatramp cluster protocol pin 0 --server <leader-api>
@@ -212,10 +226,10 @@ you roll any node back:
 A node that was rolled back without the drain stops at startup with a log-decode error. Upgrade it
 again, drain it, then downgrade it.
 
-A 0.78 binary can't remove the protocol advertisement a 0.79 binary left behind. If you rolled a
-node back without pinning first, `cluster protocol show` still lists it at protocol 1. The
-version and boot time in that row are the giveaway: they belong to the earlier 0.79 process.
-Pin `0` before rolling a node back, and the stale row can do no harm.
+A 0.78 binary can't remove the protocol record a 0.79 binary left behind, so
+`cluster protocol show` may still list a rolled-back node at protocol 1. The version and boot time
+in that row belong to the earlier 0.79 process. The record raises nothing: the leader's live check
+counts that node as `0`.
 
 To return to protocol 1 after the downgrade, upgrade every node, then run
 `boatramp cluster protocol unpin`.

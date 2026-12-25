@@ -130,7 +130,18 @@ pub enum SqlError {
     Unavailable(String),
 }
 
+/// The message prefix of an [`SqlError::Other`] that is a transaction **serialization failure** —
+/// the server aborted the transaction to break a deadlock or a serialization conflict (SQLSTATE
+/// class `40`: Postgres `40P01` / `40001`, MySQL `ER_LOCK_DEADLOCK`). Retrying the whole transaction
+/// is the correct response ([`SqlError::is_serialization_failure`]).
+pub const SERIALIZATION_FAILURE: &str = "transaction serialization failure";
+
 impl SqlError {
+    /// Whether this is a transaction serialization failure (see [`SERIALIZATION_FAILURE`]).
+    pub fn is_serialization_failure(&self) -> bool {
+        matches!(self, Self::Other(m) if m.starts_with(SERIALIZATION_FAILURE))
+    }
+
     /// Wrap any displayable error as [`SqlError::Other`].
     pub fn other<E: std::fmt::Display>(err: E) -> Self {
         Self::Other(err.to_string())

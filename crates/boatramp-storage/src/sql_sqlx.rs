@@ -652,6 +652,15 @@ fn map_err(err: sqlx::Error) -> SqlError {
             if code.starts_with("23") {
                 return SqlError::Constraint(db.message().to_string());
             }
+            // SQLSTATE class 40 (transaction rollback): a deadlock victim or a serialization
+            // conflict — the whole transaction can simply be retried.
+            if code.starts_with("40") {
+                return SqlError::Other(format!(
+                    "{}: {} (SQLSTATE {code})",
+                    boatramp_core::sql::SERIALIZATION_FAILURE,
+                    db.message()
+                ));
+            }
             // `42P04` is Postgres `duplicate_database` ("database … already exists"). It lives in
             // SQLSTATE class 42, but it is an ALREADY-EXISTS condition, NOT a syntax/access-rule
             // error — labelling it `Syntax` produces the misleading "sql syntax error: database …

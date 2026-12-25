@@ -2210,6 +2210,19 @@ impl DeployStore {
             for key in released {
                 if !guards.contains_key(&key) {
                     let held = self.read_for_write(&key, fresh).await?;
+                    // Release only an entry this site holds: one another site holds now (a stale
+                    // config, or a repaired index) is left alone.
+                    if let Some(bytes) = &held
+                        && !DomainOwner::from_bytes(bytes).same_owner(&owner)
+                    {
+                        tracing::warn!(
+                            %key,
+                            site,
+                            "site config names a domain held by another site; leaving its index \
+                             entry alone"
+                        );
+                        continue;
+                    }
                     guards.insert(key.clone(), Guard::new(key.clone(), held));
                 }
                 ops.push(WriteOp::Delete(key));
@@ -6975,8 +6988,21 @@ impl DeployStore {
                         released.push(keys::wildcard(suffix));
                     }
                 }
+                let owner = DomainOwner::new(project.as_str(), site);
                 for key in released {
                     let held = self.read_for_write(&key, fresh).await?;
+                    // Free only an entry this site holds (see `plan_site_write`).
+                    if let Some(bytes) = &held
+                        && !DomainOwner::from_bytes(bytes).same_owner(&owner)
+                    {
+                        tracing::warn!(
+                            %key,
+                            site,
+                            "deleted site names a domain held by another site; leaving its index \
+                             entry alone"
+                        );
+                        continue;
+                    }
                     guards.push(Guard::new(key.clone(), held));
                     batch.push(WriteOp::Delete(key));
                 }
@@ -7835,6 +7861,59 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.access.trusted_proxies, next.access.trusted_proxies);
+    }
+
+    /// GATE (L3) — a write releases a domain-index entry only if this site holds it: when the
+    /// stored config still names a host that another site holds now (a stale config), neither a
+    /// config write nor the site's delete removes the other site's entry.
+    #[tokio::test]
+    async fn releasing_a_domain_never_frees_another_sites_entry() {
+        let kv = Arc::new(crate::kv::MemoryKv::new());
+        let store = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let project = ProjectRef::DEFAULT;
+        let mut stale = SiteConfig::default();
+        stale.domains.primary = Some("shop.example".into());
+        store
+            .set_site_config(project, "alpha", &stale)
+            .await
+            .unwrap();
+        // The index entry now belongs to another site (e.g. repaired out of band).
+        let beta = DomainOwner::new("default", "beta").to_bytes();
+        kv.put(&keys::domain("shop.example"), beta.clone())
+            .await
+            .unwrap();
+        // alpha drops the host from its config: beta's entry survives.
+        store
+            .set_site_config(project, "alpha", &SiteConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            kv.get(&keys::domain("shop.example")).await.unwrap(),
+            Some(beta.clone())
+        );
+        // Same for alpha's delete, with the stale config still naming it.
+        store
+            .set_site_config(project, "alpha", &SiteConfig::default())
+            .await
+            .unwrap();
+        kv.put(
+            &keys::domain("shop.example"),
+            DomainOwner::new("default", "alpha").to_bytes(),
+        )
+        .await
+        .unwrap();
+        store
+            .set_site_config(project, "alpha", &stale)
+            .await
+            .unwrap();
+        kv.put(&keys::domain("shop.example"), beta.clone())
+            .await
+            .unwrap();
+        store.delete_site(project, "alpha").await.unwrap();
+        assert_eq!(
+            kv.get(&keys::domain("shop.example")).await.unwrap(),
+            Some(beta)
+        );
     }
 
     /// The revision tag: a fresh random epoch for a site with none (so a deleted-and-recreated site

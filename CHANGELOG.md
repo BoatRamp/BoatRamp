@@ -12,7 +12,12 @@ versions.
 - **`boatramp-sdk`:** `SqlError` gains `Unsupported`.
 
 - **`boatramp-cluster`:** the replicated `raft::WriteOp` gains `Txn { guards, ops }` (a conditional
-  transaction; match it in an exhaustive `match`). `node::ClusterNode::admit` takes a trailing
+  transaction; match it in an exhaustive `match`). `WriteOp::MeshAdmit` gains a `protocol` field
+  (the joiner's protocol; `0` for none), `WriteResponse` gains `ProtocolRefused`, and
+  `AdmitOutcome` gains `ProtocolTooOld`. New: `raft::ProtocolView`, `ProtocolObserver`,
+  `gated_client_write`, `RaiseRequest`, `protocol::ProtocolProber` (with `HttpProtocolProber` and
+  `OverlayProtocolProber`), `overlay::serve_mesh_gated`, and `with_protocol_view` on the HTTP and
+  overlay forwarders. `node::ClusterNode::admit` takes a trailing
   `joiner_protocol: u32` (pass `raft::PROTOCOL` for a current joiner), and `BootstrapError` gains
   `ProtocolTooOld`.
 
@@ -119,21 +124,32 @@ versions.
 ### Added
 
 - **Cluster wire protocol** (generic gate for replicated operations older binaries can't decode):
-  - Each node advertises the protocol its binary supports.
-  - The leader raises the cluster's active protocol to the lowest advertisement. It never lowers
-    it on its own.
-  - Writers use a newer operation only when the active protocol allows it, and fall back
-    otherwise (logged once).
-  - Join admission refuses a joiner below the active protocol, before its token is spent. The
-    check is serialized with the raise.
+  - Each node records the protocol its binary supports. The leader asks every member and every
+    trusted node **live**, over the mesh, before raising the active protocol. A node that doesn't
+    answer counts as `0`, so a node rolled back to 0.78 can't be raised past by its stale record.
+  - The raise is replicated: its apply re-checks the named members and the trust set against the
+    replicated records, the ceiling and the current protocol, at its place in the log.
+  - The protocol never goes down on its own.
+  - Writers use a newer operation only when the active protocol allows it. Otherwise they fall
+    back (logged once).
+  - The leader refuses to append an operation newer than its applied protocol (over HTTP, over the
+    overlay mesh, and for its own writes), and the writer falls back.
+  - A joiner below the active protocol is refused before its token is spent, and again when its
+    `MeshAdmit` is applied (the entry carries the joiner's protocol, and records it).
+  - A revoked learner is removed from the membership.
   - Visibility and control: `boatramp cluster status` shows the active protocol and the nodes
     holding it back; `boatramp cluster protocol show|pin|unpin|compact` and
     `GET|POST /api/cluster/protocol` (+ `/compact`) cover the downgrade drain.
   - Protocol 1 adds `Txn`: a guarded batch applied as one Raft entry, so
-    `RaftKv::write_batch_if` is atomic cluster-wide once the protocol is raised. Tested on a real
-    3-node cluster: racing writers commit exactly one batch; a mixed-version cluster replicates
-    only entries a 0.78 replica decodes, then flips after the rolling upgrade; the drain leaves
-    no undecodable entry in any log.
+    `RaftKv::write_batch_if` is atomic cluster-wide once the protocol is raised.
+  - Tested on real 3-node clusters:
+    - racing writers commit exactly one batch;
+    - a mixed-version cluster replicates only entries a 0.78 replica decodes, then flips after
+      the rolling upgrade;
+    - a rolled-back node holds the protocol down;
+    - an old joiner racing a raise never sees a `Txn`;
+    - a `Txn` after a pin is refused before it is appended;
+    - the drain leaves no undecodable entry in any log.
 - **`KvStore::write_batch_if(guards, ops)`** (library, additive): a conditional batch that
   applies `ops` all-or-nothing only if every `Guard` (a key and its expected value, or absent)
   still holds, returning `false` and writing nothing otherwise. `atomic_batch_if()` reports whether
@@ -436,6 +452,10 @@ versions.
     times) instead of overwriting it.
   - The revision record is node-local state: `project export` doesn't carry it, and an import
     drops it.
+  - Releasing a domain removes its index entry only if this site holds it. An entry another site
+    holds now (a stale config) is left alone and logged.
+  - On Postgres and MySQL, a conditional batch aborted as a deadlock victim or by a serialization
+    conflict counts as a lost guard and is retried, not reported as an error.
 
 - **`apply` no longer wipes a gateway it doesn't mention.** A site's `config:` in an `apply`
   manifest replaced the stored site config wholesale, so a gateway set with `boatramp gateway

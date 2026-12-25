@@ -291,6 +291,13 @@ pub enum WriteOp {
         /// re-authenticates by key). `None` ⇒ address unknown.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         addr: Option<String>,
+        /// The cluster protocol the joiner's binary supports (`0`/absent = predates the gate).
+        /// Applied as: refused ([`AdmitOutcome::ProtocolTooOld`]) when below the active protocol,
+        /// else recorded as the joiner's advertisement. A v0.78 replica ignores the field — safe,
+        /// because the refusal can only trigger once the active protocol is ≥ 1, when no v0.78
+        /// replica can be a member, and the advertisement is gate-only state it never reads.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        protocol: u32,
     },
     /// **Conditional transaction** (cluster protocol 1, v0.79): apply `ops` all-or-nothing IFF
     /// every guard holds against the applied state — one entry, one apply, so it is linearizable
@@ -318,6 +325,11 @@ impl WriteOp {
             _ => 0,
         }
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 /// One precondition of a [`WriteOp::Txn`]: `key`'s applied value must equal `expected`
@@ -373,6 +385,21 @@ pub const PROTOCOL_ACTIVE_KEY: &str = "cluster/protocol/active";
 /// the active protocol above it. Set for a downgrade; absent = no ceiling.
 pub const PROTOCOL_CEILING_KEY: &str = "cluster/protocol/ceiling";
 
+/// The replicated key a leader writes a [`RaiseRequest`] to; its apply (on protocol-aware replicas)
+/// re-checks the request against replicated state and raises [`PROTOCOL_ACTIVE_KEY`] only if it
+/// still holds. A plain `Put`, so every binary decodes it.
+pub const PROTOCOL_RAISE_KEY: &str = "cluster/protocol/raise";
+
+/// A leader's request to raise the active protocol (see [`PROTOCOL_RAISE_KEY`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RaiseRequest {
+    /// The protocol to raise to.
+    pub target: u32,
+    /// The Raft members (voters and learners, every half of a joint config) when the leader
+    /// decided; each must have an advertisement of at least `target` at apply time.
+    pub members: Vec<NodeId>,
+}
+
 /// The replicated-KV prefix of each node's protocol advertisement ([`ProtocolAdvert`] JSON).
 pub const PROTOCOL_NODE_PREFIX: &str = "cluster/protocol/node/";
 
@@ -393,6 +420,78 @@ pub struct ProtocolAdvert {
     /// rollback is the tell that a downgraded binary left its old advertisement behind).
     #[serde(default)]
     pub boot_ts_ms: u64,
+}
+
+/// The active cluster protocol as this node's applied state has it, kept current by
+/// [`ProtocolObserver`] — the synchronous view the **leader-side** gate
+/// ([`gated_client_write`]) checks before appending an entry.
+#[derive(Clone, Default, Debug)]
+pub struct ProtocolView(Arc<std::sync::atomic::AtomicU32>);
+
+impl ProtocolView {
+    /// The active protocol (`0` until one is applied).
+    pub fn active(&self) -> u32 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set(&self, protocol: u32) {
+        self.0.store(protocol, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether an entry for `op` may be appended under the active protocol.
+    pub fn admits(&self, op: &WriteOp) -> bool {
+        op.min_protocol() <= self.active()
+    }
+}
+
+/// Mirrors applied writes of [`PROTOCOL_ACTIVE_KEY`] (and snapshot installs) into a
+/// [`ProtocolView`].
+pub struct ProtocolObserver(pub ProtocolView);
+
+impl ApplyObserver for ProtocolObserver {
+    fn on_apply(&self, muts: &[boatramp_core::kv::WriteOp]) {
+        for m in muts {
+            match m {
+                boatramp_core::kv::WriteOp::Put(key, value) if key == PROTOCOL_ACTIVE_KEY => {
+                    self.0.set(parse_protocol(Some(value)));
+                }
+                boatramp_core::kv::WriteOp::Delete(key) if key == PROTOCOL_ACTIVE_KEY => {
+                    self.0.set(0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_reset(&self, data: &BTreeMap<String, Vec<u8>>) {
+        self.0.set(parse_protocol(
+            data.get(PROTOCOL_ACTIVE_KEY).map(Vec::as_slice),
+        ));
+    }
+}
+
+/// Submit `op` to THIS node's Raft (committing if it leads), unless the active protocol is below
+/// the op's minimum: then it is refused **before it is appended** and answered
+/// [`WriteResponse::ProtocolRefused`], so the proposer falls back to the older path. Defence in depth behind the proposer-side check: after
+/// an operator pins a lower protocol, a proposer whose applied state still shows the old one can't
+/// slip a newer entry into the log (which would block a downgrade).
+pub async fn gated_client_write(
+    raft: &openraft::Raft<TypeConfig>,
+    view: Option<&ProtocolView>,
+    op: WriteOp,
+) -> Result<WriteResponse, ClientWriteRaftError> {
+    if let Some(view) = view
+        && !view.admits(&op)
+    {
+        let (required, active) = (op.min_protocol(), view.active());
+        tracing::warn!(
+            required,
+            active,
+            "refusing a replicated write newer than the cluster's active protocol"
+        );
+        return Ok(WriteResponse::ProtocolRefused { required, active });
+    }
+    raft.client_write(op).await.map(|r| r.data)
 }
 
 /// The first boatramp release supporting cluster `protocol` (for operator messages).
@@ -493,7 +592,11 @@ impl<'a> ApplyTarget<'a> {
 pub(crate) fn apply_op(target: &mut ApplyTarget, op: WriteOp) -> WriteResponse {
     match op {
         WriteOp::Put { key, value } => {
+            let raise = (key == PROTOCOL_RAISE_KEY).then(|| value.clone());
             target.put(key, value);
+            if let Some(request) = raise {
+                apply_protocol_raise(target, &request);
+            }
             WriteResponse::Kv
         }
         WriteOp::Delete { key } => {
@@ -771,14 +874,19 @@ pub(crate) fn apply_op(target: &mut ApplyTarget, op: WriteOp) -> WriteResponse {
             node,
             pubkey_hex,
             addr,
+            protocol,
         } => {
             // Re-admit-proof (F6): a revoked key is refused until an explicit
             // un-revoke removes its tombstone — checked first, and the token is
             // NOT spent, so it stays redeemable once the key is un-revoked. A
             // `revoke` racing this `admit` ends *revoked* in either order (the
             // tombstone here, or `revoke`'s later trust-delete + tombstone).
+            let active = parse_protocol(target.data.get(PROTOCOL_ACTIVE_KEY).map(Vec::as_slice));
             if target.data.contains_key(&revoked_key(&pubkey_hex)) {
                 WriteResponse::Admitted(AdmitOutcome::Revoked)
+            } else if protocol < active {
+                // A joiner that can't decode the log: refused, token kept (upgrade, then rejoin).
+                WriteResponse::Admitted(AdmitOutcome::ProtocolTooOld)
             } else if target
                 .data
                 .contains_key(&format!("{JOIN_USED_PREFIX}{jti}"))
@@ -794,9 +902,70 @@ pub(crate) fn apply_op(target: &mut ApplyTarget, op: WriteOp) -> WriteResponse {
                 if let Some(addr) = addr {
                     target.put(addr_key(node), addr.into_bytes());
                 }
+                // The joiner's protocol is on record from the entry that trusts it, so a protocol
+                // raise applied later sees it (the joiner rewrites it with its version once it runs).
+                if protocol > 0
+                    && let Ok(advert) = serde_json::to_vec(&ProtocolAdvert {
+                        protocol,
+                        version: String::new(),
+                        boot_ts_ms: 0,
+                    })
+                {
+                    target.put(protocol_node_key(node), advert);
+                }
                 WriteResponse::Admitted(AdmitOutcome::Admitted)
             }
         }
+    }
+}
+
+/// The deterministic half of a protocol raise: the leader proposed a [`RaiseRequest`] at
+/// [`PROTOCOL_RAISE_KEY`] (after checking every node live); here, at its place in the log, the
+/// raise lands only if every node that must decode newer entries — the members the leader named,
+/// plus every node the applied trust set holds (so an admission applied before the raise counts) —
+/// has an applied advertisement of at least the target, the target is above the active protocol,
+/// and no operator ceiling forbids it. Pure function of replicated state, so every replica agrees.
+/// (A v0.78 replica only stores the request; it never reads the active protocol.)
+fn apply_protocol_raise(target: &mut ApplyTarget, request: &[u8]) {
+    let Ok(request) = serde_json::from_slice::<RaiseRequest>(request) else {
+        return;
+    };
+    let active = parse_protocol(target.data.get(PROTOCOL_ACTIVE_KEY).map(Vec::as_slice));
+    let ceiling = target
+        .data
+        .get(PROTOCOL_CEILING_KEY)
+        .map(|raw| parse_protocol(Some(raw)));
+    if request.target <= active || ceiling.is_some_and(|c| request.target > c) {
+        return;
+    }
+    let mut required: std::collections::BTreeSet<NodeId> =
+        request.members.iter().copied().collect();
+    required.extend(
+        target
+            .data
+            .range(TRUST_PREFIX.to_string()..)
+            .take_while(|(k, _)| k.starts_with(TRUST_PREFIX))
+            .filter_map(|(k, _)| {
+                k[TRUST_PREFIX.len()..]
+                    .split('/')
+                    .next()?
+                    .parse::<NodeId>()
+                    .ok()
+            }),
+    );
+    let ready = !required.is_empty()
+        && required.iter().all(|node| {
+            target
+                .data
+                .get(&protocol_node_key(*node))
+                .and_then(|raw| serde_json::from_slice::<ProtocolAdvert>(raw).ok())
+                .is_some_and(|a| a.protocol >= request.target)
+        });
+    if ready {
+        target.put(
+            PROTOCOL_ACTIVE_KEY.to_string(),
+            request.target.to_string().into_bytes(),
+        );
     }
 }
 
@@ -1129,6 +1298,16 @@ pub enum WriteResponse {
     Reclaimed(Vec<String>),
     /// A [`WriteOp::MeshAdmit`] outcome (see [`AdmitOutcome`]).
     Admitted(AdmitOutcome),
+    /// The leader refused to append the op: it needs cluster protocol `required` but the active
+    /// protocol is `active` (see [`gated_client_write`]). Nothing was appended; the proposer falls
+    /// back to the older path. Only ever answers an op an older binary can't send, so an older
+    /// node never has to decode it.
+    ProtocolRefused {
+        /// The op's minimum protocol.
+        required: u32,
+        /// The leader's applied active protocol.
+        active: u32,
+    },
 }
 
 /// The outcome of applying a [`WriteOp::MeshAdmit`]: the joiner was admitted, the
@@ -1143,6 +1322,10 @@ pub enum AdmitOutcome {
     /// The key is revoked; a fresh token cannot re-admit it → an explicit
     /// un-revoke is required (F6).
     Revoked,
+    /// The joiner's binary supports a lower protocol than the cluster's active one (decided at
+    /// apply time, so a join racing a protocol raise can't slip in). The token is NOT spent.
+    /// Only produced once the active protocol is ≥ 1, when every replica decodes it.
+    ProtocolTooOld,
 }
 
 // ---- log store (in-memory) -------------------------------------------------
@@ -2072,6 +2255,7 @@ impl boatramp_core::kv::KvStore for RaftKv {
         ops: Vec<boatramp_core::kv::WriteOp>,
     ) -> Result<bool, boatramp_core::kv::KvError> {
         if self.active_protocol().await >= TXN_MIN_PROTOCOL {
+            let ops_for_fallback = ops.clone();
             // Every member decodes `Txn`: one entry, one apply — atomic cluster-wide.
             let resp = self
                 .propose_with_response(WriteOp::Txn {
@@ -2093,7 +2277,14 @@ impl boatramp_core::kv::KvStore for RaftKv {
                         .collect(),
                 })
                 .await?;
-            return Ok(matches!(resp, WriteResponse::Cas(true)));
+            match resp {
+                WriteResponse::Cas(applied) => return Ok(applied),
+                // The leader's applied protocol is below ours (e.g. an operator pin we haven't
+                // applied yet): nothing was appended — take the older path.
+                WriteResponse::ProtocolRefused { .. } => {}
+                _ => return Ok(false),
+            }
+            return fallback_batch_if(self, guards, ops_for_fallback).await;
         }
         fallback_batch_if(self, guards, ops).await
     }
@@ -2197,6 +2388,7 @@ mod tests {
                 node: 5,
                 pubkey_hex: "aa01".into(),
                 addr: None,
+                protocol: 0,
             },
         );
         assert_eq!(first, WriteResponse::Admitted(AdmitOutcome::Admitted));
@@ -2212,6 +2404,7 @@ mod tests {
                 node: 5,
                 pubkey_hex: "bb02".into(),
                 addr: None,
+                protocol: 0,
             },
         );
         assert_eq!(replay, WriteResponse::Admitted(AdmitOutcome::Spent));
@@ -2229,6 +2422,7 @@ mod tests {
                 node: 6,
                 pubkey_hex: "cc03".into(),
                 addr: None,
+                protocol: 0,
             },
         );
         assert_eq!(second, WriteResponse::Admitted(AdmitOutcome::Admitted));
@@ -2369,6 +2563,7 @@ mod tests {
                 node: 7,
                 pubkey_hex: "dd04".into(),
                 addr: None,
+                protocol: 0,
             },
         );
         assert_eq!(barred, WriteResponse::Admitted(AdmitOutcome::Revoked));
@@ -2388,6 +2583,7 @@ mod tests {
                 node: 7,
                 pubkey_hex: "dd04".into(),
                 addr: None,
+                protocol: 0,
             },
         );
         assert_eq!(now_ok, WriteResponse::Admitted(AdmitOutcome::Admitted));
@@ -2859,6 +3055,248 @@ mod tests {
             registry.clone(),
             Arc::new(sms[&id].clone()),
         ))
+    }
+
+    fn advert(protocol: u32) -> Vec<u8> {
+        serde_json::to_vec(&ProtocolAdvert {
+            protocol,
+            version: String::new(),
+            boot_ts_ms: 0,
+        })
+        .unwrap()
+    }
+
+    fn raise(target: u32, members: &[NodeId]) -> WriteOp {
+        WriteOp::Put {
+            key: PROTOCOL_RAISE_KEY.into(),
+            value: serde_json::to_vec(&RaiseRequest {
+                target,
+                members: members.to_vec(),
+            })
+            .unwrap(),
+        }
+    }
+
+    fn admit(jti: &str, node: NodeId, protocol: u32) -> WriteOp {
+        WriteOp::MeshAdmit {
+            jti: jti.into(),
+            node,
+            pubkey_hex: format!("aa{node:02x}"),
+            addr: None,
+            protocol,
+        }
+    }
+
+    /// GATE (M2b) — the raise is decided by its APPLY, at its place in the log: every named member
+    /// AND every node the applied trust set holds must have an applied advertisement of at least
+    /// the target; a ceiling caps it; it never lowers.
+    #[test]
+    fn a_raise_applies_only_when_every_node_supports_it() {
+        let mut data = BTreeMap::new();
+        data.insert(protocol_node_key(1), advert(1));
+        data.insert(protocol_node_key(2), advert(1));
+        // An old joiner admitted (applied) BEFORE the raise: trusted, no advertisement.
+        apply_op(&mut ApplyTarget::new(&mut data), admit("j-old", 9, 0));
+        apply_op(&mut ApplyTarget::new(&mut data), raise(1, &[1, 2]));
+        assert_eq!(
+            data.get(PROTOCOL_ACTIVE_KEY),
+            None,
+            "a trusted node without support blocks the raise"
+        );
+        // A named member without support blocks it too.
+        let mut data = BTreeMap::new();
+        data.insert(protocol_node_key(1), advert(1));
+        apply_op(&mut ApplyTarget::new(&mut data), raise(1, &[1, 2]));
+        assert_eq!(data.get(PROTOCOL_ACTIVE_KEY), None);
+        // A ceiling caps it.
+        data.insert(protocol_node_key(2), advert(1));
+        data.insert(PROTOCOL_CEILING_KEY.into(), b"0".to_vec());
+        apply_op(&mut ApplyTarget::new(&mut data), raise(1, &[1, 2]));
+        assert_eq!(data.get(PROTOCOL_ACTIVE_KEY), None, "the ceiling holds");
+        data.remove(PROTOCOL_CEILING_KEY);
+        apply_op(&mut ApplyTarget::new(&mut data), raise(1, &[1, 2]));
+        assert_eq!(
+            data.get(PROTOCOL_ACTIVE_KEY).map(Vec::as_slice),
+            Some(&b"1"[..]),
+            "raised once every node supports it"
+        );
+        // Never lowered by a raise request.
+        apply_op(&mut ApplyTarget::new(&mut data), raise(0, &[1, 2]));
+        assert_eq!(
+            data.get(PROTOCOL_ACTIVE_KEY).map(Vec::as_slice),
+            Some(&b"1"[..])
+        );
+    }
+
+    /// GATE (M2c) — a join applied AFTER a raise is refused by the `MeshAdmit` apply when the
+    /// joiner's protocol is below the active one: not trusted, token not spent. A current joiner
+    /// is admitted and its protocol recorded in the same entry.
+    #[test]
+    fn mesh_admit_refuses_a_joiner_below_the_active_protocol() {
+        let mut data = BTreeMap::new();
+        data.insert(PROTOCOL_ACTIVE_KEY.into(), b"1".to_vec());
+        let old = apply_op(&mut ApplyTarget::new(&mut data), admit("j-1", 9, 0));
+        assert_eq!(old, WriteResponse::Admitted(AdmitOutcome::ProtocolTooOld));
+        assert!(!data.contains_key(&trust_key_hex(9, "aa09")), "not trusted");
+        assert!(!data.contains_key("mesh/join/used/j-1"), "token not spent");
+        let new = apply_op(&mut ApplyTarget::new(&mut data), admit("j-1", 9, 1));
+        assert_eq!(new, WriteResponse::Admitted(AdmitOutcome::Admitted));
+        assert_eq!(
+            data.get(&protocol_node_key(9))
+                .map(|raw| serde_json::from_slice::<ProtocolAdvert>(raw)
+                    .unwrap()
+                    .protocol),
+            Some(1),
+            "the joiner's protocol is recorded by the admitting entry"
+        );
+    }
+
+    /// A probe answer per node (`None` = no answer: unreachable, or a binary that predates it).
+    #[derive(Default)]
+    struct MapProber(std::sync::Mutex<BTreeMap<NodeId, Option<u32>>>);
+
+    #[async_trait::async_trait]
+    impl crate::protocol::ProtocolProber for MapProber {
+        async fn probe(&self, node: NodeId) -> Option<u32> {
+            self.0.lock().unwrap().get(&node).copied().flatten()
+        }
+    }
+
+    /// GATE (M1) — advertisements are not trusted on their own: node A upgrades (advertises 1),
+    /// is rolled back to an old binary (its recorded advertisement stays 1, but it no longer
+    /// answers the live check), then B and C upgrade. The leader's live check counts A as 0, so
+    /// the protocol stays 0.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rolled_back_node_holds_the_protocol_down_despite_its_advert() {
+        use crate::protocol::ProtocolGate;
+        let (registry, rafts, sms, logs) = cluster_with_logs(3).await;
+        let kvs: BTreeMap<NodeId, Arc<RaftKv>> = (1..=3u64)
+            .map(|id| (id, kv_of(&rafts, &sms, &registry, id)))
+            .collect();
+        let leader = rafts[&1].metrics().borrow().current_leader.unwrap();
+        let a = (1..=3u64).find(|id| *id != leader).unwrap();
+        let prober = Arc::new(MapProber::default());
+        let gate = |id: NodeId, supported: u32| {
+            ProtocolGate::new(id, rafts[&id].clone(), kvs[&id].clone())
+                .with_supported(supported)
+                .with_prober(prober.clone())
+        };
+        let set_live = |id: NodeId, answer: Option<u32>| {
+            prober.0.lock().unwrap().insert(id, answer);
+        };
+        // A upgrades and advertises; the others are still old.
+        for id in 1..=3u64 {
+            set_live(id, (id == a).then_some(PROTOCOL));
+        }
+        gate(a, PROTOCOL).tick().await;
+        // A is rolled back: it no longer answers, but its advertisement stays on record.
+        set_live(a, None);
+        assert!(
+            kvs[&leader]
+                .get(&protocol_node_key(a))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // B and C upgrade.
+        let gates: Vec<ProtocolGate> = (1..=3u64)
+            .filter(|id| *id != a)
+            .map(|id| gate(id, PROTOCOL))
+            .collect();
+        for id in (1..=3u64).filter(|id| *id != a) {
+            set_live(id, Some(PROTOCOL));
+        }
+        for _ in 0..2 {
+            for g in &gates {
+                g.tick().await;
+            }
+        }
+        for kv in kvs.values() {
+            assert_eq!(
+                kv.active_protocol().await,
+                0,
+                "a node that doesn't answer the live check holds it at 0"
+            );
+        }
+        assert_eq!(txn_count(&logged_ops(&logs[&leader]).await), 0);
+        // Once A runs the new binary again (answers), the leader raises.
+        set_live(a, Some(PROTOCOL));
+        let leader_gate = gate(leader, PROTOCOL);
+        let mut active = 0;
+        for _ in 0..50 {
+            active = leader_gate.ratchet().await.unwrap();
+            if active == PROTOCOL {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(active, PROTOCOL);
+        for raft in rafts.into_values() {
+            raft.shutdown().await.unwrap();
+        }
+    }
+
+    /// GATE (M2 race) — an old joiner admitted through a FOLLOWER (its `MeshAdmit` applied before
+    /// the leader's raise request) holds the raise back at apply time, so no `Txn` is ever
+    /// proposed or logged: conditional writes keep to the older path.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_old_joiner_racing_a_raise_never_receives_a_txn() {
+        use crate::protocol::ProtocolGate;
+        let (registry, rafts, sms, logs) = cluster_with_logs(3).await;
+        let kvs: BTreeMap<NodeId, Arc<RaftKv>> = (1..=3u64)
+            .map(|id| (id, kv_of(&rafts, &sms, &registry, id)))
+            .collect();
+        let leader = rafts[&1].metrics().borrow().current_leader.unwrap();
+        let follower = (1..=3u64).find(|id| *id != leader).unwrap();
+        // Every member advertises the new protocol...
+        for id in 1..=3u64 {
+            ProtocolGate::new(id, rafts[&id].clone(), kvs[&id].clone())
+                .ensure_advertised()
+                .await
+                .unwrap();
+        }
+        // ...and an old joiner is admitted through a follower before the raise lands.
+        let resp = kvs[&follower]
+            .propose_with_response(admit("j-race", 42, 0))
+            .await
+            .unwrap();
+        assert_eq!(resp, WriteResponse::Admitted(AdmitOutcome::Admitted));
+        // A leader whose decision predates that admission (it named only the three members)
+        // proposes the raise; its APPLY sees the trusted old joiner and refuses it.
+        let WriteOp::Put { key, value } = raise(1, &[1, 2, 3]) else {
+            unreachable!()
+        };
+        kvs[&leader].put(&key, value).await.unwrap();
+        for kv in kvs.values() {
+            assert_eq!(
+                kv.active_protocol().await,
+                0,
+                "the raise is refused at apply"
+            );
+        }
+        // The leader's own gate agrees (its check includes the trust set).
+        let leader_gate = ProtocolGate::new(leader, rafts[&leader].clone(), kvs[&leader].clone());
+        assert_eq!(leader_gate.ratchet().await.unwrap(), 0);
+        kvs[&leader].put("rev", b"1".to_vec()).await.unwrap();
+        assert!(
+            kvs[&follower]
+                .write_batch_if(
+                    &[boatramp_core::kv::Guard::new("rev", Some(b"1".to_vec()))],
+                    vec![boatramp_core::kv::WriteOp::Put("rev".into(), b"2".to_vec())],
+                )
+                .await
+                .unwrap()
+        );
+        for id in 1..=3u64 {
+            let ops = logged_ops(&logs[&id]).await;
+            assert_eq!(txn_count(&ops), 0, "node {id}: no Txn ever logged");
+            assert!(ops.iter().all(v078_decodes), "node {id}");
+        }
+        for raft in rafts.into_values() {
+            raft.shutdown().await.unwrap();
+        }
     }
 
     /// `Txn` applies all-or-nothing on replicated bytes and reports whether it applied.

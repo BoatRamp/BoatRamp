@@ -52,6 +52,10 @@ const K_VOTE: u8 = 2;
 const K_SNAPSHOT: u8 = 3;
 const K_CLIENT_WRITE: u8 = 4;
 const K_STREAM: u8 = 5;
+/// The leader's live protocol check (see [`crate::protocol::ProtocolProber`]): an empty body,
+/// answered with the JSON protocol this binary supports. A binary that predates it fails the RPC
+/// (unknown kind), which counts as `0`.
+const K_PROTOCOL: u8 = 6;
 
 /// Upper bound on a single framed mesh RPC body (64 MiB). Generous because an append-entries batch
 /// or an `InstallSnapshot` chunk rides one frame; a larger frame is a protocol error, not a buffer
@@ -342,6 +346,7 @@ pub struct OverlayForwarder {
     mesh: Arc<OverlayMesh>,
     peers: Peers,
     capability: Option<String>,
+    protocol: Option<crate::raft::ProtocolView>,
 }
 
 impl OverlayForwarder {
@@ -351,7 +356,16 @@ impl OverlayForwarder {
             mesh,
             peers,
             capability: None,
+            protocol: None,
         }
+    }
+
+    /// Gate writes this node commits as leader on `view` (see
+    /// [`gated_client_write`](crate::raft::gated_client_write)).
+    #[must_use]
+    pub fn with_protocol_view(mut self, view: crate::raft::ProtocolView) -> Self {
+        self.protocol = Some(view);
+        self
     }
 
     /// Attach a cluster-write capability to forwarded writes so the leader's [`ClientWriteAuthz`]
@@ -359,6 +373,26 @@ impl OverlayForwarder {
     pub fn with_capability(mut self, capability: Option<String>) -> Self {
         self.capability = capability;
         self
+    }
+}
+
+/// The overlay-mesh [`ProtocolProber`](crate::protocol::ProtocolProber): a `K_PROTOCOL` RPC.
+pub struct OverlayProtocolProber {
+    mesh: Arc<OverlayMesh>,
+}
+
+impl OverlayProtocolProber {
+    /// A prober over the node's overlay mesh.
+    pub fn new(mesh: Arc<OverlayMesh>) -> Self {
+        Self { mesh }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::protocol::ProtocolProber for OverlayProtocolProber {
+    async fn probe(&self, node: NodeId) -> Option<u32> {
+        let resp = self.mesh.rpc(node, K_PROTOCOL, &[]).await.ok()?;
+        serde_json::from_slice(&resp).ok()
     }
 }
 
@@ -374,8 +408,14 @@ impl Forwarder for OverlayForwarder {
 
     async fn commit(&self, op: WriteOp) -> Result<WriteResponse, ForwardError> {
         for _ in 0..10 {
-            let leader = match self.raft.client_write(op.clone()).await {
-                Ok(resp) => return Ok(resp.data),
+            let leader = match crate::raft::gated_client_write(
+                &self.raft,
+                self.protocol.as_ref(),
+                op.clone(),
+            )
+            .await
+            {
+                Ok(resp) => return Ok(resp),
                 Err(err) => match err.forward_to_leader().and_then(|f| f.leader_id) {
                     Some(id) => id,
                     None => {
@@ -476,6 +516,7 @@ struct MeshServer {
     raft: openraft::Raft<TypeConfig>,
     hubs: Arc<StreamHubs>,
     authz: WriteAuthz,
+    protocol: Option<crate::raft::ProtocolView>,
 }
 
 /// Serve the overlay mesh on `endpoint`: accept mutual-RPK-authenticated peer connections and
@@ -487,7 +528,25 @@ pub fn serve_mesh(
     hubs: Arc<StreamHubs>,
     authz: WriteAuthz,
 ) {
-    let ctx = MeshServer { raft, hubs, authz };
+    serve_mesh_gated(endpoint, raft, hubs, authz, None);
+}
+
+/// [`serve_mesh`] with the leader-side protocol gate: a forwarded write newer than the active
+/// protocol is refused before it is appended (see
+/// [`gated_client_write`](crate::raft::gated_client_write)).
+pub fn serve_mesh_gated(
+    endpoint: Endpoint,
+    raft: openraft::Raft<TypeConfig>,
+    hubs: Arc<StreamHubs>,
+    authz: WriteAuthz,
+    protocol: Option<crate::raft::ProtocolView>,
+) {
+    let ctx = MeshServer {
+        raft,
+        hubs,
+        authz,
+        protocol,
+    };
     tokio::spawn(async move {
         while let Ok(Some(conn)) = overlay::accept(&endpoint).await {
             let ctx = ctx.clone();
@@ -558,8 +617,11 @@ async fn dispatch(
                 return Ok(());
             }
             let result: Result<WriteResponse, ClientWriteRaftError> =
-                ctx.raft.client_write(req.op).await.map(|r| r.data);
+                crate::raft::gated_client_write(&ctx.raft, ctx.protocol.as_ref(), req.op).await;
             write_lp(&mut send, &serde_json::to_vec(&result)?).await?;
+        }
+        K_PROTOCOL => {
+            write_lp(&mut send, &serde_json::to_vec(&crate::raft::PROTOCOL)?).await?;
         }
         K_STREAM => {
             let ev: StreamBroadcast = serde_json::from_slice(&body)?;

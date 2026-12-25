@@ -112,7 +112,49 @@ pub fn raft_router(raft: openraft::Raft<TypeConfig>) -> Router {
         .route("/raft/vote", post(vote))
         .route("/raft/install-snapshot", post(install_snapshot))
         .route("/raft/client-write", post(client_write))
+        .route("/raft/protocol", axum::routing::get(protocol_supported))
         .with_state(raft)
+}
+
+/// The cluster protocol this node's running binary supports — the leader's live check before a
+/// protocol raise ([`crate::protocol::ProtocolProber`]). A binary that predates it answers `404`,
+/// which counts as `0`. A node may layer a [`SupportedProtocol`] to report less (tests).
+async fn protocol_supported(supported: Option<Extension<SupportedProtocol>>) -> Json<u32> {
+    Json(supported.map_or(crate::raft::PROTOCOL, |Extension(s)| s.0))
+}
+
+/// What `/raft/protocol` reports when layered (default: [`crate::raft::PROTOCOL`]).
+#[derive(Clone, Copy, Debug)]
+pub struct SupportedProtocol(pub u32);
+
+/// The HTTP-mesh [`ProtocolProber`](crate::protocol::ProtocolProber): `GET /raft/protocol` on the
+/// node's mesh URL over its pinned mutual-TLS client.
+pub struct HttpProtocolProber {
+    peers: Peers,
+    mesh: Arc<MeshClients>,
+}
+
+impl HttpProtocolProber {
+    /// A prober over the node's peer directory and mesh clients.
+    pub fn new(peers: Peers, mesh: Arc<MeshClients>) -> Self {
+        Self { peers, mesh }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::protocol::ProtocolProber for HttpProtocolProber {
+    async fn probe(&self, node: NodeId) -> Option<u32> {
+        let url = self.peers.get(node)?;
+        let client = self.mesh.client(node).ok()?;
+        let resp = client
+            .get(format!("{url}/raft/protocol"))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        resp.json().await.ok()
+    }
 }
 
 /// Apply a client write on this node. If this node is the leader it commits and
@@ -123,6 +165,7 @@ pub fn raft_router(raft: openraft::Raft<TypeConfig>) -> Router {
 async fn client_write(
     State(raft): State<openraft::Raft<TypeConfig>>,
     authz: Option<Extension<WriteAuthz>>,
+    protocol: Option<Extension<crate::raft::ProtocolView>>,
     headers: HeaderMap,
     Json(op): Json<WriteOp>,
 ) -> Response {
@@ -134,8 +177,11 @@ async fn client_write(
         )
             .into_response();
     }
+    // The leader-side protocol gate (when the node layered its view): a write newer than the
+    // active protocol is refused before it is appended.
+    let protocol = protocol.map(|Extension(view)| view);
     let result: Result<WriteResponse, ClientWriteRaftError> =
-        raft.client_write(op).await.map(|r| r.data);
+        crate::raft::gated_client_write(&raft, protocol.as_ref(), op).await;
     Json(result).into_response()
 }
 
@@ -291,6 +337,8 @@ pub struct HttpForwarder {
     /// The cluster-write capability attached to a forwarded write so the leader's
     /// [`ClientWriteAuthz`] admits it. `None` ⇒ none attached.
     capability: Option<String>,
+    /// The leader-side protocol gate for a write this node commits itself (it leads).
+    protocol: Option<crate::raft::ProtocolView>,
 }
 
 impl HttpForwarder {
@@ -300,7 +348,16 @@ impl HttpForwarder {
             peers,
             mesh,
             capability: None,
+            protocol: None,
         }
+    }
+
+    /// Gate writes this node commits as leader on `view` (see
+    /// [`gated_client_write`](crate::raft::gated_client_write)).
+    #[must_use]
+    pub fn with_protocol_view(mut self, view: crate::raft::ProtocolView) -> Self {
+        self.protocol = Some(view);
+        self
     }
 
     /// Attach a cluster-write capability to forwarded writes. A follower
@@ -425,8 +482,14 @@ impl Forwarder for HttpForwarder {
         // Resolve the leader from the local Raft, then either commit locally
         // (we are the leader) or POST to the leader's endpoint.
         for _ in 0..10 {
-            let leader = match self.raft.client_write(op.clone()).await {
-                Ok(resp) => return Ok(resp.data),
+            let leader = match crate::raft::gated_client_write(
+                &self.raft,
+                self.protocol.as_ref(),
+                op.clone(),
+            )
+            .await
+            {
+                Ok(resp) => return Ok(resp),
                 Err(err) => match err.forward_to_leader().and_then(|f| f.leader_id) {
                     Some(leader_id) => leader_id,
                     // No known leader yet — wait for an election and retry.

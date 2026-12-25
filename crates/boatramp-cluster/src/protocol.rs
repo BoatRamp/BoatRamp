@@ -1,23 +1,23 @@
 //! The **cluster protocol gate**: how a replicated op that older binaries can't decode is
 //! introduced without breaking a mixed-version cluster.
 //!
-//! Every node advertises the highest wire protocol its binary supports ([`raft::PROTOCOL`]) at
-//! [`raft::protocol_node_key`]. The leader raises the cluster's **active** protocol
-//! ([`raft::PROTOCOL_ACTIVE_KEY`]) to the lowest protocol advertised by every node that can receive
-//! log entries — never downward on its own, so a node whose advertisement goes missing never flips
-//! writers back to an older path mid-flight. Writers read the active protocol from replicated
-//! state on each proposal ([`RaftKv::active_protocol`]); an op newer than it is not proposed.
-//! Admission refuses a joiner whose protocol is below the active one, under the same leader-local
-//! lock the raise takes — so a node that can't decode the log either became a member before the
-//! raise (blocking it) or is refused after.
-//!
-//! The raise is one [`compare_and_swap`](boatramp_core::kv::KvStore::compare_and_swap) — an op
-//! every protocol decodes. Lowering is an operator action only ([`ProtocolGate::pin`], for a
-//! downgrade): it sets a ceiling the leader won't raise past.
-//!
-//! Which nodes must advertise: the mesh trust set (every node that can authenticate, including
-//! one admitted but not yet added as a learner), or — when no trust set is tracked (in-process
-//! clusters) — the latest Raft membership, joint configs and learners included.
+//! - **Advertise.** Every node records the highest wire protocol its binary supports
+//!   ([`raft::PROTOCOL`]) at [`raft::protocol_node_key`]; a joiner's is recorded by the very
+//!   `MeshAdmit` entry that trusts it.
+//! - **Raise (leader, then state machine).** The leader asks every node that must decode newer
+//!   entries — the trust set plus the latest Raft membership (voters, learners, both halves of a
+//!   joint config) — LIVE over the mesh which protocol it runs now ([`ProtocolProber`]; a node that
+//!   doesn't answer, e.g. one rolled back to v0.78, counts as `0`, so a stale advertisement can't
+//!   raise anything). Only if all answer at least the target does it propose a [`RaiseRequest`] — a
+//!   plain `Put` every binary decodes — and the APPLY of that request re-checks the members it names
+//!   plus the applied trust set against the applied advertisements, the ceiling and the current
+//!   protocol, and raises [`raft::PROTOCOL_ACTIVE_KEY`] only if all still hold. Deterministic, at
+//!   its place in the log: an admission applied before it counts.
+//! - **Admit.** A joiner below the active protocol is refused before the token is spent (a fast
+//!   pre-check) and again by the `MeshAdmit` apply (so a join racing a raise can't slip in).
+//! - **Append.** The leader refuses to append an op newer than its applied active protocol
+//!   ([`raft::gated_client_write`]); the proposer falls back to the older path.
+//! - **Lower.** Only an operator pin ([`ProtocolGate::pin`]) lowers it (a downgrade).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -28,9 +28,20 @@ use openraft::Raft;
 use serde::Serialize;
 
 use crate::raft::{
-    self, NodeId, PROTOCOL_ACTIVE_KEY, PROTOCOL_CEILING_KEY, ProtocolAdvert, RaftKv, TypeConfig,
-    is_leader, parse_protocol, protocol_node_key,
+    self, NodeId, PROTOCOL_ACTIVE_KEY, PROTOCOL_CEILING_KEY, PROTOCOL_RAISE_KEY, ProtocolAdvert,
+    RaftKv, RaiseRequest, TypeConfig, is_leader, parse_protocol, protocol_node_key,
 };
+
+/// Asks a node, live over the mesh, which cluster protocol its running binary supports. `None` =
+/// no answer (unreachable, or a binary that predates the question — it counts as `0`).
+#[async_trait::async_trait]
+pub trait ProtocolProber: Send + Sync {
+    /// The protocol `node`'s running binary supports, if it answers.
+    async fn probe(&self, node: NodeId) -> Option<u32>;
+}
+
+/// How long the leader waits for one node's live protocol answer.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How often the gate task re-checks this node's advertisement and (on the leader) the raise.
 pub const GATE_INTERVAL: Duration = Duration::from_secs(5);
@@ -49,6 +60,9 @@ pub struct ProtocolGate {
     supported: u32,
     version: String,
     boot_ts_ms: u64,
+    /// The live check the leader runs before proposing a raise. `None` (in-process clusters)
+    /// falls back to the recorded advertisements.
+    prober: Option<Arc<dyn ProtocolProber>>,
 }
 
 /// One node's row in [`ProtocolStatus`].
@@ -93,7 +107,15 @@ impl ProtocolGate {
             supported: raft::PROTOCOL,
             version: env!("CARGO_PKG_VERSION").to_string(),
             boot_ts_ms,
+            prober: None,
         }
+    }
+
+    /// Check each node live before a raise (see [`ProtocolProber`]).
+    #[must_use]
+    pub fn with_prober(mut self, prober: Arc<dyn ProtocolProber>) -> Self {
+        self.prober = Some(prober);
+        self
     }
 
     /// Simulate a binary supporting only `protocol` (`0` = a pre-protocol binary that advertises
@@ -144,10 +166,23 @@ impl ProtocolGate {
         Ok(())
     }
 
-    /// The nodes that must advertise before a raise: the mesh trust set, or the latest membership
-    /// (joint configs and learners included) when no trust set is tracked.
+    /// The latest Raft membership as this node sees it: voters and learners of every config (a
+    /// joint config's both halves included).
+    fn members(&self) -> BTreeSet<NodeId> {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow();
+        m.membership_config
+            .membership()
+            .nodes()
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The nodes that must support a protocol before it is raised: the mesh trust set (every node
+    /// that can authenticate, one admitted but not yet a learner included) plus the latest
+    /// membership.
     async fn required_nodes(&self) -> Result<BTreeSet<NodeId>, KvError> {
-        let trusted: BTreeSet<NodeId> = self
+        let mut nodes: BTreeSet<NodeId> = self
             .kv
             .list_prefix(crate::raft::TRUST_PREFIX)
             .await?
@@ -157,16 +192,36 @@ impl ProtocolGate {
                 rest.split('/').next()?.parse().ok()
             })
             .collect();
-        if !trusted.is_empty() {
-            return Ok(trusted);
+        nodes.extend(self.members());
+        Ok(nodes)
+    }
+
+    /// What each node supports right now: asked live when a prober is configured (this node
+    /// answers for itself), else its recorded advertisement.
+    async fn live_protocols(
+        &self,
+        nodes: &BTreeSet<NodeId>,
+        adverts: &BTreeMap<NodeId, Option<ProtocolAdvert>>,
+    ) -> BTreeMap<NodeId, u32> {
+        let mut out = BTreeMap::new();
+        for &node in nodes {
+            let protocol = if node == self.node_id {
+                self.supported
+            } else if let Some(prober) = &self.prober {
+                tokio::time::timeout(PROBE_TIMEOUT, prober.probe(node))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0)
+            } else {
+                adverts
+                    .get(&node)
+                    .and_then(Option::as_ref)
+                    .map_or(0, |a| a.protocol)
+            };
+            out.insert(node, protocol);
         }
-        let metrics = self.raft.metrics();
-        let m = metrics.borrow();
-        Ok(m.membership_config
-            .membership()
-            .nodes()
-            .map(|(id, _)| *id)
-            .collect())
+        out
     }
 
     async fn adverts(
@@ -206,9 +261,12 @@ impl ProtocolGate {
         lowest.min(ceiling.unwrap_or(u32::MAX)).min(self.supported)
     }
 
-    /// On the leader, raise the active protocol to the lowest advertisement (capped by the ceiling
-    /// and this binary) when that is higher than the current one. Never lowers it. Returns the
-    /// active protocol afterwards; a no-op off the leader.
+    /// On the leader, raise the active protocol to the lowest protocol every required node
+    /// supports — checked LIVE (a node that doesn't answer counts as `0`) and against the recorded
+    /// advertisements, capped by the ceiling and this binary — when that is above the current one.
+    /// The raise itself is a [`RaiseRequest`] whose apply re-checks the replicated state (see the
+    /// module docs). Never lowers it. Returns the active protocol afterwards; a no-op off the
+    /// leader.
     pub async fn ratchet(&self) -> Result<u32, KvError> {
         if !is_leader(&self.raft, self.node_id) {
             return Ok(self.kv.active_protocol().await);
@@ -216,23 +274,29 @@ impl ProtocolGate {
         let _guard = self.lock.lock().await;
         let nodes = self.required_nodes().await?;
         let adverts = self.adverts(&nodes).await?;
-        let target = self.target(&adverts, self.ceiling().await?);
-        let current_raw = self.kv.get(PROTOCOL_ACTIVE_KEY).await?;
-        let current = parse_protocol(current_raw.as_deref());
+        let recorded = self.target(&adverts, self.ceiling().await?);
+        let live = self
+            .live_protocols(&nodes, &adverts)
+            .await
+            .into_values()
+            .min()
+            .unwrap_or(0);
+        let target = recorded.min(live);
+        let current = self.kv.active_protocol().await;
         if target > current {
-            let raised = self
-                .kv
-                .compare_and_swap(
-                    PROTOCOL_ACTIVE_KEY,
-                    current_raw.as_deref(),
-                    target.to_string().into_bytes(),
-                )
-                .await?;
-            if raised {
-                tracing::info!(from = current, to = target, "cluster protocol raised");
+            let request = RaiseRequest {
+                target,
+                members: self.members().into_iter().collect(),
+            };
+            let raw = serde_json::to_vec(&request).map_err(|e| KvError::backend(e.to_string()))?;
+            self.kv.put(PROTOCOL_RAISE_KEY, raw).await?;
+            let now = self.kv.active_protocol().await;
+            if now > current {
+                tracing::info!(from = current, to = now, "cluster protocol raised");
             }
+            return Ok(now);
         }
-        Ok(self.kv.active_protocol().await)
+        Ok(current)
     }
 
     /// Set (`Some`) or clear (`None`) the operator ceiling. Setting it below the active protocol

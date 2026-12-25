@@ -177,6 +177,14 @@ impl boatramp_server::MeshControl for ClusterMeshControl {
             AdmitOutcome::Admitted => {}
             AdmitOutcome::Spent => return Ok(JoinOutcome::TokenSpent),
             AdmitOutcome::Revoked => return Ok(JoinOutcome::Revoked),
+            // `ClusterNode::admit` reports this as `BootstrapError::ProtocolTooOld` (above); kept
+            // for exhaustiveness.
+            AdmitOutcome::ProtocolTooOld => {
+                return Ok(JoinOutcome::ProtocolTooOld(
+                    "the joining node's binary is older than the cluster's protocol; upgrade it"
+                        .to_string(),
+                ));
+            }
         }
 
         // (5) Vouch for the current members with root-signed assertions so the

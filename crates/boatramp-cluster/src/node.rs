@@ -35,7 +35,7 @@ use crate::raft::{
 
 #[cfg(feature = "overlay")]
 use crate::overlay::{
-    OverlayForwarder, OverlayMesh, OverlayNetworkFactory, OverlayStreamBus, serve_mesh,
+    OverlayForwarder, OverlayMesh, OverlayNetworkFactory, OverlayStreamBus, serve_mesh_gated,
 };
 
 /// Mirrors committed `mesh/trust/*` writes into this node's live [`TrustSet`], so
@@ -367,7 +367,6 @@ impl ClusterNode {
         joiner_protocol: u32,
     ) -> Result<crate::raft::AdmitOutcome, BootstrapError> {
         use crate::raft::AdmitOutcome;
-        use boatramp_core::kv::KvStore;
         // The joining node is identified by its own key: its Raft id is derived from
         // the mesh public key (dynamic-join self-identity), not assigned by config.
         let Ok(spki) = crate::mesh::parse_public_key(pubkey_hex) else {
@@ -392,9 +391,21 @@ impl ClusterNode {
                 // Replicated + persisted so every node (and a restart) learns where
                 // to dial the joiner; the `MeshAddrObserver` mirrors it live.
                 addr: advertise_addr.map(str::to_string),
+                // Re-checked at apply time against the active protocol, and recorded as the
+                // joiner's advertisement in the same entry.
+                protocol: joiner_protocol,
             })
             .await?;
         let outcome = match resp {
+            // Refused at apply time (a protocol raise landed first): same answer as the pre-check.
+            WriteResponse::Admitted(crate::raft::AdmitOutcome::ProtocolTooOld) => {
+                let required = self.kv.active_protocol().await.max(joiner_protocol + 1);
+                return Err(BootstrapError::ProtocolTooOld {
+                    joiner: joiner_protocol,
+                    required,
+                    min_version: crate::raft::protocol_min_version(required),
+                });
+            }
             WriteResponse::Admitted(o) => o,
             // A MeshAdmit only ever yields Admitted(_); treat anything else as a
             // refusal rather than silently trusting.
@@ -406,20 +417,6 @@ impl ClusterNode {
             // covers followers + restart). Advisory — mesh TLS re-auths by key.
             if let Some(addr) = advertise_addr {
                 self.peers.insert(node, addr.to_string());
-            }
-            // Record the joiner's protocol before it can receive entries (the joiner rewrites it
-            // with its version once it runs); a pre-gate joiner has none — absent reads as 0.
-            if joiner_protocol > 0 {
-                let advert = crate::raft::ProtocolAdvert {
-                    protocol: joiner_protocol,
-                    version: String::new(),
-                    boot_ts_ms: 0,
-                };
-                let raw = serde_json::to_vec(&advert)
-                    .map_err(|e| boatramp_core::kv::KvError::backend(e.to_string()))?;
-                self.kv
-                    .put(&crate::raft::protocol_node_key(node), raw)
-                    .await?;
             }
             if self.is_leader() && !self.is_member(node) {
                 self.raft
@@ -568,6 +565,16 @@ impl ClusterNode {
                 Ok(()) | Err(MembershipError::LastVoter) => {}
                 Err(err) => return Err(err.into()),
             }
+        }
+        // And a revoked learner from the membership: it can't connect any more, and a member the
+        // protocol gate can't reach would hold the cluster protocol down forever.
+        if self.is_leader() && self.is_member(node) && !self.is_voter(node) {
+            self.raft
+                .change_membership(
+                    openraft::ChangeMembers::RemoveNodes([node].into_iter().collect()),
+                    false,
+                )
+                .await?;
         }
         Ok(())
     }
@@ -718,6 +725,17 @@ pub struct MemberInfo {
     pub leader: bool,
 }
 
+/// What the transport-specific half of [`build_node`] wires: the Raft handle, the leader
+/// forwarder, the stream bus, the mesh router to serve (empty for the overlay), and the live
+/// protocol prober.
+type TransportParts = (
+    Raft<TypeConfig>,
+    Arc<dyn Forwarder>,
+    Arc<dyn StreamBus>,
+    axum::Router,
+    Arc<dyn crate::protocol::ProtocolProber>,
+);
+
 /// Assemble a cluster node from `params`: durable stores, consensus + HTTP mesh,
 /// and the [`RaftKv`] / [`RaftMessaging`] serving facades.
 pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapError> {
@@ -796,6 +814,12 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
         .with_observer(Arc::new(MeshAddrObserver {
             peers: peers.clone(),
         }));
+    // The leader-side protocol gate's view of the active protocol, kept current by its observer
+    // and seeded from durable state (a restart).
+    let protocol_view = crate::raft::ProtocolView::default();
+    sm = sm.with_observer(Arc::new(crate::raft::ProtocolObserver(
+        protocol_view.clone(),
+    )));
     // Caller-supplied observers (e.g. daemon-config reload on `daemon/*`) fire on
     // every apply/snapshot alongside the mesh-trust one.
     for observer in extra_observers {
@@ -803,6 +827,9 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
     }
     // Durable state is authoritative on restart: if a trust set was persisted,
     // hydrate the live set from it (config was only the genesis seed).
+    protocol_view.set(crate::raft::parse_protocol(
+        sm.get(crate::raft::PROTOCOL_ACTIVE_KEY).await.as_deref(),
+    ));
     let durable_keys = sm.list_prefix(crate::mesh::TRUST_PREFIX).await;
     let durable_trust = crate::mesh::trust_from_keys(durable_keys.iter().map(String::as_str));
     if !durable_trust.is_empty() {
@@ -843,12 +870,7 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
     // take trait objects), so only this block differs between HTTP and overlay QUIC (IU-9). The
     // HTTP transport returns a router the caller serves; the overlay transport builds its QUIC
     // endpoint, serves the mesh itself, and returns an empty router.
-    let (raft, forward, bus, router): (
-        Raft<TypeConfig>,
-        Arc<dyn Forwarder>,
-        Arc<dyn StreamBus>,
-        axum::Router,
-    ) = match transport {
+    let (raft, forward, bus, router, prober): TransportParts = match transport {
         MeshTransport::Http => {
             let raft = Raft::new(
                 node_id,
@@ -862,7 +884,8 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
             // leader admits its forwards.
             let forward: Arc<dyn Forwarder> = Arc::new(
                 HttpForwarder::new(raft.clone(), peers.clone(), mesh_clients.clone())
-                    .with_capability(cluster_write_capability),
+                    .with_capability(cluster_write_capability)
+                    .with_protocol_view(protocol_view.clone()),
             );
             let bus: Arc<dyn StreamBus> = Arc::new(HttpStreamBus::new(
                 node_id,
@@ -871,8 +894,13 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
                 mesh_clients.clone(),
             ));
             // The node's mesh router: consensus RPCs + client-write + stream relay.
-            let router = raft_router(raft.clone()).merge(stream_router(hubs.clone()));
-            (raft, forward, bus, router)
+            let router = raft_router(raft.clone())
+                .layer(axum::Extension(protocol_view.clone()))
+                .merge(stream_router(hubs.clone()));
+            let prober: Arc<dyn crate::protocol::ProtocolProber> = Arc::new(
+                crate::http::HttpProtocolProber::new(peers.clone(), mesh_clients.clone()),
+            );
+            (raft, forward, bus, router, prober)
         }
         #[cfg(feature = "overlay")]
         MeshTransport::Overlay { bind, write_authz } => {
@@ -895,7 +923,11 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
             .await?;
             let forward: Arc<dyn Forwarder> = Arc::new(
                 OverlayForwarder::new(raft.clone(), overlay_mesh.clone(), peers.clone())
-                    .with_capability(cluster_write_capability),
+                    .with_capability(cluster_write_capability)
+                    .with_protocol_view(protocol_view.clone()),
+            );
+            let prober: Arc<dyn crate::protocol::ProtocolProber> = Arc::new(
+                crate::overlay::OverlayProtocolProber::new(overlay_mesh.clone()),
             );
             let bus: Arc<dyn StreamBus> = Arc::new(OverlayStreamBus::new(
                 node_id,
@@ -905,8 +937,14 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
             ));
             // Serve the mesh ourselves over the QUIC endpoint; the caller must not serve the
             // (empty) router — the overlay has no axum surface.
-            serve_mesh(endpoint, raft.clone(), hubs.clone(), write_authz);
-            (raft, forward, bus, axum::Router::new())
+            serve_mesh_gated(
+                endpoint,
+                raft.clone(),
+                hubs.clone(),
+                write_authz,
+                Some(protocol_view.clone()),
+            );
+            (raft, forward, bus, axum::Router::new(), prober)
         }
     };
 
@@ -914,7 +952,8 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
     let kv = Arc::new(RaftKv::new(forward.clone(), Arc::new(sm.clone())));
     // The cluster protocol gate: advertise this binary's protocol and, on the leader, raise the
     // active one once every node supports it. Runs until the Raft handle shuts down.
-    let protocol = crate::protocol::ProtocolGate::new(node_id, raft.clone(), kv.clone());
+    let protocol =
+        crate::protocol::ProtocolGate::new(node_id, raft.clone(), kv.clone()).with_prober(prober);
     protocol.clone().spawn();
 
     // Messaging coordinator over the shared fan-out bus + hubs.
@@ -1607,6 +1646,41 @@ mod tests {
             assert_eq!(report.undecodable_entries, 0);
         }
 
+        // Leader-side gate: a proposer that skips its own check (here: a raw `Txn` proposal, from a
+        // follower and from the leader itself) is refused before anything is appended — the write
+        // doesn't apply and every log stays decodable.
+        let follower = (1..=3u64).find(|id| *id != leader).unwrap();
+        for id in [follower, leader] {
+            let resp = nodes[&id]
+                .kv
+                .propose_with_response(crate::raft::WriteOp::Txn {
+                    guards: Vec::new(),
+                    ops: vec![crate::raft::TxnOp::Put {
+                        key: format!("bypass/{id}"),
+                        value: b"1".to_vec(),
+                    }],
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                resp,
+                crate::raft::WriteResponse::ProtocolRefused {
+                    required: 1,
+                    active: 0
+                },
+                "node {id}: a Txn after the pin is refused before it is appended"
+            );
+            assert_eq!(
+                kv.get_fresh(&format!("bypass/{id}")).await.unwrap(),
+                None,
+                "node {id}: the refused Txn never applied"
+            );
+        }
+        for id in 1..=3u64 {
+            let report = nodes[&id].compact_for_downgrade().await.unwrap();
+            assert!(report.ready, "node {id} after refused raw Txns: {report:?}");
+        }
+
         // Writers stopped emitting Txn: a conditional write now leaves every log decodable.
         assert!(
             kv.write_batch_if(
@@ -2129,11 +2203,12 @@ mod tests {
 
         nodes[&leader].revoke(target).await.unwrap();
 
-        // The revoked key is gone from every node's live trust set. Poll every node to
-        // convergence: the trust delete is a replicated `daemon/*` write whose apply to the
-        // followers lags its commit, and under heavy CI load a 5s budget occasionally fell short
-        // (the v0.72.0/v0.73.0 flake here) — doubled to 10s.
-        for id in 1..=3u64 {
+        // The revoked key is gone from every SURVIVOR's live trust set. Poll each to convergence:
+        // the trust delete is a replicated write whose apply to the followers lags its commit.
+        // The revoked node itself is not checked: once the survivors drop its key they refuse its
+        // mesh connections, so whether the delete reaches it first is a race — and its own view
+        // is irrelevant (it can no longer speak to anyone). Asserting it was the nightly flake.
+        for id in (1..=3u64).filter(|id| *id != target) {
             let trust = &trusts[&id];
             let mut ok = false;
             // Widened 0..200 (10s) → 0..600 (30s): the shared lean lane is more contended than the
