@@ -31,8 +31,11 @@ All client codegen is driven by `just codegen`, which runs inside the Nix dev sh
 toolchain is flake-pinned and the committed output is byte-reproducible (regenerate twice ⇒
 identical bytes):
 
-- **Rust** — `protoc` + `prost-build` (`tools/connect-codegen`) emit the `prost` message types plus
-  a typed client per service, vendored under `examples/connect-clients/src/generated/`.
+- **Rust** — `tools/connect-codegen`, a thin driver over the published
+  [`boatramp-sdk-build`](./author-with-the-sdk.md#serve-connect-rpcs) crate (pure Rust, no
+  `protoc`), emits the `prost` message types plus a typed client per service, vendored under
+  `examples/connect-clients/src/generated/`. In your own crate, call the same builder from
+  `build.rs` with `.services(false).clients(true)` to generate clients instead of vendoring them.
 - **Web / TypeScript** — [`buf`](https://buf.build) + the exact-pinned `@bufbuild/protoc-gen-es`
   emit a [connect-es](https://connectrpc.com/docs/web/) client, vendored under
   `clients/ts/generated/`.

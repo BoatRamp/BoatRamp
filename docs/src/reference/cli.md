@@ -157,7 +157,7 @@ Nickel-generated config on a non-`.json` path). See
 | --- | --- | --- |
 | `--tls <off\|custom\|acme\|acme-dns\|rpk>` | `off` | TLS mode (HTTPS needs the `tls` feature). `rpk` = a pinned raw-public-key control channel; see [Reach the control plane on day zero](../how-to/bootstrap-tls.md). |
 | `--tls-cert <path>` / `--tls-key <path>` | — | Certificate + key for `--tls custom`. |
-| `--acme-domain <domain>` | — | Domain to issue for (repeatable). |
+| `--acme-domain <domain>` | — | Domain to issue for (repeatable; `BOATRAMP_ACME_DOMAINS` takes a comma-separated list). Required for `--tls acme`. Optional for `--tls acme-dns` when `[serve.on_demand_tls]` is enabled or `[serve.cert_sources]` is set; with none of the three, `serve` refuses to start. |
 | `--acme-directory <url>` | Let's Encrypt production | ACME directory URL. |
 | `--acme-contact <email>` | — | ACME account contact. |
 | `--acme-ca-cert <path>` | — | Extra CA root (for a private ACME CA). |
@@ -237,10 +237,14 @@ and imperative (CLI/API) management coexist. See
 | `--format <ron\|json>` | auto | Manifest format. Auto-detected from the extension (`.json` ⇒ JSON, else RON); set explicitly when piping Nickel/JSON to a non-`.json` path. See [Author configs in RON or JSON](../how-to/config-formats.md). |
 | `--server <url>` | — | Server base URL (overrides `[publish].server`; env `BOATRAMP_SERVER`). |
 | `--dry-run` | — | Print the plan (what would be built/deployed/activated) and mutate nothing. |
-| `--build` | — | Run each site's configured build command before publishing it. |
+| `--build` | — | For a site without its own `build`, run the project's configured build command (in the working directory) before publishing it. A site's own `build` always runs, in the manifest file's directory. A site that publishes no content builds nothing. |
 
 The target project is the manifest's `project:` field, else the global
 `--project` / `default`.
+
+A site's `path` (or `build.output`) resolves against the manifest file's directory; there is no
+implicit `.`, so a site with neither publishes no deployment and `apply` only writes its
+`config`. The token needs read as well as write on each site whose `config` it applies.
 
 ## `boatramp migrate`
 
@@ -467,11 +471,11 @@ sub-actions also read `--site`.
 | `invoke <name> [--data <body>\|--data-file <path>] [--content-type <ct>] [--async] [--idempotency-key <k>] [--version <v>]` | Invoke a function; reads the body from `--data`/`--data-file`/stdin and prints the response. `--async` enqueues and prints an invocation id. |
 | `invocation <name> <id>` | Show a durable (async) invocation's status/result by id. |
 | `usage <name>` | Show a function's usage aggregate (invocations, duration, bytes). |
-| `trigger add\|ls\|rm` | Manage a function's scheduled/event triggers: `add` takes exactly one of `--cron` / `--queue` / `--blob`. |
+| `trigger add\|ls\|rm` | Manage a function's scheduled/event triggers: `add` takes exactly one of `--cron` / `--queue` / `--blob`. Ids starting with `decl-` belong to the triggers a deploy registers from the component's declarations: `ls` shows them, `add` and `rm` refuse them. |
 | `init <name> [--lang rust\|js\|python] [--dir <path>] [--sdk-path <checkout>]` | Scaffold a new function project from a language template (Rust / TypeScript: a handler-SDK project at this CLI's version, or a checkout's SDK with `--sdk-path`). |
-| `build [--dir <dir>]` | Build a function project to a component: checks every declared SDK handler is registered, stamps the derived `requires`, and prints the `.wasm` path and the `imports` grants it needs. |
-| `routes [<component>] [--dir <dir>]` | List the handlers a built component registers (routes, entry points, completeness), its derived `requires` and the `imports` to grant. |
-| `test --component <wasm> [--path <p>] [--method <m>] [--body <b>] [--content-type <ct>] [--expect-status <n>] [--expect-body <substr>]` | Run a component locally against one request and assert on the response. |
+| `build [--dir <dir>]` | Build a function project to a component: checks every declared SDK handler is registered, stamps the derived `requires`, and prints the `.wasm` path, the `imports` grants it needs, and its declared triggers with the `--grant-trigger` arguments a deploy needs. |
+| `routes [<component>] [--dir <dir>] [--function <name>]` | List the handlers a built component registers (routes, entry points, completeness), its derived `requires`, the `imports` to grant and its declared triggers. `--function` compares the declared triggers with what the deployed function of that name has registered. |
+| `test --component <wasm> [--path <p>] [--method <m>] [--data <b>] [--content-type <ct>] [--expect-status <n>] [--expect-body <substr>]` | Run a component locally against one request and assert on the response. |
 | `dev --component <wasm> [--port <n>]` | Serve a component locally on an HTTP port (the local dev harness). |
 
 ## `boatramp workflow`
@@ -604,12 +608,16 @@ Operate a self-hosted cluster's dynamic-join membership. See
 | Sub-action | Description |
 | --- | --- |
 | `add --root-pubkey <k> [--seed <addr>] [--ttl-secs <n>] [--print-token-only]` | Print a one-paste **join ticket** (single-use token + seed + root anchor) for a new node. |
-| `status [--full]` | Show membership address-primary (ADDRESS/ROLE/NODE/STATE); `--full` shows whole node ids. |
+| `status [--full]` | Show membership address-primary (ADDRESS/ROLE/NODE/STATE); `--full` shows whole node ids. Below the table: the [wire protocol](../how-to/deploy-cluster.md#the-cluster-wire-protocol) line (`protocol: active 1 (this node supports 1)`, plus `pinned at <n>` while pinned) and, while a raise is pending, the nodes holding it back (omitted against a node older than 0.79). |
 | `promote <address\|node>` | Promote a caught-up learner to a voter (build a quorum on bare metal). Target the leader. |
 | `remove <address\|node>` | Remove a node (subsumes `revoke`): revoke trust cluster-wide + drop from the quorum. Target the leader. |
 | `join-token [--ttl-secs <n>]` | Mint a raw single-use bearer join token (low-level; prefer `add`). |
 | `rotate-key` | Rotate the `--server` node's own mesh key, make-before-break (node-local). |
 | `revoke <node>` | Revoke a node by raw node id (low-level; prefer `remove`). |
+| `protocol show` | Show the active wire protocol, the pinned ceiling (if any), what this node supports, and the nodes holding a raise back (`GET /api/cluster/protocol`). |
+| `protocol pin <ceiling>` | Pin a protocol ceiling: the active protocol drops to it now and is never raised above it. `pin 0` is the first step of a downgrade to 0.78. Target the leader. |
+| `protocol unpin` | Clear the ceiling; the leader raises the protocol again once every node supports it. |
+| `protocol compact` | Downgrade drain on the `--server` node: snapshot its state, purge its Raft log, and report `ready` once nothing a 0.78 binary can't read remains. Run against every node after `pin 0`, repeating until each reports `ready`. See [Downgrading after the protocol was raised](../how-to/deploy-cluster.md#downgrading-after-the-protocol-was-raised). |
 
 ## `boatramp overlay`
 

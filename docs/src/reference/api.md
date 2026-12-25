@@ -198,7 +198,7 @@ counterparts are identical but scoped to `:project`.
 | `GET` | `/api/sites/:site/deployments/:id` | Get one deployment. |
 | `POST` | `/api/sites/:site/deployments/:id/activate` | Make a deployment the live one. |
 | `GET` | `/api/sites/:site/current` | The currently active deployment. |
-| `GET`/`PUT` | `/api/sites/:site/config` | Read / replace the [site config](./siteconfig.md). The `GET` returns an `ETag`; a `PUT` with `If-Match: <that ETag>` lands only if the config is unchanged since (`412 Precondition Failed` otherwise: re-read and retry), checked atomically across control-plane nodes. A `PUT` without `If-Match` is unconditional. If concurrent writes keep landing first, it returns `409 Conflict`: retry the request. `409` is also the answer when a host in the config belongs to another site. Every site-config write is one atomic step, including on a cluster once its [wire protocol](../how-to/deploy-cluster.md#the-cluster-wire-protocol) is `1`. A site that is deleted and re-created never reissues an old `ETag`. `If-Match` can't be combined with `?replace_contexts=true`. |
+| `GET`/`PUT` | `/api/sites/:site/config` | Read / replace the [site config](./siteconfig.md). The `GET` returns an `ETag`; a `PUT` with `If-Match: <that ETag>` lands only if the config is unchanged since (`412 Precondition Failed` otherwise: re-read and retry). A `PUT` without `If-Match` is unconditional. If concurrent writes keep landing first, it returns `409 Conflict`: retry the request. `409` is also the answer when a host in the config belongs to another site. Every site-config write is one atomic step, including on a cluster once its [wire protocol](../how-to/deploy-cluster.md#the-cluster-wire-protocol) is `1` (best-effort, not atomic, while a rolling upgrade from 0.78 is in progress). A site that is deleted and re-created never reissues an old `ETag`. `If-Match` can't be combined with `?replace_contexts=true`. |
 | `PUT`/`DELETE` | `/api/sites/:site/aliases/:name` | Manage named aliases. |
 | `GET` | `/api/sites/:site/aliases` | List aliases. |
 
@@ -352,7 +352,7 @@ single JSON report (not NDJSON — a reconcile is a bounded one-pass operation):
 | `GET`/`POST`/`DELETE` | `/api/sites/:site/domains/:host/verification` | Manage a domain-ownership challenge. |
 | `POST` | `/api/sites/:site/domains/:host/verification/check` | Check the challenge. |
 | `GET` | `/api/sites/:site/domain-verifications` | List pending verifications. |
-| `GET` | `/api/sites/:site/domain-ondemand` | Per DNS-verified zone of the site: names the on-demand TLS engine issued certificates for, against the node's `max_names_per_zone` cap (`cap` is `null` when on-demand TLS is not configured). |
+| `GET` | `/api/sites/:site/domain-ondemand` | Per DNS-verified zone of the site, a `{zone, issued, cap}` object: how many names the on-demand TLS engine issued certificates for under the zone, against the node's `max_names_per_zone` cap (`cap` is `null` when on-demand TLS is not configured, `0` when the cap is off). |
 
 ## Tokens
 
@@ -369,7 +369,7 @@ single JSON report (not NDJSON — a reconcile is a bounded one-pass operation):
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/api/cluster/join-token` | Mint a single-use bearer mesh join token (admin). |
-| `POST` | `/api/cluster/join` | Admit a joining node (gated by the join token in the body + a possession proof, not admin RBAC). |
+| `POST` | `/api/cluster/join` | Admit a joining node (gated by the join token in the body + a possession proof, not admin RBAC). A joiner whose binary supports less than the active [wire protocol](../how-to/deploy-cluster.md#the-cluster-wire-protocol) is refused with `409`, and its token is not spent. |
 | `GET` | `/api/cluster/members` | List the Raft membership (node, voter, caught-up, leader, address). |
 | `GET` | `/api/cluster/protocol` | The cluster wire protocol: `active`, `ceiling`, `supported` (this binary), `target`, each node's advertisement (`nodes[].advert` = `{protocol, version, boot_ts_ms}`), and the `blocking` node ids. |
 | `POST` | `/api/cluster/protocol` | Pin (`{"ceiling": 0}`) or clear (`{"ceiling": null}`) the protocol ceiling (the first step of a downgrade); returns the status. |
@@ -377,6 +377,9 @@ single JSON report (not NDJSON — a reconcile is a bounded one-pass operation):
 | `POST` | `/api/cluster/promote` | Promote a caught-up learner to a voter (leader-only). |
 | `POST` | `/api/cluster/rotate-key` | Rotate this node's mesh key (make-before-break). |
 | `POST` | `/api/cluster/revoke` | Revoke a node from the mesh (durable tombstone + drop from quorum). |
+
+Every route here except `/api/cluster/join` needs `system` · `admin`. On a node that is not a
+cluster node, the `protocol` routes answer `501`.
 
 See [Deploy a self-hosted cluster](../how-to/deploy-cluster.md) and
 [Run on Kubernetes](../how-to/kubernetes.md).
@@ -581,12 +584,12 @@ Top-level (`default`-project) function and workflow endpoints; the
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/functions` | List functions. |
-| `PUT`/`DELETE` | `/api/functions/:name` | Manage one function — `PUT` deploys/replaces the current version. |
+| `PUT`/`DELETE` | `/api/functions/:name` | Manage one function — `PUT` deploys/replaces the current version (its `config.trigger_grants` grants the component's declared triggers; a declared trigger it does not grant refuses the deploy). `DELETE` first unregisters every trigger and, if one cannot be unregistered, removes nothing and answers `502`. |
 | `POST` | `/api/functions/:name/rollback` | Roll back to a prior version. |
 | `PUT` | `/api/functions/:name/aliases/:label` | Manage a version alias. |
 | `POST` | `/api/functions/:name/invoke` | Invoke synchronously / async / scheduled. |
 | `GET` | `/api/functions/:name/invocations/:id` | Get an async invocation record. |
-| `GET`/`PUT`/`DELETE` | `/api/functions/:name/triggers[/:id]` | Manage event triggers (webhook/queue/cron/blob) — create/update via `PUT` on `/:id`. |
+| `GET`/`PUT`/`DELETE` | `/api/functions/:name/triggers[/:id]` | Manage event triggers (webhook/queue/cron/blob) — create/update via `PUT` on `/:id`. The `decl-` id prefix is reserved for the triggers a deploy registers from the component's declarations: a `PUT` or `DELETE` of such an id is refused with `400` (deploy a version that no longer declares a trigger to remove it). The `GET` lists them alongside operator triggers. |
 | `GET` | `/api/functions/:name/usage` | Metering / quota counters. |
 | `GET`/`PUT`/`DELETE` | `/api/workflows/:name` | Manage a declarative workflow. |
 | `POST` | `/api/workflows/:name/runs` | Start a workflow run. |
@@ -619,7 +622,7 @@ scopes to another project.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/compute` | List compute workloads. |
-| `GET`/`PUT`/`DELETE` | `/api/compute/:name` | Manage one workload. `DELETE` on a workload backing a managed-SQL dependency another workload still declares **drains** it first (marks its replicas unhealthy so the serve-time gate shields new requests with a retryable `503`, then waits a short grace window for in-flight work) before removing it (PLAN-managed-dependency-readiness WS5); the response body names the drained binding(s) (`{ "drained_dependents": [...] }`) when any were drained, else `204`. |
+| `GET`/`PUT`/`DELETE` | `/api/compute/:name` | Manage one workload. A `PUT` of a new workload whose replica ids would equal another workload's (or, outside `default`, start with the reserved `bramp-db-`) is refused `409` (see [Known constraints](../how-to/compute.md#known-constraints)). `DELETE` on a workload backing a managed-SQL dependency another workload still declares **drains** it first (marks its replicas unhealthy so the serve-time gate shields new requests with a retryable `503`, then waits a short grace window for in-flight work) before removing it (PLAN-managed-dependency-readiness WS5); the response body names the drained binding(s) (`{ "drained_dependents": [...] }`) when any were drained, else `204`. |
 | `POST` | `/api/compute/:name/exec` | Run a command inside a running replica (docker-exec style; posture-gated by `allow_compute_exec`). Since 0.3.9. |
 | `POST` | `/api/compute/dev-bind-blob` | Mint a blob-shim `BOATRAMP_BLOB_URL` + token for a non-managed local process (dev/CI). System·Admin; posture-gated by `allow_dev_blob_bind`. |
 | `POST` | `/api/compute/dev-bind-messaging` | Mint a messaging-shim `BOATRAMP_MESSAGING_URL` + token (publish AND consume) for a non-managed local process (dev/CI). System·Admin; posture-gated by `allow_dev_messaging_bind`. |

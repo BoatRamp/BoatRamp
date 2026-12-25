@@ -37,8 +37,8 @@ built target/wasm32-wasip2/release/greeter.wasm
   deploy: boatramp function deploy <name> --component target/wasm32-wasip2/release/greeter.wasm
 ```
 
-The template has two routes — `/` (a greeting) and `GET /hello/:name` (a JSON greeting) — plus
-an off-host test of them. `function build` detects the language from the project files, compiles
+The template has two routes — `/` (a greeting) and `GET /hello/:name` (a JSON greeting); the Rust
+template also has an off-host test of them. `function build` detects the language from the project files, compiles
 the component, checks that every declared handler made it into the build, and prints what the
 component needs:
 
@@ -320,7 +320,8 @@ The deploy keeps the function's registered triggers equal to the
 active version's declarations: a version that drops one unregisters it, a
 **rollback** re-applies the target version's set (refused when the current config
 does not grant it), and `function rm` unregisters everything. These deploy-managed
-triggers carry a `decl-` id: `function trigger add`/`rm` cannot touch them.
+triggers carry a `decl-` id, a prefix reserved for them: `function trigger add`/`rm` (and
+the `/api/functions/<name>/triggers/<id>` API) refuse any id that starts with `decl-` (`400`).
 `boatramp function routes --function events` compares a built component's
 declarations with what the deployed function has registered.
 
@@ -408,7 +409,9 @@ the `HMAC-SHA256(body, secret)` hex (a leading `sha256=` is accepted). boatramp
 verifies the signature **constant-time, before the function runs**. A missing or wrong
 signature, AND a secret that is unset or not permitted, all answer the same
 `401 invalid webhook signature` — the response never tells a caller whether a secret exists.
-The secret never lands in the stored config.
+A secret that resolves to an empty value counts as unset (an empty HMAC key would make every
+signature forgeable): deliveries get the same `401`, and a deploy whose secret already resolves to
+empty is refused (`400`). The secret never lands in the stored config.
 
 **Replay protection (opt-in).** Add `--webhook-timestamp-tolerance-secs <N>` (the webhook's
 `timestamp_tolerance_secs`). The sender then adds an `X-Boatramp-Timestamp` header (Unix
@@ -443,6 +446,10 @@ message-queue-connected system through one hardened door. See
 $ boatramp function rm greeter
 removed greeter
 ```
+
+Removal first unregisters every trigger the function has, retracting any cloud notification
+pipeline a blob trigger provisioned. If one cannot be unregistered, nothing is removed and the
+command fails (`502`): retry it.
 
 Content-addressed component blobs are shared, so removal leaves them for
 [`prune`](./prune-scrub.md).

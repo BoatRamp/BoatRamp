@@ -329,13 +329,18 @@ connection tracking, which also reassembles fragmented packets before the rules 
 Towards the host itself, a guest may reach only the services meant for it: the internal
 DNS (and ping) on the bridge gateway, the configured binding-shim ports, and the node's
 public edge ports. Any other port on any of the host's addresses is dropped (replies to
-connections the host opened are unaffected). The table is rebuilt
+connections the host opened are unaffected); a second table, `inet boatramp_iso_host`, holds
+these host rules. The table is rebuilt
 from control-plane state on every reconcile tick, so it survives a node restart and drops
 removed workloads; a guest is added to it before its port joins the bridge, and a launch
 whose rules cannot be installed is refused. Every tick also checks that the tables are still
 installed and complete (a firewall reload, `nft flush ruleset` or `nft flush table` removes
 or empties them) and re-applies them. If the table fails to apply three times in a row,
-every export/import grant is dropped (fail closed) and the node logs an alert. The
+every export/import grant is dropped (fail closed) and the node logs an alert. The reply
+rules need bridge connection tracking (the `nf_conntrack_bridge` kernel module), which the
+node checks once at startup: without it the export/import grants are left out entirely (fail
+closed, so project export/import cannot reach its database), an error is logged and the
+`boatramp_isolation_bridge_conntrack_missing` gauge is `1`. The
 `boatramp_isolation_*` metrics count these events. A released guest address's connection-tracking entries are
 flushed (`conntrack` from conntrack-tools; on NixOS `compute = true` puts it on the path).
 
@@ -1139,7 +1144,9 @@ role** minted at launch and dropped at stop. It logs in as itself but operates A
 stable per-tenant owner role, so the app can run its own schema changes with the runtime
 DSN and every object it creates is owned by that owner (dropping the replica's role never
 orphans anything). The workload contract is unchanged — it still just reads a DSN from its
-env — but the password is short-lived and scoped to that one replica.
+env — but the password is short-lived and scoped to that one replica. (In this release a container
+outside `default` cannot reach a `shared` server at all — see above — so for containers this
+applies once the planned relay ships.)
 
 Under the default `serve_as: non-owner`, the runtime DSN is the tenant's static
 **non-owner** role: it reads and writes data (row-level security binds it) but cannot
@@ -1363,12 +1370,11 @@ Things to know:
   [Attach a custom domain](./custom-domain.md)). The attached host then gets a
   certificate the way your node issues them (see
   [Get an automatic certificate](./acme-cert.md)).
-- **Expect a short `502` window after every (re)start.** There is no HTTP readiness
-  check yet, so the gateway can route to a new replica before the app inside answers
-  HTTP; requests in that window get `502 Bad Gateway` (about 50 s was observed for an app
-  with a slow boot). Passive health plus a retry, as above, keeps most requests off a
-  replica that is still booting; a client that retries idempotent requests rides out the
-  rest.
+- **A (re)start does not open a `502` window.** A new replica gets traffic only once its
+  port accepts connections, and requests that arrive while it starts are held rather than
+  answered `502`. If the app binds its port before it can serve HTTP, add a readiness probe
+  (`readiness: (http: "/healthz")`) so traffic waits for a real answer; see
+  [Expose an HTTP port](#expose-an-http-port-readiness).
 
 ## Known constraints
 
@@ -1382,7 +1388,8 @@ Things to know:
   new workload whose ids would equal an existing one's — project `acme-prod` workload `web`
   next to project `acme` workload `prod-web`, or project `pg` workload `shared` next to the
   `default` workload `pg-shared` — is refused (also on import and sync); pick another name.
-  Names whose ids would start with `bramp-db-` are reserved for managed-database servers.
+  Outside the `default` project, names whose ids would start with `bramp-db-` are reserved
+  for managed-database servers.
   Workloads an older release let collide are named in the node's error log every reconcile
   tick until one is renamed. Long ids, and interface names, are shortened with a SHA-256
   digest; containers an older release started keep their old names until relaunched.

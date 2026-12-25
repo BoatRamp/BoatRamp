@@ -99,6 +99,12 @@ of identity: the **application's own end users**. These never mix:
 
 boatramp only gives the application bearer *structured meaning* where you ask it to:
 
+- A handler route that declares
+  [`verify_caller`](../how-to/visitor-access.md#verify-the-caller-of-a-handler-verify_caller)
+  has the host verify the bearer against **your** IdP before the guest runs, and hands the
+  guest the verified claims plus the host's issuer-trust verdict (`single` / `multi`). The
+  SDKs' `authorize` checks read both; a bare `role(x)` is honoured only under single-issuer
+  trust.
 - The GraphQL [data connector](../how-to/graphql.md#multi-tenant-saas-isolate-by-a-claim-from-your-own-app-token)
   can verify the bearer against **your** IdP (`claims_from_token`: issuer + JWKS,
   signature/`iss`/`exp` with the algorithm pinned to the key) and bind a claim from

@@ -22,6 +22,11 @@ stamps the host features it requires, and prints the `imports` grants its route 
 (step 1); `boatramp function routes <component>` prints its routes. Any other toolchain that
 produces a `wasi:http` component works too.
 
+Activation refuses a component whose stamped `requires` names a feature the host lacks, and a
+component that declares triggers (`triggers = [...]` on an SDK handler): a site route's
+triggers are its site config, so build it without `triggers`, or deploy it as a
+[top-level function](./functions.md#declared-triggers-deploy-granted).
+
 ## Before you start
 
 - A component built to the `wasm32-wasip2` target that exports

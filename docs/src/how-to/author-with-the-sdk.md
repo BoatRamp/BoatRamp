@@ -17,9 +17,11 @@ each capability module beside it. For the raw interfaces underneath them, see
 
 ## Set up a project
 
-A handler is a `cdylib` crate built for `wasm32-wasip2` that depends on the SDK.
-Use the SDK release that matches your boatramp version (they are versioned
-together):
+The quickest start is `boatramp function init <name>` (`--lang js` for TypeScript), which
+scaffolds an SDK project with two routes (see
+[Write your first handler](../tutorials/first-handler.md)). By hand: a handler is a `cdylib`
+crate built for `wasm32-wasip2` that depends on the SDK. Use the SDK release that matches your
+boatramp version (they are versioned together):
 
 ```sh
 cargo new --lib orders && cd orders
@@ -124,7 +126,8 @@ Two arguments run **before** your handler body:
 - `authorize = "<criterion>"` (required) — the component's policy decides; denied ⇒
   `401` (no caller) or `403`. The built-in policy understands `public`,
   `authenticated` and `role(<name>)` (from the `role` / `roles` claim). **Any other
-  criterion is denied.**
+  criterion is denied.** (`trigger` / `trigger(<kind>)` are decided by the SDK's dispatch,
+  not the policy: see [Receive scheduled and event triggers](#receive-scheduled-and-event-triggers).)
 
 A role is honoured only from an issuer the policy can trust. With `verify_caller`
 trusting a single issuer, `role(x)` works as written. Under multi-issuer trust it
@@ -840,15 +843,18 @@ boatramp function routes
 
 ```text
 component: target/wasm32-wasip2/release/boatramp_example_orders.wasm
+entry points: wasi:http/incoming-handler
   ROUTE               METHODS  HANDLER                                            CALLER    AUTHORIZE    STREAM  REGISTERED
-  /orders             POST     boatramp_example_orders::create  src/lib.rs:101    required  -            -       ✓
-  /orders             GET      boatramp_example_orders::list  src/lib.rs:76       optional  -            -       ✓
-  /orders/:id         GET      boatramp_example_orders::get  src/lib.rs:121       optional  -            -       ✓
-  /orders/:id/events  GET      boatramp_example_orders::events  src/lib.rs:162    optional  -            stream  ✓
-  /orders/:id/lines   POST     boatramp_example_orders::add_line  src/lib.rs:134  optional  -            -       ✓
+  /orders             POST     boatramp_example_orders::create  src/lib.rs:101    required  public       -       ✓
+  /orders             GET      boatramp_example_orders::list  src/lib.rs:76       optional  public       -       ✓
+  /orders/:id         GET      boatramp_example_orders::get  src/lib.rs:121       optional  public       -       ✓
+  /orders/:id/events  GET      boatramp_example_orders::events  src/lib.rs:162    optional  public       stream  ✓
+  /orders/:id/lines   POST     boatramp_example_orders::add_line  src/lib.rs:134  optional  public       -       ✓
   /orders/:id/pay     POST     boatramp_example_orders::pay  src/lib.rs:148       required  role(staff)  -       ✓
-  /settings           GET      boatramp_example_orders::settings  src/lib.rs:183  optional  -            -       ✓
+  /settings           GET      boatramp_example_orders::settings  src/lib.rs:183  optional  public       -       ✓
 ✓ every declared handler is registered (7/7)
+imports to grant: sql
+triggers declared: (none)
 requires (derived): orm-own-pref, orm-subquery, streaming
 requires (stamped): orm-own-pref, orm-subquery, streaming
 ```

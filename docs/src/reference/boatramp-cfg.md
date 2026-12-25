@@ -650,18 +650,20 @@ scalar below, including `challenge`, is env-settable; see
 | `contact_email` | string | — | ACME account contact email (optional). |
 | `max_inflight` | int | `4` | Max concurrent in-flight issuances (global). |
 | `negative_ttl_secs` | int | `300` | How long a refused/failed SNI is negatively cached. |
-| `rate_limit_per_hour` | int | `50` | Max CA orders per rolling hour (the account rate-limit floor), separately for first issuance and for renewals. One project may use at most a quarter of it; a tenth is reserved for every project even when the rest is spent (those reserved orders have their own ceiling of the same size, so the node-wide total is at most twice this). `0` ⇒ unlimited. |
+| `rate_limit_per_hour` | int | `50` | Max CA orders per rolling hour (the account rate-limit floor), separately for first issuance and for renewals. One project may use at most a quarter of it; a tenth is reserved for every project even when the rest is spent (those reserved orders have their own ceiling of the same size, so each of the two budgets places at most twice this an hour). A name refused only for budget is not negatively cached; it rests 45 s. `0` ⇒ unlimited. |
 | `max_names_per_zone` | int | `100` | The most distinct names under one DNS-verified ancestor zone that get on-demand certificates (a name verified on its own is not counted). Reaching it is logged once per zone, counted on `boatramp_ondemand_refusals_total{reason="zone_cap"}` and shown by `boatramp domain ls`. `0` ⇒ no cap. |
 | `unserved_expiry_secs` | int | `2592000` | A name the edge hasn't served in this long (default 30 days) is disowned: no longer renewed; returning traffic adopts it again. `0` ⇒ never. |
 | `propagation_wait_secs` | int | `45` | DNS-01 only: **max** seconds to wait for the `_acme-challenge` TXT to become visible before telling the CA to validate — a real readiness poll against the zone's **authoritative** nameservers (resolve the record, confirm the value), not a blind sleep. Issuance proceeds as soon as the record resolves; if this elapses first it proceeds anyway (the CA retries). Ignored for `tls-alpn-01`. |
 | `propagation_poll_interval_secs` | int | `2` | DNS-01 only: how often to re-check DNS while waiting for the TXT to propagate. |
-| `renew_check_interval_secs` | int | `3600` | How often the renewal sweep re-checks every certificate the engine issued: it renews one within 30 days of expiry (or a third of its lifetime, for a short-lived cert) on the leader, stops serving one whose domain is no longer attached and verified (deleting it after `unauthorized_grace_secs`), and refreshes every node's in-memory copy from the store. |
-| `handshake_wait_secs` | int | `10` | How long the FIRST handshake for an authorized name may wait at the edge for its certificate — loaded from the store, or issued — before it fails and the client retries. `0` ⇒ never wait (a miss fails the handshake at once). At most `60`. The edge's whole TLS handshake has a 75-second deadline. |
+| `renew_check_interval_secs` | int | `3600` | How often the renewal sweep re-checks every certificate the engine issued: it renews one within 30 days of expiry (or a third of its lifetime, for a short-lived cert) on the leader, stops serving one whose domain is no longer attached and verified (deleting it after `unauthorized_grace_secs`), and refreshes every node's in-memory copy from the store. The soonest-expiring certificates are renewed first. `0` is treated as `1`. |
+| `handshake_wait_secs` | int | `10` | How long the FIRST handshake for an authorized name may wait at the edge for its certificate — loaded from the store, or issued — before it fails and the client retries. `0` ⇒ never wait (a miss fails the handshake at once). A larger value is capped at `60`, and at most 64 handshakes wait at once. The edge's whole TLS handshake has a 75-second deadline. |
 | `unauthorized_grace_secs` | int | `86400` | How long a name must stay definitely unauthorized (its domain detached or no longer verified — a failed lookup never counts) before the leader deletes its stored certificate. Its certificate stops being served as soon as the sweep finds it unauthorized. `0` ⇒ delete at once. |
 
-Issued certificates are loaded from the store into memory when `serve` starts, before the edge
-accepts connections. With on-demand enabled, `--acme-domain` is optional: a node can serve purely
-on-demand. With the default `tls-alpn-01` challenge the edge advertises `acme-tls/1` and answers a
+Stored, still-authorized certificates are loaded from the store into memory when `serve` starts,
+before the edge accepts connections. The engine never issues, loads, renews or deletes a
+certificate for a name the static `--acme-domain` set or a [`serve.cert_sources`](#servecert_sources-v0770)
+entry serves. Under `--tls acme-dns` with on-demand enabled, `--acme-domain` is optional: a node
+can serve purely on-demand (`--tls acme` still requires one). With the default `tls-alpn-01` challenge the edge advertises `acme-tls/1` and answers a
 validation handshake only with an in-flight challenge certificate. A cluster (or an Anycast posture)
 refuses `tls-alpn-01` here: set `challenge: "dns-01"`.
 
