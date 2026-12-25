@@ -88,25 +88,54 @@ fn owner_marker(project: &str, workload: &str, replica: u32) -> String {
 /// This backend's owner name in the shared [`crate::isolation::IsolationFabric`].
 const ISOLATION_OWNER: &str = "container";
 
+/// The current bounded container id of `(project, workload, replica)` (no older-release lookup;
+/// the backend's own lookup is [`ContainerBackend::container_id`]).
+#[cfg(test)]
 fn container_id(project: &str, workload: &str, replica: u32) -> String {
-    let raw = compute_instance_id(project, workload, replica);
-    live_container_id(raw, |id| {
-        cfg!(target_os = "linux") && Path::new("/sys/fs/cgroup/boatramp").join(id).exists()
-    })
+    clamp_container_id(compute_instance_id(project, workload, replica))
 }
 
-/// The bounded id for `raw`: the current clamp, unless only a cgroup under the pre-v0.79.0 clamp
-/// exists (a container an older release launched keeps that id — cgroup, hostname, log — until it
-/// is relaunched). `live(id)` says whether a cgroup of that id exists.
-fn live_container_id(raw: String, live: impl Fn(&str) -> bool) -> String {
+/// The bounded id for `raw`: the current clamp, unless only a container under the pre-v0.79.0
+/// clamp is live AND recorded as this very replica's (a container an older release launched keeps
+/// that id — cgroup, hostname, log — until it is relaunched). `live_owned(id)` says whether a
+/// cgroup of that id exists and its owner record names this replica; a bare cgroup is never
+/// trusted (another replica's raw id may clamp to the same legacy id).
+fn live_container_id(raw: String, live_owned: impl Fn(&str) -> bool) -> String {
     let legacy = boatramp_types::compute::legacy_clamp_identifier(&raw, HOSTNAME_MAX);
     if legacy != raw {
         let current = boatramp_types::compute::clamp_identifier(&raw, HOSTNAME_MAX);
-        if !live(&current) && live(&legacy) {
+        if !live_owned(&current) && live_owned(&legacy) {
             return legacy;
         }
     }
     clamp_container_id(raw)
+}
+
+/// The pre-v0.79.0 container ids each persisted replica may still run under, claimed by exactly
+/// one replica: a legacy id two replicas clamp to is ambiguous and claimed by neither.
+fn legacy_claims(
+    replicas: &[(String, String, u32, Ipv4Addr)],
+) -> Vec<(String, (String, String, u32))> {
+    let mut by_legacy: std::collections::BTreeMap<String, Vec<(String, String, u32)>> =
+        std::collections::BTreeMap::new();
+    for (p, w, r, _) in replicas {
+        let raw = compute_instance_id(p, w, *r);
+        let legacy = boatramp_types::compute::legacy_clamp_identifier(&raw, HOSTNAME_MAX);
+        if legacy != raw && legacy != boatramp_types::compute::clamp_identifier(&raw, HOSTNAME_MAX)
+        {
+            by_legacy
+                .entry(legacy)
+                .or_default()
+                .push((p.clone(), w.clone(), *r));
+        }
+    }
+    by_legacy
+        .into_iter()
+        .filter_map(|(legacy, owners)| match owners.as_slice() {
+            [one] => Some((legacy, one.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Clamp a container id to [`HOSTNAME_MAX`] so it is always a legal UTS hostname. A
@@ -1259,7 +1288,7 @@ impl ContainerBackend {
     /// Derived from the replica's own identity + THIS node's `data_dir`, so on a resume node
     /// it names the LOCAL import target — never the parking node's path baked into `data_ref`.
     fn criu_image_dir(&self, project: &str, workload: &str, replica: u32) -> PathBuf {
-        let id = container_id(project, workload, replica);
+        let id = self.container_id(project, workload, replica);
         self.data_dir.join("compute").join("criu").join(id)
     }
 
@@ -1269,6 +1298,32 @@ impl ContainerBackend {
     /// an eligible (cross-node-capable) shape only; absent ⇒ the workload stays same-node.
     /// Where the `(project, workload, replica)` that owns container `id` is recorded (written at
     /// launch, checked at stop: two pairs whose ids coincide never act on each other's container).
+    /// The container id of `(project, workload, replica)` — the current clamp, or the pre-v0.79.0
+    /// one when a live container under it is recorded as this replica's ([`live_container_id`]).
+    fn container_id(&self, project: &str, workload: &str, replica: u32) -> String {
+        let marker = owner_marker(project, workload, replica);
+        live_container_id(compute_instance_id(project, workload, replica), |id| {
+            cfg!(target_os = "linux")
+                && Path::new("/sys/fs/cgroup/boatramp").join(id).exists()
+                && self.read_owner_marker(id).as_deref() == Some(marker.as_str())
+        })
+    }
+
+    /// On boot, record the owner of each container an older release launched under a pre-v0.79.0
+    /// id (it has no owner record): the one persisted replica whose id clamps to that legacy id
+    /// claims it, while its cgroup is live. Two persisted replicas clamping to the same legacy id
+    /// are ambiguous: neither claims it (each relaunches under its current id).
+    fn claim_legacy_containers(&self, replicas: &[(String, String, u32, Ipv4Addr)]) {
+        for (legacy, (p, w, r)) in legacy_claims(replicas) {
+            if cfg!(target_os = "linux")
+                && Path::new("/sys/fs/cgroup/boatramp").join(&legacy).exists()
+                && self.read_owner_marker(&legacy).is_none()
+            {
+                self.write_owner_marker(&legacy, &p, &w, r);
+            }
+        }
+    }
+
     fn owner_marker_path(&self, id: &str) -> PathBuf {
         self.data_dir.join("compute").join("owners").join(id)
     }
@@ -1550,6 +1605,7 @@ impl ComputeBackend for ContainerBackend {
     /// this backend's subnet are reserved (the rest are skipped by
     /// `IpPool::reserve_in_use`).
     async fn reserve_in_use(&self, replicas: &[(String, String, u32, Ipv4Addr)]) {
+        self.claim_legacy_containers(replicas);
         self.ipam.lock().expect("ipam mutex").adopt(replicas);
     }
 
@@ -1569,7 +1625,7 @@ impl ComputeBackend for ContainerBackend {
         let parked: std::collections::BTreeSet<(String, String, u32)> =
             parked.iter().cloned().collect();
         let reclaim = gc_reclaim_keys(&tracked, &parked, |k| {
-            container_cgroup_alive(&container_id(&k.0, &k.1, k.2))
+            container_cgroup_alive(&self.container_id(&k.0, &k.1, k.2))
         });
         if reclaim.is_empty() {
             return;
@@ -1604,16 +1660,24 @@ impl ComputeBackend for ContainerBackend {
             } else {
                 project.as_str()
             };
-            let port = self.host_veth_of(&container_id(project, workload, *replica));
+            let port = self.host_veth_of(&self.container_id(project, workload, *replica));
             // Two workloads sharing an id (created before collisions were refused): the one whose
             // container actually runs there (its owner marker) keeps its isolation set; the other
             // is not admitted for that port.
-            if let Some(owner) = self.read_owner_marker(&container_id(project, workload, *replica))
+            if let Some(owner) =
+                self.read_owner_marker(&self.container_id(project, workload, *replica))
                 && owner != owner_marker(project, workload, *replica)
             {
                 continue;
             }
-            membership.insert_member(port, project.to_string());
+            let addr = self
+                .ipam
+                .lock()
+                .expect("ipam mutex")
+                .assigned
+                .get(&(project.to_string(), workload.clone(), *replica))
+                .copied();
+            membership.insert_member_at(port, project.to_string(), addr);
         }
         // A wiped ruleset (`nft flush ruleset` on a firewall reload) also removed every port's
         // anti-spoof table: put back the ones whose port still exists.
@@ -1626,7 +1690,7 @@ impl ComputeBackend for ContainerBackend {
             .map(|(k, ip)| (k.clone(), *ip))
             .collect();
         for ((project, workload, replica), ip) in assigned {
-            let veth = self.veth_for(&container_id(&project, &workload, replica), ip);
+            let veth = self.veth_for(&self.container_id(&project, &workload, replica), ip);
             match veth.ensure_filter().await {
                 Ok(true) => tracing::error!(
                     port = %veth.host_veth,
@@ -1657,7 +1721,7 @@ impl ComputeBackend for ContainerBackend {
                 ));
             }
         };
-        let id = container_id(&req.project, &req.workload, req.replica);
+        let id = self.container_id(&req.project, &req.workload, req.replica);
         // Allocate a **stable + node-unique** IP: reclaim this replica's own recorded
         // address across a relaunch, else a fresh one that can't collide with any live
         // replica (adopted at startup — see `reserve_in_use`). Keyed by project so two
@@ -1697,7 +1761,7 @@ impl ComputeBackend for ContainerBackend {
     }
 
     async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
-        let id = container_id(&handle.project, &handle.workload, handle.replica);
+        let id = self.container_id(&handle.project, &handle.workload, handle.replica);
         // Never kill a container another `(project, workload, replica)` owns under the same id.
         self.ensure_owned(&id, handle)?;
         let _ = std::fs::remove_file(self.owner_marker_path(&id));
@@ -1748,7 +1812,7 @@ impl ComputeBackend for ContainerBackend {
         // alive, consistent across backends. `port != 0` keeps the TCP readiness probe below.
         let port = decode_ref(addr).map(|(_, p)| p).unwrap_or(0);
         if port == 0 {
-            let id = container_id(&handle.project, &handle.workload, handle.replica);
+            let id = self.container_id(&handle.project, &handle.workload, handle.replica);
             return Ok(run_state_health(container_cgroup_alive(&id)));
         }
         let connect = tokio::net::TcpStream::connect(addr.as_str());
@@ -1787,7 +1851,7 @@ impl ComputeBackend for ContainerBackend {
     /// returns `true` and we map that to `None` ("can't determine") — the reaper then
     /// fails closed and never reaps.
     async fn replica_alive(&self, handle: &InstanceHandle) -> Option<bool> {
-        let id = container_id(&handle.project, &handle.workload, handle.replica);
+        let id = self.container_id(&handle.project, &handle.workload, handle.replica);
         #[cfg(target_os = "linux")]
         {
             // Linux: the cgroup probe is authoritative — `false` ⇒ affirmatively gone.
@@ -1814,7 +1878,7 @@ impl ComputeBackend for ContainerBackend {
         let (ip, port) = decode_ref(&handle.backend_ref).ok_or_else(|| {
             BackendError::Other(format!("bad handle ref {:?}", handle.backend_ref))
         })?;
-        let id = container_id(&handle.project, &handle.workload, handle.replica);
+        let id = self.container_id(&handle.project, &handle.workload, handle.replica);
         self.ensure_owned(&id, handle)?;
         let cgroup = format!("/sys/fs/cgroup/boatramp/{id}");
         let data_dir = self.data_dir.clone();
@@ -1881,7 +1945,7 @@ impl ComputeBackend for ContainerBackend {
         let addr: Ipv4Addr = ip
             .parse()
             .map_err(|e| BackendError::Other(format!("bad snapshot ip {ip}: {e}")))?;
-        let id = container_id(&snapshot.project, &snapshot.workload, snapshot.replica);
+        let id = self.container_id(&snapshot.project, &snapshot.workload, snapshot.replica);
         // Fail-closed on a multi-tenant node without usable nftables (no L2 isolation).
         self.ensure_antispoof_allows_launch()?;
 
@@ -2102,7 +2166,7 @@ impl ComputeBackend for ContainerBackend {
         argv: &[String],
         stdin: Option<&[u8]>,
     ) -> Result<ExecOutput, BackendError> {
-        let id = container_id(&handle.project, &handle.workload, handle.replica);
+        let id = self.container_id(&handle.project, &handle.workload, handle.replica);
         let argv = argv.to_vec();
         let stdin = stdin.map(<[u8]>::to_vec);
         tokio::task::spawn_blocking(move || {
@@ -6543,6 +6607,22 @@ mod tests {
 
     fn key(p: &str, w: &str, r: u32) -> (String, String, u32) {
         (p.to_string(), w.to_string(), r)
+    }
+
+    #[test]
+    fn a_legacy_id_is_claimed_only_by_the_one_replica_that_clamps_to_it() {
+        let ip = Ipv4Addr::new(10, 0, 0, 2);
+        let long = "p".repeat(70);
+        let replicas = vec![
+            (long.clone(), "web".to_string(), 0, ip),
+            ("acme".to_string(), "short".to_string(), 0, ip),
+        ];
+        let claims = legacy_claims(&replicas);
+        assert_eq!(claims.len(), 1, "a short id has no legacy form");
+        assert_eq!(claims[0].1, (long.clone(), "web".to_string(), 0));
+        // The same replica twice (as if two persisted entries clamp alike): ambiguous, no claim.
+        let twice = vec![replicas[0].clone(), replicas[0].clone()];
+        assert!(legacy_claims(&twice).is_empty());
     }
 
     #[test]
