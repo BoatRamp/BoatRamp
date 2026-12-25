@@ -1310,6 +1310,18 @@ impl NodeProjectExport {
         stdout_path: &Path,
     ) -> Result<i32, Perr> {
         let backend = self.require_backend()?;
+        // A binary-mode `mysql` skips a line starting with a NUL byte (it would hide statements, or
+        // make an invalid member a silent success): such input is refused before it runs.
+        if let Some(inp) = stdin_path
+            && crate::pg_client::input_must_be_nul_free(argv)
+            && let Some(at) = first_nul_byte(inp).await.map_err(other)?
+        {
+            return Err(Perr::Other(format!(
+                "refusing SQL input {} for mysql: it carries a NUL byte at offset {at} (a dump or \
+                 binlog member never does; the input is crafted or corrupt)",
+                inp.display()
+            )));
+        }
         let out = tokio::fs::File::create(stdout_path).await.map_err(other)?;
         let mut sink = out.compat_write();
         let code = if let Some(inp) = stdin_path {
@@ -7731,6 +7743,14 @@ impl NodeProjectExport {
             // 2. Rewrite every `DEFINER=` clause to the ephemeral apply user.
             let raw = tokio::fs::read_to_string(&dump_path).await.map_err(other)?;
             let rewritten = rewrite_mysql_definers(&raw, &MysqlDefinerTarget::Account(eph_user));
+            // A binary-mode `mysql` skips a line that starts with a NUL byte: refuse such input
+            // (a dump never carries one) rather than apply what is left of it.
+            if let Some(at) = rewritten.bytes().position(|b| b == 0) {
+                return Err(Perr::Other(format!(
+                    "refusing the mysql dump for shadow {shadow_db:?}: it carries a NUL byte at \
+                     offset {at} (crafted or corrupt)"
+                )));
+            }
             tokio::fs::write(&dump_path, rewritten.as_bytes())
                 .await
                 .map_err(other)?;
@@ -9108,6 +9128,24 @@ fn mysql_lit(s: &str) -> String {
 // `mysql:<maj.min>` the dump/restore use — so capture + replay run in `mysql:<maj.min>-debian`
 // (see `mysql_binlog_image`). SCOPE: managed dedicated/Single mysql only (Shared refused, like pg).
 // ===========================================================================================
+
+/// The offset of the first NUL byte in the file at `path`, if any (streamed, 1 MiB at a time).
+async fn first_nul_byte(path: &Path) -> std::io::Result<Option<u64>> {
+    use tokio::io::AsyncReadExt;
+    let mut f = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut offset = 0u64;
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if let Some(i) = buf[..n].iter().position(|b| *b == 0) {
+            return Ok(Some(offset + i as u64));
+        }
+        offset += n as u64;
+    }
+}
 
 /// The mysql-capture sidecar filename written beside a resumable export dir's member objects.
 const MYSQL_CAPTURE_SIDECAR: &str = "mysql_capture.json";
@@ -11217,6 +11255,41 @@ mod tests {
         assert_eq!(pg_member_path("app"), "sql/app.pgc");
         assert_eq!(db_from_pg_member("sql/app.pgc"), Some("app"));
         assert_eq!(db_from_pg_member("libsql/x.sqlite"), None);
+    }
+
+    #[test]
+    fn a_nul_byte_is_found_anywhere_in_the_input() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("clean.sql");
+        std::fs::write(&clean, b"INSERT INTO t VALUES (1,'a\\0b');\n").unwrap();
+        assert_eq!(rt.block_on(first_nul_byte(&clean)).unwrap(), None);
+        let garbage = dir.path().join("garbage.sql");
+        std::fs::write(&garbage, b"\x00\x01 not SQL; DROP TABLE victim;").unwrap();
+        assert_eq!(rt.block_on(first_nul_byte(&garbage)).unwrap(), Some(0));
+        // Past the first read chunk too.
+        let late = dir.path().join("late.sql");
+        let mut bytes = vec![b'a'; (1 << 20) + 5];
+        bytes.push(0);
+        std::fs::write(&late, &bytes).unwrap();
+        assert_eq!(
+            rt.block_on(first_nul_byte(&late)).unwrap(),
+            Some((1 << 20) + 5)
+        );
+        // Every binary-mode mysql invocation (wrapped in `sh -c` or not) gets the check.
+        assert!(crate::pg_client::input_must_be_nul_free(&[
+            "sh".into(),
+            "-c".into(),
+            "mysql --binary-mode db 2>&1".into()
+        ]));
+        assert!(!crate::pg_client::input_must_be_nul_free(&[
+            "psql".into(),
+            "-f".into(),
+            "-".into()
+        ]));
     }
 
     #[test]
