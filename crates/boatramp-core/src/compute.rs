@@ -3320,8 +3320,10 @@ pub fn wants_db_sockets(spec: &ComputeSpec) -> bool {
     spec.bindings.iter().any(ComputeBinding::uses_unix_socket)
 }
 
-/// Create a project's database socket directory (root-owned, `0755`: traversable by a
-/// container's mapped uid; the relay's sockets in it are what a guest may connect to).
+/// Create a project's database socket directory (`0755`: traversable by a container's mapped uid,
+/// which sees it at [`DB_SOCKET_DIR`]). The root holding the projects' directories is `0711`: it
+/// cannot be listed, and the native backend's user-namespaced worker can still pass through it to
+/// bind its project's directory.
 pub fn ensure_db_socket_dir(
     data_dir: &std::path::Path,
     project: &str,
@@ -3331,7 +3333,7 @@ pub fn ensure_db_socket_dir(
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(
         db_socket_root(data_dir),
-        std::fs::Permissions::from_mode(0o755),
+        std::fs::Permissions::from_mode(0o711),
     )?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
     Ok(dir)

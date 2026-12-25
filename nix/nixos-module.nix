@@ -341,7 +341,7 @@ in
       # The projects' database socket directories (`transport: unix` bindings): the relay
       # creates its sockets here; each project's directory is mounted into its containers.
       "d '${cfg.dataDir}/compute' 0750 ${cfg.user} ${cfg.group} - -"
-      "d '${cfg.dataDir}/compute/dbsock' 0755 ${cfg.user} ${cfg.group} - -"
+      "d '${cfg.dataDir}/compute/dbsock' 0711 ${cfg.user} ${cfg.group} - -"
     ];
 
     systemd.services.boatramp = {

@@ -26,7 +26,9 @@ tenant's network, and without trusting anything a tenant controls.
 - **Unix (`transport: unix`):** the socket the connection arrived on. Each project has its own
   directory `<data_dir>/compute/dbsock/<project>`; the relay serves `.s.PGSQL.<port>` /
   `.s.MYSQL.<port>` in it only for the servers the project is a tenant of. The directory is
-  mounted read-only at `/run/boatramp/db` into that project's containers only: the backend derives
+  mounted read-only at `/run/boatramp/db` into that project's containers only (the root holding
+  the projects' directories is `0711`, so it cannot be listed; the data directory above it is
+  `0750` on the NixOS module): the backend derives
   the mount source from the launch's own project (the reconcile's key), never from the spec, and a
   project name cannot contain a path separator. The directory is root-owned `0755`, the sockets
   `0666`: a container's mapped uid can connect but cannot create, remove or replace anything in
