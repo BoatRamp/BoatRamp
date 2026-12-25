@@ -2995,11 +2995,19 @@
                 services.boatramp.enable = false;
                 # The gates' own bridge + the container traffic on it; nothing else listens.
                 networking.firewall.enable = false;
-                # /dev/net/tun for the tap anti-spoof gate. br_netfilter is NOT loaded at boot
-                # (it would push every gate's bridged frames through the IP hooks): the isolation
-                # gate loads it with modprobe, runs its hairpin step in both modes and unloads it,
-                # and fails if it cannot.
-                boot.kernelModules = [ "tun" ];
+                # /dev/net/tun for the tap anti-spoof gate; br_netfilter for the isolation gate,
+                # which runs with bridged frames in the IP hooks and its hairpin step in both
+                # modes (it fails if it cannot). Off by default here, so the other gates keep
+                # bridged frames out of the IP hooks; the isolation gate switches and restores it.
+                boot.kernelModules = [
+                  "tun"
+                  "br_netfilter"
+                ];
+                boot.kernel.sysctl = {
+                  "net.bridge.bridge-nf-call-iptables" = 0;
+                  "net.bridge.bridge-nf-call-ip6tables" = 0;
+                  "net.bridge.bridge-nf-call-arptables" = 0;
+                };
                 virtualisation.diskSize = 16000;
                 environment.systemPackages = nativeContainerTestBins ++ [
                   containerLiveTestBin
@@ -3099,6 +3107,7 @@
                     ("single_volume_live", "", 1, ["SINGLE VOLUME ISOLATION OK"], 1800),
                     ("single_reconcile_live", "", 1, ["SINGLE RECONCILE OK:", "SINGLE REPROVISION OK:"], 1800),
                     ("native_project_isolation_live", "", 1, [
+                        "HAIRPIN-BOTH-MODES-OK:",
                         "NATIVE PROJECT ISOLATION OK:",
                         "NATIVE SHARED SERVER + ONE-SHOT ISOLATION OK:",
                     ], 1800),

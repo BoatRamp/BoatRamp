@@ -326,6 +326,30 @@ async fn ip_of(
         .ok_or_else(|| format!("{project}/{workload}/{replica} is not running"))
 }
 
+/// Kernel settings changed for one step, restored when the guard goes (on every path out).
+struct SysctlGuard(Vec<(&'static str, String)>);
+
+impl SysctlGuard {
+    fn set(knobs: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::new();
+        for (path, value) in knobs {
+            if let Ok(old) = std::fs::read_to_string(path) {
+                saved.push((*path, old.trim().to_string()));
+                let _ = std::fs::write(path, value);
+            }
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for SysctlGuard {
+    fn drop(&mut self) {
+        for (path, value) in &self.0 {
+            let _ = std::fs::write(path, value);
+        }
+    }
+}
+
 /// A child process killed (and reaped) when the guard goes, on every path out of a step.
 struct KillOnDrop(std::process::Child);
 
@@ -425,6 +449,13 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
         )
         .expect("backend")
         .with_antispoof(AntiSpoof::Enforced)
+        // No release quarantine (the node uses 30 s): the release-then-reuse step needs the
+        // released address to be handed out again at once.
+        .with_ip_authority(
+            boatramp_core::ipam::IpAuthority::new(&subnet)
+                .expect("ip authority")
+                .with_release_cooldown(Duration::ZERO),
+        )
         // The node's wiring: one fabric for the bridge, guarding the host to DNS plus the
         // declared host-service ports.
         .with_isolation_fabric(
@@ -768,6 +799,13 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
             host(&["nft", "delete", "table", "ip", "boatramp_gate_dnat"]);
             return Err(e);
         }
+        if modes.len() == 2 {
+            // Required by the CI VM harness: both br_netfilter modes ran and passed.
+            println!(
+                "HAIRPIN-BOTH-MODES-OK: same-project hairpin reached and cross-project blocked \
+                 with bridge-nf-call-iptables=0 and =1"
+            );
+        }
         // 3d. Releasing a guest forgets EVERY tracked connection it was part of — also a hairpin,
         //     where it appears only as the reply side (the client talks to the gateway, the
         //     source-NAT makes the gateway the client): otherwise whoever gets the address next
@@ -799,6 +837,23 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
                  as its reply side)"
             ));
         }
+        // Keep a half-closed entry from expiring on its own while a slow pool releases the
+        // guest (the defaults are 60 s / 30 s), so only the flush can remove it.
+        let timeouts = SysctlGuard::set(&[
+            ("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_close_wait", "600"),
+            ("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_last_ack", "600"),
+        ]);
+        // Snapshot right before the release: the held hairpin is tracked with A1 as its reply
+        // side, so an empty table afterwards is the flush's doing.
+        let before = conntrack_entries("-r", &ip_a1);
+        if !before
+            .iter()
+            .any(|l| l.contains("ESTABLISHED") && l.contains("dport=18100"))
+        {
+            return Err(format!(
+                "just before the release the held hairpin is no longer tracked: {before:?}"
+            ));
+        }
         // Release A's second replica (scale A to one).
         register(&deploy, PROJECT_A, WEB, 1, false).await;
         let mut released = false;
@@ -823,6 +878,7 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
             }
         }
         drop(held);
+        drop(timeouts);
         // Another project's guest launched now may be given the released address: it never joins
         // A's hairpin set and reaches no guest of A.
         register(&deploy, PROJECT_C, REUSE, 1, false).await;
@@ -840,10 +896,12 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
         }
         let reuse = cid(PROJECT_C, REUSE, 0);
         let ip_reuse = ip_of(&deploy, PROJECT_C, REUSE, 0).await?;
-        eprintln!(
-            "== released {ip_a1}; C's new guest is {ip_reuse}{} ==",
-            if ip_reuse == ip_a1 { " (the reused address)" } else { "" }
-        );
+        eprintln!("== released {ip_a1}; C's new guest is {ip_reuse} ==");
+        if ip_reuse != ip_a1 {
+            return Err(format!(
+                "C's new guest got {ip_reuse}, not the released {ip_a1}: the reuse is not exercised"
+            ));
+        }
         let host_table = std::process::Command::new("nft")
             .args(["list", "table", "inet", boatramp_container::isolation::HOST_TABLE])
             .output()
