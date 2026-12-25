@@ -409,6 +409,11 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
                 && running(PROJECT_A, CLIENT).await
                 && running(PROJECT_B, CLIENT).await
                 && running(PROJECT_C, CLIENT).await
+                // A consumer launched before its tenancy existed is relaunched once its DSN
+                // renders; wait for the rendered one.
+                && [&a, &b].iter().all(|id| {
+                    env_of(id, "DATABASE_URL").is_some_and(|u| !u.contains("{{"))
+                })
             {
                 up = true;
                 break;
@@ -416,6 +421,25 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         if !up {
+            for (p, w) in [
+                (DEFAULT_PROJECT, SERVER),
+                (PROJECT_A, CLIENT),
+                (PROJECT_B, CLIENT),
+                (PROJECT_C, CLIENT),
+            ] {
+                eprintln!(
+                    "{p}/{w}: {:?}",
+                    deploy
+                        .list_replica_states(ProjectRef::new(p), w)
+                        .await
+                        .map(|v| v
+                            .iter()
+                            .map(|s| (s.phase, s.readiness.clone(), s.endpoint.clone()))
+                            .collect::<Vec<_>>())
+                );
+            }
+            eprintln!("A env: {:?}", env_of(&a, "DATABASE_URL"));
+            eprintln!("creds: {:?}", kv.list_prefix("managed-sql-cred/").await);
             return Err("the workloads never all came up".into());
         }
         let urls = |id: &str| -> Result<(String, String), String> {
