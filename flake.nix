@@ -3006,6 +3006,9 @@
                   pkgs.iproute2
                   pkgs.nftables
                   pkgs.iptables
+                  # A released guest address's conntrack entries are forgotten (`conntrack -D`),
+                  # as on a production node (the NixOS module puts it on the service's path).
+                  pkgs.conntrack-tools
                   # The isolation gate probes from inside each container's network namespace.
                   pkgs.util-linux
                   pkgs.iputils
@@ -3128,6 +3131,9 @@
                     for marker in markers:
                         if marker not in out:
                             failures.append(f"{binary}: missing success marker: {marker}")
+                    # The released-address conntrack flush must actually run here.
+                    if "cannot run `conntrack`" in out:
+                        failures.append(f"{binary}: the `conntrack` tool was not found")
                 assert not failures, "native-container live gates failed:\n" + "\n".join(failures)
               '';
             };
