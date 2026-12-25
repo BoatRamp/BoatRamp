@@ -238,6 +238,9 @@ pub struct DockerBackend {
     /// `multi-tenant` posture): a launch is refused while it cannot be installed. Otherwise a
     /// failure is only warned about.
     network_guard_required: bool,
+    /// `compute.docker_network_guard`: whether running without the guard on a daemon whose
+    /// bridges are not visible here was acknowledged by the operator.
+    network_guard_mode: DockerNetworkGuard,
     /// The guard script last applied (an unchanged guard is only re-verified, not re-created);
     /// also serializes render + apply.
     network_guard: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
@@ -248,6 +251,60 @@ pub struct DockerBackend {
 /// ruleset` removes them until dockerd restarts): no new connection is forwarded from one
 /// boatramp network's bridge to another's. See [`network_guard_ruleset`].
 pub const NETWORK_GUARD_TABLE: &str = "boatramp_dkr_guard";
+
+/// `compute.docker_network_guard`: how the docker backend treats a daemon whose network bridges
+/// it cannot see (a remote daemon, rootless Docker, Docker Desktop's VM), where boatramp cannot
+/// install the inter-network guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DockerNetworkGuard {
+    /// Install the guard; under `multi-tenant`, refuse launches when it cannot be (including on a
+    /// daemon whose bridges are not visible here).
+    #[default]
+    Auto,
+    /// The operator acknowledges that the daemon's host is firewalled by other means: on a
+    /// daemon whose bridges are not visible here, launches proceed without the guard (the
+    /// `remote-acknowledged` state of the guard gauge).
+    RemoteAcknowledged,
+}
+
+/// The guard's state and, when a launch must be refused, why — from the refresh `result`, the
+/// posture (`required` under `multi-tenant`) and the operator's acknowledgement of an invisible
+/// daemon.
+fn guard_decision(
+    result: &Result<(), GuardError>,
+    required: bool,
+    remote_acknowledged: bool,
+) -> (
+    boatramp_core::compute::isolation_metrics::DockerGuardState,
+    Option<String>,
+) {
+    use boatramp_core::compute::isolation_metrics::DockerGuardState as S;
+    match result {
+        Ok(()) => (S::Active, None),
+        Err(GuardError::Remote) if remote_acknowledged => (S::RemoteAcknowledged, None),
+        Err(GuardError::Remote) if required => (
+            S::RequiredFailing,
+            Some(
+                "the inter-network guard is required under the multi-tenant posture, but this \
+                 daemon's network bridges are not visible on this host (a remote daemon, \
+                 rootless Docker or Docker Desktop): boatramp cannot keep projects' networks \
+                 apart there. Run a local rootful daemon, or set \
+                 `compute.docker_network_guard = \"remote-acknowledged\"` once that host's \
+                 firewall cannot flush Docker's rules"
+                    .to_string(),
+            ),
+        ),
+        Err(GuardError::Failed(e)) if required => (
+            S::RequiredFailing,
+            Some(format!(
+                "the inter-network guard is required under the multi-tenant posture but cannot \
+                 be installed (nft and CAP_NET_ADMIN on the docker host): {e}"
+            )),
+        ),
+        Err(_) => (S::SingleTenantWarn, None),
+    }
+}
 
 /// Why the inter-network guard is not in force.
 #[derive(Debug)]
@@ -276,6 +333,7 @@ impl DockerBackend {
             redact_guest_log_secrets: true,
             allow_per_project_redaction_override: false,
             network_guard_required: false,
+            network_guard_mode: DockerNetworkGuard::default(),
             network_guard: std::sync::Arc::default(),
         })
     }
@@ -294,6 +352,7 @@ impl DockerBackend {
             redact_guest_log_secrets: true,
             allow_per_project_redaction_override: false,
             network_guard_required: false,
+            network_guard_mode: DockerNetworkGuard::default(),
             network_guard: std::sync::Arc::default(),
         }
     }
@@ -304,6 +363,13 @@ impl DockerBackend {
     #[must_use]
     pub fn with_network_guard_required(mut self, required: bool) -> Self {
         self.network_guard_required = required;
+        self
+    }
+
+    /// `compute.docker_network_guard` (see [`DockerNetworkGuard`]).
+    #[must_use]
+    pub fn with_network_guard_mode(mut self, mode: DockerNetworkGuard) -> Self {
+        self.network_guard_mode = mode;
         self
     }
 
@@ -373,41 +439,29 @@ impl DockerBackend {
     /// Bring the inter-network guard into force. Under the required posture a failure is an
     /// error (the caller refuses the launch); otherwise it is logged and the launch proceeds.
     async fn enforce_network_guard(&self) -> Result<(), BackendError> {
-        match self.refresh_network_guard().await {
-            Ok(()) => Ok(()),
-            // A daemon on another host (or Docker Desktop's VM): its bridges are not ours to
-            // firewall — that host's firewall is the operator's. Said once, never refused.
-            Err(GuardError::Remote) => {
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    tracing::warn!(
-                        "docker: the daemon is not on this host, so boatramp cannot install the \
-                         inter-network guard there; keep that host's firewall from flushing \
-                         Docker's rules"
-                    );
-                }
-                Ok(())
-            }
-            Err(GuardError::Failed(e)) if self.network_guard_required => {
-                Err(BackendError::Launch(format!(
-                    "the inter-network guard is required under the multi-tenant posture but \
-                     cannot be installed (nft and CAP_NET_ADMIN on the docker host): {e}"
-                )))
-            }
-            Err(GuardError::Failed(e)) => {
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    tracing::warn!(
-                        %e,
-                        "docker: running without the inter-network guard (single-tenant); \
-                         projects' networks stay apart only while Docker's own rules are in place"
-                    );
-                }
-                Ok(())
+        let result = self.refresh_network_guard().await;
+        let (state, refusal) = guard_decision(
+            &result,
+            self.network_guard_required,
+            self.network_guard_mode == DockerNetworkGuard::RemoteAcknowledged,
+        );
+        boatramp_core::compute::isolation_metrics::set_docker_guard_state(state);
+        if let Some(message) = refusal {
+            return Err(BackendError::Launch(message));
+        }
+        if state != boatramp_core::compute::isolation_metrics::DockerGuardState::Active {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    state = state.label(),
+                    detail = ?result.err(),
+                    "docker: running without the inter-network guard; projects' networks stay \
+                     apart only while Docker's own firewall rules are in place"
+                );
             }
         }
+        Ok(())
     }
 
     /// Set the wall-clock backstop for a single `run_ephemeral` invocation (0 ⇒ keep the
@@ -3745,6 +3799,38 @@ mod tests {
             Some(marker)
         );
         assert!(network_guard_ruleset(&Default::default()).contains("set nets { type ifname; }"));
+    }
+
+    #[test]
+    fn the_guard_refuses_under_multi_tenant_unless_installed_or_acknowledged() {
+        use boatramp_core::compute::isolation_metrics::DockerGuardState as S;
+        let failed = || Err(GuardError::Failed("no nft".into()));
+        assert_eq!(guard_decision(&Ok(()), true, false), (S::Active, None));
+        // Invisible daemon (remote / rootless / Desktop): refused under multi-tenant...
+        let (state, why) = guard_decision(&Err(GuardError::Remote), true, false);
+        assert_eq!(state, S::RequiredFailing);
+        let why = why.unwrap();
+        assert!(
+            why.contains("rootless") && why.contains("Docker Desktop"),
+            "{why}"
+        );
+        assert!(why.contains("remote-acknowledged"), "{why}");
+        // ...unless acknowledged; single-tenant only warns.
+        assert_eq!(
+            guard_decision(&Err(GuardError::Remote), true, true),
+            (S::RemoteAcknowledged, None)
+        );
+        assert_eq!(
+            guard_decision(&Err(GuardError::Remote), false, false),
+            (S::SingleTenantWarn, None)
+        );
+        // A local daemon where the guard fails: refused under multi-tenant even if acknowledged.
+        assert_eq!(guard_decision(&failed(), true, true).0, S::RequiredFailing);
+        assert!(guard_decision(&failed(), true, true).1.is_some());
+        assert_eq!(
+            guard_decision(&failed(), false, false),
+            (S::SingleTenantWarn, None)
+        );
     }
 
     #[test]

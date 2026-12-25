@@ -509,6 +509,7 @@ pub async fn build_compute(
                     // Multi-tenant: refuse a launch while the inter-network guard (projects'
                     // networks kept apart even after a firewall reload) cannot be installed.
                     .with_network_guard_required(strict)
+                    .with_network_guard_mode(cfg.docker_network_guard)
                     // Node-global guest-log secret redaction (System·Admin opt-out; on by
                     // default). Never a tenant knob. The admission gate (tier 2) decides whether
                     // a per-project opt-out is honored — default off.

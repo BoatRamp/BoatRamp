@@ -1178,6 +1178,7 @@ const COMPUTE_ENV_VARS: &[&str] = &[
     "BOATRAMP_COMPUTE_MANAGED_DB_PRIVILEGE",
     "BOATRAMP_COMPUTE_DOCKER_ENDPOINT",
     "BOATRAMP_COMPUTE_DOCKER_VOLUME_MODE",
+    "BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD",
     "BOATRAMP_COMPUTE_KERNEL_SIGNING_PUBKEYS",
     "BOATRAMP_COMPUTE_KERNEL_ALLOWED_HASHES",
     "BOATRAMP_COMPUTE_INTERNAL_DNS",
@@ -1695,6 +1696,12 @@ pub struct ComputeConfig {
     /// across daemons + Docker Desktop / macOS); `bind` bind-mounts a host directory
     /// under `<data_dir>/compute/volumes/<name>` (local daemon only).
     pub docker_volume_mode: boatramp_docker::DockerVolumeMode,
+    /// How the remote-Docker backend treats a daemon whose network bridges it cannot see (a
+    /// remote daemon, rootless Docker, Docker Desktop), where it cannot install its inter-network
+    /// guard. `auto` (default): under `multi-tenant` launches are refused there;
+    /// `remote-acknowledged`: the operator vouches that host's firewall cannot flush Docker's
+    /// rules, and launches proceed without the guard.
+    pub docker_network_guard: boatramp_docker::DockerNetworkGuard,
     /// Wall-clock backstop (seconds) for one project export/import client run
     /// (`run_ephemeral`: a `pg_dump`/`pg_restore` container). `0` (default) keeps the
     /// backend's generous built-in default (6h). Raise it for a very large migration so
@@ -2155,6 +2162,7 @@ impl Default for ComputeConfig {
             region: None,
             docker_endpoint: boatramp_docker::DockerEndpoint::default(),
             docker_volume_mode: boatramp_docker::DockerVolumeMode::default(),
+            docker_network_guard: boatramp_docker::DockerNetworkGuard::default(),
             docker_ephemeral_timeout_secs: 0,
             sql_shim_url: None,
             blob_shim_url: None,
@@ -5401,6 +5409,10 @@ mod tests {
         cfg.apply_env_overrides(&env(&[
             ("BOATRAMP_COMPUTE_DOCKER_ENDPOINT", "bridge"),
             ("BOATRAMP_COMPUTE_DOCKER_VOLUME_MODE", "bind"),
+            (
+                "BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD",
+                "remote-acknowledged",
+            ),
         ]))
         .expect("known enum variants parse");
         let compute = cfg.compute.unwrap();
@@ -5411,6 +5423,10 @@ mod tests {
         assert_eq!(
             compute.docker_volume_mode,
             boatramp_docker::DockerVolumeMode::Bind
+        );
+        assert_eq!(
+            compute.docker_network_guard,
+            boatramp_docker::DockerNetworkGuard::RemoteAcknowledged
         );
     }
 
@@ -7778,6 +7794,7 @@ pub(crate) mod figment_resolve {
         "BOATRAMP_COMPUTE_MANAGED_DB_PRIVILEGE",
         "BOATRAMP_COMPUTE_DOCKER_ENDPOINT",
         "BOATRAMP_COMPUTE_DOCKER_VOLUME_MODE",
+        "BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD",
     ];
 
     /// The `serve.*` scalar aliases (the former Loader-A clap `#[arg(env)]` surface,

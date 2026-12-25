@@ -2075,6 +2075,47 @@ pub mod isolation_metrics {
     /// 1 when bridge connection tracking is unavailable (grants are then off), else 0.
     pub static BRIDGE_CONNTRACK_MISSING: AtomicU64 = AtomicU64::new(0);
 
+    /// The docker inter-network guard's state (`boatramp_docker_network_guard_active{state}`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum DockerGuardState {
+        /// Installed and in force.
+        Active = 1,
+        /// Required (multi-tenant) but not installable: launches are refused.
+        RequiredFailing = 2,
+        /// Not installable under single-tenant: running without it, with a warning.
+        SingleTenantWarn = 3,
+        /// The daemon's bridges are not visible here and the operator acknowledged it.
+        RemoteAcknowledged = 4,
+    }
+
+    impl DockerGuardState {
+        const ALL: [Self; 4] = [
+            Self::Active,
+            Self::RequiredFailing,
+            Self::SingleTenantWarn,
+            Self::RemoteAcknowledged,
+        ];
+
+        /// The gauge's `state` label.
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Active => "active",
+                Self::RequiredFailing => "required-failing",
+                Self::SingleTenantWarn => "single-tenant-warn",
+                Self::RemoteAcknowledged => "remote-acknowledged",
+            }
+        }
+    }
+
+    /// The current docker guard state (0 until a docker backend reports one).
+    static DOCKER_GUARD_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    /// Record the docker guard's current state.
+    pub fn set_docker_guard_state(state: DockerGuardState) {
+        DOCKER_GUARD_STATE.store(state as u8, Ordering::Relaxed);
+    }
+
     /// Count one event.
     pub fn inc(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
@@ -2114,6 +2155,21 @@ pub mod isolation_metrics {
                 v.load(Ordering::Relaxed)
             ));
         }
+        let current = DOCKER_GUARD_STATE.load(Ordering::Relaxed);
+        if current != 0 {
+            out.push_str(
+                "# HELP boatramp_docker_network_guard_active The docker inter-network guard's \
+                 state (1 for the current state).\n\
+                 # TYPE boatramp_docker_network_guard_active gauge\n",
+            );
+            for state in DockerGuardState::ALL {
+                out.push_str(&format!(
+                    "boatramp_docker_network_guard_active{{state=\"{}\"}} {}\n",
+                    state.label(),
+                    u8::from(state as u8 == current)
+                ));
+            }
+        }
         out
     }
     #[cfg(test)]
@@ -2131,6 +2187,12 @@ pub mod isolation_metrics {
                 line.ends_with(|c: char| c.is_ascii_digit() && c != '0') || !line.ends_with(" 0")
             );
             assert!(text.contains("boatramp_isolation_bridge_conntrack_missing "));
+            super::set_docker_guard_state(super::DockerGuardState::RequiredFailing);
+            let text = super::render_prometheus();
+            assert!(
+                text.contains("boatramp_docker_network_guard_active{state=\"required-failing\"} 1")
+            );
+            assert!(text.contains("boatramp_docker_network_guard_active{state=\"active\"} 0"));
         }
     }
 }
