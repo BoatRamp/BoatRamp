@@ -1,5 +1,5 @@
-//! **The host-side database relay on the native bridge** — the live gate (Linux + root + a bridge
-//! + nftables; ignored by default). A shared managed Postgres (a `default` guest) serves tenants
+//! **The host-side database relay on the native bridge** — the live gate (Linux, root, a bridge
+//! and nftables; ignored by default). A shared managed Postgres (a `default` guest) serves tenants
 //! in two projects ONLY through the relay on the bridge gateway (`boatramp __db-relay`, supervised
 //! by the node code under test). Every probe runs from inside a guest's network namespace
 //! (`nsenter -n`, the host's `psql`), so the relay sees the guest's own address:
@@ -363,6 +363,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             None,
             None,
             boatramp_core::compute::BinPackTuning::default(),
+            None,
             None,
         )
         .await

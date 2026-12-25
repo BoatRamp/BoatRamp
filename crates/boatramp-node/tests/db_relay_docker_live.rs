@@ -318,6 +318,7 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
             None,
             boatramp_core::compute::BinPackTuning::default(),
             None,
+            None,
         )
         .await
         .expect("reconcile pass");
