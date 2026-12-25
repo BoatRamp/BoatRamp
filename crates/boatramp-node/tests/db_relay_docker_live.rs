@@ -539,6 +539,8 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
                     );
                 }
             }
+            let answer = tick().await;
+            eprintln!("relay stats: {:?}\naudit: {:?}", answer.stats, answer.audit);
             return Err("the probe round never finished".into());
         }
         for p in [PROJECT_A, PROJECT_B] {
@@ -622,6 +624,14 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
             }
         };
         if !long_alive(a.clone()).await {
+            let out = docker.exec(&a, &sh("cat /tmp/long.out"), None).await.map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+            let answer = push().await;
+            eprintln!("long.out: {out:?}; relay stats: {:?}; audit: {:?}", answer.stats, answer.audit);
+            let states = deploy.list_replica_states(ProjectRef::DEFAULT, SERVER).await;
+            eprintln!("server then: {:?}\nserver now: {states:?}", server.backend_ref);
+            if let Ok(o) = std::process::Command::new("docker").args(["ps", "-a", "--format", "{{.Names}} {{.Status}} {{.CreatedAt}}"]).output() {
+                eprintln!("containers:\n{}", String::from_utf8_lossy(&o.stdout));
+            }
             return Err("A's long session ended before the restart".into());
         }
         let before = push().await.pid;
@@ -713,6 +723,54 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
             return Err("after a ruleset flush and one tick the server reaches a consumer".into());
         }
         eprintln!("== the server never initiates, also after a flush ==");
+        // 11. After the flush (docker's own NAT is gone until dockerd restarts), the shared server
+        //     still relaunches — it publishes nothing, the relay reaches it at its own address —
+        //     and tenants reach it through the relay again.
+        let started = |deploy: &DeployStore| {
+            let deploy = deploy.clone();
+            async move {
+                deploy
+                    .list_replica_states(ProjectRef::DEFAULT, SERVER)
+                    .await
+                    .ok()
+                    .and_then(|s| s.first().and_then(|s| s.started_at))
+            }
+        };
+        let first_start = started(&deploy).await;
+        docker.stop(&server).await.map_err(|e| format!("stop the server: {e}"))?;
+        let mut back = false;
+        for _ in 0..60 {
+            tick().await;
+            let relaunched = started(&deploy).await.is_some_and(|t| Some(t) != first_start);
+            if relaunched
+                && docker
+                    .exec(&a, &sh("psql \"$DATABASE_URL\" -qtAc 'SELECT 1'"), None)
+                    .await
+                    .is_ok_and(|o| o.exit_code == 0)
+            {
+                back = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !back {
+            let probe = docker
+                .exec(&a, &sh("psql \"$DATABASE_URL\" -qtAc 'SELECT 1' 2>&1"), None)
+                .await
+                .map(|o| (o.exit_code, String::from_utf8_lossy(&o.stdout).to_string()));
+            let answer = push().await;
+            let states = deploy.list_replica_states(ProjectRef::DEFAULT, SERVER).await;
+            eprintln!("probe: {probe:?}\nrelay: {:?} {:?}\nserver: {states:?}", answer.stats, answer.error);
+            if let Ok(o) = std::process::Command::new("docker").args(["ps", "-a", "--format", "{{.Names}} {{.Status}} {{.Networks}}"]).output() {
+                eprintln!("containers:\n{}", String::from_utf8_lossy(&o.stdout));
+            }
+            return Err(
+                "after a ruleset flush the shared server did not relaunch or was not reachable \
+                 through the relay"
+                    .into(),
+            );
+        }
+        eprintln!("== after a flush the server relaunches and the relay reaches it ==");
         Ok(())
     }
     .await;

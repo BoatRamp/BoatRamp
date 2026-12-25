@@ -531,6 +531,15 @@ impl DockerBackend {
         result.map_err(GuardError::Failed)
     }
 
+    /// Whether the daemon runs on this host with its bridges in this network namespace (a local,
+    /// rootful daemon): its containers' addresses are then reachable from here directly.
+    async fn daemon_is_local(&self) -> bool {
+        cfg!(target_os = "linux")
+            && std::env::var("DOCKER_HOST").map_or(true, |h| h.starts_with("unix://"))
+            && (Path::new("/sys/class/net/docker0").exists()
+                || self.local_bridges().await.is_some())
+    }
+
     /// Whether `(project, workload)` is a shared managed-database server.
     fn is_shared_server(&self, project: &str, workload: &str) -> bool {
         (project.is_empty() || project == boatramp_core::project::DEFAULT_PROJECT)
@@ -1994,7 +2003,13 @@ impl ComputeBackend for DockerBackend {
         // emit a `0/tcp` spec — Docker 29.x rejects it with 400 ("invalid port specification:
         // 0/tcp"), where Docker 28 tolerated it (the same 28→29 strictness class as the 63-octet
         // DNS-label cap above). A port-0 workload publishes nothing and has no host endpoint.
-        if self.endpoint == DockerEndpoint::Published && port != 0 {
+        // A shared managed-database server on a LOCAL daemon is reached directly at its address on
+        // its own network (the relay and the node's provisioning run on this host): it publishes
+        // nothing, so it never depends on docker's NAT rules (a host firewall flush that removes
+        // them does not break its relaunch or the relay's path to it).
+        let direct =
+            self.is_shared_server(&req.project, &req.workload) && self.daemon_is_local().await;
+        if self.endpoint == DockerEndpoint::Published && port != 0 && !direct {
             config.exposed_ports = Some(HashMap::from([(port_key.clone(), HashMap::new())]));
             host_config.port_bindings = Some(HashMap::from([(
                 port_key.clone(),
@@ -2097,6 +2112,7 @@ impl ComputeBackend for DockerBackend {
         // Reachable endpoint: the published host loopback port (default), or the
         // container's bridge IP + in-container port (`Bridge`).
         let (host, endpoint_port) = match self.endpoint {
+            _ if direct => (self.container_ip(&created.id).await?, port),
             // A no-port workload published nothing (see above) — no host port to discover.
             DockerEndpoint::Published if port == 0 => ("127.0.0.1".to_string(), 0),
             DockerEndpoint::Published => (
@@ -2298,11 +2314,21 @@ impl ComputeBackend for DockerBackend {
         let Ok(info) = self.docker.inspect_container(&name, None).await else {
             return false;
         };
-        let project_net = project_network_name(&handle.project);
         let network_mode = info
             .host_config
             .as_ref()
             .and_then(|hc| hc.network_mode.as_deref());
+        // A shared managed-database server is current on its OWN network; one an older release
+        // placed on the default project's network is NOT recreated for it (no forced relaunch on
+        // upgrade — it moves at its next natural restart; see `warn_legacy_server_placement`).
+        let server_net = server_network_name(&handle.workload);
+        let project_net = if self.is_shared_server(&handle.project, &handle.workload)
+            && network_mode == Some(server_net.as_str())
+        {
+            server_net
+        } else {
+            project_network_name(&handle.project)
+        };
         if !primary_network_is_current(network_mode, &project_net) {
             return true;
         }
