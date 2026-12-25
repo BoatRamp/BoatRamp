@@ -7,6 +7,45 @@ versions.
 
 ## [Unreleased]
 
+### Breaking changes (public library crates)
+
+- **`boatramp-container`:** `sandbox::VolumeMount` gains `read_only`.
+
+- **`boatramp-core`:** `compute::ReconcileReport` gains `env_rotated` (replicas relaunched because
+  their binding-rendered env changed). New: `compute::EnvRecord`, `compute::replica_env_key`,
+  `DeployStore::replica_env_record` / `set_replica_env_record`; `delete_replica_state` also removes
+  the replica's env record.
+
+### Added
+
+- **The database relay: compute containers in every project reach a `tenant: shared` managed
+  database.** The shared server runs on its own network; a container reaches it only through a
+  host-side relay (`boatramp __db-relay`) at `<server>.shared.<internal domain>` on a stable port
+  from `compute.db_relay_ports` (default `15432-15531`). Each connection is checked: the source
+  address identifies the container (docker labels on the arriving bridge; the native backend's
+  address allocation plus anti-spoof), its project must be a tenant, and the Postgres
+  `user`/`database` (MySQL `user`) must be its own. A removed tenancy loses its open sessions
+  within a tick; refusals are counted (`boatramp_db_relay_refused_total{reason}`) and audited.
+  Fails closed when the relay is down, its policy lease has run out, the native isolation tables
+  are flushed, or the docker daemon is remote. Node restarts and upgrades keep open sessions (the
+  relay is a separate process; a new version takes over the ports while the old one drains).
+  A binding with `transport: unix` reaches it over its project's Unix socket instead (mounted
+  read-only at `/run/boatramp/db`; container backends with a local daemon; `{{sql.socket}}`).
+  Export/import one-shots join the shared server's own network for their run (only that network,
+  the client image resolved to its ID, swept if a node died mid-run).
+  `compute.db_relay` (default on), `compute.db_relay_max_sessions_per_tenant` (256),
+  `compute.db_relay_socket` (an externally supervised relay); NixOS: `services.boatramp.dbRelay`
+  runs it as the `boatramp-db-relay` unit and opens `dbRelayPorts` on the compute bridges.
+
+- **A running replica whose binding-rendered env changes is relaunched.** A rotated credential or
+  secret, a moved database, or a DSN that now goes through the database relay reaches running
+  replicas without a manual restart: the change must be seen on two consecutive reconcile passes,
+  the new render must be complete and keep every variable the replica was launched with, and one
+  replica of a workload rolls at a time, only once the others are ready. Only a digest and the
+  variable names of the launch render are stored. A replica started before this release adopts
+  its current render; managed database servers are never relaunched this way. The reconcile
+  report lists the relaunched replicas (`env_rotated`).
+
 ## [0.79.0] — 2026-12-25
 
 A minor release. It debuts the first-party handler SDKs (`boatramp-sdk` for Rust,

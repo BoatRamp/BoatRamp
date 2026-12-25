@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "boatramp-db-relay"
-version = "0.78.1"
+version = "0.79.0"
 dependencies = [
  "serde",
  "serde_json",
