@@ -198,7 +198,7 @@ counterparts are identical but scoped to `:project`.
 | `GET` | `/api/sites/:site/deployments/:id` | Get one deployment. |
 | `POST` | `/api/sites/:site/deployments/:id/activate` | Make a deployment the live one. |
 | `GET` | `/api/sites/:site/current` | The currently active deployment. |
-| `GET`/`PUT` | `/api/sites/:site/config` | Read / replace the [site config](./siteconfig.md). |
+| `GET`/`PUT` | `/api/sites/:site/config` | Read / replace the [site config](./siteconfig.md). The `GET` returns an `ETag`; a `PUT` with `If-Match: <that ETag>` lands only if the config is unchanged since (`412 Precondition Failed` otherwise: re-read and retry). A `PUT` without `If-Match` is unconditional. `If-Match` can't be combined with `?replace_contexts=true`. |
 | `PUT`/`DELETE` | `/api/sites/:site/aliases/:name` | Manage named aliases. |
 | `GET` | `/api/sites/:site/aliases` | List aliases. |
 

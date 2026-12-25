@@ -4525,6 +4525,7 @@ fn deploy_error_response(err: DeployError) -> Response {
         DeployError::Incomplete(_) => StatusCode::CONFLICT,
         // A host already claimed by another site — refuse the overwrite.
         DeployError::Conflict(_) => StatusCode::CONFLICT,
+        DeployError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
         // An ambiguous preview-id prefix is not a usable capability → not found.
         DeployError::Ambiguous(_) => StatusCode::NOT_FOUND,
         // A submitted config failed content validation (e.g. an empty target public predicate).

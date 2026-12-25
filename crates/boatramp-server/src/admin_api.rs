@@ -328,7 +328,17 @@ pub(super) async fn get_site_config(
     Path(site): Path<String>,
 ) -> Response {
     match deploy.get_site_config(project.as_ref(), &site).await {
-        Ok(config) => Json(config.unwrap_or_default()).into_response(),
+        Ok(config) => {
+            let config = config.unwrap_or_default();
+            let etag = boatramp_core::deploy::site_config_etag(&config);
+            let mut response = Json(config).into_response();
+            if let Ok(value) = axum::http::HeaderValue::from_str(&etag) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::ETAG, value);
+            }
+            response
+        }
         Err(err) => deploy_error_response(err),
     }
 }
@@ -487,10 +497,34 @@ pub(super) async fn put_site_config(
     principal: Option<Extension<crate::auth::VerifiedPrincipal>>,
     Path(site): Path<String>,
     Query(opts): Query<PutSiteConfigQuery>,
+    headers: axum::http::HeaderMap,
     Json(config): Json<SiteConfig>,
 ) -> Response {
     if let Some(resp) = reject_invalid_name("site", &site) {
         return resp;
+    }
+    // Optimistic concurrency: `If-Match: <the ETag a GET returned>` makes the write conditional on
+    // the stored config being unchanged since (`412` otherwise — re-read, re-merge, retry). Without
+    // it the PUT is unconditional, as before. Not combinable with the context-replacing repair write.
+    let if_match = match headers.get(axum::http::header::IF_MATCH) {
+        None => None,
+        Some(value) => match value.to_str() {
+            Ok(tag) => Some(tag.trim().to_string()),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "If-Match: not a valid header value\n",
+                )
+                    .into_response();
+            }
+        },
+    };
+    if if_match.is_some() && opts.replace_contexts {
+        return (
+            StatusCode::BAD_REQUEST,
+            "If-Match is not supported with replace_contexts\n",
+        )
+            .into_response();
     }
     // Invariant: a rejectable config must fail at VALIDATE, before any live mutation. The
     // handler-secrets admission `activate` enforces (`precheck_activation`) is hoisted HERE, ahead of
@@ -631,6 +665,16 @@ pub(super) async fn put_site_config(
     let written = if opts.replace_contexts {
         deploy
             .set_site_config_replacing_contexts(project.as_ref(), &site, &config, &expected_egress)
+            .await
+    } else if let Some(tag) = if_match.as_deref() {
+        deploy
+            .set_site_config_cooperative_if_match(
+                project.as_ref(),
+                &site,
+                &config,
+                &expected_egress,
+                tag,
+            )
             .await
     } else {
         deploy
@@ -7254,6 +7298,100 @@ pub(super) struct InvalidateRequest {
 mod tests {
     use super::*;
 
+    /// Optimistic concurrency on the site config: the GET returns an `ETag`; a PUT with a matching
+    /// `If-Match` lands, one with a stale tag is `412` (nothing written), and a PUT without
+    /// `If-Match` stays unconditional.
+    #[tokio::test]
+    async fn the_site_config_put_honours_if_match() {
+        let deploy = DeployStore::new(
+            std::sync::Arc::new(crate::test_support::MemStorage::default()),
+            std::sync::Arc::new(boatramp_core::kv::MemoryKv::new()),
+        );
+        let get = || {
+            get_site_config(
+                State(deploy.clone()),
+                Extension(ProjectContext::default_project()),
+                Path("web".to_string()),
+            )
+        };
+        let put = |cfg: SiteConfig, if_match: Option<String>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(tag) = if_match {
+                headers.insert(axum::http::header::IF_MATCH, tag.parse().unwrap());
+            }
+            put_site_config(
+                State(deploy.clone()),
+                Extension(ProjectContext::default_project()),
+                Extension(crate::auth::Auth::disabled()),
+                Extension(Arc::new(crate::HandlerRuntime::disabled())),
+                None,
+                Path("web".to_string()),
+                Query(PutSiteConfigQuery {
+                    dry_run: false,
+                    replace_contexts: false,
+                }),
+                headers,
+                Json(cfg),
+            )
+        };
+        let etag = |resp: &Response| {
+            resp.headers()
+                .get(axum::http::header::ETAG)
+                .expect("the GET carries an ETag")
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let first = etag(&get().await);
+        let mut a = SiteConfig::default();
+        a.access.trusted_proxies = vec!["10.0.0.0/8".into()];
+        assert_eq!(
+            put(a.clone(), Some(first.clone())).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        let second = etag(&get().await);
+        assert_ne!(first, second, "a change re-tags");
+        // A write based on the stale read is refused, and nothing changes.
+        let mut b = SiteConfig::default();
+        b.access.trusted_proxies = vec!["192.168.0.0/16".into()];
+        assert_eq!(
+            put(b.clone(), Some(first)).await.status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        let stored = deploy
+            .get_site_config(boatramp_core::project::ProjectRef::DEFAULT, "web")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.access.trusted_proxies, a.access.trusted_proxies);
+        assert_eq!(
+            etag(&get().await),
+            second,
+            "an unchanged config keeps its tag"
+        );
+        // Without If-Match the write is unconditional (compatibility).
+        assert_eq!(put(b.clone(), None).await.status(), StatusCode::NO_CONTENT);
+        // If-Match can't be combined with the context-replacing repair write.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::IF_MATCH, second.parse().unwrap());
+        let resp = put_site_config(
+            State(deploy.clone()),
+            Extension(ProjectContext::default_project()),
+            Extension(crate::auth::Auth::disabled()),
+            Extension(Arc::new(crate::HandlerRuntime::disabled())),
+            None,
+            Path("web".to_string()),
+            Query(PutSiteConfigQuery {
+                dry_run: false,
+                replace_contexts: true,
+            }),
+            headers,
+            Json(b),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
     /// A stored per-host tenant-context record this server cannot decode blocks every ordinary
     /// write to the site's config (its tenant bindings are unknown — fail closed). The repair path is
     /// a full contexts overwrite, `PUT …/config?replace_contexts=true`: it never decodes the old
@@ -7297,6 +7435,7 @@ mod tests {
                     dry_run: false,
                     replace_contexts,
                 }),
+                axum::http::HeaderMap::new(),
                 Json(cfg),
             )
         };
@@ -7569,6 +7708,7 @@ mod tests {
                 dry_run: false,
                 replace_contexts: false,
             }),
+            axum::http::HeaderMap::new(),
             Json(bad),
         )
         .await;
@@ -7653,6 +7793,7 @@ mod tests {
                 dry_run: true,
                 replace_contexts: false,
             }),
+            axum::http::HeaderMap::new(),
             Json(bad),
         )
         .await;
@@ -7686,6 +7827,7 @@ mod tests {
                 dry_run: true,
                 replace_contexts: false,
             }),
+            axum::http::HeaderMap::new(),
             Json(good),
         )
         .await;

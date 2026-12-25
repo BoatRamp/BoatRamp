@@ -134,6 +134,12 @@ pub enum DeployError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// An optimistic-concurrency precondition failed: the stored record changed since the
+    /// caller read it (a site-config `If-Match` that no longer matches). Surfaced as a
+    /// `412 Precondition Failed`; the caller re-reads and retries.
+    #[error("precondition failed: {0}")]
+    PreconditionFailed(String),
+
     /// A submitted config failed a content-validation check before storage (e.g. a project
     /// tenancy schema with an empty public predicate that would defeat the target-read
     /// confinement). Surfaced as a `400 Bad Request` — the write is refused, not stored.

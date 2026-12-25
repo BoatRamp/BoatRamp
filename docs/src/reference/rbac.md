@@ -20,6 +20,12 @@ For issuing and verifying tokens, see
 | `deploy` | Ship content: create and activate deployments, upload blobs. |
 | `admin` | Full control of the resource. |
 
+`write` on a site includes its gateway routes. Since a site with gateway routes and
+no deployment serves through its gateway, `write` without `deploy` is enough to make a
+never-deployed site serve (through its gateway, within the node's upstream
+restrictions). On a site that is already deployed, `write` could do this before as
+well. No default role holds `write` without `deploy`.
+
 Only `admin` implies the others: a held `admin` right on a resource satisfies a
 required `read`, `write`, `deploy`, or `admin` on that same resource. The other
 three actions are independent. Implication is per-resource — `admin` on `tokens`

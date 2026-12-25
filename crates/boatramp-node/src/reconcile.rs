@@ -98,10 +98,19 @@ pub trait ControlPlane {
     async fn upload_blob_source(&self, hash: &str, source: &BlobSource) -> CpResult<()>;
     /// PUT a site's mutable config (applied before activation).
     async fn put_site_config(&self, site: &str, config: &SiteConfig) -> CpResult<()>;
-    /// Read a site's stored config (defaults when it has none), so `apply` can keep the parts a
-    /// manifest's `config` does not mention ([`preserve_unset_site_config`]). Required: a default
-    /// would silently fall back to the destructive whole-config replace.
-    async fn get_site_config(&self, site: &str) -> CpResult<SiteConfig>;
+    /// Read a site's stored config (defaults when it has none) with its optimistic-concurrency tag
+    /// (the `ETag`; `None` from a server without one), so `apply` can keep the parts a manifest's
+    /// `config` does not mention ([`preserve_unset_site_config`]) and write back conditionally.
+    /// Required: a default would silently fall back to the destructive whole-config replace.
+    async fn get_site_config(&self, site: &str) -> CpResult<(SiteConfig, Option<String>)>;
+    /// PUT a site's config only if it still has the tag `etag` (`If-Match`; unconditional when
+    /// `None`). `Ok(false)` when it changed since it was read (`412`).
+    async fn put_site_config_if_match(
+        &self,
+        site: &str,
+        config: &SiteConfig,
+        etag: Option<&str>,
+    ) -> CpResult<bool>;
     /// Validate a site config server-side WITHOUT storing it (`PUT .../config?dry_run=true`) — the
     /// `apply --dry-run` pre-deploy gate. The server runs every pre-store validation a real
     /// [`put_site_config`](Self::put_site_config) does (the handler-secrets admission, added-domain
@@ -640,8 +649,7 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
              deployment stays live"
         );
         if let Some(site_config) = &site.config {
-            let effective = effective_site_config(cp, &site.name, site_config).await?;
-            cp.put_site_config(&site.name, &effective).await?;
+            put_effective_site_config(cp, &site.name, site_config).await?;
             tracing::info!(site = %site.name, "applied site config (no content: no deployment published)");
         }
         apply_safelists(cp, site, manifest_dir, false).await?;
@@ -680,8 +688,7 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
     // so a handler-shipping deployment is refused (422) if its config has not landed
     // yet. Configure the site, then flip it live.
     if let Some(site_config) = &site.config {
-        let effective = effective_site_config(cp, &site.name, site_config).await?;
-        cp.put_site_config(&site.name, &effective).await?;
+        put_effective_site_config(cp, &site.name, site_config).await?;
         tracing::info!(site = %site.name, "applied site config");
     }
 
@@ -916,8 +923,42 @@ async fn effective_site_config<C: ControlPlane>(
     site: &str,
     desired: &SiteConfig,
 ) -> ReconcileResult<SiteConfig> {
-    let stored = cp.get_site_config(site).await?;
+    let (stored, _) = cp.get_site_config(site).await?;
     Ok(preserve_unset_site_config(desired, &stored))
+}
+
+/// How many times `apply` re-reads and re-merges a site config that changed concurrently.
+pub const SITE_CONFIG_RETRIES: usize = 5;
+
+/// Write `desired` as `site`'s config, keeping what it does not mention (see
+/// [`preserve_unset_site_config`]), under optimistic concurrency: the merge is written back with
+/// the tag it was made from, and re-done on a concurrent change (`412`) — so a `boatramp gateway`
+/// edit landing between the read and the write is never overwritten.
+async fn put_effective_site_config<C: ControlPlane>(
+    cp: &C,
+    site: &str,
+    desired: &SiteConfig,
+) -> ReconcileResult<()> {
+    for _ in 0..SITE_CONFIG_RETRIES {
+        let (stored, etag) = cp.get_site_config(site).await?;
+        let merged = preserve_unset_site_config(desired, &stored);
+        if cp
+            .put_site_config_if_match(site, &merged, etag.as_deref())
+            .await?
+        {
+            return Ok(());
+        }
+        tracing::debug!(
+            site,
+            "site config changed concurrently; re-reading and re-merging"
+        );
+    }
+    Err(ReconcileError::Cp(CpError::Client(
+        format!(
+            "site {site:?}: its config kept changing concurrently ({SITE_CONFIG_RETRIES} attempts); try again"
+        )
+        .into(),
+    )))
 }
 
 /// The content dir for a site: an explicit `path`, else the site build's `output` — resolved
@@ -1070,12 +1111,24 @@ mod tests {
         /// config on the `apply --dry-run` pre-deploy gate (so a dry-run of a bad config fails closed).
         validate_fails: bool,
         /// The site config the server already holds.
-        stored: SiteConfig,
+        stored: Mutex<SiteConfig>,
         /// Every config PUT, in order.
         written: Mutex<Vec<SiteConfig>>,
+        /// When set, a concurrent gateway edit lands right after the first config read.
+        concurrent_gateway: Option<boatramp_core::gateway::GatewayConfig>,
+        reads: Mutex<usize>,
     }
 
     impl MockCp {
+        /// A content revision of a config (stands in for the server's ETag).
+        fn rev(&self, config: &SiteConfig) -> String {
+            format!("{:x}", {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                serde_json::to_string(config).unwrap().hash(&mut h);
+                h.finish()
+            })
+        }
         fn rec(&self, line: impl Into<String>) {
             self.calls.lock().unwrap().push(line.into());
         }
@@ -1122,8 +1175,38 @@ mod tests {
             self.written.lock().unwrap().push(config.clone());
             Ok(())
         }
-        async fn get_site_config(&self, _site: &str) -> CpResult<SiteConfig> {
-            Ok(self.stored.clone())
+        async fn get_site_config(&self, _site: &str) -> CpResult<(SiteConfig, Option<String>)> {
+            let stored = self.stored.lock().unwrap().clone();
+            let reads = {
+                let mut n = self.reads.lock().unwrap();
+                *n += 1;
+                *n
+            };
+            // Simulate a concurrent `boatramp gateway` edit landing right after the FIRST read.
+            if reads == 1
+                && let Some(gateway) = self.concurrent_gateway.clone()
+            {
+                self.stored.lock().unwrap().gateway = Some(gateway);
+            }
+            Ok((stored.clone(), Some(format!("rev-{}", self.rev(&stored)))))
+        }
+        async fn put_site_config_if_match(
+            &self,
+            site: &str,
+            config: &SiteConfig,
+            etag: Option<&str>,
+        ) -> CpResult<bool> {
+            let current = self.stored.lock().unwrap().clone();
+            if let Some(etag) = etag
+                && etag != format!("rev-{}", self.rev(&current))
+            {
+                self.rec(format!("put_site_config {site} (412)"));
+                return Ok(false);
+            }
+            self.rec(format!("put_site_config {site}"));
+            self.written.lock().unwrap().push(config.clone());
+            *self.stored.lock().unwrap() = config.clone();
+            Ok(true)
         }
         async fn validate_site_config(&self, site: &str, _config: &SiteConfig) -> CpResult<()> {
             self.rec(format!("validate_site_config {site}"));
@@ -1250,8 +1333,16 @@ mod tests {
             *self.config_landed.lock().unwrap() = true;
             Ok(())
         }
-        async fn get_site_config(&self, _site: &str) -> CpResult<SiteConfig> {
-            Ok(SiteConfig::default())
+        async fn get_site_config(&self, _site: &str) -> CpResult<(SiteConfig, Option<String>)> {
+            Ok((SiteConfig::default(), None))
+        }
+        async fn put_site_config_if_match(
+            &self,
+            site: &str,
+            config: &SiteConfig,
+            _etag: Option<&str>,
+        ) -> CpResult<bool> {
+            self.put_site_config(site, config).await.map(|()| true)
         }
         async fn validate_site_config(&self, _site: &str, _config: &SiteConfig) -> CpResult<()> {
             unreachable!("the precheck fixture exercises the real apply, not --dry-run")
@@ -1769,7 +1860,7 @@ mod tests {
             ..Default::default()
         };
         let mock = MockCp {
-            stored: stored.clone(),
+            stored: Mutex::new(stored.clone()),
             ..Default::default()
         };
         let mut desired = SiteConfig::default();
@@ -1813,6 +1904,58 @@ mod tests {
         assert_eq!(
             cleared.gateway,
             Some(boatramp_core::gateway::GatewayConfig::default())
+        );
+    }
+
+    /// A `boatramp gateway` edit that lands BETWEEN apply's read and its write is not overwritten:
+    /// the conditional write fails (412), apply re-reads and re-merges, and the concurrent gateway
+    /// survives alongside the manifest's own change.
+    #[tokio::test]
+    async fn a_concurrent_gateway_change_survives_apply() {
+        let concurrent = boatramp_core::gateway::GatewayConfig {
+            routes: vec![boatramp_core::gateway::GatewayRoute {
+                matches: "/new/**".into(),
+                upstream: "fresh".into(),
+            }],
+            ..Default::default()
+        };
+        let mock = MockCp {
+            concurrent_gateway: Some(concurrent.clone()),
+            ..Default::default()
+        };
+        let mut desired = SiteConfig::default();
+        desired.access.trusted_proxies = vec!["10.0.0.0/8".into()];
+        let site = ApplySite {
+            name: "www".into(),
+            path: None,
+            build: None,
+            routing: None,
+            config: Some(desired.clone()),
+        };
+        apply_site(
+            &mock,
+            &DirRecorder::default(),
+            &site,
+            Path::new("."),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.calls(),
+            ["put_site_config www (412)", "put_site_config www"],
+            "the stale write is refused, then re-merged"
+        );
+        let stored = mock.stored.lock().unwrap().clone();
+        assert_eq!(
+            stored.gateway,
+            Some(concurrent),
+            "the concurrent gateway edit survives"
+        );
+        assert_eq!(
+            stored.access.trusted_proxies,
+            desired.access.trusted_proxies
         );
     }
 

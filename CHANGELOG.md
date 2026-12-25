@@ -20,8 +20,11 @@ versions.
   `awaiting_readiness`. A `ReadinessProber` answers `Option<bool>` (`None`: no verdict yet, keep the
   stored readiness) and must answer promptly — the reconcile pass is serial across tenants.
 
-- **`boatramp-node`:** `reconcile::ControlPlane` gains a required `get_site_config` (`apply`
-  reads the stored config to keep what a manifest's `config` doesn't mention).
+- **`boatramp-node`:** `reconcile::ControlPlane` gains the required `get_site_config` (the
+  stored config and its `ETag`) and `put_site_config_if_match` (a conditional write), so `apply`
+  keeps what a manifest's `config` doesn't mention without racing a concurrent change.
+
+- **`boatramp-core`:** `DeployError` gains `PreconditionFailed` (HTTP 412).
 
 - **`boatramp-node`:** `reconcile::ReconcileError` gains `SiteNeedsContent` (a site that declares
   `routing` or a `build` but no content directory).
@@ -224,12 +227,19 @@ versions.
 
 ### Fixed
 
+- **Site-config writes can be made conditional.** `GET /api/sites/{site}/config` now returns an
+  `ETag`, and a `PUT` with `If-Match` lands only if the config is unchanged since (`412`
+  otherwise); a `PUT` without it is unconditional, as before. `apply` and `boatramp gateway` use
+  it: they re-read and redo their change on a concurrent edit (up to five times) instead of
+  overwriting it.
+
 - **`apply` no longer wipes a gateway it doesn't mention.** A site's `config:` in an `apply`
   manifest replaced the stored site config wholesale, so a gateway set with `boatramp gateway
   apply` (and the gateway caps, and the primary domain) vanished on the next `apply` whose
   `config` didn't repeat them. `apply` now keeps the `gateway`, `gateway_caps` and `domains` a
   manifest's `config` leaves unset; what it sets still wins, and `gateway: {}` clears a gateway
-  explicitly. `apply` now reads the site config first, so its token needs read as well as write.
+  explicitly. `apply` now reads the site config first, so its token needs read as well as write,
+  and writes it back conditionally (see the `If-Match` entry).
   `boatramp-node` gains `ControlPlane::get_site_config` and `reconcile::preserve_unset_site_config`.
 
 - **`apply` no longer publishes the directory it happens to run in.** A site's `path` (and

@@ -214,8 +214,18 @@ impl ControlPlane for client::ControlPlane {
             .await
             .map_err(|e| CpError::Client(Box::new(e)))
     }
-    async fn get_site_config(&self, site: &str) -> CpResult<SiteConfig> {
-        self.fetch_site_config(site)
+    async fn get_site_config(&self, site: &str) -> CpResult<(SiteConfig, Option<String>)> {
+        self.fetch_site_config_tagged(site)
+            .await
+            .map_err(|e| CpError::Client(Box::new(e)))
+    }
+    async fn put_site_config_if_match(
+        &self,
+        site: &str,
+        config: &SiteConfig,
+        etag: Option<&str>,
+    ) -> CpResult<bool> {
+        Self::put_site_config_if_match(self, site, config, etag)
             .await
             .map_err(|e| CpError::Client(Box::new(e)))
     }

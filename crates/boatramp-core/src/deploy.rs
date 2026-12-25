@@ -1759,6 +1759,33 @@ impl DeployStore {
             .await
     }
 
+    /// [`set_site_config_cooperative_if_egress_unchanged`](Self::set_site_config_cooperative_if_egress_unchanged)
+    /// with an optimistic-concurrency precondition: the write lands only if the stored site config
+    /// still has the [`site_config_etag`] `expected_etag` (the one a `GET` returned) — checked under
+    /// the same lock as the write, so nothing can change in between. A mismatch is
+    /// [`DeployError::PreconditionFailed`]; the caller re-reads, re-merges and retries.
+    pub async fn set_site_config_cooperative_if_match(
+        &self,
+        project: ProjectRef<'_>,
+        site: &str,
+        config: &SiteConfig,
+        expected_egress: &std::collections::BTreeMap<String, Vec<String>>,
+        expected_etag: &str,
+    ) -> Result<(), DeployError> {
+        let _claim = self.domain_claim_lock.lock().await;
+        let current = self
+            .get_site_config(project, site)
+            .await?
+            .unwrap_or_default();
+        if site_config_etag(&current) != expected_etag {
+            return Err(DeployError::PreconditionFailed(format!(
+                "site {site:?}: its config changed since it was read"
+            )));
+        }
+        self.set_site_config_locked(project, site, config, true, Some(expected_egress), false)
+            .await
+    }
+
     /// The REPAIR path for a stored per-host tenant-context record this build cannot decode — every
     /// other site-config write refuses on it (its tenant bindings are unknown): the incoming
     /// `domains.contexts` REPLACES the whole map without the old one ever being decoded.
@@ -6950,6 +6977,18 @@ fn leftover_refusal(project: &str, keys: &[String]) -> String {
             String::new()
         }
     )
+}
+
+/// The optimistic-concurrency tag of a site config (`GET /api/sites/{site}/config`'s `ETag`, matched
+/// by the PUT's `If-Match`): a quoted hex SHA-256 of its canonical JSON (object keys sorted), so equal
+/// configs always tag equal and any change re-tags.
+#[must_use]
+pub fn site_config_etag(config: &SiteConfig) -> String {
+    use sha2::Digest as _;
+    let canonical = serde_json::to_value(config)
+        .and_then(|v| serde_json::to_vec(&v))
+        .unwrap_or_default();
+    format!("\"{}\"", hex::encode(sha2::Sha256::digest(&canonical)))
 }
 
 /// Who authorizes on-demand certificate issuance for a host

@@ -90,6 +90,9 @@ pub enum Error {
     /// Serializing a `gateway export` document failed.
     #[error("gateway export encode: {0}")]
     Encode(String),
+    /// The site config kept changing concurrently; the change was not written.
+    #[error("site {0:?}: its config kept changing concurrently; try again")]
+    ConcurrentChange(String),
     /// The gateway config (from `apply` or an imperative mutation) failed validation.
     #[error("invalid gateway config: {0}")]
     Validate(#[from] boatramp_core::ConfigError),
@@ -112,7 +115,7 @@ pub struct GatewayArgs {
     command: GatewayCommand,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 // `Upstream` carries the full upstream-args variant; a large CLI command enum is
 // fine and clearer than boxing a clap subcommand.
 #[allow(clippy::large_enum_variant)]
@@ -150,7 +153,7 @@ enum GatewayCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 // The `Add` variant carries the full upstream config (pool, LB, health,
 // discovery, timeouts); a large CLI-args variant is fine and clearer than boxing.
 #[allow(clippy::large_enum_variant)]
@@ -300,7 +303,7 @@ enum UpstreamCommand {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 enum RouteCommand {
     /// Add (or move to the end) a route forwarding `match` to `upstream`.
     Add {
@@ -379,32 +382,59 @@ pub async fn run(args: GatewayArgs, config: &ProjectConfig) -> Result<GatewayOut
         client::http_client(client::token(config).as_deref()),
         client::resolve_project(config),
     );
-    let mut site_config = cp.fetch_site_config(&site).await?;
+    // Read-modify-write under optimistic concurrency: the change is written back with the tag it
+    // was made from (`If-Match`), and redone on a concurrent change (`412`), so a concurrent `apply`
+    // or other `gateway` edit is never overwritten.
+    for _ in 0..client::SITE_CONFIG_RETRIES {
+        let (site_config, etag) = cp.fetch_site_config_tagged(&site).await?;
+        if let Some(out) = run_once(
+            args.command.clone(),
+            &cp,
+            &site,
+            site_config,
+            etag.as_deref(),
+        )
+        .await?
+        {
+            return Ok(out);
+        }
+    }
+    Err(Error::ConcurrentChange(site))
+}
 
+/// One attempt of [`run`] against the config read with tag `etag`: `Ok(None)` when the conditional
+/// write lost to a concurrent change (re-read and retry).
+async fn run_once(
+    command: GatewayCommand,
+    cp: &client::ControlPlane,
+    site: &str,
+    mut site_config: boatramp_core::config::SiteConfig,
+    etag: Option<&str>,
+) -> Result<Option<GatewayOutput>> {
     // Declarative apply/export operate on the WHOLE gateway document (not the in-place `&mut gateway`
     // the imperative commands mutate), so they are dispatched before the `get_or_insert` borrow.
-    if let GatewayCommand::Export { file, format } = &args.command {
-        return export_gateway(&site_config, file.clone(), *format);
+    if let GatewayCommand::Export { file, format } = &command {
+        return export_gateway(&site_config, file.clone(), *format).map(Some);
     }
     if let GatewayCommand::Apply {
         file,
         format,
         dry_run,
-    } = &args.command
+    } = &command
     {
-        return apply_gateway(&cp, &site, site_config, file.clone(), *format, *dry_run).await;
+        return apply_gateway(cp, site, site_config, etag, file.clone(), *format, *dry_run).await;
     }
 
     let gateway = site_config
         .gateway
         .get_or_insert_with(GatewayConfig::default);
 
-    let out = match args.command {
+    let out = match command {
         GatewayCommand::Ls => {
             // Read-only; no write-back.
-            return Ok(GatewayOutput::Show {
+            return Ok(Some(GatewayOutput::Show {
                 gateway: gateway.clone(),
-            });
+            }));
         }
         // Handled above (before the `get_or_insert` borrow).
         GatewayCommand::Apply { .. } | GatewayCommand::Export { .. } => unreachable!(),
@@ -552,8 +582,10 @@ pub async fn run(args: GatewayArgs, config: &ProjectConfig) -> Result<GatewayOut
     {
         site_config.gateway = None;
     }
-    cp.put_site_config(&site, &site_config).await?;
-    Ok(out)
+    let written = cp
+        .put_site_config_if_match(site, &site_config, etag)
+        .await?;
+    Ok(written.then_some(out))
 }
 
 /// `gateway export`: serialize the site's current gateway + project ceilings as a [`GatewayDoc`] to
@@ -604,10 +636,11 @@ async fn apply_gateway(
     cp: &client::ControlPlane,
     site: &str,
     mut site_config: boatramp_core::config::SiteConfig,
+    etag: Option<&str>,
     file: PathBuf,
     format: Option<crate::config::ConfigFormat>,
     dry_run: bool,
-) -> Result<GatewayOutput> {
+) -> Result<Option<GatewayOutput>> {
     let fmt = crate::config::resolve_format(&file, format);
     let text = std::fs::read_to_string(&file)?;
     let doc: GatewayDoc = match fmt {
@@ -622,15 +655,20 @@ async fn apply_gateway(
     // Validate the site gateway before applying (reserved-path globs, operator upstream refs, etc.).
     validate_site_gateway(&doc.gateway)?;
     if dry_run {
-        return Ok(GatewayOutput::DryRun { doc });
+        return Ok(Some(GatewayOutput::DryRun { doc }));
     }
     // REPLACE the whole gateway + ceilings (declarative). An empty gateway drops the block.
     site_config.gateway = (!doc.gateway.is_empty()).then_some(doc.gateway);
     site_config.gateway_caps = doc.caps;
-    cp.put_site_config(site, &site_config).await?;
-    Ok(GatewayOutput::Applied {
+    if !cp
+        .put_site_config_if_match(site, &site_config, etag)
+        .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(GatewayOutput::Applied {
         site: site.to_string(),
-    })
+    }))
 }
 
 fn write_gateway(gateway: &GatewayConfig, w: &mut dyn std::io::Write) -> std::io::Result<()> {

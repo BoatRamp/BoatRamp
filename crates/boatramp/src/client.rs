@@ -37,6 +37,9 @@ pub enum ClientError {
     Deploy(String),
 }
 
+/// How many times a site-config read-modify-write retries after a concurrent change (`412`).
+pub const SITE_CONFIG_RETRIES: usize = 5;
+
 /// `client` module result: a control-plane API call; `Err` is [`ClientError`].
 type Result<T> = std::result::Result<T, ClientError>;
 
@@ -1050,6 +1053,52 @@ impl ControlPlane {
             .error_for_status()?
             .json()
             .await?)
+    }
+
+    /// A site's config with its optimistic-concurrency tag (the `ETag`; `None` from a server that
+    /// predates it), for a read-modify-write that sends it back as `If-Match`.
+    pub async fn fetch_site_config_tagged(
+        &self,
+        site: &str,
+    ) -> Result<(SiteConfig, Option<String>)> {
+        let seg = self.sites_seg();
+        let response = self
+            .http
+            .get(format!("{}/api/{seg}/{site}/config", self.base))
+            .send()
+            .await?
+            .error_for_status()?;
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok((response.json().await?, etag))
+    }
+
+    /// Replace a site's config only if it is unchanged since it was read (`If-Match: etag`;
+    /// unconditional when `etag` is `None`). `Ok(false)` when it changed meanwhile (`412`): re-read,
+    /// re-apply the change, retry.
+    pub async fn put_site_config_if_match(
+        &self,
+        site: &str,
+        config: &SiteConfig,
+        etag: Option<&str>,
+    ) -> Result<bool> {
+        let seg = self.sites_seg();
+        let mut request = self
+            .http
+            .put(format!("{}/api/{seg}/{site}/config", self.base))
+            .json(config);
+        if let Some(etag) = etag {
+            request = request.header("if-match", etag);
+        }
+        let response = request.send().await?;
+        if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+            return Ok(false);
+        }
+        refused_or_ok(response).await?;
+        Ok(true)
     }
 
     /// Replace a site's config.
