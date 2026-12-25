@@ -382,6 +382,9 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             .await
             .expect("push the relay policy")
     };
+    // Replicas the reconcile relaunched because their rendered env changed: none should be, since
+    // every consumer launches only once its DSN renders.
+    let rotated: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let reconcile = || async {
         let report = reconcile_once(
             &deploy,
@@ -402,6 +405,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         if !report.errors.is_empty() {
             eprintln!("reconcile: {:?}", report.errors);
         }
+        rotated.lock().unwrap().extend(report.env_rotated);
     };
     let refused =
         |answer: &boatramp_db_relay::control::Response, project: &str, reason: &str| -> u64 {
@@ -714,6 +718,13 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         let rows = psql_in(&a, &a_mig, "SELECT who FROM probe ORDER BY who")?;
         if rows != PROJECT_A {
             return Err(format!("A's tenant rows: {rows:?}"));
+        }
+        // No consumer ever ran with an unrendered DSN (it would have been relaunched for it).
+        let rotated = rotated.lock().unwrap().clone();
+        if !rotated.is_empty() {
+            return Err(format!(
+                "replicas relaunched for a changed env: {rotated:?}"
+            ));
         }
         Ok(())
     }
