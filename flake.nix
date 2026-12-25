@@ -1533,6 +1533,7 @@
                 "single_volume_live"
                 "single_reconcile_live"
                 "native_project_isolation_live"
+                "native_db_relay_live"
               ];
 
           # The native container backend's OWN live seam (boatramp-container `container_live`):
@@ -1759,6 +1760,14 @@
             features = "";
             testName = "docker_live";
           };
+          # The database relay on the docker backend (docker-in-VM; flushes the ruleset at its end).
+          dockerDbRelayTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-docker-db-relay-test";
+            package = "boatramp-node";
+            features = "sql-postgres,sql-mysql";
+            testName = "db_relay_docker_live";
+          };
+
           dockerSingleReconcileTestBin = mkWorkspaceTestBin {
             pname = "boatramp-docker-single-reconcile-test";
             package = "boatramp-node";
@@ -3005,9 +3014,9 @@
             native-container-live = vmtest.mkBoatrampVmTest {
               name = "boatramp-native-container-live";
               kind = "gate";
-              # Six serial node gates (30 min each under load) + the six-test container_live
+              # Seven serial node gates (30 min each under load) + the six-test container_live
               # battery (60 min): generous hang guards, never a pass/fail bar.
-              globalTimeout = 16200;
+              globalTimeout = 18000;
               cores = 2;
               memoryMB = 6144;
               services = {
@@ -3044,6 +3053,8 @@
                   # The isolation gate probes from inside each container's network namespace.
                   pkgs.util-linux
                   pkgs.iputils
+                  # The relay gate's host-side `psql`, run inside a guest's network namespace.
+                  pkgs.postgresql_16
                 ];
                 # Unpack each image the gates launch from its pinned nix-store tarball into
                 # /var/lib/offline-images/<name>/{ref,rootfs,config.json} (see the test support
@@ -3147,6 +3158,8 @@
                         "legacy single-claimant adoption + refuse-on-unproven OK",
                         "F4 turnkey OK:",
                     ], 3600),
+                    # The host-side database relay on the native bridge.
+                    ("native_db_relay_live", "", 1, ["DB RELAY NATIVE OK:"], 1800),
                 ]
                 # Run EVERY gate before asserting (no fail-fast): one failing gate never hides
                 # another's result.
@@ -3835,6 +3848,7 @@
                   dockerComputeNetTestBin
                   dockerSingleReconcileTestBin
                   dockerComputeReadinessTestBin
+                  dockerDbRelayTestBin
                   pkgs.skopeo
                   # The inter-network guard gate installs and flushes nftables tables.
                   pkgs.nftables
@@ -3891,6 +3905,7 @@
                     }
                     copy ${exportImportImages.alpine}   library/alpine:3.20
                     copy ${exportImportImages.pgvector}  pgvector/pgvector:pg16
+                    copy ${exportImportImages.postgres}  library/postgres:16
                   '';
                 };
               };
@@ -4125,6 +4140,22 @@
                 assert "DOCKER NETWORK GUARD OK" in out, (
                     "docker inter-network guard never reached its marker"
                 )
+
+                # 8) The database relay (it too flushes the ruleset at its end). Restart dockerd
+                # first so Docker's own rules, flushed by step 7, are back.
+                machine.succeed("systemctl restart docker.service")
+                machine.wait_for_unit("docker.service")
+                machine.succeed("docker pull postgres:16")
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 BOATRAMP_BIN=${self'.packages.default}/bin/boatramp "
+                    "db_relay_docker_live --ignored --test-threads=1 --nocapture 2>&1",
+                    timeout=1800,
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 1 passed", out), (
+                    "docker database relay gate did not pass (a failure or silent skip)"
+                )
+                assert "DB RELAY DOCKER OK" in out, "docker database relay never reached its marker"
               '';
             };
           }
