@@ -460,8 +460,16 @@ impl IsolationFabric {
         }
     }
 
-    /// Run `program` instead of `nft` (a test fakes the firewall with it).
-    #[cfg(test)]
+    /// Run `program` instead of `nft` (a test fakes the firewall with it). Gated like its only
+    /// caller, the embedded backend's tests (Linux x86_64 with `backend` + `embedded`), so a test
+    /// build elsewhere (macOS) has no dead code.
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "backend",
+        feature = "embedded"
+    ))]
     #[must_use]
     pub(crate) fn with_nft_program(mut self, program: &str) -> Self {
         self.nft = program.to_string();
