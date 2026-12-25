@@ -2995,7 +2995,10 @@
                 services.boatramp.enable = false;
                 # The gates' own bridge + the container traffic on it; nothing else listens.
                 networking.firewall.enable = false;
-                # /dev/net/tun for the tap anti-spoof gate.
+                # /dev/net/tun for the tap anti-spoof gate. br_netfilter is NOT loaded at boot
+                # (it would push every gate's bridged frames through the IP hooks): the isolation
+                # gate loads it with modprobe, runs its hairpin step in both modes and unloads it,
+                # and fails if it cannot.
                 boot.kernelModules = [ "tun" ];
                 virtualisation.diskSize = 16000;
                 environment.systemPackages = nativeContainerTestBins ++ [
@@ -3009,6 +3012,8 @@
                   # A released guest address's conntrack entries are forgotten (`conntrack -D`),
                   # as on a production node (the NixOS module puts it on the service's path).
                   pkgs.conntrack-tools
+                  # `modprobe br_netfilter` / `modprobe -r` for the isolation gate's hairpin step.
+                  pkgs.kmod
                   # The isolation gate probes from inside each container's network namespace.
                   pkgs.util-linux
                   pkgs.iputils

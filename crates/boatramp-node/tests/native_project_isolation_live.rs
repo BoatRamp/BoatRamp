@@ -17,7 +17,8 @@
 //! - removing B's workload drops its port from the isolation table.
 //!
 //! Skips (passes) when `BOATRAMP_BIN` is absent. Run as root with a `br-boatramp` bridge
-//! (10.0.0.1/24), `nft`, `nsenter`, `ping`:
+//! (10.0.0.1/24), `nft`, `nsenter`, `ping`, `conntrack`, and `br_netfilter` loadable (`modprobe`):
+//! the gate fails without it unless `BOATRAMP_TEST_ALLOW_NO_BR_NETFILTER=1` (local runs only).
 //! ```sh
 //! sudo -E BOATRAMP_BIN=target/debug/boatramp cargo test -p boatramp-node \
 //!   --features sql-postgres --test native_project_isolation_live -- --ignored \
@@ -73,6 +74,9 @@ const GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 0, 0, 1);
 /// `br_netfilter`'s switch for bridged IPv4 through the IP hooks, and every knob the gate saves
 /// and restores.
 const BR_NF_IPTABLES: &str = "/proc/sys/net/bridge/bridge-nf-call-iptables";
+/// Set only for a local run on a host without `br_netfilter`: the gate then runs the hairpin step
+/// in the one mode the host has instead of failing (the CI VM never sets it).
+const ALLOW_NO_BR_NETFILTER: &str = "BOATRAMP_TEST_ALLOW_NO_BR_NETFILTER";
 const BR_NF_KNOBS: [&str; 3] = [
     BR_NF_IPTABLES,
     "/proc/sys/net/bridge/bridge-nf-call-ip6tables",
@@ -397,9 +401,16 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
     } else if br_nf_preloaded {
         std::fs::write(br_nf, "1").expect("enable bridge-nf-call-iptables");
         eprintln!("br_netfilter: bridged frames pass the IP hooks");
-    } else {
+    } else if std::env::var_os(ALLOW_NO_BR_NETFILTER).is_some() {
         eprintln!(
-            "br_netfilter not available: the bridged path through the IP hooks is not exercised"
+            "br_netfilter not available ({ALLOW_NO_BR_NETFILTER} set): the bridged path through \
+             the IP hooks is not exercised"
+        );
+    } else {
+        panic!(
+            "br_netfilter is not available (no {BR_NF_IPTABLES}, and `modprobe br_netfilter` \
+             failed): the hairpin step must run with bridged frames both in and out of the IP \
+             hooks. Set {ALLOW_NO_BR_NETFILTER}=1 only for a local run on a host without it."
         );
     }
 
@@ -723,7 +734,14 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
         let mut hairpin = Ok(());
         for mode in &modes {
             if let Some(v) = mode {
-                let _ = std::fs::write(BR_NF_IPTABLES, v);
+                let set = std::fs::write(BR_NF_IPTABLES, v)
+                    .and_then(|()| std::fs::read_to_string(BR_NF_IPTABLES));
+                if set.as_deref().map(str::trim).ok() != Some(*v) {
+                    host(&["nft", "delete", "table", "ip", "boatramp_gate_dnat"]);
+                    return Err(format!(
+                        "could not switch bridge-nf-call-iptables to {v}: {set:?}"
+                    ));
+                }
             }
             let tag = mode.map_or(String::new(), |v| format!(" (bridge-nf-call-iptables={v})"));
             hairpin = async {
