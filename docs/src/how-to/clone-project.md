@@ -428,6 +428,32 @@ refusals) above. A database you run yourself, referenced via `url_env`, always r
 *your own* configured credential against *your own* database — your trust boundary, not
 boatramp's managed cluster — exactly as a data-only or full import always has.
 
+### The import trust model
+
+Treat a bundle as **untrusted input**, whoever handed it to you. What boatramp guarantees about
+an import, and what it does not:
+
+- **What the bundle's SQL can do.** A managed database's dump (and a true-delta member) runs with
+  the privileges of the import's ephemeral, non-superuser role: everything on the shadow
+  database, nothing outside it, no superuser capabilities, and on MySQL no client-side commands
+  (`--binary-mode`, `--local-infile=0`). Within the shadow it can create, change or delete
+  anything — the restored data is whatever the bundle says it is.
+- **Integrity, not authenticity.** Every member carries a size and a SHA-256 digest in the bundle,
+  verified as the member streams in; a truncated, corrupted or altered-in-transit member is
+  refused. The digests travel in the same bundle as the members, so they do NOT prove who made
+  the bundle: anyone who can write a bundle can write matching digests. Verify the origin of a
+  bundle (where you got it, a checksum the source published) before importing it.
+- **Fidelity checks.** Beyond the digests, an import refuses: a member whose decoded content does
+  not parse; any MySQL input carrying a NUL byte; a MySQL binlog delta that declares no
+  transaction, or whose replay does not execute exactly the transactions it declares (a member
+  that would apply nothing is refused, not passed); a Postgres WAL delta value carrying a NUL; a
+  restore whose shadow fails to apply; and the cases listed above (data-only into a managed
+  database, a role that turns out to be a superuser, oversized members). Nothing else verifies
+  that the restored data matches the exporting database — the import restores what the bundle
+  contains.
+- **Isolation.** The apply never touches the live database until the shadow is complete, and a
+  failure at any step drops the shadow (see above).
+
 ### Import size caps
 
 A single bundle member is capped at **256 GiB**, and the whole bundle at **1 TiB** — fixed node

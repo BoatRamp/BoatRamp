@@ -13033,9 +13033,13 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
     //     VICTIM / foreign-tenant db. The apply user (ALL on the shadow ONLY) is DENIED → `mysql`
     //     errors → import refused. Proves the GRANT confinement (not just a decode failure): a
     //     well-formed member cannot reach any table outside the shadow. ---
+    // Declared like a decoded transaction (BEGIN … COMMIT/*!*/;) so it passes the member's
+    // transaction-count declaration and REACHES the server, where the grants must deny it.
     let evil_sql = format!(
-        "INSERT INTO `{tenant_b_db}`.b VALUES (999,'ESCAPE_ATTEMPT');\n\
-         DROP TABLE `{live_db}`.victim;\n"
+        "BEGIN;\n\
+         INSERT INTO `{tenant_b_db}`.b VALUES (999,'ESCAPE_ATTEMPT');\n\
+         DROP TABLE `{live_db}`.victim;\n\
+         COMMIT/*!*/;\n"
     );
     make_evil("evil_wellformed", evil_sql.as_bytes());
     let wf_res = drv
@@ -13047,7 +13051,34 @@ async fn project_export_mysql_true_delta_roundtrip_live() {
          got: {wf_res:?}"
     );
 
-    // After BOTH refused evil imports: `t` is still the sentinel (NO swap — distinguishes no-swap
+    // --- CRAFTED #3 (APPLIES NOTHING): a member of comments only — and one whose transaction
+    //     hides in a versioned comment the server skips — exits 0 from `mysql`, so only the
+    //     positive check (the session must execute every transaction the member declares) refuses
+    //     it. ---
+    make_evil(
+        "evil_comment_only",
+        b"/* an exported delta, honest */\n-- nothing here\n/*!99999 INSERT INTO t VALUES (5,'x') */;\n",
+    );
+    let comment_res = drv
+        .import_resumable("default", "evil_comment_only", evil_opts())
+        .await;
+    assert!(
+        comment_res.is_err(),
+        "a comment-only binlog member (applies nothing) MUST be refused; got: {comment_res:?}"
+    );
+    make_evil(
+        "evil_hidden_commit",
+        b"/*!99999 BEGIN;\nINSERT INTO t VALUES (6,'y');\nCOMMIT/*!*/; */;\n",
+    );
+    let hidden_res = drv
+        .import_resumable("default", "evil_hidden_commit", evil_opts())
+        .await;
+    assert!(
+        hidden_res.is_err(),
+        "a member declaring a transaction it does not execute MUST be refused; got: {hidden_res:?}"
+    );
+
+    // After EVERY refused evil import: `t` is still the sentinel (NO swap — distinguishes no-swap
     // from a base-swap), and the victim table + the second tenant's db are UNTOUCHED.
     let (_c, t_after_evil) = mysql_run(
         backend.as_ref(),
@@ -14280,9 +14311,13 @@ async fn project_export_mysql_true_delta_chain_live() {
             std::fs::copy(ent.path(), evil_dir.join(ent.file_name())).unwrap();
         }
     }
+    // Declared like a decoded transaction (BEGIN … COMMIT/*!*/;) so it passes the member's
+    // transaction-count declaration and REACHES the server, where the grants must deny it.
     let evil_sql = format!(
-        "INSERT INTO `{tenant_b_db}`.b VALUES (999,'ESCAPE_ATTEMPT');\n\
-         DROP TABLE `{live_db}`.victim;\n"
+        "BEGIN;\n\
+         INSERT INTO `{tenant_b_db}`.b VALUES (999,'ESCAPE_ATTEMPT');\n\
+         DROP TABLE `{live_db}`.victim;\n\
+         COMMIT/*!*/;\n"
     );
     std::fs::write(evil_dir.join(format!("m{bin_idx:05}")), evil_sql.as_bytes()).unwrap();
     {

@@ -416,7 +416,19 @@ pub fn mysqldump_invocation(conn: &MysqlConnection, data_only: bool) -> SqlInvoc
 /// import bundle would run code in the export/import one-shot. With it the client passes every
 /// statement to the server and keeps only `charset` and `delimiter` (which dumps use); an input
 /// carrying a client command fails the run instead.
-const MYSQL_NO_CLIENT_COMMANDS: &str = "--binary-mode";
+///
+/// Binary mode also stops treating a NUL byte as an error, and the client then SKIPS a line that
+/// starts with one (its line reader sees an empty line): a crafted member could hide statements,
+/// or turn an invalid member into a silent success. So every input fed to such a client is first
+/// checked for NUL bytes and refused if it carries one ([`input_must_be_nul_free`]) — mysqldump and
+/// the decoded binlog never emit a raw NUL (they escape binary data).
+pub(crate) const MYSQL_NO_CLIENT_COMMANDS: &str = "--binary-mode";
+
+/// Whether the client `argv` (possibly wrapped in `sh -c`) must only ever be fed NUL-free input:
+/// a `mysql` client in binary mode (see [`MYSQL_NO_CLIENT_COMMANDS`]).
+pub(crate) fn input_must_be_nul_free(argv: &[String]) -> bool {
+    argv.iter().any(|a| a.contains(MYSQL_NO_CLIENT_COMMANDS))
+}
 
 /// Build the `mysql` invocation for an IMPORT (reads the SQL dump from stdin). Host/port/
 /// user are explicit ([`conn_args`](MysqlConnection::conn_args)) so the client connects
