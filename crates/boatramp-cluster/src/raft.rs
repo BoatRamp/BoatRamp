@@ -398,6 +398,12 @@ pub struct RaiseRequest {
     /// The Raft members (voters and learners, every half of a joint config) when the leader
     /// decided; each must have an advertisement of at least `target` at apply time.
     pub members: Vec<NodeId>,
+    /// What each node answered the leader's LIVE check with (see
+    /// [`crate::protocol::ProtocolProber`]). The apply requires an entry of at least `target` for
+    /// EVERY node it requires — a node missing here (admitted after the leader probed) blocks the
+    /// raise. Carried in the entry, so the check stays deterministic on every replica.
+    #[serde(default)]
+    pub probed: BTreeMap<NodeId, u32>,
 }
 
 /// The replicated-KV prefix of each node's protocol advertisement ([`ProtocolAdvert`] JSON).
@@ -480,6 +486,28 @@ pub async fn gated_client_write(
     view: Option<&ProtocolView>,
     op: WriteOp,
 ) -> Result<WriteResponse, ClientWriteRaftError> {
+    if view.is_some() && op.min_protocol() > 0 {
+        // A newly elected leader may hold a committed-but-unapplied pin: catch this node's apply
+        // up to the read index first, so the check below sees every committed protocol change.
+        // Off the leader this answers "forward" (or "no quorum": retry) — returned as the same
+        // ForwardToLeader the forwarders already handle.
+        if let Err(err) = raft.ensure_linearizable().await {
+            return Err(match err {
+                RaftError::APIError(api) => {
+                    let forward = match api {
+                        openraft::error::CheckIsLeaderError::ForwardToLeader(f) => f,
+                        // No quorum to confirm leadership: "no known leader" — the forwarders back
+                        // off and retry.
+                        openraft::error::CheckIsLeaderError::QuorumNotEnough(_) => {
+                            openraft::error::ForwardToLeader::empty()
+                        }
+                    };
+                    RaftError::APIError(ClientWriteError::ForwardToLeader(forward))
+                }
+                RaftError::Fatal(fatal) => RaftError::Fatal(fatal),
+            });
+        }
+    }
     if let Some(view) = view
         && !view.admits(&op)
     {
@@ -955,11 +983,16 @@ fn apply_protocol_raise(target: &mut ApplyTarget, request: &[u8]) {
     );
     let ready = !required.is_empty()
         && required.iter().all(|node| {
-            target
+            let live = request
+                .probed
+                .get(node)
+                .is_some_and(|p| *p >= request.target);
+            let recorded = target
                 .data
                 .get(&protocol_node_key(*node))
                 .and_then(|raw| serde_json::from_slice::<ProtocolAdvert>(raw).ok())
-                .is_some_and(|a| a.protocol >= request.target)
+                .is_some_and(|a| a.protocol >= request.target);
+            live && recorded
         });
     if ready {
         target.put(
@@ -1463,6 +1496,10 @@ pub struct StateMachineStore {
     /// flowing; only the state machine lags).
     #[cfg(test)]
     apply_delay_ms: Arc<AtomicU64>,
+    /// Test-only apply observer (the durable state machine's production hook), so an in-process
+    /// test can drive a [`ProtocolView`] from real applies.
+    #[cfg(test)]
+    observer: Arc<std::sync::Mutex<Option<Arc<dyn ApplyObserver>>>>,
 }
 
 /// The cluster's locally-applied control-plane state, read by the serving path
@@ -1510,6 +1547,12 @@ impl StateMachineStore {
     #[cfg(test)]
     pub(crate) fn set_apply_delay_ms(&self, ms: u64) {
         self.apply_delay_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Test-only: notify `observer` of every applied batch's mutations.
+    #[cfg(test)]
+    pub(crate) fn set_observer(&self, observer: Arc<dyn ApplyObserver>) {
+        *self.observer.lock().unwrap() = Some(observer);
     }
 
     /// Read an applied key from the local state (the serving-path read).
@@ -1624,9 +1667,15 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             let response = match entry.payload {
                 EntryPayload::Blank => WriteResponse::Kv,
                 EntryPayload::Normal(op) => {
-                    // In-memory: apply to the map, discard the recorded mutations.
+                    // In-memory: apply to the map, discard the recorded mutations (tests may
+                    // observe them).
                     let mut target = ApplyTarget::new(&mut inner.data);
-                    apply_op(&mut target, op)
+                    let response = apply_op(&mut target, op);
+                    #[cfg(test)]
+                    if let Some(observer) = self.observer.lock().unwrap().as_ref() {
+                        observer.on_apply(&target.muts);
+                    }
+                    response
                 }
                 EntryPayload::Membership(membership) => {
                     inner.last_membership = StoredMembership::new(Some(entry.log_id), membership);
@@ -3067,11 +3116,20 @@ mod tests {
     }
 
     fn raise(target: u32, members: &[NodeId]) -> WriteOp {
+        raise_probed(
+            target,
+            members,
+            members.iter().map(|m| (*m, target)).collect(),
+        )
+    }
+
+    fn raise_probed(target: u32, members: &[NodeId], probed: BTreeMap<NodeId, u32>) -> WriteOp {
         WriteOp::Put {
             key: PROTOCOL_RAISE_KEY.into(),
             value: serde_json::to_vec(&RaiseRequest {
                 target,
                 members: members.to_vec(),
+                probed,
             })
             .unwrap(),
         }
@@ -3122,6 +3180,32 @@ mod tests {
         );
         // Never lowered by a raise request.
         apply_op(&mut ApplyTarget::new(&mut data), raise(0, &[1, 2]));
+        assert_eq!(
+            data.get(PROTOCOL_ACTIVE_KEY).map(Vec::as_slice),
+            Some(&b"1"[..])
+        );
+
+        // R1 — the live answers ride in the request: a node whose RECORD says 1 but whose live
+        // answer was 0 (rolled back), or that the leader never probed (admitted after it
+        // decided), blocks the raise on every replica.
+        let mut data = BTreeMap::new();
+        data.insert(protocol_node_key(1), advert(1));
+        data.insert(protocol_node_key(2), advert(1));
+        apply_op(
+            &mut ApplyTarget::new(&mut data),
+            raise_probed(1, &[1, 2], [(1, 1), (2, 0)].into_iter().collect()),
+        );
+        assert_eq!(data.get(PROTOCOL_ACTIVE_KEY), None, "a live 0 blocks it");
+        apply_op(
+            &mut ApplyTarget::new(&mut data),
+            raise_probed(1, &[1, 2], [(1, 1)].into_iter().collect()),
+        );
+        assert_eq!(
+            data.get(PROTOCOL_ACTIVE_KEY),
+            None,
+            "an unprobed node blocks it"
+        );
+        apply_op(&mut ApplyTarget::new(&mut data), raise(1, &[1, 2]));
         assert_eq!(
             data.get(PROTOCOL_ACTIVE_KEY).map(Vec::as_slice),
             Some(&b"1"[..])
@@ -3219,9 +3303,15 @@ mod tests {
                 "a node that doesn't answer the live check holds it at 0"
             );
         }
+        assert_eq!(
+            kvs[&leader].get_fresh(&protocol_node_key(a)).await.unwrap(),
+            None,
+            "R1: the leader dropped A's stale advertisement"
+        );
         assert_eq!(txn_count(&logged_ops(&logs[&leader]).await), 0);
-        // Once A runs the new binary again (answers), the leader raises.
+        // Once A runs the new binary again (answers, and re-advertises), the leader raises.
         set_live(a, Some(PROTOCOL));
+        gate(a, PROTOCOL).ensure_advertised().await.unwrap();
         let leader_gate = gate(leader, PROTOCOL);
         let mut active = 0;
         for _ in 0..50 {
@@ -3232,6 +3322,95 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(active, PROTOCOL);
+        for raft in rafts.into_values() {
+            raft.shutdown().await.unwrap();
+        }
+    }
+
+    /// GATE (R2) — a newly elected leader whose state machine has NOT yet applied a committed pin
+    /// must not let a `Txn` through: the leader-side gate first catches its apply up to the read
+    /// index, so it sees the pin and refuses.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_leader_with_an_unapplied_pin_refuses_a_txn() {
+        let (registry, mut rafts, sms, _logs) = cluster_with_logs(3).await;
+        let views: BTreeMap<NodeId, ProtocolView> = (1..=3u64)
+            .map(|id| {
+                let view = ProtocolView::default();
+                sms[&id].set_observer(Arc::new(ProtocolObserver(view.clone())));
+                (id, view)
+            })
+            .collect();
+        let old = rafts[&1].metrics().borrow().current_leader.unwrap();
+        rafts[&old]
+            .client_write(WriteOp::Put {
+                key: PROTOCOL_ACTIVE_KEY.into(),
+                value: b"1".to_vec(),
+            })
+            .await
+            .unwrap();
+        for id in 1..=3u64 {
+            for _ in 0..200 {
+                if views[&id].active() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(views[&id].active(), 1, "node {id} applied protocol 1");
+        }
+        // The followers keep replicating (and voting) but apply late.
+        let followers: Vec<NodeId> = (1..=3u64).filter(|id| *id != old).collect();
+        for id in &followers {
+            sms[id].set_apply_delay_ms(4000);
+        }
+        // The pin commits on the old leader (a quorum has it in its log), then the leader dies.
+        rafts[&old]
+            .client_write(WriteOp::Put {
+                key: PROTOCOL_ACTIVE_KEY.into(),
+                value: b"0".to_vec(),
+            })
+            .await
+            .unwrap();
+        registry.remove(old);
+        rafts.remove(&old).unwrap().shutdown().await.unwrap();
+        let mut new = None;
+        for _ in 0..600 {
+            new = followers
+                .iter()
+                .copied()
+                .find(|id| is_leader(&rafts[id], *id));
+            if new.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let new = new.expect("a new leader is elected");
+        assert_eq!(
+            views[&new].active(),
+            1,
+            "the pin is committed but not applied yet"
+        );
+        let resp = gated_client_write(
+            &rafts[&new],
+            Some(&views[&new]),
+            WriteOp::Txn {
+                guards: Vec::new(),
+                ops: vec![TxnOp::Put {
+                    key: "slipped".into(),
+                    value: b"1".to_vec(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp,
+            WriteResponse::ProtocolRefused {
+                required: 1,
+                active: 0
+            },
+            "the new leader sees the committed pin before deciding"
+        );
         for raft in rafts.into_values() {
             raft.shutdown().await.unwrap();
         }

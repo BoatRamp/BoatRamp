@@ -15,7 +15,7 @@ versions.
   transaction; match it in an exhaustive `match`). `WriteOp::MeshAdmit` gains a `protocol` field
   (the joiner's protocol; `0` for none), `WriteResponse` gains `ProtocolRefused`, and
   `AdmitOutcome` gains `ProtocolTooOld`. New: `raft::ProtocolView`, `ProtocolObserver`,
-  `gated_client_write`, `RaiseRequest`, `protocol::ProtocolProber` (with `HttpProtocolProber` and
+  `gated_client_write`, `RaiseRequest` (with `probed`), `protocol::ProtocolProber` (with `HttpProtocolProber` and
   `OverlayProtocolProber`), `overlay::serve_mesh_gated`, and `with_protocol_view` on the HTTP and
   overlay forwarders. `node::ClusterNode::admit` takes a trailing
   `joiner_protocol: u32` (pass `raft::PROTOCOL` for a current joiner), and `BootstrapError` gains
@@ -127,13 +127,16 @@ versions.
   - Each node records the protocol its binary supports. The leader asks every member and every
     trusted node **live**, over the mesh, before raising the active protocol. A node that doesn't
     answer counts as `0`, so a node rolled back to 0.78 can't be raised past by its stale record.
-  - The raise is replicated: its apply re-checks the named members and the trust set against the
-    replicated records, the ceiling and the current protocol, at its place in the log.
+  - The raise is replicated, carrying each node's live answer: its apply requires a live answer
+    AND a record of at least the target for every named member and every trusted node, under the
+    ceiling and above the current protocol, at its place in the log. A node that answers below its
+    record has the stale record dropped.
   - The protocol never goes down on its own.
   - Writers use a newer operation only when the active protocol allows it. Otherwise they fall
     back (logged once).
   - The leader refuses to append an operation newer than its applied protocol (over HTTP, over the
-    overlay mesh, and for its own writes), and the writer falls back.
+    overlay mesh, and for its own writes), and the writer falls back. Before deciding, it catches
+    its own apply up to the read index, so a newly elected leader sees a committed pin.
   - A joiner below the active protocol is refused before its token is spent, and again when its
     `MeshAdmit` is applied (the entry carries the joiner's protocol, and records it).
   - A revoked learner is removed from the membership.
@@ -455,7 +458,8 @@ versions.
   - Releasing a domain removes its index entry only if this site holds it. An entry another site
     holds now (a stale config) is left alone and logged.
   - On Postgres and MySQL, a conditional batch aborted as a deadlock victim or by a serialization
-    conflict counts as a lost guard and is retried, not reported as an error.
+    conflict is retried once inside the store (so an `If-Match` write whose guard still holds
+    commits instead of getting a misleading `412`); a second abort counts as a lost guard.
 
 - **`apply` no longer wipes a gateway it doesn't mention.** A site's `config:` in an `apply`
   manifest replaced the stored site config wholesale, so a gateway set with `boatramp gateway

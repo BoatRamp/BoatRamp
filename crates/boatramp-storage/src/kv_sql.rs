@@ -1001,13 +1001,19 @@ async fn sqlx_write_batch_if(
     guards: Vec<GuardStep>,
     ops: Vec<WriteOp>,
 ) -> Result<bool, KvError> {
-    match sqlx_write_batch_if_once(backend, stmts, dialect, guards, ops).await {
-        // The server aborted the transaction to break a deadlock / serialization conflict: nothing
-        // was written — report it like a lost guard, so the caller's re-read-and-retry handles it.
-        Err(SqlTxnError::Serialization) => Ok(false),
-        Err(SqlTxnError::Kv(e)) => Err(e),
-        Ok(applied) => Ok(applied),
+    // The server may abort the transaction to break a deadlock / serialization conflict; nothing
+    // was written, and the guards may well still hold — retry it once as is (so an `If-Match`
+    // writer doesn't get a misleading 412). A second abort is reported like a lost guard, so the
+    // caller's re-read-and-retry handles it.
+    for attempt in 0..2 {
+        match sqlx_write_batch_if_once(backend, stmts, dialect, guards.clone(), ops.clone()).await {
+            Err(SqlTxnError::Serialization) if attempt == 0 => {}
+            Err(SqlTxnError::Serialization) => return Ok(false),
+            Err(SqlTxnError::Kv(e)) => return Err(e),
+            Ok(applied) => return Ok(applied),
+        }
     }
+    Ok(false)
 }
 
 /// A conditional-batch transaction failure: a retryable serialization failure, or anything else.
@@ -1041,18 +1047,25 @@ impl From<KvError> for SqlTxnError {
     }
 }
 
-/// Test seam (never compiled into a release): a pause between a conditional batch's guard steps
-/// and its writes, so a test can deterministically interleave a conflicting transaction.
+/// Test seam (never compiled into a release): when armed, the next conditional batch signals
+/// `arrived` after its guard steps (its guard rows are locked) and waits for `release` before its
+/// writes — so a test can interleave a conflicting transaction deterministically.
 #[cfg(all(test, any(feature = "sql-postgres", feature = "sql-mysql")))]
-static TXN_TEST_PAUSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TXN_TEST_GATE: std::sync::Mutex<
+    Option<(
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+> = std::sync::Mutex::new(None);
 
 #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
 async fn txn_test_pause() {
     #[cfg(test)]
     {
-        let ms = TXN_TEST_PAUSE_MS.swap(0, std::sync::atomic::Ordering::SeqCst);
-        if ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        let gate = TXN_TEST_GATE.lock().unwrap().take();
+        if let Some((arrived, release)) = gate {
+            arrived.notify_one();
+            release.notified().await;
         }
     }
 }
@@ -1488,6 +1501,7 @@ async fn sqlite_list_from(
 /// expected-absent guard the batch doesn't write is claimed with an empty placeholder (the insert
 /// holds the key's lock to commit) and deleted again in the same transaction, unless the batch
 /// deletes it itself.
+#[derive(Clone)]
 struct GuardStep {
     key: String,
     expected: Option<Vec<u8>>,
@@ -2338,23 +2352,22 @@ mod pg_tests {
         Some(kv)
     }
 
-    /// GATE (L4) — a conditional batch that the server aborts as a deadlock victim reports a lost
-    /// guard (`Ok(false)`, nothing written), not an error — so the caller's re-read-and-retry
-    /// absorbs it. Deterministic interleaving: the conditional batch locks `k1` (its guard), pauses;
-    /// a plain batch locks `k2` then waits on `k1`; the conditional batch then waits on `k2`.
-    /// Postgres runs its deadlock check once per waiter after `deadlock_timeout`, so the waiter
-    /// that closes the cycle (the conditional batch) is the one aborted.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial]
-    async fn sqlkv_pg_a_deadlocked_conditional_batch_is_a_lost_guard() {
+    /// Provoke a deadlock between a conditional batch (guard `dl/k1`, writes `dl/k2`) and a plain
+    /// batch (writes `dl/k2`, then `dl/k1` = `plain_k1`) with the CONDITIONAL batch as the victim,
+    /// deterministically: the conditional batch locks `k1` and parks at the seam; the plain batch
+    /// locks `k2` and blocks on `k1` (observed in `pg_stat_activity`); after Postgres's one deadlock
+    /// check for that waiter has passed (`deadlock_timeout`), the conditional batch is released to
+    /// block on `k2` — its own check then finds the cycle, so it is the one aborted.
+    async fn provoke_deadlock(
+        kv: &Arc<SqlKv>,
+        plain_k1: &[u8],
+    ) -> (Result<bool, KvError>, Result<(), KvError>) {
         use boatramp_core::kv::Guard;
-        let Some(kv) = fresh_pg().await else {
-            return;
-        };
-        let kv = Arc::new(kv);
         kv.put("dl/k1", b"v".to_vec()).await.unwrap();
         kv.put("dl/k2", b"v".to_vec()).await.unwrap();
-        super::TXN_TEST_PAUSE_MS.store(1500, std::sync::atomic::Ordering::SeqCst);
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *super::TXN_TEST_GATE.lock().unwrap() = Some((arrived.clone(), release.clone()));
         let conditional = {
             let kv = kv.clone();
             tokio::spawn(async move {
@@ -2365,19 +2378,86 @@ mod pg_tests {
                 .await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let plain = kv
-            .write_batch(vec![
-                WriteOp::Put("dl/k2".into(), b"from-plain".to_vec()),
-                WriteOp::Put("dl/k1".into(), b"from-plain".to_vec()),
-            ])
-            .await;
-        let conditional = conditional.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), arrived.notified())
+            .await
+            .expect("the conditional batch reaches the seam");
+        let plain = {
+            let kv = kv.clone();
+            let plain_k1 = plain_k1.to_vec();
+            tokio::spawn(async move {
+                kv.write_batch(vec![
+                    WriteOp::Put("dl/k2".into(), b"from-plain".to_vec()),
+                    WriteOp::Put("dl/k1".into(), plain_k1),
+                ])
+                .await
+            })
+        };
+        let Backing::Postgres(b) = &kv.backing else {
+            unreachable!("a Postgres SqlKv")
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let rows = b
+                .query_autocommit(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let waiting = matches!(
+                rows.rows.first().and_then(|r| r.first()),
+                Some(SqlValue::Integer(n)) if *n >= 1
+            );
+            if waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the plain batch blocks on k1"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Past the plain waiter's single deadlock check (default `deadlock_timeout` = 1s).
+        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+        release.notify_one();
+        (conditional.await.unwrap(), plain.await.unwrap())
+    }
+
+    /// GATE (R4) — a deadlock victim whose guards still hold is retried once inside the store and
+    /// COMMITS (no misleading lost guard / 412): the competing batch rewrites the guard key with the
+    /// same value, so after the abort the guard still holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn sqlkv_pg_a_deadlock_victim_whose_guard_holds_is_retried() {
+        let Some(kv) = fresh_pg().await else {
+            return;
+        };
+        let kv = Arc::new(kv);
+        let (conditional, plain) = provoke_deadlock(&kv, b"v").await;
+        plain.expect("the surviving transaction commits");
+        assert!(
+            matches!(conditional, Ok(true)),
+            "the retried victim commits: {conditional:?}"
+        );
+        assert_eq!(kv.get("dl/k2").await.unwrap(), Some(b"from-if".to_vec()));
+    }
+
+    /// GATE (L4) — a deadlock victim whose guard NO LONGER holds after the retry reports a lost
+    /// guard (`Ok(false)`, nothing written), not an error — so the caller's re-read-and-retry
+    /// absorbs it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn sqlkv_pg_a_deadlocked_conditional_batch_is_a_lost_guard() {
+        let Some(kv) = fresh_pg().await else {
+            return;
+        };
+        let kv = Arc::new(kv);
+        let (conditional, plain) = provoke_deadlock(&kv, b"from-plain").await;
+        plain.expect("the surviving transaction commits");
         assert!(
             matches!(conditional, Ok(false)),
-            "the deadlock victim reports a lost guard: {conditional:?} (plain: {plain:?})"
+            "the victim reports a lost guard: {conditional:?}"
         );
-        plain.expect("the surviving transaction commits");
         assert_eq!(kv.get("dl/k2").await.unwrap(), Some(b"from-plain".to_vec()));
     }
 

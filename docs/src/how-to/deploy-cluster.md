@@ -199,6 +199,12 @@ Until then, conditional writes use the best-effort path, which is not atomic. Ea
 Both are closed once the protocol is `1`. The leader raises it within a few seconds of the last
 node running 0.79.
 
+During the same window, a few replicated entries mean slightly different things to 0.78 and 0.79
+nodes. A 0.79 node checks a joiner's protocol inside its admission entry, and re-checks a protocol
+raise against the replicated records. A 0.78 node ignores both and only stores the entry. This
+can't make the nodes disagree on anything a 0.78 node reads: those checks only matter once the
+protocol is `1`, and by then no 0.78 node can be a member.
+
 ### Downgrading after the protocol was raised
 
 Once the protocol is `1`, the Raft logs hold entries a 0.78 binary can't read. Drain them before

@@ -275,18 +275,31 @@ impl ProtocolGate {
         let nodes = self.required_nodes().await?;
         let adverts = self.adverts(&nodes).await?;
         let recorded = self.target(&adverts, self.ceiling().await?);
-        let live = self
-            .live_protocols(&nodes, &adverts)
-            .await
-            .into_values()
-            .min()
-            .unwrap_or(0);
+        let probed = self.live_protocols(&nodes, &adverts).await;
+        // A node that answers below its record (rolled back, or not answering) gets its stale
+        // record removed — it re-advertises itself if and when its binary supports more.
+        for (node, protocol) in &probed {
+            let stale = adverts
+                .get(node)
+                .and_then(Option::as_ref)
+                .is_some_and(|a| a.protocol > *protocol);
+            if *node != self.node_id && self.prober.is_some() && stale {
+                tracing::info!(
+                    node,
+                    answered = protocol,
+                    "cluster protocol: dropping a stale advertisement"
+                );
+                self.kv.delete(&protocol_node_key(*node)).await?;
+            }
+        }
+        let live = probed.values().copied().min().unwrap_or(0);
         let target = recorded.min(live);
         let current = self.kv.active_protocol().await;
         if target > current {
             let request = RaiseRequest {
                 target,
                 members: self.members().into_iter().collect(),
+                probed,
             };
             let raw = serde_json::to_vec(&request).map_err(|e| KvError::backend(e.to_string()))?;
             self.kv.put(PROTOCOL_RAISE_KEY, raw).await?;
