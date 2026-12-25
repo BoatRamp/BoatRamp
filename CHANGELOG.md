@@ -221,6 +221,14 @@ versions.
 
 ### Fixed
 
+- **`apply` no longer wipes a gateway it doesn't mention.** A site's `config:` in an `apply`
+  manifest replaced the stored site config wholesale, so a gateway set with `boatramp gateway
+  apply` (and the gateway caps, and the primary domain) vanished on the next `apply` whose
+  `config` didn't repeat them. `apply` now keeps the `gateway`, `gateway_caps` and `domains` a
+  manifest's `config` leaves unset; what it sets still wins, and `gateway: {}` clears a gateway
+  explicitly. `boatramp-node` gains `ControlPlane::get_site_config` (with a default) and
+  `reconcile::preserve_unset_site_config`.
+
 - **`apply` no longer publishes the directory it happens to run in.** A site's `path` (and
   `build.output`) resolved against the CLI's working directory, and a site with neither defaulted
   to `.`, so running `apply` from a repository root could publish the whole repository. Both now

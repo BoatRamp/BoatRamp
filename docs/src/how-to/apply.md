@@ -76,7 +76,10 @@ Each `sites[]` entry is a slug plus:
   crons …), folded into the deployment so it is atomic with the content and rolls
   back with it. Same schema as `project.cfg`'s `routing`.
 - `config` — the mutable [`SiteConfig`](../reference/siteconfig.md) (domains, access,
-  handlers enablement …), PUT after the deployment activates.
+  handlers enablement …), PUT after the deployment activates. Parts it doesn't mention are
+  kept as stored: the `gateway` (for example one set with `boatramp gateway apply`), the
+  `gateway_caps` and the `domains`. Everything it does set replaces what's stored. To clear
+  a gateway from `apply`, set it explicitly (`gateway: {}`), or use `boatramp gateway`.
 
 `functions[]` mirror `boatramp function deploy`: a `component` path plus an optional
 `runtime`, `webhook_secret_env`, and — parity with a site handler — `imports`

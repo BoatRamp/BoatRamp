@@ -98,6 +98,13 @@ pub trait ControlPlane {
     async fn upload_blob_source(&self, hash: &str, source: &BlobSource) -> CpResult<()>;
     /// PUT a site's mutable config (applied before activation).
     async fn put_site_config(&self, site: &str, config: &SiteConfig) -> CpResult<()>;
+    /// Read a site's stored config (defaults when it has none), so `apply` can keep the parts a
+    /// manifest's `config` does not mention ([`preserve_unset_site_config`]). The default reports an
+    /// empty config — an implementor that does not provide it gets the plain replacing write.
+    async fn get_site_config(&self, site: &str) -> CpResult<SiteConfig> {
+        let _ = site;
+        Ok(SiteConfig::default())
+    }
     /// Validate a site config server-side WITHOUT storing it (`PUT .../config?dry_run=true`) — the
     /// `apply --dry-run` pre-deploy gate. The server runs every pre-store validation a real
     /// [`put_site_config`](Self::put_site_config) does (the handler-secrets admission, added-domain
@@ -611,7 +618,8 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
         // pre-store validations a real config PUT does (`?dry_run=true`) without storing anything, so
         // the tenant's pre-deploy gate fails non-zero here instead of taking a site down at activation.
         if let Some(site_config) = &site.config {
-            cp.validate_site_config(&site.name, site_config).await?;
+            let effective = effective_site_config(cp, &site.name, site_config).await?;
+            cp.validate_site_config(&site.name, &effective).await?;
         }
         return Ok(Some(PlanSite {
             name: site.name.clone(),
@@ -629,7 +637,8 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
     // A site with no content publishes no deployment: apply its config (and safelists) only.
     let Some(dir) = dir else {
         if let Some(site_config) = &site.config {
-            cp.put_site_config(&site.name, site_config).await?;
+            let effective = effective_site_config(cp, &site.name, site_config).await?;
+            cp.put_site_config(&site.name, &effective).await?;
             tracing::info!(site = %site.name, "applied site config (no content: no deployment published)");
         }
         apply_safelists(cp, site, manifest_dir, false).await?;
@@ -668,7 +677,8 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
     // so a handler-shipping deployment is refused (422) if its config has not landed
     // yet. Configure the site, then flip it live.
     if let Some(site_config) = &site.config {
-        cp.put_site_config(&site.name, site_config).await?;
+        let effective = effective_site_config(cp, &site.name, site_config).await?;
+        cp.put_site_config(&site.name, &effective).await?;
         tracing::info!(site = %site.name, "applied site config");
     }
 
@@ -876,6 +886,37 @@ pub async fn apply_compute<C: ControlPlane>(
     Ok(None)
 }
 
+/// The site config `apply` writes: the manifest's `config`, with the parts it does NOT mention
+/// kept from the stored config — the gateway (`gateway apply` state), the gateway caps, and the
+/// domains. A manifest `config` replaces the site config wholesale on the server, so without this
+/// an apply that only sets (say) `access` silently wiped a gateway set with `boatramp gateway`.
+/// "Not mentioned" is the field's unset/default value; to clear a gateway, set it explicitly
+/// (`gateway: {}`) or use `boatramp gateway`.
+#[must_use]
+pub fn preserve_unset_site_config(desired: &SiteConfig, stored: &SiteConfig) -> SiteConfig {
+    let mut merged = desired.clone();
+    if merged.gateway.is_none() {
+        merged.gateway.clone_from(&stored.gateway);
+    }
+    if merged.gateway_caps == boatramp_core::gateway::GatewaySiteCaps::default() {
+        merged.gateway_caps.clone_from(&stored.gateway_caps);
+    }
+    if merged.domains == boatramp_core::config::DomainConfig::default() {
+        merged.domains.clone_from(&stored.domains);
+    }
+    merged
+}
+
+/// The site config to write for `site` (see [`preserve_unset_site_config`]).
+async fn effective_site_config<C: ControlPlane>(
+    cp: &C,
+    site: &str,
+    desired: &SiteConfig,
+) -> ReconcileResult<SiteConfig> {
+    let stored = cp.get_site_config(site).await?;
+    Ok(preserve_unset_site_config(desired, &stored))
+}
+
 /// The content dir for a site: an explicit `path`, else the site build's `output` — resolved
 /// against the manifest file's directory (an absolute path is kept), never the CLI's working
 /// directory. `None` for a site that publishes no deployment (neither is set): `apply` then only
@@ -1025,6 +1066,10 @@ mod tests {
         /// When set, `validate_site_config` records its call then refuses — the server rejecting a
         /// config on the `apply --dry-run` pre-deploy gate (so a dry-run of a bad config fails closed).
         validate_fails: bool,
+        /// The site config the server already holds.
+        stored: SiteConfig,
+        /// Every config PUT, in order.
+        written: Mutex<Vec<SiteConfig>>,
     }
 
     impl MockCp {
@@ -1069,9 +1114,13 @@ mod tests {
             self.rec(format!("upload_blob_source {hash}"));
             Ok(())
         }
-        async fn put_site_config(&self, site: &str, _config: &SiteConfig) -> CpResult<()> {
+        async fn put_site_config(&self, site: &str, config: &SiteConfig) -> CpResult<()> {
             self.rec(format!("put_site_config {site}"));
+            self.written.lock().unwrap().push(config.clone());
             Ok(())
+        }
+        async fn get_site_config(&self, _site: &str) -> CpResult<SiteConfig> {
+            Ok(self.stored.clone())
         }
         async fn validate_site_config(&self, site: &str, _config: &SiteConfig) -> CpResult<()> {
             self.rec(format!("validate_site_config {site}"));
@@ -1693,6 +1742,73 @@ mod tests {
     // previously lived in the binary's `apply::run` and was only reachable through the
     // CLI. The per-resource helpers above are each tested in isolation; these test the
     // driver that sequences them.
+
+    /// An `apply` whose site `config` does not mention the gateway, its caps or the domains keeps
+    /// them as stored (e.g. a gateway set with `boatramp gateway apply`); what it does set wins.
+    #[tokio::test]
+    async fn apply_keeps_the_site_config_it_does_not_mention() {
+        let gateway = boatramp_core::gateway::GatewayConfig {
+            routes: vec![boatramp_core::gateway::GatewayRoute {
+                matches: "/**".into(),
+                upstream: "app".into(),
+            }],
+            ..Default::default()
+        };
+        let stored = SiteConfig {
+            gateway: Some(gateway.clone()),
+            domains: boatramp_core::config::DomainConfig {
+                primary: Some("www.example.com".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mock = MockCp {
+            stored: stored.clone(),
+            ..Default::default()
+        };
+        let mut desired = SiteConfig::default();
+        desired.access.trusted_proxies = vec!["10.0.0.0/8".into()];
+        let site = ApplySite {
+            name: "www".into(),
+            path: None,
+            build: None,
+            routing: None,
+            config: Some(desired.clone()),
+        };
+        apply_site(
+            &mock,
+            &DirRecorder::default(),
+            &site,
+            Path::new("."),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let written = mock.written.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            written.gateway,
+            Some(gateway),
+            "the gateway survives the apply"
+        );
+        assert_eq!(written.domains.primary.as_deref(), Some("www.example.com"));
+        assert_eq!(
+            written.access.trusted_proxies, desired.access.trusted_proxies,
+            "the manifest's part lands"
+        );
+        // A manifest that DOES set the gateway replaces it (an explicit empty one clears it).
+        let cleared = preserve_unset_site_config(
+            &SiteConfig {
+                gateway: Some(boatramp_core::gateway::GatewayConfig::default()),
+                ..Default::default()
+            },
+            &stored,
+        );
+        assert_eq!(
+            cleared.gateway,
+            Some(boatramp_core::gateway::GatewayConfig::default())
+        );
+    }
 
     /// A builder that records the content directory it was asked to hash.
     #[derive(Default)]
