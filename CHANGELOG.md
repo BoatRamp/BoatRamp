@@ -7,6 +7,8 @@ versions.
 
 ## [Unreleased]
 
+## [0.79.0] — 2026-12-25
+
 A minor release. It debuts the first-party handler SDKs (`boatramp-sdk` for Rust,
 `@boatramp/sdk` for TypeScript, and the `boatramp-sdk-build` codegen helper), makes on-demand TLS
 production-ready (renewal, restarts, first handshakes, fair issuance budgets), adds compute
