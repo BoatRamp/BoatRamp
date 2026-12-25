@@ -2009,10 +2009,11 @@ impl ComputeBackend for ContainerBackend {
 
         // Restore into an empty net namespace (the container's httpd socket is
         // bound to INADDR_ANY, so it needs no eth0 to resume).
+        // A failed join is a failed restore too: it releases the address like any other.
         let restored =
             tokio::task::spawn_blocking(move || criu.restore(Path::new(&image_dir), &rootfs))
                 .await
-                .map_err(|e| BackendError::Other(format!("join: {e}")))?;
+                .unwrap_or_else(|e| Err(format!("join: {e}")));
         let pid = match restored {
             Ok(pid) => pid,
             Err(e) => {

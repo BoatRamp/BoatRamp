@@ -597,6 +597,37 @@ fn spawn_worker_on_new_tap(
 }
 
 /// Run a host command best-effort, mapping a non-zero exit to an error string.
+/// A guest address allocated for a launch, released back to the pool when dropped unless
+/// [`disarm`](Self::disarm)ed — so no early return between the allocation and the running VM
+/// taking ownership can leak it.
+struct IpLease<'a> {
+    ipam: &'a IpAuthority,
+    ip: Option<std::net::Ipv4Addr>,
+}
+
+impl<'a> IpLease<'a> {
+    fn new(ipam: &'a IpAuthority, ip: std::net::Ipv4Addr) -> Self {
+        Self { ipam, ip: Some(ip) }
+    }
+
+    fn ip(&self) -> std::net::Ipv4Addr {
+        self.ip.expect("an armed lease holds its address")
+    }
+
+    /// Keep the address allocated (its new owner releases it).
+    fn disarm(mut self) {
+        self.ip = None;
+    }
+}
+
+impl Drop for IpLease<'_> {
+    fn drop(&mut self) {
+        if let Some(ip) = self.ip.take() {
+            self.ipam.release(ip);
+        }
+    }
+}
+
 fn run_host_command(cmd: &HostCommand) -> Result<(), String> {
     let status = std::process::Command::new(&cmd.program)
         .args(&cmd.args)
@@ -1076,16 +1107,18 @@ impl ComputeBackend for EmbeddedVmmBackend {
         };
 
         let id = vm_id(&req.project, &req.workload, req.replica);
-        let ip = self
-            .ipam
-            .allocate()
-            .map_err(|e| BackendError::Launch(e.to_string()))?;
+        // Released again on EVERY failure path below (a bad spec retried every reconcile tick
+        // must not drain the shared pool one address at a time); disarmed once the VM runs.
+        let lease = IpLease::new(
+            &self.ipam,
+            self.ipam
+                .allocate()
+                .map_err(|e| BackendError::Launch(e.to_string()))?,
+        );
+        let ip = lease.ip();
         // Inside the per-project L3 wall before the tap exists (fail closed), with its address
         // (a reused address leaves any other project's hairpin set at once).
-        if let Err(e) = self.admit_isolation(&req.project, &id, ip).await {
-            self.ipam.release(ip);
-            return Err(e);
-        }
+        self.admit_isolation(&req.project, &id, ip).await?;
         self.clear_own_leftover_tap(&id).await;
         // Bind the tap to exactly this guest's IP + (deterministic) MAC with a per-tap
         // anti-spoof filter (U16), installed fail-closed before the tap joins the bridge
@@ -1137,14 +1170,8 @@ impl ComputeBackend for EmbeddedVmmBackend {
         .await
         .map_err(|e| BackendError::Launch(format!("join: {e}")))?;
 
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(err) => {
-                // Roll back the allocated IP (`spawn_worker` removed any tap it created).
-                self.ipam.release(ip);
-                return Err(BackendError::Launch(err));
-            }
-        };
+        // On an error the lease rolls the IP back (`spawn_worker` removed any tap it created).
+        let mut child = spawned.map_err(BackendError::Launch)?;
 
         let stdin = child.stdin.take();
         self.running.lock().expect("running mutex").insert(
@@ -1158,6 +1185,8 @@ impl ComputeBackend for EmbeddedVmmBackend {
                 owner: vm_owner(&req.project, &req.workload, req.replica),
             },
         );
+        // The running VM owns the address now (`stop` releases it).
+        lease.disarm();
 
         Ok(Instance::new(
             InstanceHandle::new(
@@ -1356,6 +1385,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
 
         // Re-reserve the guest IP so the pool won't reissue it while restoring.
         self.ipam.reserve(addr);
+        let lease = IpLease::new(&self.ipam, addr);
         // Same per-tap anti-spoof binding as launch (U16) — the restored guest keeps its
         // IP, so it keeps the same pinned (IP, MAC).
         let tap = TapNetwork::for_vm_filtered(&id, &self.bridge, &ip, &IpPool::mac_for(addr));
@@ -1369,14 +1399,8 @@ impl ComputeBackend for EmbeddedVmmBackend {
         .await
         .map_err(|e| BackendError::Other(format!("join: {e}")))?;
 
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(err) => {
-                // `spawn_worker` removed any tap it created.
-                self.ipam.release(addr);
-                return Err(BackendError::Launch(err));
-            }
-        };
+        // On an error the lease releases the address (`spawn_worker` removed any tap it created).
+        let mut child = spawned.map_err(BackendError::Launch)?;
 
         let stdin = child.stdin.take();
         self.running.lock().expect("running mutex").insert(
@@ -1390,6 +1414,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
                 owner: vm_owner(&snapshot.project, &snapshot.workload, snapshot.replica),
             },
         );
+        lease.disarm();
 
         Ok(Instance::new(
             InstanceHandle::new(
@@ -1515,6 +1540,102 @@ mod tests {
         // Mount must be an absolute guest path with no `..`.
         assert!(validate_volume("data", "relative/path").is_err());
         assert!(validate_volume("data", "/var/../etc").is_err());
+    }
+
+    use boatramp_core::StorageError;
+
+    /// A storage that serves nothing (a launch that fails before staging never reads it).
+    struct NoBlobs;
+
+    #[async_trait]
+    impl Storage for NoBlobs {
+        async fn get(&self, key: &str) -> Result<boatramp_core::GetObject, StorageError> {
+            Err(StorageError::NotFound(key.to_string()))
+        }
+        async fn get_range(
+            &self,
+            key: &str,
+            _: u64,
+            _: Option<u64>,
+        ) -> Result<boatramp_core::GetObject, StorageError> {
+            Err(StorageError::NotFound(key.to_string()))
+        }
+        async fn put(
+            &self,
+            _: &str,
+            _: boatramp_core::ByteStream,
+            _: boatramp_core::PutMeta,
+        ) -> Result<boatramp_core::ObjectMeta, StorageError> {
+            Err(StorageError::unsupported("put"))
+        }
+        async fn head(&self, key: &str) -> Result<boatramp_core::ObjectMeta, StorageError> {
+            Err(StorageError::NotFound(key.to_string()))
+        }
+        async fn delete(&self, _: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn list(&self, _: &str) -> Result<Vec<boatramp_core::ObjectMeta>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_returns_its_address_to_the_pool() {
+        let dir = std::env::temp_dir().join(format!("br-vmm-lease-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A firewall that accepts every ruleset, so the launch gets past its isolation admit.
+        let nft = dir.join("fake-nft");
+        std::fs::write(&nft, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fabric = crate::isolation::IsolationFabric::new(
+            "10.0.0.0/24",
+            std::net::Ipv4Addr::new(10, 0, 0, 1),
+        )
+        .with_nft_program(&nft.display().to_string());
+        let pool = IpAuthority::new("10.0.0.0/24").unwrap();
+        let backend = EmbeddedVmmBackend::new(
+            Arc::new(NoBlobs),
+            PathBuf::from("/nonexistent/boatramp"),
+            dir.clone(),
+            "brt-lease0".into(),
+            "10.0.0.1".into(),
+            "10.0.0.0/24",
+            Arc::new(crate::HashOnlyVerifier),
+        )
+        .unwrap()
+        .with_ip_authority(pool.clone())
+        .with_isolation_fabric(fabric.clone());
+        fabric
+            .sync(
+                ISOLATION_OWNER,
+                crate::isolation::OwnerMembership::default(),
+            )
+            .await
+            .unwrap();
+        // A volume name that escapes its directory: refused AFTER the address is allocated.
+        let spec = ComputeSpec::builder(RootSource::Rootfs("r".into()), 1, 128, 8080)
+            .volumes(vec![VolumeRef::new("/data", "../escape", 16)])
+            .build();
+        let req = LaunchRequest::new(
+            "acme".into(),
+            "web".into(),
+            0,
+            spec,
+            Artifact::VmImages {
+                rootfs_path: "/nonexistent/rootfs.ext4".into(),
+                kernel_path: "/nonexistent/vmlinux".into(),
+            },
+        );
+        // Every reconcile tick retries the bad spec; none of them may keep an address.
+        for _ in 0..5 {
+            assert!(backend.launch(&req).await.is_err());
+        }
+        assert_eq!(
+            pool.allocate().unwrap(),
+            std::net::Ipv4Addr::new(10, 0, 0, 2),
+            "the failed launches left the pool unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

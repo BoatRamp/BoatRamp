@@ -460,6 +460,14 @@ impl IsolationFabric {
         }
     }
 
+    /// Run `program` instead of `nft` (a test fakes the firewall with it).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_nft_program(mut self, program: &str) -> Self {
+        self.nft = program.to_string();
+        self
+    }
+
     /// Guard the host's own addresses from the bridge (see the module docs): only DNS and ICMP
     /// on the gateway plus `tcp_ports` (the binding shims, the public edge) are reachable.
     #[must_use]

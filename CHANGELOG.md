@@ -390,6 +390,14 @@ versions.
   its port joins the bridge), so a reused address claimed by two projects is in no set at once
   instead of at the next sync. Live-gated: hold a hairpin, release its target, no entry is left.
 
+- **A failing microVM launch no longer leaks its guest address** (pre-existing). The embedded VMM
+  allocated the address and then returned early without releasing it on several errors (an
+  invalid volume, volume-image creation, the kernel command-line builders, a failed worker
+  join). Every reconcile retry of a bad spec held one more address of the bridge subnet that all
+  projects share, until launches failed for everyone. The address is now held by a guard that
+  releases it on any failure and is handed to the running VM only once it runs; restore does the
+  same, and a native-container restore whose CRIU task dies releases its address too.
+
 - **Instance-id collisions are refused atomically and reported.** A compare-and-swap claim index
   closes the race between two concurrent colliding creates; the refusal names nobody; collisions an
   older release allowed are reported every tick, and the native backend keeps the running
