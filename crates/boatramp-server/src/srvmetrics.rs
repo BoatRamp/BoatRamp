@@ -22,6 +22,45 @@ pub fn server_metrics() -> &'static ServerMetrics {
     &SERVER_METRICS
 }
 
+/// Which engine obtained a TLS certificate (the `source` label of `boatramp_cert_renewals_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CertSource {
+    /// The static `--acme-domain` set (and its preview wildcard).
+    Static = 0,
+    /// The on-demand per-SNI engine (`[serve.on_demand_tls]`).
+    OnDemand = 1,
+}
+
+impl CertSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::OnDemand => "on_demand",
+        }
+    }
+}
+
+/// Whether a certificate order was the name's first or replaced a stored certificate (the `kind`
+/// label of `boatramp_cert_renewals_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CertOrderKind {
+    /// No certificate was stored for the name.
+    Issue = 0,
+    /// A stored certificate was renewed.
+    Renewal = 1,
+}
+
+impl CertOrderKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::Renewal => "renewal",
+        }
+    }
+}
+
 /// Always-on HTTP + lifecycle counters. Request cells are keyed by
 /// `(status_class, cache_result)`; the rest are scalar totals.
 #[derive(Default)]
@@ -30,7 +69,8 @@ pub struct ServerMetrics {
     response_bytes: AtomicU64,
     deployments: AtomicU64,
     activations: AtomicU64,
-    cert_renewals: AtomicU64,
+    /// Certificate orders the CA fulfilled, by `[source][kind]` (see [`CertSource`], [`CertOrderKind`]).
+    cert_renewals: [[AtomicU64; 2]; 2],
     unbound_token_honoured: AtomicU64,
     unbound_token_refused: AtomicU64,
     /// On-demand TLS orders not placed, by (reason, scope): `budget` (scope = project) and
@@ -70,9 +110,15 @@ impl ServerMetrics {
         }
     }
 
-    /// Record a TLS certificate (re)issue (ACME issuance / renewal).
-    pub fn record_cert_renewal(&self) {
-        self.cert_renewals.fetch_add(1, Ordering::Relaxed);
+    /// Record a TLS certificate the CA issued: by which engine (`source`) and whether it was a first
+    /// issuance or a renewal (`kind`). Rendered as `boatramp_cert_renewals_total{source,kind}`.
+    pub fn record_cert_renewal(&self, source: CertSource, kind: CertOrderKind) {
+        self.cert_renewals[source as usize][kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The `boatramp_cert_renewals_total` count for one `(source, kind)` cell.
+    pub fn cert_renewals(&self, source: CertSource, kind: CertOrderKind) -> u64 {
+        self.cert_renewals[source as usize][kind as usize].load(Ordering::Relaxed)
     }
 
     /// Record a pre-0.78 role token (no project incarnation bindings) presented with
@@ -144,15 +190,26 @@ impl ServerMetrics {
                 "Deployment activations (live/alias pointer flips).",
                 self.activations.load(Ordering::Relaxed),
             ),
-            (
-                "boatramp_cert_renewals_total",
-                "TLS certificate issues/renewals.",
-                self.cert_renewals.load(Ordering::Relaxed),
-            ),
         ] {
             out.push_str(&format!(
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
             ));
+        }
+        out.push_str(
+            "# HELP boatramp_cert_renewals_total TLS certificates the ACME CA issued, by engine \
+             (source: static = the --acme-domain set, on_demand = the per-SNI engine) and kind \
+             (issue = first certificate for the name, renewal = replacing a stored one).\n\
+             # TYPE boatramp_cert_renewals_total counter\n",
+        );
+        for source in [CertSource::Static, CertSource::OnDemand] {
+            for kind in [CertOrderKind::Issue, CertOrderKind::Renewal] {
+                out.push_str(&format!(
+                    "boatramp_cert_renewals_total{{source=\"{}\",kind=\"{}\"}} {}\n",
+                    source.label(),
+                    kind.label(),
+                    self.cert_renewals(source, kind)
+                ));
+            }
         }
         out
     }
@@ -217,7 +274,9 @@ mod tests {
         m.record_request(404, 48);
         m.record_deployment();
         m.record_activation();
-        m.record_cert_renewal();
+        m.record_cert_renewal(CertSource::Static, CertOrderKind::Renewal);
+        m.record_cert_renewal(CertSource::OnDemand, CertOrderKind::Issue);
+        m.record_cert_renewal(CertSource::OnDemand, CertOrderKind::Issue);
 
         let out = m.render_prometheus();
         assert!(out.contains("# TYPE boatramp_http_requests_total counter"));
@@ -233,7 +292,27 @@ mod tests {
         assert!(out.contains("boatramp_http_response_bytes_total 1584"));
         assert!(out.contains("boatramp_deployments_total 1"));
         assert!(out.contains("boatramp_activations_total 1"));
-        assert!(out.contains("boatramp_cert_renewals_total 1"));
+        assert!(
+            out.contains("boatramp_cert_renewals_total{source=\"static\",kind=\"renewal\"} 1"),
+            "{out}"
+        );
+        assert!(
+            out.contains("boatramp_cert_renewals_total{source=\"static\",kind=\"issue\"} 0"),
+            "{out}"
+        );
+        assert!(
+            out.contains("boatramp_cert_renewals_total{source=\"on_demand\",kind=\"issue\"} 2"),
+            "{out}"
+        );
+        assert!(
+            out.contains("boatramp_cert_renewals_total{source=\"on_demand\",kind=\"renewal\"} 0"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("# TYPE boatramp_cert_renewals_total counter")
+                .count(),
+            1
+        );
     }
 
     #[test]

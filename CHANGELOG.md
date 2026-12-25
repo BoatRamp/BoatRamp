@@ -77,7 +77,9 @@ the new binary's `boatramp config check --config <path>` against every node's co
 - **`boatramp-server`:** `MeshControl::admit` takes a trailing `joiner_protocol: u32`, and
   `JoinOutcome` gains `ProtocolTooOld(String)` (the join route answers it with `409`).
   `MeshControl` gains `protocol_status`, `pin_protocol` and `compact_protocol`, each with a default
-  that reports "not supported".
+  that reports "not supported". `ServerMetrics::record_cert_renewal` takes
+  `(CertSource, CertOrderKind)` (new, both `#[non_exhaustive]`), and `ServerMetrics::cert_renewals`
+  reads one cell.
 
 - **`boatramp-node`:** `reconcile::ControlPlane` gains the required `get_site_config` (the stored
   config and its `ETag`) and `put_site_config_if_match` (a conditional write), so `apply` keeps
@@ -283,8 +285,8 @@ the new binary's `boatramp config check --config <path>` against every node's co
   handshake for an authorized name while it loads the name's stored certificate or issues a new one,
   so the handshake completes instead of failing for the client to retry (names the static set or a
   cert source serves are never held, and the edge's whole TLS handshake now has a 75-second deadline).
-  `[serve.on_demand_tls] handshake_wait_secs` (default 10, at most 60; `0` keeps the old
-  fail-and-retry) bounds the wait; `renew_check_interval_secs` (default 3600) sets how often the new
+  `[serve.on_demand_tls] handshake_wait_secs` (default 10; at most 60, and a larger value is refused
+  at config load; `0` keeps the old fail-and-retry) bounds the wait; `renew_check_interval_secs` (default 3600) sets how often the new
   renewal sweep runs, and `unauthorized_grace_secs` (default 86400) how long a name must stay
   unauthorized before the sweep deletes its stored certificate (see **Fixed**). All three have
   `BOATRAMP_ON_DEMAND_TLS_*` env parity.
@@ -394,6 +396,22 @@ the new binary's `boatramp config check --config <path>` against every node's co
   at the CLI's version, two routes; the Rust template also has an off-host test) instead of a raw
   `wasi:http` component with a copied WIT tree. `--sdk-path <checkout>` builds against a boatramp
   checkout's SDK. The Python template is unchanged. The round-trip gates now deploy and serve both templates.
+
+- **`boatramp_cert_renewals_total` gains `source` and `kind` labels and counts on-demand
+  certificates.** It counted only the static `--acme-domain` set, so certificates the on-demand
+  engine issued or renewed never showed. Now every CA-issued certificate counts, labelled
+  `source="static"|"on_demand"` and `kind="issue"|"renewal"` (all four series always exported). A
+  query on the bare metric name still sums them; a dashboard that expected one unlabelled series
+  should aggregate with `sum()`.
+
+- **`serve` warns when `[serve.on_demand_tls] enabled = true` has no effect.** On-demand TLS runs
+  only under `--tls acme-dns`; under any other mode the section was silently ignored. The node now
+  logs a startup `WARN`, the same treatment as `require_channel_bound_tokens` without `--tls rpk`
+  (`config check` cannot tell, because `--tls` is a serve flag, not a config key).
+
+- **NixOS module: `compute = true` loads `nf_conntrack_bridge` at boot** (`boot.kernelModules`),
+  which native compute's per-project isolation needs for its reply rules, instead of relying on the
+  module autoloading.
 
 - **`boatramp-overlay-client`'s published description says "client library", not "SDK"** ("SDK"
   in boatramp now means the handler SDK). No code change.
@@ -707,6 +725,21 @@ the new binary's `boatramp config check --config <path>` against every node's co
   names (`--max-retries`, `--probe-*-threshold`, `--probe-expected-status`,
   `--discover-refresh-secs`, `route add <MATCH> <UPSTREAM>`); new worked example "Expose a
   container's HTTP port on a domain".
+
+- **`boatramp graphql subgraph function` registers a guarded SDK subgraph.** The explicit
+  registration (`PUT /api/graphql/subgraphs/{name}/function`) fetched `_service { sdl }` without the
+  host's `x-boatramp-trigger: subgraph-introspection` marker that deploy-time auto-registration
+  sends, so an SDK subgraph that guards `_service` (`require_caller()` or a `Query` rule) answered
+  without the SDL and registration failed with `422`. Both paths now attach the same host marker.
+
+- **`domain ls` no longer shows a stale on-demand zone cap.** The per-zone cap that
+  `GET /api/sites/{site}/domain-ondemand` reports was published when the on-demand engine started
+  and never removed, so after on-demand was turned off `domain ls` kept showing the old cap. A node
+  that starts without the engine now clears it, and a running engine re-publishes its cap every
+  five minutes (so on a cluster whose nodes differ, the cap reflects a node that runs on-demand).
+
+- **`apply --build`'s help says what it does:** it builds, with the project's build command, only
+  sites that declare no `build` of their own; a site's own `build` always runs.
 
 - **`function rm` no longer leaks a blob trigger's cloud notification pipeline.** Removing a
   function swept its trigger records without retracting the S3→SQS (or other provider) pipeline

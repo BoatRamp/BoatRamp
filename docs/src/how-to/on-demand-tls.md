@@ -59,8 +59,8 @@ TLS edge:
    authorized name, holds the handshake briefly while it loads the name's stored
    certificate or, for a brand-new name, issues one. The handshake then completes
    with that certificate.
-4. If the certificate isn't ready within `handshake_wait_secs` (default 10; a
-   larger value is capped at 60, and `0` never holds), the handshake fails and the
+4. If the certificate isn't ready within `handshake_wait_secs` (default 10, at
+   most 60 — a larger value is refused at config load; `0` never holds), the handshake fails and the
    client retries; by then the certificate is warm. At most 64 handshakes wait at
    once; past that a miss fails at once. The whole TLS handshake, wait included,
    has a 75-second deadline.
@@ -177,7 +177,7 @@ configured ACME DNS provider and the `propagation_wait_secs` /
 
 On-demand issuance runs alongside the `--tls acme-dns` certificate path, and only
 there: under any other `--tls` mode the engine is not built, even with
-`enabled: true`. Start the server as you would for DNS-01, pointing it at your DNS
+`enabled: true`, and `serve` logs a `WARN` saying so at startup. Start the server as you would for DNS-01, pointing it at your DNS
 provider:
 
 ```sh

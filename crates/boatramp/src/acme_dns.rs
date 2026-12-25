@@ -932,6 +932,7 @@ pub(crate) async fn obtain_or_load_with(
     // usable cert (HIGH-1 — a transient obtain blip, a cooldown window, or a hit obtain cap must not
     // drop a domain that already has a valid cert). `None` only when nothing valid is on disk.
     let servable = load_servable(cache_dir, domain)?;
+    let had_servable = servable.is_some();
     // (1) Per-domain cooldown: inside the backoff window after a recent failure, don't re-hit the CA.
     if let Some(cd) = limits.cooldown
         && let Some(retry_after_secs) = cd.blocked(domain)
@@ -1034,10 +1035,24 @@ pub(crate) async fn obtain_or_load_with(
         cd.clear(domain);
     }
     // A genuine CA issuance/renewal (cache hits returned above) — count it for
-    // the Prometheus `boatramp_cert_renewals_total` counter.
-    boatramp_server::server_metrics().record_cert_renewal();
+    // the Prometheus `boatramp_cert_renewals_total{source="static"}` counter: a renewal when a
+    // still-valid cert was on disk, else a first issuance.
+    boatramp_server::server_metrics().record_cert_renewal(
+        boatramp_server::CertSource::Static,
+        static_order_kind(had_servable),
+    );
     write_cache(cache_dir, domain, &cert)?;
     Ok(cert)
+}
+
+/// The `kind` a static-set order counts under: a renewal when a still-valid cert was cached, else a
+/// first issuance.
+fn static_order_kind(had_servable: bool) -> boatramp_server::CertOrderKind {
+    if had_servable {
+        boatramp_server::CertOrderKind::Renewal
+    } else {
+        boatramp_server::CertOrderKind::Issue
+    }
 }
 
 /// The set of `(SNI-pattern, domain-to-certify)` a server needs: each
@@ -1754,6 +1769,20 @@ fn load_byocert(cert_file: &Path, key_file: &Path) -> Result<Arc<CertifiedKey>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A static-set order is a renewal when a still-valid cert was cached, else a first issuance
+    /// (the `kind` label of `boatramp_cert_renewals_total{source="static"}`).
+    #[test]
+    fn static_order_kind_follows_the_cached_cert() {
+        assert_eq!(
+            static_order_kind(true),
+            boatramp_server::CertOrderKind::Renewal
+        );
+        assert_eq!(
+            static_order_kind(false),
+            boatramp_server::CertOrderKind::Issue
+        );
+    }
 
     // cert-acquisition P1 — rate-limit awareness: a just-failed obtain is held off for the cooldown
     // window (blocked() returns a positive retry hint ≤ COOLDOWN_SECS), a never-failed domain is

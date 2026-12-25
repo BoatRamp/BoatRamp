@@ -641,7 +641,9 @@ pub struct ApplyArgs {
     #[arg(long)]
     dry_run: bool,
 
-    /// Run each site's configured build command before publishing it.
+    /// Also build sites that declare no `build` of their own, with the project's build command
+    /// (`boatramp.toml`), run in the working directory. A site's own `build` always runs, in the
+    /// manifest's directory, with or without this flag; a site with no content builds nothing.
     #[arg(long)]
     build: bool,
 }

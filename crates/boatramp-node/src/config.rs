@@ -534,6 +534,10 @@ impl Default for VaultSecretsConfig {
 /// loading to the optional storage dep).
 const RESERVED_MANAGED_DB_COMPUTE_PREFIX: &str = "bramp-db-";
 
+/// The most `[serve.on_demand_tls] handshake_wait_secs` may be: a larger value is refused at config
+/// load (the field is new in 0.79, so nothing relies on the old silent clamp).
+pub const MAX_ON_DEMAND_HANDSHAKE_WAIT_SECS: u64 = 60;
+
 impl ServerConfig {
     /// Parse a `boatramp.cfg` document as **RON** (the default). Kept for the existing
     /// callers/tests; [`Self::parse_with_format`] is the format-aware entry point.
@@ -926,6 +930,19 @@ impl ServerConfig {
                 reason: "must be > 0 — the node-wide gateway-buffering concurrency cap cannot be \
                          disabled (it is a DoS bound)",
                 cure: " — omit it for the built-in default (128), or set a positive slot count",
+            });
+        }
+        if serve
+            .on_demand_tls
+            .as_ref()
+            .and_then(|od| od.handshake_wait_secs)
+            .is_some_and(|secs| secs > MAX_ON_DEMAND_HANDSHAKE_WAIT_SECS)
+        {
+            return Err(ConfigError::InvalidServeLimit {
+                field: "on_demand_tls.handshake_wait_secs",
+                reason: "must be at most 60 — a first handshake cannot wait longer for its \
+                         certificate (the edge's whole TLS handshake has a 75-second deadline)",
+                cure: " — omit it for the built-in default (10), set 0 to never wait, or 1-60",
             });
         }
         Ok(())
@@ -3680,7 +3697,8 @@ pub struct OnDemandTlsConfig {
     pub renew_check_interval_secs: Option<u64>,
     /// How long (seconds) the FIRST handshake for an authorized name may wait at the edge for its
     /// certificate — loaded from the store, or issued — before it fails and the client retries.
-    /// Absent ⇒ 10; `0` ⇒ never wait (a miss fails the handshake at once, as before). Capped at 60.
+    /// Absent ⇒ 10; `0` ⇒ never wait (a miss fails the handshake at once, as before). At most 60 (a
+    /// larger value is refused at config load).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handshake_wait_secs: Option<u64>,
     /// How long (seconds) a name must stay DEFINITELY unauthorized — its domain detached or no longer
@@ -6581,6 +6599,53 @@ mod tests {
         let dflt = ServerConfig::parse(r#"( serve: ( ) )"#)
             .expect("an unset max_concurrent_buffering is valid (uses the default)");
         assert_eq!(dflt.serve.and_then(|s| s.max_concurrent_buffering), None);
+    }
+
+    /// `[serve.on_demand_tls] handshake_wait_secs` above 60 is refused at config load — from the
+    /// file and from `BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS` alike — instead of being silently
+    /// clamped; 0 (never wait), 60 and unset are accepted.
+    #[test]
+    fn rejects_on_demand_handshake_wait_over_60() {
+        let err = ServerConfig::parse(
+            r#"( serve: ( on_demand_tls: ( enabled: true, handshake_wait_secs: 61 ) ) )"#,
+        )
+        .expect_err("handshake_wait_secs: 61 must be refused at config load");
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidServeLimit {
+                    field: "on_demand_tls.handshake_wait_secs",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        for ok in ["0", "60"] {
+            ServerConfig::parse(&format!(
+                "( serve: ( on_demand_tls: ( enabled: true, handshake_wait_secs: {ok} ) ) )"
+            ))
+            .unwrap_or_else(|e| panic!("handshake_wait_secs: {ok} is valid: {e}"));
+        }
+        ServerConfig::parse(r#"( serve: ( on_demand_tls: ( enabled: true ) ) )"#)
+            .expect("unset handshake_wait_secs is valid (default 10)");
+        let env_err = figment_resolve::resolve_env_over(
+            &ServerConfig::default(),
+            &env(&[
+                ("BOATRAMP_ON_DEMAND_TLS_ENABLED", "true"),
+                ("BOATRAMP_ON_DEMAND_TLS_HANDSHAKE_WAIT_SECS", "3600"),
+            ]),
+        )
+        .expect_err("an env-set handshake_wait_secs over 60 is refused too");
+        assert!(
+            matches!(
+                env_err,
+                ConfigError::InvalidServeLimit {
+                    field: "on_demand_tls.handshake_wait_secs",
+                    ..
+                }
+            ),
+            "{env_err:?}"
+        );
     }
 
     #[test]

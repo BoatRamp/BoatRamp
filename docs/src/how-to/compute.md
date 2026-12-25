@@ -340,7 +340,9 @@ every export/import grant is dropped (fail closed) and the node logs an alert. T
 rules need bridge connection tracking (the `nf_conntrack_bridge` kernel module), which the
 node checks once at startup: without it the export/import grants are left out entirely (fail
 closed, so project export/import cannot reach its database), an error is logged and the
-`boatramp_isolation_bridge_conntrack_missing` gauge is `1`. The
+`boatramp_isolation_bridge_conntrack_missing` gauge is `1`. On NixOS, `compute = true` loads the module at boot
+(`boot.kernelModules`); elsewhere, load it yourself (`modprobe nf_conntrack_bridge`, and list it
+in `/etc/modules-load.d/`). The
 `boatramp_isolation_*` metrics count these events. A released guest address's connection-tracking entries are
 flushed (`conntrack` from conntrack-tools; on NixOS `compute = true` puts it on the path).
 

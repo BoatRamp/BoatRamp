@@ -952,14 +952,51 @@ pub(super) async fn put_graphql_sql_subgraph(
     axum::Json(crate::graphql_registry::summary_json(&sg, &names)).into_response()
 }
 
+/// Where [`introspect_function_sdl`] sends its `{ _service { sdl } }` request: the project-scoped
+/// [`FunctionInvoker`](crate::function_runtime::FunctionInvoker) in production (which attaches the
+/// host's `subgraph-introspection` provenance marker), a canned answer in tests.
+#[cfg(feature = "handlers")]
+#[async_trait::async_trait]
+trait SdlSource: Send + Sync {
+    async fn fetch_sdl(
+        &self,
+        name: &str,
+        request: boatramp_handlers::InvokeRequest,
+    ) -> Result<boatramp_handlers::InvokeResponse, boatramp_handlers::InvokeError>;
+}
+
+#[cfg(feature = "handlers")]
+#[async_trait::async_trait]
+impl SdlSource for crate::function_runtime::FunctionInvoker {
+    async fn fetch_sdl(
+        &self,
+        name: &str,
+        request: boatramp_handlers::InvokeRequest,
+    ) -> Result<boatramp_handlers::InvokeResponse, boatramp_handlers::InvokeError> {
+        // The SAME host marker the deploy-time introspection attaches (over the trusted
+        // `HostAssertions` channel, never a raw header): an SDK subgraph that guards `_service`
+        // (`require_caller` / a `Query` rule) serves it to exactly this host-delivered request, so
+        // explicit registration works for a guarded subgraph too.
+        self.invoke_asserted(
+            name,
+            request,
+            0,
+            crate::function_runtime::subgraph_introspection_assertions(),
+        )
+        .await
+    }
+}
+
 /// Introspect a deployed function subgraph's SDL by invoking its federation `_service { sdl }`
-/// field **anonymously** (the SDL is a public field — no caller identity is forwarded for a
-/// schema read), with a timeout so a hung guest can't wedge the admin call. The failure surface
-/// maps to an HTTP status: the function is not deployed → `409`, the invoke fails or times out →
-/// `502`, and a response with no `data._service.sdl` (not a federation subgraph) → `422`.
+/// field with no caller identity (a schema read forwards none) but with the host's
+/// `x-boatramp-trigger: subgraph-introspection` provenance marker — the same request the
+/// deploy-time auto-registration sends — with a timeout so a hung guest can't wedge the admin
+/// call. The failure surface maps to an HTTP status: the function is not deployed → `409`, the
+/// invoke fails or times out → `502`, and a response with no `data._service.sdl` (not a federation
+/// subgraph, or one that refused the read) → `422`.
 #[cfg(feature = "handlers")]
 async fn introspect_function_sdl(
-    invoker: &dyn boatramp_handlers::Invoker,
+    source: &dyn SdlSource,
     name: &str,
 ) -> Result<String, (StatusCode, String)> {
     let body = serde_json::json!({ "query": "{ _service { sdl } }" })
@@ -973,7 +1010,7 @@ async fn introspect_function_sdl(
     };
     let invoked = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        invoker.invoke(name, request, 0),
+        source.fetch_sdl(name, request),
     )
     .await;
     let response = match invoked {
@@ -1037,14 +1074,15 @@ pub(super) async fn put_graphql_function_subgraph(
         )
             .into_response();
     };
-    // Introspect anonymously, scoped to the project (an invoke never crosses tenants); no in-site
+    // Introspect with no caller identity, scoped to the project (an invoke never crosses tenants); no in-site
     // tenant and no sealed principal to propagate for an anonymous SDL fetch (PLAN-async-persona).
-    let scoped = invoker.scoped(
+    let scoped = invoker.make_scoped(
         boatramp_core::project::ProjectRef::new(&project.0),
         Vec::new(),
         None,
+        false,
     );
-    let sdl = match introspect_function_sdl(scoped.as_ref(), &name).await {
+    let sdl = match introspect_function_sdl(&scoped, &name).await {
         Ok(sdl) => sdl,
         Err((status, message)) => return (status, message).into_response(),
     };
@@ -8012,12 +8050,11 @@ mod tests {
 
     #[cfg(feature = "handlers")]
     #[async_trait::async_trait]
-    impl boatramp_handlers::Invoker for SdlInvoker {
-        async fn invoke(
+    impl SdlSource for SdlInvoker {
+        async fn fetch_sdl(
             &self,
-            _target: &str,
+            _name: &str,
             _request: boatramp_handlers::InvokeRequest,
-            _depth: u32,
         ) -> Result<boatramp_handlers::InvokeResponse, boatramp_handlers::InvokeError> {
             let body = serde_json::json!({ "data": { "_service": { "sdl": self.0 } } });
             Ok(boatramp_handlers::InvokeResponse {
@@ -8035,12 +8072,11 @@ mod tests {
 
     #[cfg(feature = "handlers")]
     #[async_trait::async_trait]
-    impl boatramp_handlers::Invoker for NonSubgraphInvoker {
-        async fn invoke(
+    impl SdlSource for NonSubgraphInvoker {
+        async fn fetch_sdl(
             &self,
-            _target: &str,
+            _name: &str,
             _request: boatramp_handlers::InvokeRequest,
-            _depth: u32,
         ) -> Result<boatramp_handlers::InvokeResponse, boatramp_handlers::InvokeError> {
             let body = serde_json::json!({ "data": { "hello": "world" } });
             Ok(boatramp_handlers::InvokeResponse {
@@ -8057,12 +8093,11 @@ mod tests {
 
     #[cfg(feature = "handlers")]
     #[async_trait::async_trait]
-    impl boatramp_handlers::Invoker for UndeployedInvoker {
-        async fn invoke(
+    impl SdlSource for UndeployedInvoker {
+        async fn fetch_sdl(
             &self,
-            _target: &str,
+            _name: &str,
             _request: boatramp_handlers::InvokeRequest,
-            _depth: u32,
         ) -> Result<boatramp_handlers::InvokeResponse, boatramp_handlers::InvokeError> {
             Err(boatramp_handlers::InvokeError::NotFound)
         }

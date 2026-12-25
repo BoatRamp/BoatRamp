@@ -10664,6 +10664,35 @@ async fn guarded_subgraph_gate(component: &[u8], label: &str) {
             "the SDL leaked (forged={forged}): {text}"
         );
     }
+
+    // Explicit registration (`boatramp graphql subgraph function guarded` →
+    // `PUT /api/graphql/subgraphs/{name}/function`) carries the SAME host marker as the deploy-time
+    // fetch, so it also reads a guarded subgraph's `_service`. Drop the auto-registered entry first
+    // so the explicit path alone must re-publish it.
+    kv.delete("graphql/default/subgraph/guarded").await.unwrap();
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/graphql/subgraphs/guarded/function")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert!(
+        status.is_success(),
+        "explicit registration of a guarded subgraph: {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let sdl = kv
+        .get("graphql/default/subgraph/guarded")
+        .await
+        .unwrap()
+        .expect("explicit registration re-published the guarded subgraph's SDL");
+    assert!(
+        String::from_utf8(sdl)
+            .unwrap()
+            .contains("type Secret @key(fields: \"id\")")
+    );
     println!("GUARDED SUBGRAPH AUTO-REGISTRATION OK [{label}]");
 }
 

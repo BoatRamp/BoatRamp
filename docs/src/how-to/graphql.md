@@ -316,15 +316,15 @@ at all**:
   boatramp graphql subgraph function accounts --project acme
   ```
 
-boatramp invokes the function anonymously, publishes the returned SDL
+boatramp invokes the function with no caller identity, publishes the returned SDL
 (recomposed + validated like any subgraph), and records it as a function backend. If the
 function is not deployed yet the explicit call is a `409`; if it does not answer
 `{ _service { sdl } }` (not a federation subgraph) it is a `422`; a schema that does not
-compose is a `400`. The explicit call carries no caller and no host marker, so an SDK subgraph
-that guards `_service` (`require_caller()`, or a rule on `Query`) refuses it; the deploy-time
-fetch (auto-registration and the redeploy refresh below) carries the host-only
-`x-boatramp-trigger: subgraph-introspection` marker, which the SDK lets read `_service` — rely on
-that path for a guarded subgraph.
+compose is a `400`. Every host fetch of `_service` — the explicit call, auto-registration and
+the redeploy refresh below — carries the host-only `x-boatramp-trigger: subgraph-introspection`
+marker, which the SDK lets read `_service`, so an SDK subgraph that guards `_service`
+(`require_caller()`, or a rule on `Query`) registers either way. A client cannot forge the
+marker: the host strips it from every inbound request.
 
 Once a function is a registered subgraph, **each later redeploy refreshes its registered
 SDL automatically** — boatramp introspects the *pending* version before it goes live and

@@ -438,7 +438,7 @@ pub(crate) use workflow::{
 };
 // The process-wide HTTP/lifecycle metrics registry. Re-exported so the CLI's
 // certificate-renewal path can record renewals against the same counters.
-pub use srvmetrics::{ServerMetrics, server_metrics};
+pub use srvmetrics::{CertOrderKind, CertSource, ServerMetrics, server_metrics};
 
 /// The WebAssembly handler runtime: the shared engine plus the per-site binding
 /// backends. Cheap to clone (it is an `Arc` inside). Without the `handlers`
