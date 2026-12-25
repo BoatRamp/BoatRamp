@@ -35,6 +35,10 @@
 //!   of a connection a guest opened (NAT egress replies); anything else is dropped — host-routed
 //!   traffic leaves through the bridge's output path, which the bridge table never sees.
 //!
+//! The same-project hairpin's source-NAT is a `nat` chain in the inet table: the kernel needs
+//! inet-family NAT (Linux 5.2+, `nf_nat` + `nft_masq`). Without it the transaction is rejected,
+//! which fails closed like any apply failure (the old tables stay, admits and launches fail).
+//!
 //! The tables are rebuilt from the whole model and swapped in ONE `nft -f` transaction (a partial
 //! ruleset is never live), only once EVERY registered backend has synced since start — before
 //! that the tables the previous run left in force stay (a partial model would cut guests nobody
@@ -50,14 +54,24 @@ pub use boatramp_types::compute::nft_generation::{generation_of, stamp_generatio
 /// grant (fail closed) and raises an alert.
 pub const APPLY_FAILURES_BEFORE_REVOKE: u32 = 3;
 
+/// The `conntrack -D` invocations [`flush_conntrack`] runs for `ip`: the address as the original
+/// source and destination (`-s`/`-d`) AND as the reply source and destination (`-r`/`-q`). The
+/// reply side matters: in a same-project DNAT hairpin (source-NATed to the gateway) the target
+/// guest appears ONLY in the reply tuple, so an original-tuple flush would leave that connection
+/// tracked for whoever gets the address next.
+pub fn conntrack_flush_args(ip: Ipv4Addr) -> [[String; 3]; 4] {
+    ["-s", "-d", "-r", "-q"].map(|dir| ["-D".to_string(), dir.to_string(), ip.to_string()])
+}
+
 /// Forget the conntrack entries of a guest address that is being released (`conntrack -D` for it
-/// as source and destination; best-effort — a missing tool is ignored), so a later guest given the
-/// same address never inherits an established flow of the previous one.
+/// in every position of both tuples, see [`conntrack_flush_args`]; best-effort — a missing tool is
+/// reported once), so a later guest given the same address never inherits a flow of the previous
+/// one.
 pub fn flush_conntrack(ip: Ipv4Addr) {
     static MISSING: std::sync::Once = std::sync::Once::new();
-    for dir in ["-s", "-d"] {
+    for args in conntrack_flush_args(ip) {
         match std::process::Command::new("conntrack")
-            .args(["-D", dir, &ip.to_string()])
+            .args(&args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -65,7 +79,8 @@ pub fn flush_conntrack(ip: Ipv4Addr) {
             // `conntrack -D` exits 1 when there was nothing to delete: fine.
             Ok(out) if out.status.success() || out.status.code() == Some(1) => {}
             Ok(out) => eprintln!(
-                "boatramp isolation: conntrack -D {dir} {ip} failed ({}): {}",
+                "boatramp isolation: conntrack {} failed ({}): {}",
+                args.join(" "),
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
@@ -505,7 +520,17 @@ impl IsolationFabric {
     /// backend on the bridge has synced (the reconcile syncs before it launches anything, so this
     /// only bites when that sync failed) there is no complete table to put the guest behind; a
     /// port another project already holds is refused; and an apply failure fails the launch too.
-    pub async fn admit(&self, owner: &str, port: &str, project: &str) -> Result<(), String> {
+    ///
+    /// `addr` is the guest's address: it joins the project's hairpin address set right away, so
+    /// an address another project's (stale, not yet re-synced) guest still claims lands in no set
+    /// BEFORE the new guest is on the bridge, instead of at the next sync.
+    pub async fn admit(
+        &self,
+        owner: &str,
+        port: &str,
+        project: &str,
+        addr: Option<Ipv4Addr>,
+    ) -> Result<(), String> {
         {
             let mut st = self.lock();
             if !st.ready() {
@@ -532,7 +557,7 @@ impl IsolationFabric {
                 .entry(owner.to_string())
                 .or_default()
                 .members
-                .insert_member(port.to_string(), project.to_string());
+                .insert_member_at(port.to_string(), project.to_string(), addr);
         }
         self.apply().await
     }
@@ -1085,7 +1110,10 @@ mod tests {
         f.register("container", CONTAINER_PORTS);
         f.register("vmm", VM_PORTS);
         // Admitting before every backend synced is refused (fail closed); nothing is applied.
-        assert!(rt.block_on(f.admit("container", "vth-a1", "acme")).is_err());
+        assert!(
+            rt.block_on(f.admit("container", "vth-a1", "acme", None))
+                .is_err()
+        );
         assert!(f.script().is_none());
         {
             let mut st = f.lock();
@@ -1112,8 +1140,79 @@ mod tests {
         assert!(s.contains("iifname \"tap-*\" jump iso_guest"));
         // A port another project holds is refused at admit (checked before any apply).
         let err = rt
-            .block_on(f.admit("container", "tap-b1", "acme"))
+            .block_on(f.admit("container", "tap-b1", "acme", None))
             .unwrap_err();
         assert!(err.contains("another project"), "{err}");
+    }
+
+    #[test]
+    fn a_released_address_is_flushed_from_both_tuples() {
+        let ip = Ipv4Addr::new(10, 0, 0, 7);
+        let args: Vec<String> = conntrack_flush_args(ip)
+            .iter()
+            .map(|a| a.join(" "))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-D -s 10.0.0.7",
+                "-D -d 10.0.0.7",
+                "-D -r 10.0.0.7",
+                "-D -q 10.0.0.7"
+            ],
+            "original source/destination AND reply source/destination (a hairpin's target is \
+             only in the reply tuple)"
+        );
+    }
+
+    #[cfg(any(feature = "build", feature = "backend"))]
+    #[test]
+    fn an_admitted_guest_takes_its_address_into_the_sets_before_the_next_sync() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let f = IsolationFabric::new("10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1))
+            .with_host_services("br-boatramp", BTreeSet::new());
+        f.register("container", CONTAINER_PORTS);
+        {
+            let mut st = f.lock();
+            let s = st.owners.get_mut("container").unwrap();
+            // acme's guest on 10.0.0.7 was just released; the slice still names it until the
+            // next sync.
+            s.members.insert_member_at(
+                "vth-old".into(),
+                "acme".into(),
+                Some(Ipv4Addr::new(10, 0, 0, 7)),
+            );
+            s.members.insert_member_at(
+                "vth-a2".into(),
+                "acme".into(),
+                Some(Ipv4Addr::new(10, 0, 0, 8)),
+            );
+            s.synced = true;
+        }
+        let before = f.script().unwrap();
+        assert!(
+            before.contains("elements = { 10.0.0.7, 10.0.0.8 }"),
+            "{before}"
+        );
+        // beta's new guest gets the reused 10.0.0.7 (the apply itself may fail here: no nft).
+        let _ = rt.block_on(f.admit(
+            "container",
+            "vth-new",
+            "beta",
+            Some(Ipv4Addr::new(10, 0, 0, 7)),
+        ));
+        // acme's own new guest joins acme's set at admit time.
+        let _ = rt.block_on(f.admit(
+            "container",
+            "vth-a3",
+            "acme",
+            Some(Ipv4Addr::new(10, 0, 0, 9)),
+        ));
+        let s = f.script().unwrap();
+        // Claimed by two projects: in no set, so no hairpin is accepted or source-NATed for it.
+        assert!(!s.contains("10.0.0.7"), "{s}");
+        assert!(s.contains("elements = { 10.0.0.8, 10.0.0.9 }"), "{s}");
     }
 }

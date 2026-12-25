@@ -381,6 +381,15 @@ versions.
   tracking (which also reassembles fragments), and a released guest address's conntrack entries
   are flushed.
 
+- **A released guest address keeps no tracked connection, also as the replying side.** The
+  conntrack flush on release matched the address only in a connection's original direction. In a
+  same-project hairpin (source-NATed to the gateway) the target guest appears only in the reply
+  direction, so its entry survived, and a guest of another project given the address soon after
+  could have used that connection both ways. The flush now also deletes by reply source and
+  destination, and a guest's address joins its project's hairpin set when it is admitted (before
+  its port joins the bridge), so a reused address claimed by two projects is in no set at once
+  instead of at the next sync. Live-gated: hold a hairpin, release its target, no entry is left.
+
 - **Instance-id collisions are refused atomically and reported.** A compare-and-swap claim index
   closes the race between two concurrent colliding creates; the refusal names nobody; collisions an
   older release allowed are reported every tick, and the native backend keeps the running

@@ -831,12 +831,17 @@ impl ContainerBackend {
         VethNetwork::for_vm(id, &self.bridge).host_veth
     }
 
-    /// Admit container `id` of `project` into the isolation table BEFORE its veth joins the
+    /// Admit container `id` of `project` (at `addr`) into the isolation table BEFORE its veth joins the
     /// bridge, so it never runs outside the wall (fail closed: an apply error fails the launch).
     /// A no-op unless nftables is usable ([`AntiSpoof::Enforced`]): without it a multi-tenant node
     /// already refuses every launch, and a single-tenant one runs unfiltered, exactly as for the
     /// anti-spoof filter.
-    async fn admit_isolation(&self, project: &str, id: &str) -> Result<(), BackendError> {
+    async fn admit_isolation(
+        &self,
+        project: &str,
+        id: &str,
+        addr: Ipv4Addr,
+    ) -> Result<(), BackendError> {
         if self.antispoof != AntiSpoof::Enforced {
             return Ok(());
         }
@@ -846,7 +851,7 @@ impl ContainerBackend {
             project
         };
         self.isolation
-            .admit(ISOLATION_OWNER, &self.host_veth_of(id), project)
+            .admit(ISOLATION_OWNER, &self.host_veth_of(id), project, Some(addr))
             .await
             .map_err(|e| BackendError::Launch(format!("per-project isolation: {e}")))
     }
@@ -1980,7 +1985,7 @@ impl ComputeBackend for ContainerBackend {
             addr,
         );
         // Inside the per-project L3 wall before the fresh veth joins the bridge (fail-closed).
-        if let Err(e) = self.admit_isolation(&snapshot.project, &id).await {
+        if let Err(e) = self.admit_isolation(&snapshot.project, &id, addr).await {
             self.ipam.lock().expect("ipam mutex").stop(
                 &snapshot.project,
                 &snapshot.workload,
@@ -3076,7 +3081,7 @@ impl ContainerBackend {
             plan.cap_add = req.spec.cap_add.clone();
         }
         // Inside the per-project L3 wall BEFORE the veth joins the bridge (fail-closed).
-        self.admit_isolation(&req.project, id).await?;
+        self.admit_isolation(&req.project, id, ip).await?;
         // Filtered (per-port anti-spoof) under the enforced posture; unfiltered legacy wiring
         // otherwise. host_setup installs the filter BEFORE the veth joins the bridge.
         let veth = self.veth_for(id, ip);

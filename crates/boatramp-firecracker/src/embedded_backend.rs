@@ -329,8 +329,14 @@ impl EmbeddedVmmBackend {
         .await;
     }
 
-    /// Admit VM `id` of `project` into the isolation table before its tap joins the bridge.
-    async fn admit_isolation(&self, project: &str, id: &str) -> Result<(), BackendError> {
+    /// Admit VM `id` of `project` (at `addr`) into the isolation table before its tap joins the
+    /// bridge.
+    async fn admit_isolation(
+        &self,
+        project: &str,
+        id: &str,
+        addr: std::net::Ipv4Addr,
+    ) -> Result<(), BackendError> {
         let project = if project.is_empty() {
             boatramp_core::project::DEFAULT_PROJECT
         } else {
@@ -341,6 +347,7 @@ impl EmbeddedVmmBackend {
                 ISOLATION_OWNER,
                 &TapNetwork::for_vm(id, &self.bridge).tap_name,
                 project,
+                Some(addr),
             )
             .await
             .map_err(|e| BackendError::Launch(format!("per-project isolation: {e}")))
@@ -1069,13 +1076,17 @@ impl ComputeBackend for EmbeddedVmmBackend {
         };
 
         let id = vm_id(&req.project, &req.workload, req.replica);
-        // Inside the per-project L3 wall before the tap exists (fail closed).
-        self.admit_isolation(&req.project, &id).await?;
-        self.clear_own_leftover_tap(&id).await;
         let ip = self
             .ipam
             .allocate()
             .map_err(|e| BackendError::Launch(e.to_string()))?;
+        // Inside the per-project L3 wall before the tap exists (fail closed), with its address
+        // (a reused address leaves any other project's hairpin set at once).
+        if let Err(e) = self.admit_isolation(&req.project, &id, ip).await {
+            self.ipam.release(ip);
+            return Err(e);
+        }
+        self.clear_own_leftover_tap(&id).await;
         // Bind the tap to exactly this guest's IP + (deterministic) MAC with a per-tap
         // anti-spoof filter (U16), installed fail-closed before the tap joins the bridge
         // so a guest can't impersonate a neighbor at L2 (the predictable `02:00:<ip>` MAC)
@@ -1331,7 +1342,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
             .map_err(|e| BackendError::Other(format!("bad snapshot ip {ip}: {e}")))?;
         let id = vm_id(&snapshot.project, &snapshot.workload, snapshot.replica);
         // Inside the per-project L3 wall before the tap exists (fail closed).
-        self.admit_isolation(&snapshot.project, &id).await?;
+        self.admit_isolation(&snapshot.project, &id, addr).await?;
         self.clear_own_leftover_tap(&id).await;
         let snap_path = format!("{stem}.snap");
         let cfg_path = format!("{stem}.cfg");
