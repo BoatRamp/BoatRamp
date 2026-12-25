@@ -290,6 +290,11 @@ in
       ))
     ];
 
+    # Native compute's per-project isolation matches bridged replies by connection tracking, which
+    # needs `nf_conntrack_bridge`. Load it at boot rather than relying on autoload; without it
+    # boatramp leaves out the export/import grants (fail closed) and reports the module missing.
+    boot.kernelModules = lib.mkIf cfg.compute [ "nf_conntrack_bridge" ];
+
     # ProtectSystem=strict makes the FS read-only; the data dir is the one writable
     # path, created + owned before start.
     systemd.tmpfiles.rules = [
