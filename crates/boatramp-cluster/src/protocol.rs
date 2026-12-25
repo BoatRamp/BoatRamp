@@ -203,8 +203,9 @@ impl ProtocolGate {
         nodes: &BTreeSet<NodeId>,
         adverts: &BTreeMap<NodeId, Option<ProtocolAdvert>>,
     ) -> BTreeMap<NodeId, u32> {
-        let mut out = BTreeMap::new();
-        for &node in nodes {
+        // Probed in PARALLEL, each bounded by PROBE_TIMEOUT: the raise runs under the gate lock that
+        // admission also takes, so N unreachable nodes must cost one timeout, not N.
+        let answers = nodes.iter().map(|&node| async move {
             let protocol = if node == self.node_id {
                 self.supported
             } else if let Some(prober) = &self.prober {
@@ -219,9 +220,12 @@ impl ProtocolGate {
                     .and_then(Option::as_ref)
                     .map_or(0, |a| a.protocol)
             };
-            out.insert(node, protocol);
-        }
-        out
+            (node, protocol)
+        });
+        futures::future::join_all(answers)
+            .await
+            .into_iter()
+            .collect()
     }
 
     async fn adverts(

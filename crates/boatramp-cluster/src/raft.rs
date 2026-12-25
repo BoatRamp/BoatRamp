@@ -3327,6 +3327,66 @@ mod tests {
         }
     }
 
+    /// GATE — the leader probes every node CONCURRENTLY (the raise holds the gate lock admission
+    /// also takes, so unreachable nodes must cost one probe timeout, not one each): a prober that
+    /// only answers once all probes are in flight at the same time sees every one of them at once.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_leader_probes_every_node_concurrently() {
+        use crate::protocol::{ProtocolGate, ProtocolProber};
+        struct Rendezvous {
+            barrier: tokio::sync::Barrier,
+            inflight: std::sync::atomic::AtomicUsize,
+            peak: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ProtocolProber for Rendezvous {
+            async fn probe(&self, _node: NodeId) -> Option<u32> {
+                use std::sync::atomic::Ordering::SeqCst;
+                // Counted out on drop too: a timed-out probe is dropped mid-wait.
+                struct InFlight<'a>(&'a std::sync::atomic::AtomicUsize);
+                impl Drop for InFlight<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, SeqCst);
+                    }
+                }
+                let now = self.inflight.fetch_add(1, SeqCst) + 1;
+                let _in_flight = InFlight(&self.inflight);
+                self.peak.fetch_max(now, SeqCst);
+                self.barrier.wait().await;
+                Some(PROTOCOL)
+            }
+        }
+        let (registry, rafts, sms, _logs) = cluster_with_logs(3).await;
+        let leader = rafts[&1].metrics().borrow().current_leader.unwrap();
+        let kv = kv_of(&rafts, &sms, &registry, leader);
+        // Five more trusted nodes (e.g. unreachable ones), on top of the two other members.
+        for node in 10..15u64 {
+            kv.put(&trust_key_hex(node, "aa"), Vec::new())
+                .await
+                .unwrap();
+        }
+        let probed = 2 + 5;
+        let prober = Arc::new(Rendezvous {
+            barrier: tokio::sync::Barrier::new(probed),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        });
+        ProtocolGate::new(leader, rafts[&leader].clone(), kv.clone())
+            .with_prober(prober.clone())
+            .ratchet()
+            .await
+            .unwrap();
+        assert_eq!(
+            prober.peak.load(std::sync::atomic::Ordering::SeqCst),
+            probed,
+            "every probe is in flight at once"
+        );
+        for raft in rafts.into_values() {
+            raft.shutdown().await.unwrap();
+        }
+    }
+
     /// GATE (R2) — a newly elected leader whose state machine has NOT yet applied a committed pin
     /// must not let a `Txn` through: the leader-side gate first catches its apply up to the read
     /// index, so it sees the pin and refuses.
