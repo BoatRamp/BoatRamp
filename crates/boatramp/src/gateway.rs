@@ -395,21 +395,33 @@ pub async fn run(args: GatewayArgs, config: &ProjectConfig) -> Result<GatewayOut
     // Read-modify-write under optimistic concurrency: the change is written back with the tag it
     // was made from (`If-Match`), and redone on a concurrent change (`412`), so a concurrent `apply`
     // or other `gateway` edit is never overwritten.
-    for _ in 0..client::SITE_CONFIG_RETRIES {
+    retry_on_concurrent_change(&site, || async {
         let (site_config, etag) = cp.fetch_site_config_tagged(&site).await?;
-        if let Some(out) = run_once(
+        run_once(
             args.command.clone(),
             &cp,
             &site,
             site_config,
             etag.as_deref(),
         )
-        .await?
-        {
+        .await
+    })
+    .await
+}
+
+/// Run `attempt` until it completes (`Some`) — it returns `None` when its conditional write lost to
+/// a concurrent change — at most [`client::SITE_CONFIG_RETRIES`] times.
+async fn retry_on_concurrent_change<T, F, Fut>(site: &str, mut attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>>>,
+{
+    for _ in 0..client::SITE_CONFIG_RETRIES {
+        if let Some(out) = attempt().await? {
             return Ok(out);
         }
     }
-    Err(Error::ConcurrentChange(site))
+    Err(Error::ConcurrentChange(site.to_string()))
 }
 
 /// One attempt of [`run`] against the config read with tag `etag`: `Ok(None)` when the conditional
@@ -787,6 +799,140 @@ fn write_gateway(gateway: &GatewayConfig, w: &mut dyn std::io::Write) -> std::io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The retry loop re-runs a lost attempt and stops at the first completed one, or gives up
+    /// after `SITE_CONFIG_RETRIES` losses with `ConcurrentChange`.
+    #[tokio::test]
+    async fn the_retry_loop_redoes_a_lost_attempt_and_is_bounded() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = retry_on_concurrent_change("web", || async {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((n == 2).then_some("done"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (out, calls.load(std::sync::atomic::Ordering::SeqCst)),
+            ("done", 3)
+        );
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = retry_on_concurrent_change::<(), _, _>("web", || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        })
+        .await;
+        assert!(matches!(err, Err(Error::ConcurrentChange(_))));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            client::SITE_CONFIG_RETRIES
+        );
+    }
+
+    /// End to end against a control plane that changes the config between the CLI's read and its
+    /// write: the stale conditional write gets `412`, the CLI re-reads and re-applies its change,
+    /// and the concurrent change survives next to it.
+    #[tokio::test]
+    async fn a_gateway_change_retries_over_a_concurrent_edit() {
+        use axum::http::{HeaderMap, StatusCode, header};
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Cp {
+            config: boatramp_core::config::SiteConfig,
+            version: u32,
+            gets: u32,
+            puts: Vec<u16>,
+        }
+        let mut initial = boatramp_core::config::SiteConfig::default();
+        let mut gw = GatewayConfig::default();
+        gw.upstreams.insert(
+            "api".into(),
+            Upstream {
+                target: "http://10.0.0.5:8080".into(),
+                ..Default::default()
+            },
+        );
+        initial.gateway = Some(gw);
+        let state = Arc::new(Mutex::new(Cp {
+            config: initial,
+            ..Default::default()
+        }));
+        let get_state = Arc::clone(&state);
+        let put_state = Arc::clone(&state);
+        let app = axum::Router::new().route(
+            "/api/sites/web/config",
+            axum::routing::get(move || {
+                let state = Arc::clone(&get_state);
+                async move {
+                    let mut st = state.lock().unwrap();
+                    let body = axum::Json(st.config.clone());
+                    let tag = format!("\"v{}\"", st.version);
+                    st.gets += 1;
+                    if st.gets == 1 {
+                        // A concurrent edit lands right after the CLI's first read.
+                        st.config.gateway.as_mut().unwrap().routes.push(GatewayRoute {
+                            matches: "/other/**".into(),
+                            upstream: "api".into(),
+                        });
+                        st.version += 1;
+                    }
+                    ([(header::ETAG, tag)], body)
+                }
+            })
+            .put(
+                move |headers: HeaderMap,
+                      axum::Json(cfg): axum::Json<boatramp_core::config::SiteConfig>| {
+                    let state = Arc::clone(&put_state);
+                    async move {
+                        let mut st = state.lock().unwrap();
+                        let current = format!("\"v{}\"", st.version);
+                        let tag = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok());
+                        if tag.is_some_and(|t| t != current) {
+                            st.puts.push(412);
+                            return StatusCode::PRECONDITION_FAILED;
+                        }
+                        st.puts.push(204);
+                        st.config = cfg;
+                        st.version += 1;
+                        StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let args = GatewayArgs {
+            server: Some(format!("http://{addr}")),
+            site: Some("web".into()),
+            command: GatewayCommand::Route(RouteCommand::Add {
+                matches: "/api/**".into(),
+                upstream: "api".into(),
+            }),
+        };
+        run(args, &ProjectConfig::default()).await.unwrap();
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.puts,
+            [412, 204],
+            "the stale write is refused, then redone"
+        );
+        let routes: Vec<&str> = st
+            .config
+            .gateway
+            .as_ref()
+            .unwrap()
+            .routes
+            .iter()
+            .map(|r| r.matches.as_str())
+            .collect();
+        assert_eq!(
+            routes,
+            ["/other/**", "/api/**"],
+            "both the concurrent and the CLI's route stand"
+        );
+    }
 
     /// A representative gateway doc: an upstream + a route, a site-reserved path, and the
     /// project-tier ceilings — exercising every field `export` writes and `apply` reads back.
