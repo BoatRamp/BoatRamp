@@ -228,6 +228,9 @@ impl KvStore for DefaultScopeCompatKv {
     fn supports_cas(&self) -> bool {
         self.inner.supports_cas()
     }
+    fn seeks_natively(&self) -> bool {
+        self.inner.seeks_natively()
+    }
     fn atomic_batch_if(&self) -> bool {
         self.inner.atomic_batch_if()
     }
@@ -302,6 +305,33 @@ mod tests {
     use super::*;
     use crate::kv::MemoryKv;
     use crate::migrate::{SCHEMA_KEY, SchemaState};
+
+    /// The wrapper advertises its inner store's native seek (so `list_from` callers keep the fast
+    /// path through it), and no more.
+    #[test]
+    fn seeks_natively_is_forwarded() {
+        struct NoSeek(MemoryKv);
+        #[async_trait::async_trait]
+        impl KvStore for NoSeek {
+            async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KvError> {
+                self.0.get(key).await
+            }
+            async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), KvError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), KvError> {
+                self.0.delete(key).await
+            }
+            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, KvError> {
+                self.0.list_prefix(prefix).await
+            }
+        }
+        let wrap =
+            |inner: Arc<dyn KvStore>| DefaultScopeCompatKv::new(inner, Arc::new(HashSet::new()));
+        assert!(MemoryKv::new().seeks_natively());
+        assert!(wrap(Arc::new(MemoryKv::new())).seeks_natively());
+        assert!(!wrap(Arc::new(NoSeek(MemoryKv::new()))).seeks_natively());
+    }
 
     /// A legacy (un-migrated) store carrying BOTH the default project's bare data-plane keys AND a
     /// named tenant project's two-segment keys — a MULTI-TENANT fixture, so an isolation claim is not

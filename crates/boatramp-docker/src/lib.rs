@@ -897,10 +897,22 @@ where
     };
     tokio::time::timeout(cap, drain).await.unwrap_or_else(|_| {
         Some(format!(
-            "pull did not finish within {}s (timed out)",
+            "{PULL_CAPPED}: {}s, while still making progress",
             cap.as_secs()
         ))
     })
+}
+
+/// The prefix of a pull attempt cut by [`PULL_ATTEMPT_CAP`] — final, never retried: the pull was
+/// progressing, so another attempt would most likely take as long again (the worst case stays one
+/// cap, not one per attempt).
+const PULL_CAPPED: &str = "pull ran past the per-attempt cap";
+
+/// Whether a failed pull attempt is retried (with backoff): a stall, a transient registry or
+/// network error — never a definite refusal, never an attempt cut by the cap, and never past
+/// [`PULL_ATTEMPTS`].
+fn retry_pull(e: &str, attempts_so_far: u32) -> bool {
+    attempts_so_far < PULL_ATTEMPTS && !e.starts_with(PULL_CAPPED) && is_transient_pull_error(e)
 }
 
 /// Whether a daemon pull error is a registry blip worth retrying: a 5xx (or a gateway/timeout
@@ -2886,7 +2898,7 @@ impl DockerBackend {
             let failed = drain_pull(&mut pull, PULL_STALL, PULL_ATTEMPT_CAP).await;
             let Some(e) = failed else { break };
             attempt += 1;
-            if attempt >= PULL_ATTEMPTS || !is_transient_pull_error(&e) {
+            if !retry_pull(&e, attempt) {
                 // NB: `e` is the daemon's pull error (an HTTP status / manifest message), which
                 // never carries the submitted credential — safe to surface, redacted of any DSN
                 // shape by the shared redactor as defense in depth.
@@ -3312,13 +3324,22 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(60)).await;
             Some((Ok::<u32, String>(n), n + 1))
         });
+        let t0 = tokio::time::Instant::now();
         let e = drain_pull(Box::pin(endless), stall, cap)
             .await
             .expect("capped");
-        assert!(
-            e.contains("did not finish") && is_transient_pull_error(&e),
-            "{e}"
-        );
+        assert!(t0.elapsed() >= cap, "cut at the cap, not before");
+        assert!(e.starts_with(PULL_CAPPED), "{e}");
+        // A capped attempt is final; a stalled one is retried.
+        assert!(!retry_pull(&e, 1), "a capped attempt is never retried: {e}");
+        assert!(retry_pull(
+            "pull stalled: no progress for 120s (timed out)",
+            1
+        ));
+        assert!(!retry_pull(
+            "pull stalled: no progress for 120s (timed out)",
+            PULL_ATTEMPTS
+        ));
         let failing =
             futures::stream::iter(vec![Ok::<u32, String>(1), Err("manifest unknown".into())]);
         assert_eq!(
