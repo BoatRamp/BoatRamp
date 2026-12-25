@@ -20,6 +20,9 @@ versions.
   `awaiting_readiness`. A `ReadinessProber` answers `Option<bool>` (`None`: no verdict yet, keep the
   stored readiness) and must answer promptly — the reconcile pass is serial across tenants.
 
+- **`boatramp-node`:** `reconcile::ControlPlane` gains a required `get_site_config` (`apply`
+  reads the stored config to keep what a manifest's `config` doesn't mention).
+
 - **`boatramp-node`:** `reconcile::ReconcileError` gains `SiteNeedsContent` (a site that declares
   `routing` or a `build` but no content directory).
 
@@ -226,8 +229,8 @@ versions.
   apply` (and the gateway caps, and the primary domain) vanished on the next `apply` whose
   `config` didn't repeat them. `apply` now keeps the `gateway`, `gateway_caps` and `domains` a
   manifest's `config` leaves unset; what it sets still wins, and `gateway: {}` clears a gateway
-  explicitly. `boatramp-node` gains `ControlPlane::get_site_config` (with a default) and
-  `reconcile::preserve_unset_site_config`.
+  explicitly. `apply` now reads the site config first, so its token needs read as well as write.
+  `boatramp-node` gains `ControlPlane::get_site_config` and `reconcile::preserve_unset_site_config`.
 
 - **`apply` no longer publishes the directory it happens to run in.** A site's `path` (and
   `build.output`) resolved against the CLI's working directory, and a site with neither defaulted

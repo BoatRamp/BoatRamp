@@ -304,7 +304,9 @@ impl SiteBuilder for CliSiteBuilder<'_> {
         } else if build_flag {
             let command = crate::build::resolve_command(None, self.config)
                 .map_err(|e| ReconcileError::Build(Box::new(e)))?;
-            crate::build::run_command_in(&command, Some(self.manifest_dir))
+            // The project-level command (from `boatramp.toml`) runs where it always did: the
+            // working directory the CLI resolved that config from.
+            crate::build::run_command(&command)
                 .await
                 .map_err(|e| ReconcileError::Build(Box::new(e)))?;
         }

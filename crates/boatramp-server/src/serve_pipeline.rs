@@ -405,12 +405,7 @@ pub(crate) async fn serve_by_host_inner(
             // (A) First host label naming a served site: `blog.localhost` → `blog`.
             if implicit.0 {
                 let label = host.split('.').next().unwrap_or("");
-                if !label.is_empty()
-                    && matches!(
-                        deploy.current_id(ProjectRef::DEFAULT, label).await,
-                        Ok(Some(_))
-                    )
-                {
+                if !label.is_empty() && site_is_served(&deploy, label).await {
                     let visitor = Visitor {
                         peer: peer.ip(),
                         limiter: limiter.as_ref(),
@@ -683,6 +678,23 @@ async fn serve_request(
         _ => response,
     };
     response
+}
+
+/// Whether a default-project site has something to serve — an active deployment, or (with none)
+/// operator gateway routes — the same predicate `serve_request` applies.
+async fn site_is_served(deploy: &DeployStore, site: &str) -> bool {
+    if matches!(
+        deploy.current_id(ProjectRef::DEFAULT, site).await,
+        Ok(Some(_))
+    ) {
+        return true;
+    }
+    let config = deploy
+        .get_site_config(ProjectRef::DEFAULT, site)
+        .await
+        .ok()
+        .flatten();
+    site_has_gateway(config.as_ref())
 }
 
 /// Whether the site's operator (site-config) gateway declares any route.

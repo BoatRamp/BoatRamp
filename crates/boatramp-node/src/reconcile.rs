@@ -99,12 +99,9 @@ pub trait ControlPlane {
     /// PUT a site's mutable config (applied before activation).
     async fn put_site_config(&self, site: &str, config: &SiteConfig) -> CpResult<()>;
     /// Read a site's stored config (defaults when it has none), so `apply` can keep the parts a
-    /// manifest's `config` does not mention ([`preserve_unset_site_config`]). The default reports an
-    /// empty config — an implementor that does not provide it gets the plain replacing write.
-    async fn get_site_config(&self, site: &str) -> CpResult<SiteConfig> {
-        let _ = site;
-        Ok(SiteConfig::default())
-    }
+    /// manifest's `config` does not mention ([`preserve_unset_site_config`]). Required: a default
+    /// would silently fall back to the destructive whole-config replace.
+    async fn get_site_config(&self, site: &str) -> CpResult<SiteConfig>;
     /// Validate a site config server-side WITHOUT storing it (`PUT .../config?dry_run=true`) — the
     /// `apply --dry-run` pre-deploy gate. The server runs every pre-store validation a real
     /// [`put_site_config`](Self::put_site_config) does (the handler-secrets admission, added-domain
@@ -627,7 +624,8 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
                 || "(no content: config only)".to_string(),
                 |d| d.display().to_string(),
             ),
-            build: site.build.is_some() || build_flag,
+            // A content-less site builds nothing (there is nothing to publish).
+            build: dir.is_some() && (site.build.is_some() || build_flag),
             routing: site.routing.is_some(),
             config: site.config.is_some(),
             safelist_ops,
@@ -636,6 +634,11 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
 
     // A site with no content publishes no deployment: apply its config (and safelists) only.
     let Some(dir) = dir else {
+        tracing::info!(
+            site = %site.name,
+            "site declares no `path` (or `build.output`): no deployment published; any current \
+             deployment stays live"
+        );
         if let Some(site_config) = &site.config {
             let effective = effective_site_config(cp, &site.name, site_config).await?;
             cp.put_site_config(&site.name, &effective).await?;
@@ -1246,6 +1249,9 @@ mod tests {
             self.rec(format!("put_site_config {site}"));
             *self.config_landed.lock().unwrap() = true;
             Ok(())
+        }
+        async fn get_site_config(&self, _site: &str) -> CpResult<SiteConfig> {
+            Ok(SiteConfig::default())
         }
         async fn validate_site_config(&self, _site: &str, _config: &SiteConfig) -> CpResult<()> {
             unreachable!("the precheck fixture exercises the real apply, not --dry-run")
@@ -1895,6 +1901,21 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(planned.dir, "(no content: config only)");
+        let with_build_flag = apply_site(
+            &MockCp::default(),
+            &builder,
+            &site,
+            Path::new("/repo"),
+            true,
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !with_build_flag.build,
+            "a content-less site builds nothing, even with --build"
+        );
         for (routing, build) in [
             (Some(DeployConfig::default()), None),
             (

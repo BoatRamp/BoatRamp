@@ -9540,6 +9540,53 @@ async fn implicit_first_label_routes_to_named_site() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Implicit first-label routing serves a gateway-only site (no deployment) through its gateway,
+/// like every other routing mode.
+#[tokio::test]
+async fn implicit_first_label_routes_to_a_gateway_only_site() {
+    let port = spawn_mock_upstream().await;
+    let deploy = DeployStore::new(Arc::new(MemStorage::default()), Arc::new(MemoryKv::new()));
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "gwonly",
+            &SiteConfig {
+                gateway: Some(GatewayConfig {
+                    upstreams: BTreeMap::from([(
+                        "app".to_string(),
+                        Upstream {
+                            target: format!("http://127.0.0.1:{port}"),
+                            ..Default::default()
+                        },
+                    )]),
+                    routes: vec![GatewayRoute {
+                        matches: "/**".into(),
+                        upstream: "app".into(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let app = router_with(
+        deploy.clone(),
+        Auth::disabled(),
+        HandlerRuntime::disabled(),
+        ServerOptions {
+            implicit_routing: true,
+            posture: boatramp_core::security::SecurityProfile::SingleTenant.preset(),
+            ..Default::default()
+        },
+    );
+    let (status, body) = get_host(app.clone(), "gwonly.localhost").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(String::from_utf8_lossy(&body), "UP:/");
+    let (status, _) = get_host(app, "ghost.localhost").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn sole_site_is_not_auto_served_without_default() {
     // A sole site is **not** implicitly served for an unmatched host: a default

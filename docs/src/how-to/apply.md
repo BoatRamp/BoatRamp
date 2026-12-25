@@ -71,7 +71,8 @@ Each `sites[]` entry is a slug plus:
   A site that declares `routing`, or a `build` without `output`, but no `path` is refused,
   since both ship with a deployment.
 - `build` — an optional per-site build command run before publishing, in the manifest file's
-  directory.
+  directory. (`--build` without a site build runs the project's configured command in the
+  working directory, as before.)
 - `routing` — deploy-scoped routing (redirects / rewrites / headers / handlers /
   crons …), folded into the deployment so it is atomic with the content and rolls
   back with it. Same schema as `project.cfg`'s `routing`.
@@ -80,6 +81,11 @@ Each `sites[]` entry is a slug plus:
   kept as stored: the `gateway` (for example one set with `boatramp gateway apply`), the
   `gateway_caps` and the `domains`. Everything it does set replaces what's stored. To clear
   a gateway from `apply`, set it explicitly (`gateway: {}`), or use `boatramp gateway`.
+  The merge is per field: a `config` that sets anything under `domains` (even only
+  `canonical_redirect`) replaces the whole `domains` block, so repeat `primary` there.
+  `apply` reads the stored config first, so its token needs read as well as write on the
+  site. A `boatramp gateway` change landing between that read and `apply`'s write can be
+  overwritten.
 
 `functions[]` mirror `boatramp function deploy`: a `component` path plus an optional
 `runtime`, `webhook_secret_env`, and — parity with a site handler — `imports`
