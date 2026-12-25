@@ -394,12 +394,13 @@ fn tap_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
         );
     }
 
-    // Wait for the tap's bridge port to reach FORWARDING before injecting (STP is off,
-    // so this is immediate, but poll to be robust).
-    wait_forwarding(TAP, Duration::from_secs(3));
-
     // --- inject the crafted frames from the tap (ingress on `iifname tap-as0`) ---
+    // Opening the tap is what gives it carrier: until then its bridge port is `disabled`, and
+    // the bridge drops every frame on a non-forwarding port BEFORE any nft hook sees it — the
+    // frame is simply gone, counted by no rule. The port turns forwarding only once the kernel's
+    // link-watch work has run, which a loaded host defers, so wait for it AFTER the open.
     let mut tx = Tap::open(TAP).expect("open tap for injection");
+    wait_forwarding(TAP, Duration::from_secs(120));
     let frames: Vec<(&str, Vec<u8>)> = vec![
         // A: pinned MAC + pinned source IP → ACCEPT.
         (
@@ -482,10 +483,23 @@ fn tap_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
         tx.write_all(frame)
             .unwrap_or_else(|e| panic!("inject {label}: {e}"));
         tx.flush().ok();
+    }
+    // A written frame is processed in softirq context, which a loaded host may run late: wait
+    // until every crafted frame has been counted (or the generous budget runs out — the exact
+    // assertions below then say which frame went missing).
+    let counters = [
+        "c_mac",
+        "c_arpip",
+        "c_arpether",
+        "c_ip",
+        "c_ether",
+        "c_accept",
+    ];
+    let counted = || counters.iter().map(|c| counter_packets(c)).sum::<u64>();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while counted() < frames.len() as u64 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Let the last frame traverse the hook before reading counters.
-    std::thread::sleep(Duration::from_millis(200));
 
     // --- assert the per-rule counters + the accept counter ---
     let mac = counter_packets("c_mac");
@@ -549,22 +563,20 @@ fn tap_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
     println!("ANTISPOOF-LIVE-OK: accept==2, all spoof shapes dropped, production ruleset accepted");
 }
 
-/// Poll `bridge -j link show dev <tap>` until the port's STP state is `forwarding`
-/// (or `disabled`, which a non-STP bridge reports as "no STP"), up to `budget`.
+/// Poll `bridge -j link show dev <tap>` until the port's state is `forwarding`, up to
+/// `budget` (a hang guard, not a timing bar). Only `forwarding` counts: `disabled` is the
+/// state of a port without carrier, which drops every frame before the nft hooks.
 fn wait_forwarding(tap: &str, budget: Duration) {
     let deadline = Instant::now() + budget;
     loop {
         let (_ok, text) = run("bridge", &["-j", "link", "show", "dev", tap]);
-        // Accept forwarding, or a bridge with STP disabled (the configured case).
-        if text.contains("\"forwarding\"") || text.contains("\"disabled\"") {
+        if text.contains("\"state\":\"forwarding\"") {
             return;
         }
-        if Instant::now() >= deadline {
-            // Don't fail here — STP is off, so forwarding is expected immediately; the
-            // injection assertions are the real gate. Log for diagnosis.
-            eprintln!("warning: tap {tap} not observed FORWARDING within budget: {text}");
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            Instant::now() < deadline,
+            "tap {tap} never reached the forwarding state within {budget:?}: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
 }

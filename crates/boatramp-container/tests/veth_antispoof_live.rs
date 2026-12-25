@@ -180,20 +180,22 @@ fn pre_clean() {
     best_effort("ip", &["link", "del", BRIDGE]);
 }
 
-/// Poll until the host veth's bridge port is forwarding (STP off ⇒ immediate; poll to be
-/// robust), up to `budget`.
+/// Poll until the host veth's bridge port is `forwarding`, up to `budget` (a hang guard, not a
+/// timing bar). Only `forwarding` counts: `disabled` is the state of a port without carrier
+/// (the kernel's link-watch work, which a loaded host defers, has not run yet), and the bridge
+/// drops every frame on such a port before any nft hook sees it.
 fn wait_forwarding(port: &str, budget: Duration) {
     let deadline = Instant::now() + budget;
     loop {
         let (_ok, text) = run("bridge", &["-j", "link", "show", "dev", port]);
-        if text.contains("\"forwarding\"") || text.contains("\"disabled\"") {
+        if text.contains("\"state\":\"forwarding\"") {
             return;
         }
-        if Instant::now() >= deadline {
-            eprintln!("warning: port {port} not observed FORWARDING within budget: {text}");
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            Instant::now() < deadline,
+            "port {port} never reached the forwarding state within {budget:?}: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -473,7 +475,7 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
         "production ruleset must NOT match the container/peer end"
     );
 
-    wait_forwarding(HOST_VETH, Duration::from_secs(3));
+    wait_forwarding(HOST_VETH, Duration::from_secs(120));
 
     // --- inject the crafted frames FROM the container end (ingress on iifname vth-as0) ---
     let frames: Vec<(&str, Vec<u8>)> = vec![
@@ -557,9 +559,23 @@ async fn veth_antispoof_accepts_production_rules_and_drops_spoofed_frames() {
     for (label, frame) in &frames {
         inject(PEER_VETH, frame);
         eprintln!("injected {label}");
+    }
+    // A sent frame is processed in softirq context, which a loaded host may run late: wait until
+    // every crafted frame has been counted (or the generous budget runs out — the exact
+    // assertions below then say which frame went missing).
+    let counters = [
+        "c_mac",
+        "c_arpip",
+        "c_arpether",
+        "c_ip",
+        "c_ether",
+        "c_accept",
+    ];
+    let counted = || counters.iter().map(|c| counter_packets(c)).sum::<u64>();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while counted() < frames.len() as u64 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    std::thread::sleep(Duration::from_millis(200));
 
     // --- assert the per-rule counters + the accept counter ---
     let mac = counter_packets("c_mac");
