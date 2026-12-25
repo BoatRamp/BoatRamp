@@ -1039,10 +1039,14 @@ impl ComputeBackend for EmbeddedVmmBackend {
             };
             let port =
                 TapNetwork::for_vm(&vm_id(project, workload, *replica), &self.bridge).tap_name;
-            let addr = view
-                .addresses
-                .get(&(project.to_string(), workload.clone(), *replica))
-                .copied();
+            // The address this backend itself allocated to that VM while it runs — never a
+            // persisted record, which can name an address since released and reused.
+            let addr = self
+                .running
+                .lock()
+                .expect("running mutex")
+                .get(&vm_id(project, workload, *replica))
+                .map(|vm| vm.ip);
             membership.insert_member_at(port, project.to_string(), addr);
         }
         self.isolation

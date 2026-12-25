@@ -615,8 +615,6 @@ pub fn managed_db_alias(workload: &str) -> String {
 pub struct IsolationView {
     /// Every replica this backend may be running: `(project, workload, replica)`.
     pub members: Vec<(String, String, u32)>,
-    /// Each member's IPv4 address, when its recorded endpoint names one.
-    pub addresses: BTreeMap<(String, String, u32), std::net::Ipv4Addr>,
 }
 
 /// The **per-(project, workload) scope** a backend keys a persistent volume's host
@@ -5645,25 +5643,7 @@ pub async fn reconcile_once(
                         })
                 })
                 .collect();
-            let addresses = tick_inputs
-                .iter()
-                .flat_map(|wi| {
-                    wi.replica_states
-                        .iter()
-                        .filter(|st| st.backend == *id)
-                        .filter_map(|st| {
-                            Some((
-                                (
-                                    wi.project_name.clone(),
-                                    wi.workload.name.clone(),
-                                    st.handle.replica,
-                                ),
-                                st.endpoint.host.parse::<std::net::Ipv4Addr>().ok()?,
-                            ))
-                        })
-                })
-                .collect();
-            let view = IsolationView { members, addresses };
+            let view = IsolationView { members };
             if let Err(e) = b.sync_isolation(&view).await {
                 report.errors.push(format!("{id}: isolation sync: {e}"));
             }

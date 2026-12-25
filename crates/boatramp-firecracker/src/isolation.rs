@@ -219,12 +219,21 @@ pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> Strin
         };
         // Per-project guest addresses: a DNAT hairpin (a guest reaching a host-published port that
         // forwards to another guest) is allowed when both ends are in the same project.
+        // An address two projects' guests claim (a stale record of a released, reused address)
+        // is in no set: such a hairpin is dropped, never accepted across projects.
+        let mut claimants: BTreeMap<Ipv4Addr, BTreeSet<&str>> = BTreeMap::new();
+        for (project, ports) in &projects {
+            for addr in ports.iter().filter_map(|p| model.addresses.get(p)) {
+                claimants.entry(*addr).or_default().insert(project);
+            }
+        }
         let mut addr_sets = String::new();
         let mut hairpins = String::new();
         for (i, ports) in projects.values().enumerate() {
             let addrs: BTreeSet<String> = ports
                 .iter()
                 .filter_map(|p| model.addresses.get(p))
+                .filter(|a| claimants.get(a).is_some_and(|c| c.len() == 1))
                 .map(Ipv4Addr::to_string)
                 .collect();
             if addrs.is_empty() {
@@ -851,6 +860,22 @@ mod tests {
                 .trim_end()
                 .ends_with("counter drop")
         );
+    }
+
+    #[test]
+    fn an_address_two_projects_claim_is_in_no_hairpin_set() {
+        // A stale record: beta's port still names 10.0.0.2, now acme's.
+        let mut m = model();
+        m.addresses
+            .insert("vth-b1".to_string(), Ipv4Addr::new(10, 0, 0, 2));
+        let s = ruleset(&m, "10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
+        assert!(
+            s.contains("set a0 { type ipv4_addr; elements = { 10.0.0.3 }; }"),
+            "{s}"
+        );
+        // beta's only address was the conflicting one: it has no set, so no hairpin accept.
+        assert!(!s.contains("set a1"));
+        assert!(!s.contains("ip saddr @a1"));
     }
 
     #[test]
