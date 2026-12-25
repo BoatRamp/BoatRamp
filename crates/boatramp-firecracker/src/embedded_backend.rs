@@ -310,11 +310,21 @@ impl EmbeddedVmmBackend {
         self
     }
 
+    /// The running-VM table. A poisoned lock (a panic elsewhere while holding it) is recovered,
+    /// never propagated: the map itself is always consistent (every update is one insert or
+    /// remove), and a panic between a spawned VM and its record would leave the VM running while
+    /// the launch's address lease released its IP to the pool.
+    fn running_vms(&self) -> std::sync::MutexGuard<'_, HashMap<String, RunningVm>> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Remove a tap left behind under this replica's own name (a stop whose best-effort teardown
     /// failed) so the relaunch is not refused forever. Only when no running VM holds the id; the
     /// caller has already been admitted, so the port is not another project's guest.
     async fn clear_own_leftover_tap(&self, id: &str) {
-        if self.running.lock().expect("running mutex").contains_key(id) {
+        if self.running_vms().contains_key(id) {
             return;
         }
         let tap = TapNetwork::for_vm(id, &self.bridge);
@@ -1174,7 +1184,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
         let mut child = spawned.map_err(BackendError::Launch)?;
 
         let stdin = child.stdin.take();
-        self.running.lock().expect("running mutex").insert(
+        self.running_vms().insert(
             id,
             RunningVm {
                 child,
@@ -1202,7 +1212,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
     async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
         let id = vm_id(&handle.project, &handle.workload, handle.replica);
         let running = {
-            let mut map = self.running.lock().expect("running mutex");
+            let mut map = self.running_vms();
             if map.get(&id).is_some_and(|vm| {
                 vm.owner != vm_owner(&handle.project, &handle.workload, handle.replica)
             }) {
@@ -1258,7 +1268,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
         })?;
         let id = vm_id(&handle.project, &handle.workload, handle.replica);
         let running = {
-            let mut map = self.running.lock().expect("running mutex");
+            let mut map = self.running_vms();
             if map.get(&id).is_some_and(|vm| {
                 vm.owner != vm_owner(&handle.project, &handle.workload, handle.replica)
             }) {
@@ -1403,7 +1413,7 @@ impl ComputeBackend for EmbeddedVmmBackend {
         let mut child = spawned.map_err(BackendError::Launch)?;
 
         let stdin = child.stdin.take();
-        self.running.lock().expect("running mutex").insert(
+        self.running_vms().insert(
             id,
             RunningVm {
                 child,
@@ -1636,6 +1646,62 @@ mod tests {
             "the failed launches left the pool unchanged"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_poisoned_running_table_is_recovered_not_propagated() {
+        let backend = EmbeddedVmmBackend::new(
+            Arc::new(NoBlobs),
+            PathBuf::from("/nonexistent/boatramp"),
+            std::env::temp_dir(),
+            "brt-poison0".into(),
+            "10.0.0.1".into(),
+            "10.0.0.0/24",
+            Arc::new(crate::HashOnlyVerifier),
+        )
+        .unwrap();
+        // Poison the table: a thread panics while holding it.
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _held = backend.running.lock().unwrap();
+                    panic!("poison the running table");
+                })
+                .join();
+        });
+        assert!(backend.running.is_poisoned());
+        // The launch path's record step (and stop/snapshot) still work: no panic that would
+        // drop the address lease while a spawned VM holds the IP and tap.
+        let child = Command::new("true").spawn().unwrap();
+        backend.running_vms().insert(
+            "acme-web-0".into(),
+            RunningVm {
+                child,
+                stdin: None,
+                cfg: WorkerConfig {
+                    rootfs_path: "r".into(),
+                    kernel_path: "k".into(),
+                    cmdline_override: None,
+                    env_cmdline: String::new(),
+                    tmpfs_cmdline: String::new(),
+                    tap_name: "tap-x".into(),
+                    guest_ip: "10.0.0.2".into(),
+                    gateway: "10.0.0.1".into(),
+                    mem_mib: 128,
+                    vcpus: 1,
+                    restore: false,
+                    volumes: Vec::new(),
+                },
+                ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
+                tap: TapNetwork::for_vm("acme-web-0", "brt-poison0"),
+                owner: vm_owner("acme", "web", 0),
+            },
+        );
+        let mut vm = backend
+            .running_vms()
+            .remove("acme-web-0")
+            .expect("recorded");
+        let _ = vm.child.wait();
     }
 
     #[test]

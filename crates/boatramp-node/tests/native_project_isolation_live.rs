@@ -327,19 +327,66 @@ async fn ip_of(
 }
 
 /// Kernel settings changed for one step, restored when the guard goes (on every path out).
+/// Setting them fails loudly: a step relying on them must not run silently without them.
 struct SysctlGuard(Vec<(&'static str, String)>);
 
 impl SysctlGuard {
-    fn set(knobs: &[(&'static str, &str)]) -> Self {
-        let mut saved = Vec::new();
+    /// Set every knob, or fail naming the one that could not be read, written or read back (the
+    /// knobs already changed are restored when the partial guard drops).
+    fn set(knobs: &[(&'static str, &str)]) -> Result<Self, String> {
+        let mut guard = Self(Vec::new());
         for (path, value) in knobs {
-            if let Ok(old) = std::fs::read_to_string(path) {
-                saved.push((*path, old.trim().to_string()));
-                let _ = std::fs::write(path, value);
+            let old = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+            guard.0.push((*path, old.trim().to_string()));
+            std::fs::write(path, value).map_err(|e| format!("write {value} to {path}: {e}"))?;
+            let now = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+            if now.trim() != *value {
+                return Err(format!(
+                    "{path} reads {:?} after writing {value}",
+                    now.trim()
+                ));
             }
         }
-        Self(saved)
+        Ok(guard)
     }
+}
+
+#[test]
+fn a_sysctl_guard_refuses_a_knob_it_could_not_set() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let knob: &'static str = Box::leak(
+        dir.path()
+            .join("knob")
+            .display()
+            .to_string()
+            .into_boxed_str(),
+    );
+    std::fs::write(knob, "60\n").unwrap();
+    {
+        let _g = SysctlGuard::set(&[(knob, "600")]).expect("a writable knob is set");
+        assert_eq!(std::fs::read_to_string(knob).unwrap(), "600");
+    }
+    assert_eq!(
+        std::fs::read_to_string(knob).unwrap(),
+        "60",
+        "restored on drop"
+    );
+    // A knob that accepts the write but does not keep it (reads back something else).
+    assert!(SysctlGuard::set(&[(knob, "600"), ("/dev/null", "600")]).is_err());
+    assert_eq!(
+        std::fs::read_to_string(knob).unwrap(),
+        "60",
+        "a partial set is undone"
+    );
+    // A knob that does not exist.
+    let missing: &'static str = Box::leak(
+        dir.path()
+            .join("missing/knob")
+            .display()
+            .to_string()
+            .into_boxed_str(),
+    );
+    assert!(SysctlGuard::set(&[(missing, "600")]).is_err());
 }
 
 impl Drop for SysctlGuard {
@@ -842,7 +889,8 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
         let timeouts = SysctlGuard::set(&[
             ("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_close_wait", "600"),
             ("/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_last_ack", "600"),
-        ]);
+        ])
+        .map_err(|e| format!("raising the conntrack timeouts for the release step: {e}"))?;
         // Snapshot right before the release: the held hairpin is tracked with A1 as its reply
         // side, so an empty table afterwards is the flush's doing.
         let before = conntrack_entries("-r", &ip_a1);
