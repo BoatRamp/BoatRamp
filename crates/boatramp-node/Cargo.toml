@@ -17,6 +17,8 @@ description = "Node assembly for boatramp: the parsed config model (and, increme
 boatramp-core.workspace = true
 boatramp-server.workspace = true
 boatramp-docker.workspace = true
+# The host-side database relay (`boatramp __db-relay`) and its control protocol.
+boatramp-db-relay.workspace = true
 # Concrete compute backends assembled by `compute::build_compute` (the deps
 # boatramp-server deliberately avoids). Linux/KVM deps are `target_os`-gated in
 # these crates, so enabling them cross-platform is a no-op off Linux.

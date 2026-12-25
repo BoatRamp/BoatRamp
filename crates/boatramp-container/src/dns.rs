@@ -97,6 +97,10 @@ pub struct Resolver<S, L> {
     source_project: S,
     /// `(project, workload)` → the workload's healthy replica IPs (primary-first).
     lookup: L,
+    /// The database relay's address (the bridge gateway) when the node runs it: every
+    /// `<alias>.shared.<domain>` name resolves there for a known guest (authorisation is the
+    /// relay's, per connection).
+    relay: Option<Ipv4Addr>,
 }
 
 /// The addresses a workload resolves to, split by family so the resolver answers
@@ -129,7 +133,16 @@ where
             domain,
             source_project,
             lookup,
+            relay: None,
         }
+    }
+
+    /// Answer every shared-server name (`<alias>.shared.<domain>`) with the database relay's
+    /// address `relay` (see [`Resolver`]).
+    #[must_use]
+    pub fn with_db_relay(mut self, relay: Option<Ipv4Addr>) -> Self {
+        self.relay = relay;
+        self
     }
 
     /// Decide what to do with `query` (a full DNS request datagram) that arrived
@@ -158,6 +171,23 @@ where
             None => return Decision::Reply(error_reply(query, rcode::FORMERR)),
         };
 
+        // A shared-server name (`<alias>.shared.<domain>`): answered here, never forwarded
+        // upstream whatever the query type — the relay's address to a known guest for an address
+        // question, nothing otherwise.
+        if is_shared_name(&parsed.q.name, &self.domain) {
+            let address_question =
+                parsed.q.qclass == CLASS_IN && matches!(parsed.q.qtype, TYPE_A | TYPE_AAAA);
+            return match (self.relay, (self.source_project)(src)) {
+                (Some(relay), Some(_)) if address_question => Decision::Reply(answer_reply(
+                    &parsed,
+                    &ResolvedAddrs {
+                        v4: vec![relay],
+                        v6: Vec::new(),
+                    },
+                )),
+                _ => Decision::Reply(error_reply(query, rcode::REFUSED)),
+            };
+        }
         // Only IN A/AAAA questions are candidates for an internal answer; everything
         // else is ordinary outbound DNS the guest expects us to forward.
         let internal_type =
@@ -233,6 +263,16 @@ where
         }
         None
     }
+}
+
+/// Whether `name` is exactly `<label>.shared.<domain>` (a shared managed-database server).
+fn is_shared_name(name: &str, domain: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name.strip_suffix(&format!(
+        ".{}.{domain}",
+        boatramp_types::compute::SHARED_DB_LABEL
+    ))
+    .is_some_and(|label| !label.is_empty() && !label.contains('.'))
 }
 
 /// A parsed query: the header id/flags plus its single question and the raw
@@ -557,6 +597,57 @@ mod tests {
 
     /// A name under the internal domain that is none of the resolver's forms is refused, never
     /// forwarded upstream (an upstream answer for an internal name is what a spoofer would give).
+    #[test]
+    fn a_shared_server_name_resolves_to_the_relay_for_known_guests_and_never_leaves() {
+        let (owners, addrs) = fleet();
+        let gw = Ipv4Addr::new(10, 0, 0, 1);
+        let r = resolver(owners, addrs).with_db_relay(Some(gw));
+        let ask = |src: Ipv4Addr, name: &str, qtype: u16| {
+            r.handle_query(src, &encode_query(0x21, name, qtype, CLASS_IN))
+        };
+        // Any known guest, whatever its project: the relay's address (authorisation is the
+        // relay's per connection).
+        for src in [Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 4)] {
+            let Decision::Reply(ok) = ask(src, "PG.shared.boatramp.internal.", TYPE_A) else {
+                panic!("answered locally");
+            };
+            assert_eq!(a_records(&ok), vec![gw]);
+        }
+        // An unknown source, another query type, a multi-label form: refused, never forwarded.
+        for (src, name, qtype) in [
+            (
+                Ipv4Addr::new(192, 168, 1, 1),
+                "pg.shared.boatramp.internal",
+                TYPE_A,
+            ),
+            (
+                Ipv4Addr::new(10, 0, 0, 2),
+                "pg.shared.boatramp.internal",
+                16,
+            ),
+            (
+                Ipv4Addr::new(10, 0, 0, 2),
+                "x.pg.shared.boatramp.internal",
+                TYPE_A,
+            ),
+        ] {
+            let Decision::Reply(no) = ask(src, name, qtype) else {
+                panic!("{name}/{qtype} must not be forwarded");
+            };
+            assert_eq!(rcode_of(&no), rcode::REFUSED, "{name}/{qtype}");
+        }
+        // Without the relay the name is refused for everyone.
+        let (o, a) = fleet();
+        let off = resolver(o, a);
+        let Decision::Reply(no) = off.handle_query(
+            Ipv4Addr::new(10, 0, 0, 2),
+            &encode_query(0x22, "pg.shared.boatramp.internal", TYPE_A, CLASS_IN),
+        ) else {
+            panic!("never forwarded");
+        };
+        assert_eq!(rcode_of(&no), rcode::REFUSED);
+    }
+
     #[test]
     fn an_unknown_internal_name_is_refused_never_forwarded() {
         let (owners, addrs) = fleet();

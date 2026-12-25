@@ -252,6 +252,25 @@ pub struct DockerBackend {
     /// The guard script last applied (an unchanged guard is only re-verified, not re-created);
     /// also serializes render + apply.
     network_guard: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
+    /// `compute.dns_domain` (shared servers' guest-facing names).
+    internal_domain: String,
+    /// The `default`-project workloads that are shared managed-database servers (from the
+    /// reconcile's isolation view): they run on their own network, reached only via the relay.
+    shared_servers: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// The DNS servers workload containers forward external names to (`None` ⇒ the daemon's).
+    dns_servers: Option<Vec<String>>,
+}
+
+/// The discard-only IPv6 address (RFC 6666 `100::/64`) a shared server's name also maps to.
+const SHARED_NAME_V6: &str = "100::1";
+
+/// The prefix of a shared managed-database server's own network (`boatramp-srv-<alias>`).
+pub const SERVER_NETWORK_PREFIX: &str = "boatramp-srv-";
+
+/// A shared server's own network: only the server sits on it (consumers reach it through the
+/// host-side database relay, never by joining it).
+pub fn server_network_name(workload: &str) -> String {
+    format!("{SERVER_NETWORK_PREFIX}{}", managed_db_alias(workload))
 }
 
 /// The boatramp-owned nftables table on the docker host that keeps boatramp's docker networks
@@ -370,6 +389,9 @@ impl DockerBackend {
             network_guard_required: false,
             network_guard_mode: DockerNetworkGuard::default(),
             network_guard: std::sync::Arc::default(),
+            internal_domain: boatramp_core::compute::DEFAULT_INTERNAL_DNS_DOMAIN.to_string(),
+            shared_servers: std::sync::Arc::default(),
+            dns_servers: None,
         })
     }
 
@@ -390,6 +412,9 @@ impl DockerBackend {
             network_guard_required: false,
             network_guard_mode: DockerNetworkGuard::default(),
             network_guard: std::sync::Arc::default(),
+            internal_domain: boatramp_core::compute::DEFAULT_INTERNAL_DNS_DOMAIN.to_string(),
+            shared_servers: std::sync::Arc::default(),
+            dns_servers: None,
         }
     }
 
@@ -413,6 +438,11 @@ impl DockerBackend {
     /// `boatramp.managed=true`): its scoped bridge name, or docker's `br-<id12>` for a network
     /// created without one.
     async fn owned_bridges(&self) -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(self.owned_networks().await?.into_values().collect())
+    }
+
+    /// Network name → Linux bridge of every docker network boatramp owns.
+    async fn owned_networks(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
         let nets = self
             .docker
             .list_networks(Some(bollard::network::ListNetworksOptions::<String> {
@@ -426,8 +456,37 @@ impl DockerBackend {
         Ok(nets
             .iter()
             .filter(|n| n.driver.as_deref().is_none_or(|d| d == "bridge"))
-            .filter_map(network_bridge_name)
+            .filter_map(|n| Some((n.name.clone()?, network_bridge_name(n)?)))
             .collect())
+    }
+
+    /// The internal DNS domain shared servers' names live under (`compute.dns_domain`): a
+    /// container whose environment names `<alias>.shared.<domain>` gets it mapped to the host
+    /// (`host-gateway`), where the database relay listens.
+    #[must_use]
+    pub fn with_internal_dns_domain(mut self, domain: &str) -> Self {
+        self.internal_domain = domain.trim_matches('.').to_string();
+        self
+    }
+
+    /// The DNS servers workload containers forward external names to (docker `--dns`).
+    #[must_use]
+    pub fn with_dns_servers(mut self, servers: Vec<String>) -> Self {
+        self.dns_servers = Some(servers);
+        self
+    }
+
+    /// Whether this daemon's networks are bridges on THIS host (the relay and the guard can
+    /// only work then).
+    async fn local_bridges(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let nets = self.owned_networks().await.ok()?;
+        let any_local = nets
+            .values()
+            .any(|b| Path::new("/sys/class/net").join(b).exists());
+        any_local.then_some(nets)
     }
 
     /// Install (or re-verify) the inter-network guard for the networks boatramp owns now.
@@ -470,6 +529,73 @@ impl DockerBackend {
             );
         }
         result.map_err(GuardError::Failed)
+    }
+
+    /// Whether `(project, workload)` is a shared managed-database server.
+    fn is_shared_server(&self, project: &str, workload: &str) -> bool {
+        (project.is_empty() || project == boatramp_core::project::DEFAULT_PROJECT)
+            && self
+                .shared_servers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(workload)
+    }
+
+    /// Create-if-absent a shared server's own network ([`server_network_name`]).
+    async fn ensure_server_network(&self, workload: &str) -> Result<String, BackendError> {
+        let name = server_network_name(workload);
+        match self
+            .docker
+            .inspect_network(&name, None::<InspectNetworkOptions<String>>)
+            .await
+        {
+            Ok(_) => Ok(name),
+            Err(e) if is_not_found(&e) => {
+                let mut labels = project_network_labels(boatramp_core::project::DEFAULT_PROJECT);
+                labels.insert("boatramp.shared-server".to_string(), workload.to_string());
+                self.create_bridge_network(&name, labels).await?;
+                Ok(name)
+            }
+            Err(e) => Err(BackendError::Launch(format!(
+                "inspect shared-server network {name}: {e}"
+            ))),
+        }
+    }
+
+    /// Say (once per server) when a shared server still runs on the `default` project's network
+    /// (an older release placed it there): it moves to its own network at its next natural
+    /// restart; until then the relay reaches it all the same.
+    async fn warn_legacy_server_placement(&self) {
+        static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let servers: Vec<String> = self
+            .shared_servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        for server in servers {
+            let name = container_name(boatramp_core::project::DEFAULT_PROJECT, &server, 0);
+            let Ok(info) = self.docker.inspect_container(&name, None).await else {
+                continue;
+            };
+            let mode = info.host_config.and_then(|h| h.network_mode);
+            if mode.as_deref() != Some(server_network_name(&server).as_str())
+                && WARNED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(server.clone())
+            {
+                tracing::warn!(
+                    %server,
+                    network = ?mode,
+                    "docker: shared database server still on the default project's network (an \
+                     older release placed it there); it moves to its own network at its next \
+                     restart, and its consumers reach it through the relay meanwhile"
+                );
+            }
+        }
     }
 
     /// Bring the inter-network guard into force. Under the required posture a failure is an
@@ -946,6 +1072,51 @@ fn is_transient_pull_error(e: &str) -> bool {
     ]
     .iter()
     .any(|t| e.contains(t))
+}
+
+/// Every shared-server name (`<label>.shared.<domain>`) that occurs in `value` (a DSN, say).
+fn shared_names_in(value: &str, domain: &str) -> Vec<String> {
+    let suffix = format!(
+        ".{}.{}",
+        boatramp_core::compute::SHARED_DB_LABEL,
+        domain.trim_matches('.')
+    );
+    let mut out = Vec::new();
+    let bytes = value.as_bytes();
+    let mut from = 0;
+    while let Some(at) = value[from..].find(&suffix) {
+        let end = from + at;
+        let mut start = end;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'-') {
+            start -= 1;
+        }
+        let after = end + suffix.len();
+        let bounded = bytes
+            .get(after)
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.'));
+        if start < end && bounded {
+            out.push(value[start..after].to_ascii_lowercase());
+        }
+        from = after;
+    }
+    out
+}
+
+/// Turn on strict reverse-path filtering for `bridge` (best effort; a host whose
+/// `all.rp_filter` is loose keeps it loose — the relay's per-bridge listeners and per-bridge
+/// guest identities hold regardless).
+fn set_strict_rp_filter(bridge: &str) {
+    let path = Path::new("/proc/sys/net/ipv4/conf")
+        .join(bridge)
+        .join("rp_filter");
+    if std::fs::read_to_string(&path).is_ok_and(|v| v.trim() != "1")
+        && std::fs::write(&path, "1").is_err()
+    {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(%bridge, "docker: cannot set rp_filter=1 on a boatramp bridge");
+        }
+    }
 }
 
 /// The Linux bridge interface of docker network `net`: its [`BRIDGE_NAME_OPT`], or docker's
@@ -1758,6 +1929,23 @@ impl ComputeBackend for DockerBackend {
         );
         // `host.docker.internal:host-gateway` (see `docker_binding_reachability`) — so a bridged
         // workload resolves the host from any per-project network to reach its compute shims.
+        // Every shared-server name the environment names (`<alias>.shared.<domain>`, its DSNs)
+        // maps to the host, where the database relay listens: no DNS lookup of it ever leaves.
+        let mut extra_hosts = extra_hosts;
+        let mut shared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for value in env_map.values() {
+            shared.extend(shared_names_in(value, &self.internal_domain));
+        }
+        // An IPv6 lookup must not fall through to DNS either (`getent hosts` asks for IPv6
+        // first): the name also maps to a discard-only address (RFC 6666), which no client uses.
+        extra_hosts.extend(
+            shared
+                .into_iter()
+                .flat_map(|n| [format!("{n}:host-gateway"), format!("{n}:{SHARED_NAME_V6}")]),
+        );
+        if let Some(servers) = &self.dns_servers {
+            host_config.dns = Some(servers.clone());
+        }
         host_config.extra_hosts = Some(extra_hosts);
         // Attach the spec's persistent volumes (validated; bind dirs created).
         let mounts = self.stage_volumes(&req.spec).await?;
@@ -1768,6 +1956,13 @@ impl ComputeBackend for DockerBackend {
             image: Some(reference),
             cmd: Some(req.spec.entrypoint.clone()),
             env: Some(env),
+            // Who this container is (the database relay identifies its connections by these).
+            labels: Some(HashMap::from([
+                ("boatramp.managed".to_string(), "true".to_string()),
+                ("boatramp.project".to_string(), req.project.clone()),
+                ("boatramp.workload".to_string(), req.workload.clone()),
+                ("boatramp.replica".to_string(), req.replica.to_string()),
+            ])),
             // Run the entrypoint as this user (`uid[:gid]`) so a stock image runs
             // rootless against its pre-chowned volume — no capabilities needed. Passed
             // to Docker verbatim; `None` keeps the image's own user.
@@ -1825,7 +2020,13 @@ impl ComputeBackend for DockerBackend {
         // (`NodeTenantSqlResolver::connection_parts` applies the identical `managed_db_alias`), so
         // the two always match. The long container NAME stays (it is identity, never resolved by a
         // sibling once the short alias exists); a short/valid workload name is published unchanged.
-        let network = self.ensure_project_network(&req.project).await?;
+        // A shared managed-database server runs on its OWN network (consumers reach it through
+        // the host-side relay); every other workload on its project's network.
+        let network = if self.is_shared_server(&req.project, &req.workload) {
+            self.ensure_server_network(&req.workload).await?
+        } else {
+            self.ensure_project_network(&req.project).await?
+        };
         host_config.network_mode = Some(network.clone());
         config.host_config = Some(host_config);
         config.networking_config = Some(network_config(
@@ -1980,9 +2181,89 @@ impl ComputeBackend for DockerBackend {
     /// Docker's own isolation with it) is repaired within one tick.
     async fn sync_isolation(
         &self,
-        _view: &boatramp_core::compute::IsolationView,
+        view: &boatramp_core::compute::IsolationView,
     ) -> Result<(), BackendError> {
+        *self
+            .shared_servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = view.shared_servers.clone();
+        self.warn_legacy_server_placement().await;
         self.enforce_network_guard().await
+    }
+
+    async fn relay_guests(&self) -> Vec<boatramp_core::compute::RelayGuest> {
+        let Some(nets) = self.local_bridges().await else {
+            return Vec::new();
+        };
+        let Ok(listed) = self
+            .docker
+            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+                all: false,
+                filters: HashMap::from([(
+                    "label".to_string(),
+                    vec!["boatramp.managed=true".to_string()],
+                )]),
+                ..Default::default()
+            }))
+            .await
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for c in listed {
+            let labels = c.labels.unwrap_or_default();
+            let (Some(project), Some(workload), Some(replica)) = (
+                labels.get("boatramp.project"),
+                labels.get("boatramp.workload"),
+                labels
+                    .get("boatramp.replica")
+                    .and_then(|r| r.parse::<u32>().ok()),
+            ) else {
+                continue;
+            };
+            for (network, ep) in c
+                .network_settings
+                .and_then(|n| n.networks)
+                .unwrap_or_default()
+            {
+                let (Some(bridge), Some(ip)) = (
+                    nets.get(&network),
+                    ep.ip_address
+                        .as_deref()
+                        .and_then(|a| a.parse::<std::net::IpAddr>().ok()),
+                ) else {
+                    continue;
+                };
+                out.push(boatramp_core::compute::RelayGuest::new(
+                    ip,
+                    Some(bridge.clone()),
+                    project.clone(),
+                    workload.clone(),
+                    replica,
+                ));
+            }
+        }
+        out
+    }
+
+    async fn relay_endpoints(&self) -> Option<boatramp_core::compute::RelayEndpoints> {
+        // A remote daemon (or rootless Docker / Docker Desktop): its bridges are not ours, so no
+        // relay serves its guests here (no reach rather than unverifiable reach).
+        let nets = self.local_bridges().await?;
+        let mut listeners = Vec::new();
+        for bridge in nets.values() {
+            if !Path::new("/sys/class/net").join(bridge).exists() {
+                continue;
+            }
+            // Reverse-path filtering on each boatramp bridge (defence in depth: the listener is
+            // bound to the bridge, and a guest is recognised only on its own network's bridge).
+            set_strict_rp_filter(bridge);
+            listeners.push((
+                Some(bridge.clone()),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            ));
+        }
+        Some(boatramp_core::compute::RelayEndpoints::new(listeners, true))
     }
 
     async fn needs_redeploy(&self, handle: &InstanceHandle, _spec: &ComputeSpec) -> bool {
@@ -4155,6 +4436,19 @@ mod tests {
         assert!(!is_transient_pull_error(
             "unauthorized: authentication required"
         ));
+    }
+
+    #[test]
+    fn shared_server_names_are_found_in_a_dsn() {
+        let dsn = "postgres://u:p@pg-main.shared.boatramp.internal:15432/db";
+        assert_eq!(
+            shared_names_in(dsn, "boatramp.internal"),
+            vec!["pg-main.shared.boatramp.internal".to_string()]
+        );
+        assert!(shared_names_in(dsn, "other.internal").is_empty());
+        assert!(shared_names_in("x.shared.boatramp.internal.evil", "boatramp.internal").is_empty());
+        assert!(shared_names_in(".shared.boatramp.internal", "boatramp.internal").is_empty());
+        assert_eq!(server_network_name("pg"), "boatramp-srv-pg");
     }
 
     #[test]

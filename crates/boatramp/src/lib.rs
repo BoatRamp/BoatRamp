@@ -493,6 +493,24 @@ async fn async_main() -> Result<(), CliError> {
         builder.init();
     }
 
+    // A re-exec'd `boatramp __db-relay --control <socket>` is the host-side database relay
+    // process the node supervises (detached, so its sessions outlive a node restart).
+    if std::env::args().nth(1).as_deref() == Some(boatramp_db_relay::SUBCOMMAND) {
+        let mut args = std::env::args().skip(2);
+        let control = match (args.next().as_deref(), args.next()) {
+            (Some("--control"), Some(path)) => std::path::PathBuf::from(path),
+            _ => {
+                return Err(CliError::DbRelay(format!(
+                    "usage: boatramp {} --control <socket>",
+                    boatramp_db_relay::SUBCOMMAND
+                )));
+            }
+        };
+        return boatramp_db_relay::run(&control, env!("CARGO_PKG_VERSION"))
+            .await
+            .map_err(|e| CliError::DbRelay(e.to_string()));
+    }
+
     // Parse via ArgMatches (not `Cli::parse()`) so the serve flag layer can read each arg's
     // `ValueSource` (CommandLine vs env vs default). `from_arg_matches` on clap's OWN matches
     // is infallible — it is exactly what `Cli::parse()` does internally.

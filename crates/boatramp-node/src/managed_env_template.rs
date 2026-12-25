@@ -272,6 +272,13 @@ impl ComputeBindingResolver for RenderStageResolver {
             .await
     }
 
+    async fn shared_servers(
+        &self,
+        default_workloads: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        self.inner.shared_servers(default_workloads).await
+    }
+
     async fn release(
         &self,
         project: &str,

@@ -70,7 +70,9 @@ pub async fn serve(
     upstream: SocketAddr,
     domain: String,
     source: Arc<dyn InternalDnsSource>,
+    db_relay: bool,
 ) -> std::io::Result<()> {
+    let relay = db_relay.then_some(gateway);
     let bind = SocketAddr::from((gateway, 53));
     let socket = Arc::new(tokio::net::UdpSocket::bind(bind).await?);
     tracing::info!(%bind, %upstream, %domain, "internal DNS resolver listening on the compute bridge gateway");
@@ -99,7 +101,10 @@ pub async fn serve(
         // Handle each query on its own task so a slow upstream forward never blocks
         // an internal answer for another container.
         tokio::spawn(async move {
-            if let Err(e) = handle_one(&socket, upstream, &domain, &source, src, &query, peer).await
+            if let Err(e) = handle_one(
+                &socket, upstream, &domain, &source, relay, src, &query, peer,
+            )
+            .await
             {
                 tracing::warn!(%e, %peer, "internal DNS: handling a query failed");
             }
@@ -110,11 +115,13 @@ pub async fn serve(
 /// Handle a single datagram: snapshot the fleet, decide, and either reply or
 /// forward. Split out so the socket loop stays small and the forward path is
 /// testable in isolation by review.
+#[allow(clippy::too_many_arguments)] // one query's whole context, passed through as-is
 async fn handle_one(
     socket: &tokio::net::UdpSocket,
     upstream: SocketAddr,
     domain: &str,
     source: &Arc<dyn InternalDnsSource>,
+    relay: Option<Ipv4Addr>,
     src: Ipv4Addr,
     query: &[u8],
     peer: SocketAddr,
@@ -130,7 +137,8 @@ async fn handle_one(
                 .cloned()
                 .unwrap_or_default()
         },
-    );
+    )
+    .with_db_relay(relay);
     match resolver.handle_query(src, query) {
         Decision::Reply(bytes) => {
             socket.send_to(&bytes, peer).await?;

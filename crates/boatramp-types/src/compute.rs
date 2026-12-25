@@ -2080,6 +2080,156 @@ pub fn legacy_clamp_identifier(id: &str, max: usize) -> String {
     )
 }
 
+/// The label of a shared managed-database server's guest-facing name
+/// (`<alias>.shared.<domain>`, see `boatramp_core::compute::shared_db_host`).
+pub const SHARED_DB_LABEL: &str = "shared";
+
+/// The default internal DNS domain (`compute.dns_domain`).
+pub const DEFAULT_INTERNAL_DNS_DOMAIN: &str = "boatramp.internal";
+
+/// The database relay's per-`(project, server)` counters, as last reported by the relay process,
+/// exported on `/api/metrics`.
+pub mod db_relay_metrics {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// One `(project, server)` row.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Row {
+        /// The project (`?` for an unidentified source).
+        pub project: String,
+        /// The server.
+        pub server: String,
+        /// Sessions admitted.
+        pub accepted: u64,
+        /// Refusals by reason.
+        pub refused: BTreeMap<String, u64>,
+        /// Sessions reset on revocation.
+        pub revoked: u64,
+        /// Bytes client → server.
+        pub bytes_up: u64,
+        /// Bytes server → client.
+        pub bytes_down: u64,
+        /// Open sessions.
+        pub active: u64,
+        /// MySQL sessions over TLS (login not inspected).
+        pub uninspected: u64,
+    }
+
+    static ROWS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
+
+    /// Replace the rows with the relay's latest report.
+    pub fn record(rows: Vec<Row>) {
+        *ROWS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
+    }
+
+    fn esc(v: &str) -> String {
+        v.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    }
+
+    /// The rows in Prometheus text format (nothing before the first report).
+    pub fn render_prometheus() -> String {
+        let rows = ROWS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if rows.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let counter =
+            |out: &mut String, name: &str, help: &str, kind: &str, f: &dyn Fn(&Row) -> u64| {
+                out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+                for r in rows.iter() {
+                    out.push_str(&format!(
+                        "{name}{{project=\"{}\",server=\"{}\"}} {}\n",
+                        esc(&r.project),
+                        esc(&r.server),
+                        f(r)
+                    ));
+                }
+            };
+        counter(
+            &mut out,
+            "boatramp_db_relay_accepted_total",
+            "Sessions the database relay admitted.",
+            "counter",
+            &|r| r.accepted,
+        );
+        counter(
+            &mut out,
+            "boatramp_db_relay_revoked_total",
+            "Sessions reset because the tenancy went away.",
+            "counter",
+            &|r| r.revoked,
+        );
+        counter(
+            &mut out,
+            "boatramp_db_relay_bytes_up_total",
+            "Bytes relayed client to server.",
+            "counter",
+            &|r| r.bytes_up,
+        );
+        counter(
+            &mut out,
+            "boatramp_db_relay_bytes_down_total",
+            "Bytes relayed server to client.",
+            "counter",
+            &|r| r.bytes_down,
+        );
+        counter(
+            &mut out,
+            "boatramp_db_relay_sessions",
+            "Open relay sessions.",
+            "gauge",
+            &|r| r.active,
+        );
+        counter(
+            &mut out,
+            "boatramp_db_relay_uninspected_total",
+            "MySQL sessions over TLS whose login the relay could not read.",
+            "counter",
+            &|r| r.uninspected,
+        );
+        out.push_str("# HELP boatramp_db_relay_refused_total Connections the database relay refused, by reason.\n# TYPE boatramp_db_relay_refused_total counter\n");
+        for r in rows.iter() {
+            for (reason, n) in &r.refused {
+                out.push_str(&format!(
+                    "boatramp_db_relay_refused_total{{project=\"{}\",server=\"{}\",reason=\"{}\"}} {n}\n",
+                    esc(&r.project),
+                    esc(&r.server),
+                    esc(reason)
+                ));
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn rows_render_per_project_and_reason() {
+            super::record(vec![super::Row {
+                project: "acme".into(),
+                server: "pg".into(),
+                accepted: 3,
+                refused: [("not-a-tenant".to_string(), 2)].into(),
+                ..Default::default()
+            }]);
+            let t = super::render_prometheus();
+            assert!(
+                t.contains("boatramp_db_relay_accepted_total{project=\"acme\",server=\"pg\"} 3")
+            );
+            assert!(t.contains(
+                "boatramp_db_relay_refused_total{project=\"acme\",server=\"pg\",reason=\"not-a-tenant\"} 2"
+            ));
+        }
+    }
+}
+
 /// Generation markers for boatramp's nftables tables: an applier stamps the script it installs
 /// with a digest of its content and, every tick, checks the installed table still carries that
 /// marker and every rule ([`in_force`](nft_generation::in_force)), re-applying when it does not —

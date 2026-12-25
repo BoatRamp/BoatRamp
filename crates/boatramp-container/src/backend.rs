@@ -1717,6 +1717,37 @@ impl ComputeBackend for ContainerBackend {
             .map_err(|e| BackendError::Other(format!("per-project isolation: {e}")))
     }
 
+    async fn relay_guests(&self) -> Vec<boatramp_core::compute::RelayGuest> {
+        self.ipam
+            .lock()
+            .expect("ipam mutex")
+            .assigned
+            .iter()
+            .map(|((project, workload, replica), ip)| {
+                boatramp_core::compute::RelayGuest::new(
+                    std::net::IpAddr::V4(*ip),
+                    None,
+                    project.clone(),
+                    workload.clone(),
+                    *replica,
+                )
+            })
+            .collect()
+    }
+
+    async fn relay_endpoints(&self) -> Option<boatramp_core::compute::RelayEndpoints> {
+        // On the bridge's gateway address, bound to the bridge (nothing arriving on another
+        // interface is accepted). Source addresses are trustworthy while the per-port anti-spoof
+        // and the isolation tables are in force.
+        Some(boatramp_core::compute::RelayEndpoints::new(
+            vec![(
+                Some(self.bridge.clone()),
+                std::net::IpAddr::V4(self.gateway),
+            )],
+            self.antispoof == AntiSpoof::Enforced && self.isolation.in_force(),
+        ))
+    }
+
     async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
         let rootfs = match &req.artifact {
             Artifact::Rootfs { dir } => dir.clone(),

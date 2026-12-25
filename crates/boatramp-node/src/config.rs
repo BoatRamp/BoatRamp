@@ -222,6 +222,12 @@ pub enum ConfigError {
         /// A trailing remediation hint.
         cure: &'static str,
     },
+    /// `[compute].db_relay_ports` is not `"<first>-<last>"` with `0 < first <= last`.
+    #[error("compute.db_relay_ports {value:?}: must be \"<first>-<last>\" (e.g. 15432-15531)")]
+    InvalidDbRelayPorts {
+        /// The offending value.
+        value: String,
+    },
     /// A `[serve.cert_sources]` per-name cert source (cert-acquisition P2) is invalid: a blank name
     /// key, or a `byocert` source with a blank `cert_file`/`key_file`. Refused at config load
     /// (fail-closed, boot-LOUD) rather than serving the wrong/no cert for the name.
@@ -561,6 +567,7 @@ impl ServerConfig {
         config.validate_s3_ingress_containers()?;
         config.validate_control_listen()?;
         config.validate_serve_limits()?;
+        config.validate_db_relay_ports()?;
         Ok(config)
     }
 
@@ -920,6 +927,18 @@ impl ServerConfig {
     /// consistent with the gateway validator's rejection of a `0` `max_buffer_bytes`. The server
     /// runtime keeps a `≥ 1` clamp as defense-in-depth. Runs on the fully merged (file + env + flag)
     /// config.
+    /// `[compute].db_relay_ports` must be a non-empty port range (refused at load).
+    fn validate_db_relay_ports(&self) -> Result<(), ConfigError> {
+        let Some(compute) = self.compute.as_ref() else {
+            return Ok(());
+        };
+        parse_db_relay_ports(&compute.db_relay_ports)
+            .map(|_| ())
+            .ok_or_else(|| ConfigError::InvalidDbRelayPorts {
+                value: compute.db_relay_ports.clone(),
+            })
+    }
+
     fn validate_serve_limits(&self) -> Result<(), ConfigError> {
         let Some(serve) = self.serve.as_ref() else {
             return Ok(());
@@ -1196,6 +1215,9 @@ const COMPUTE_ENV_VARS: &[&str] = &[
     "BOATRAMP_COMPUTE_DOCKER_ENDPOINT",
     "BOATRAMP_COMPUTE_DOCKER_VOLUME_MODE",
     "BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD",
+    "BOATRAMP_COMPUTE_DB_RELAY",
+    "BOATRAMP_COMPUTE_DB_RELAY_PORTS",
+    "BOATRAMP_COMPUTE_DB_RELAY_MAX_SESSIONS_PER_TENANT",
     "BOATRAMP_COMPUTE_KERNEL_SIGNING_PUBKEYS",
     "BOATRAMP_COMPUTE_KERNEL_ALLOWED_HASHES",
     "BOATRAMP_COMPUTE_INTERNAL_DNS",
@@ -1719,6 +1741,17 @@ pub struct ComputeConfig {
     /// `remote-acknowledged`: the operator vouches that host's firewall cannot flush Docker's
     /// rules, and launches proceed without the guard.
     pub docker_network_guard: boatramp_docker::DockerNetworkGuard,
+    /// Run the host-side database relay: compute guests reach a `tenant: shared` managed database
+    /// through it (`<server>.shared.<dns_domain>:<relay port>`), each connection authorised by the
+    /// guest's identity and its project's tenancy. Off ⇒ a shared database is reachable from
+    /// containers in the `default` project only. Default on.
+    pub db_relay: bool,
+    /// The range the relay's ports are allocated from, `"<first>-<last>"` (one port per shared
+    /// server, kept for good). Default `15432-15531`.
+    pub db_relay_ports: String,
+    /// The most concurrent relay sessions one project may hold to one shared server (`0` ⇒
+    /// unlimited). Default `256`.
+    pub db_relay_max_sessions_per_tenant: u32,
     /// Wall-clock backstop (seconds) for one project export/import client run
     /// (`run_ephemeral`: a `pg_dump`/`pg_restore` container). `0` (default) keeps the
     /// backend's generous built-in default (6h). Raise it for a very large migration so
@@ -2084,6 +2117,16 @@ fn is_default_registry_pull_limits(l: &boatramp_firecracker::oci::RegistryPullLi
     l == &boatramp_firecracker::oci::RegistryPullLimits::default()
 }
 
+/// Parse `compute.db_relay_ports` (`"<first>-<last>"`, both inclusive, `0 < first <= last`).
+pub fn parse_db_relay_ports(value: &str) -> Option<std::ops::RangeInclusive<u16>> {
+    let (a, b) = value.trim().split_once('-')?;
+    let (a, b): (u16, u16) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (a > 0 && a <= b).then_some(a..=b)
+}
+
+/// Default [`ComputeConfig::db_relay_ports`].
+pub const DEFAULT_DB_RELAY_PORTS: &str = "15432-15531";
+
 /// Default upstream resolver for [`ComputeConfig::dns_upstream`].
 fn default_dns_upstream() -> String {
     "1.1.1.1:53".to_string()
@@ -2180,6 +2223,9 @@ impl Default for ComputeConfig {
             docker_endpoint: boatramp_docker::DockerEndpoint::default(),
             docker_volume_mode: boatramp_docker::DockerVolumeMode::default(),
             docker_network_guard: boatramp_docker::DockerNetworkGuard::default(),
+            db_relay: true,
+            db_relay_ports: DEFAULT_DB_RELAY_PORTS.to_string(),
+            db_relay_max_sessions_per_tenant: 256,
             docker_ephemeral_timeout_secs: 0,
             sql_shim_url: None,
             blob_shim_url: None,

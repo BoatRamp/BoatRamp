@@ -104,6 +104,7 @@ pub mod managed_db_declare;
 // The compute managed-DB DSN binding resolver (PLAN-compute-managed-db-dsn Phase 1): injects
 // a real `postgres://`/`mysql://` DSN (operator-templatable) into a compute workload bound to
 // a managed co-located pg/mysql database, delegating libsql/external bindings to the sql-shim.
+pub mod db_relay;
 #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
 pub mod managed_db_dsn;
 // The node's compute-shim token key, persisted sealed so a running replica's shim tokens survive a

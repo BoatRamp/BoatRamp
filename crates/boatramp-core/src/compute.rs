@@ -615,6 +615,84 @@ pub fn managed_db_alias(workload: &str) -> String {
 pub struct IsolationView {
     /// Every replica this backend may be running: `(project, workload, replica)`.
     pub members: Vec<(String, String, u32)>,
+    /// The `default`-project workloads that are shared managed-database servers (reached through
+    /// the host-side database relay; a backend may place them apart from the `default` project).
+    pub shared_servers: BTreeSet<String>,
+}
+
+/// The host name a guest uses for a shared managed-database server: `<alias>.shared.<domain>`,
+/// answered with the host-side database relay's address (the native internal DNS answers it
+/// with the bridge gateway; docker maps it to `host-gateway`). A dot never appears in a workload
+/// name, so it never collides with a consumer's own workloads.
+pub fn shared_db_host(server_workload: &str, internal_domain: &str) -> String {
+    format!(
+        "{}.{SHARED_DB_LABEL}.{}",
+        managed_db_alias(server_workload),
+        internal_domain.trim_matches('.')
+    )
+}
+
+/// A guest a host-side relay can identify by its source address ([`ComputeBackend::relay_guests`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RelayGuest {
+    /// Its address.
+    pub ip: std::net::IpAddr,
+    /// The host interface its traffic arrives on, when the backend can say (docker: its
+    /// network's bridge); `None` ⇒ any of the listeners'.
+    pub device: Option<String>,
+    /// Its project.
+    pub project: String,
+    /// Its workload.
+    pub workload: String,
+    /// Its replica.
+    pub replica: u32,
+}
+
+impl RelayGuest {
+    /// A guest at `ip` (arriving on `device`) of `(project, workload, replica)`.
+    #[must_use]
+    pub fn new(
+        ip: std::net::IpAddr,
+        device: Option<String>,
+        project: String,
+        workload: String,
+        replica: u32,
+    ) -> Self {
+        Self {
+            ip,
+            device,
+            project,
+            workload,
+            replica,
+        }
+    }
+}
+
+/// Where a host-side relay listens for a backend's guests ([`ComputeBackend::relay_endpoints`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RelayEndpoints {
+    /// `(interface, local address)` pairs to listen on (an interface-bound listener accepts only
+    /// what arrived on that interface).
+    pub listeners: Vec<(Option<String>, std::net::IpAddr)>,
+    /// Whether the isolation that makes the guests' source addresses trustworthy (per-port
+    /// anti-spoof, reverse-path filtering) is in force right now.
+    pub isolation_in_force: bool,
+}
+
+impl RelayEndpoints {
+    /// Listen on `listeners`; `isolation_in_force` as above.
+    #[must_use]
+    pub fn new(
+        listeners: Vec<(Option<String>, std::net::IpAddr)>,
+        isolation_in_force: bool,
+    ) -> Self {
+        Self {
+            listeners,
+            isolation_in_force,
+        }
+    }
 }
 
 /// The **per-(project, workload) scope** a backend keys a persistent volume's host
@@ -1278,6 +1356,19 @@ pub trait ComputeBackend: Send + Sync {
     /// default no-op.
     async fn sync_isolation(&self, _view: &IsolationView) -> Result<(), BackendError> {
         Ok(())
+    }
+
+    /// The guests of this backend a host-side database relay may admit, by source address. A
+    /// backend whose guests cannot reach a relay on this host keeps the default (none).
+    async fn relay_guests(&self) -> Vec<RelayGuest> {
+        Vec::new()
+    }
+
+    /// Where a host-side database relay listens for this backend's guests, and whether their
+    /// source addresses can be trusted now; `None` ⇒ its guests cannot reach a relay on this
+    /// host (a remote docker daemon, a VM backend without a host bridge…).
+    async fn relay_endpoints(&self) -> Option<RelayEndpoints> {
+        None
     }
 
     /// Launch one replica; returns its handle + routable endpoint.
@@ -4888,6 +4979,12 @@ pub trait ComputeBindingResolver: Send + Sync {
         }
     }
 
+    /// The `default`-project workloads (among `default_workloads`) that are SHARED managed-DB
+    /// servers. Default: none.
+    async fn shared_servers(&self, _default_workloads: &BTreeSet<String>) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
     /// Release the shim state for a torn-down replica.
     async fn release(
         &self,
@@ -5029,6 +5126,14 @@ impl ComputeBindingResolver for ChainedBindingResolver {
                     .contribute(project, workload, replica, bindings, workload_env)
                     .await,
             );
+        }
+        out
+    }
+
+    async fn shared_servers(&self, default_workloads: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for resolver in &self.resolvers {
+            out.extend(resolver.shared_servers(default_workloads).await);
         }
         out
     }
@@ -5856,6 +5961,15 @@ pub async fn reconcile_once(
                 ));
             }
         }
+        let default_workloads: BTreeSet<String> = tick_inputs
+            .iter()
+            .filter(|wi| wi.project_name == crate::project::DEFAULT_PROJECT)
+            .map(|wi| wi.workload.name.clone())
+            .collect();
+        let shared_servers = match resolver {
+            Some(r) => r.shared_servers(&default_workloads).await,
+            None => BTreeSet::new(),
+        };
         for (id, b) in backends {
             let members: Vec<(String, String, u32)> = tick_inputs
                 .iter()
@@ -5872,7 +5986,10 @@ pub async fn reconcile_once(
                         })
                 })
                 .collect();
-            let view = IsolationView { members };
+            let view = IsolationView {
+                members,
+                shared_servers: shared_servers.clone(),
+            };
             if let Err(e) = b.sync_isolation(&view).await {
                 report.errors.push(format!("{id}: isolation sync: {e}"));
             }

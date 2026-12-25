@@ -343,6 +343,9 @@ struct FabricState {
     owners: BTreeMap<String, OwnerSlice>,
     host: Option<HostServices>,
     no_bridge_conntrack: bool,
+    /// The latest apply put the tables in force (cleared by a failed apply or a detected wipe
+    /// until the re-apply succeeds).
+    in_force: bool,
 }
 
 impl FabricState {
@@ -500,6 +503,13 @@ impl IsolationFabric {
         self
     }
 
+    /// Whether the isolation tables are in force as of the latest apply / check (false before the
+    /// first apply, after a failed one, and between detecting a wipe and re-applying). The
+    /// database relay trusts guests' source addresses only while this holds.
+    pub fn in_force(&self) -> bool {
+        self.lock().in_force
+    }
+
     /// The bridge subnet this fabric guards (CIDR).
     pub fn subnet(&self) -> &str {
         &self.subnet
@@ -632,8 +642,10 @@ impl IsolationFabric {
         };
         if applied.as_deref() == Some(script.as_str()) {
             if in_force(&self.nft, &script).await {
+                self.lock().in_force = true;
                 return Ok(()); // already in force
             }
+            self.lock().in_force = false;
             boatramp_types::compute::isolation_metrics::inc(
                 &boatramp_types::compute::isolation_metrics::REAPPLIED_AFTER_WIPE,
             );
@@ -644,12 +656,16 @@ impl IsolationFabric {
         }
         match apply_script(&self.nft, script.clone()).await {
             Ok(()) => {
-                self.lock().failures = 0;
+                let mut st = self.lock();
+                st.failures = 0;
+                st.in_force = true;
+                drop(st);
                 *applied = Some(script);
                 Ok(())
             }
             Err(e) => {
                 *applied = None;
+                self.lock().in_force = false;
                 boatramp_types::compute::isolation_metrics::inc(
                     &boatramp_types::compute::isolation_metrics::APPLY_FAILURES,
                 );

@@ -346,6 +346,19 @@ impl ManagedSqlCredentials {
             .map(|(state, _)| state)
     }
 
+    /// [`state`](Self::state) over the store's ORDINARY (cached, invalidated) reads, not the fresh
+    /// linearizable ones: for the database relay's per-tick policy, which must not turn every tick
+    /// into a burst of consensus reads. Provisioning, minting and adoption keep using [`state`].
+    pub(crate) async fn state_cached(
+        &self,
+        project: &str,
+        workload: &str,
+    ) -> Result<CredState, String> {
+        self.state_with_blob_read(project, workload, false)
+            .await
+            .map(|(state, _)| state)
+    }
+
     /// [`state`](Self::state), plus the exact credential blob the decision was made on (so the
     /// caller unseals THAT blob, never a later re-read).
     async fn state_with_blob(

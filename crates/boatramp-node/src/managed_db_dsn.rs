@@ -100,6 +100,18 @@ pub struct ManagedDbDsnResolver {
     /// The wrapped libsql sql-shim resolver — the fallback for any `sql` binding the managed
     /// path does not own. `None` ⇒ no shim configured (a libsql binding then gets no env).
     shim: Option<Arc<dyn ComputeBindingResolver>>,
+    /// The host-side database relay, when this node runs it: a `tenant: shared` binding's DSN then
+    /// names `<server>.shared.<domain>:<relay port>` (the relay), never the server itself.
+    relay: Option<RelayDsn>,
+}
+
+/// Where a shared server's consumers reach it through the database relay.
+#[derive(Debug, Clone)]
+pub struct RelayDsn {
+    /// The internal DNS domain (`<alias>.shared.<domain>`).
+    pub domain: String,
+    /// The relay port range (`compute.db_relay_ports`).
+    pub ports: std::ops::RangeInclusive<u16>,
 }
 
 /// A managed-DB `sql` binding resolved to its runtime + migration connection parts.
@@ -128,7 +140,15 @@ impl ManagedDbDsnResolver {
             envelope,
             secret_store,
             shim,
+            relay: None,
         }
+    }
+
+    /// Route `tenant: shared` bindings through the database relay (see [`RelayDsn`]).
+    #[must_use]
+    pub fn with_db_relay(mut self, relay: Option<RelayDsn>) -> Self {
+        self.relay = relay;
+        self
     }
 
     /// Resolve `binding` to its managed-DB connection parts (runtime + migration), or
@@ -199,7 +219,7 @@ impl ManagedDbDsnResolver {
             .connection_parts(project, workload, ConnRole::Runtime)
             .await
             .map_err(|e| e.to_string())?;
-        let migration = resolver
+        let mut migration = resolver
             .connection_parts(project, workload, ConnRole::Migration)
             .await
             .map_err(|e| e.to_string())?;
@@ -221,9 +241,21 @@ impl ManagedDbDsnResolver {
             runtime.password = dynamic.password;
             runtime.database = dynamic.database;
         }
+        // A shared server is reached through the host-side relay (identity + tenancy checked per
+        // connection), by a name that resolves to the relay on every backend.
+        if let Some(relay) = &self.relay
+            && matches!(cfg.tenant, crate::config::TenantIsolation::Shared)
+            && let Some(server) = cfg.compute.as_deref().filter(|c| !c.is_empty())
+        {
+            let port = crate::db_relay::relay_port(&self.kv, server, &relay.ports).await?;
+            let host = boatramp_core::compute::shared_db_host(server, &relay.domain);
+            runtime.host.clone_from(&host);
+            runtime.port = port;
+            migration.host = host;
+            migration.port = port;
+        }
         // `require_auth=scram-sha-256` only when this binding opts in.
         runtime.require_auth = binding.requires_auth();
-        let mut migration = migration;
         migration.require_auth = binding.requires_auth();
         Ok(Some(ManagedBinding {
             binding: binding.clone(),
@@ -378,6 +410,46 @@ impl ComputeBindingResolver for ManagedDbDsnResolver {
     ) -> SurfaceContribution {
         self.contribution(project, workload, replica, bindings, workload_env)
             .await
+    }
+
+    async fn shared_servers(
+        &self,
+        default_workloads: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        // Every `Shared` managed server: a configured binding's `compute`, and the derived server
+        // of every `tenant: shared` declaration in any project (registered under `default`).
+        let mut out = std::collections::BTreeSet::new();
+        for cfg in self.databases.values() {
+            if let Some(compute) = cfg.compute.as_deref().filter(|c| !c.is_empty())
+                && cfg.is_managed_credential()
+                && matches!(cfg.tenant, crate::config::TenantIsolation::Shared)
+                && default_workloads.contains(compute)
+            {
+                out.insert(compute.to_string());
+            }
+        }
+        if let Ok(projects) = self.deploy.list_projects().await {
+            for owner in projects {
+                let Ok(declarations) = self
+                    .deploy
+                    .list_project_databases(boatramp_core::project::ProjectRef::new(&owner.name))
+                    .await
+                else {
+                    continue;
+                };
+                for db in &declarations {
+                    let lowered = crate::managed_db_declare::lower(&owner.name, db);
+                    let derived =
+                        crate::managed_db_declare::derived_workload(&owner.name, &db.name);
+                    if matches!(lowered.tenant, crate::config::TenantIsolation::Shared)
+                        && default_workloads.contains(&derived)
+                    {
+                        out.insert(derived);
+                    }
+                }
+            }
+        }
+        out
     }
 
     async fn release(

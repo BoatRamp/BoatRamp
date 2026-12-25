@@ -631,6 +631,67 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // the container backend is present.
     let internal_dns =
         crate::compute::spawn_internal_dns(config.compute.as_ref(), &compute_backends, &deploy);
+    // The host-side database relay: active when enabled and this node runs a backend whose guests
+    // can reach a relay on this host (native containers, embedded microVMs, a local docker).
+    #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+    let relay_dsn: Option<crate::managed_db_dsn::RelayDsn> = config
+        .compute
+        .as_ref()
+        .filter(|c| c.db_relay)
+        .filter(|_| {
+            ["container", "vmm-embedded", "docker"]
+                .iter()
+                .any(|b| compute_backends.contains_key(*b))
+        })
+        .and_then(|c| {
+            Some(crate::managed_db_dsn::RelayDsn {
+                domain: c.dns_domain.clone(),
+                ports: crate::config::parse_db_relay_ports(&c.db_relay_ports)?,
+            })
+        });
+    #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+    let db_relay: Option<tokio::task::JoinHandle<()>> = match (
+        &relay_dsn,
+        secrets_envelope.clone(),
+        config.compute.as_ref(),
+    ) {
+        (Some(relay), Some(envelope), Some(c)) => {
+            let exe = worker_exe
+                .clone()
+                .or_else(|| std::env::current_exe().ok())
+                .unwrap_or_else(|| std::path::PathBuf::from("boatramp"));
+            let builder = crate::db_relay::PolicyBuilder {
+                deploy: deploy.clone(),
+                kv: kv.clone(),
+                envelope,
+                databases: config
+                    .handlers
+                    .as_ref()
+                    .and_then(|h| h.bindings.sql.as_ref())
+                    .map(|sql| sql.databases.clone())
+                    .unwrap_or_default(),
+                backends: compute_backends.clone(),
+                settings: crate::db_relay::RelaySettings {
+                    ports: relay.ports.clone(),
+                    domain: relay.domain.clone(),
+                    max_sessions_per_tenant: c.db_relay_max_sessions_per_tenant,
+                    lease: crate::db_relay::LEASE,
+                },
+            };
+            let supervisor = crate::db_relay::RelaySupervisor::new(
+                data_dir.join("compute").join("db-relay"),
+                exe,
+            );
+            let gate = is_leader.clone();
+            Some(crate::db_relay::spawn(
+                builder,
+                supervisor,
+                move || gate(),
+                crate::db_relay::TICK,
+            ))
+        }
+        _ => None,
+    };
     // Activate the compute sql-shim (PLAN-compute-bindings): bind its listener +
     // build the resolver when a sql provider and `compute.sql_shim_url` are both present.
     // Then, when a sqlx engine + a `[secrets]` envelope are present, WRAP it with the
@@ -658,8 +719,8 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
         #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
         let resolver: Option<Arc<dyn boatramp_core::compute::ComputeBindingResolver>> =
             match secrets_envelope.clone() {
-                Some(envelope) => {
-                    Some(Arc::new(crate::managed_db_dsn::ManagedDbDsnResolver::wrap(
+                Some(envelope) => Some(Arc::new(
+                    crate::managed_db_dsn::ManagedDbDsnResolver::wrap(
                         shim,
                         config
                             .handlers
@@ -671,8 +732,9 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                         kv.clone(),
                         envelope,
                         secret_store.clone(),
-                    )))
-                }
+                    )
+                    .with_db_relay(relay_dsn.clone()),
+                )),
                 None => shim,
             };
         #[cfg(not(any(feature = "sql-postgres", feature = "sql-mysql")))]
@@ -1503,6 +1565,10 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     }
     if let Some(dns) = internal_dns {
         reconcile.push(dns);
+    }
+    #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+    if let Some(relay) = db_relay {
+        reconcile.push(relay);
     }
     if let Some(alerts) = health_alert_loop {
         reconcile.push(alerts);

@@ -510,6 +510,7 @@ pub async fn build_compute(
                     // networks kept apart even after a firewall reload) cannot be installed.
                     .with_network_guard_required(strict)
                     .with_network_guard_mode(cfg.docker_network_guard)
+                    .with_internal_dns_domain(&cfg.dns_domain)
                     // Node-global guest-log secret redaction (System·Admin opt-out; on by
                     // default). Never a tenant knob. The admission gate (tier 2) decides whether
                     // a per-project opt-out is honored — default off.
@@ -956,9 +957,11 @@ pub fn spawn_internal_dns(
     let source: std::sync::Arc<dyn boatramp_container::dns_server::InternalDnsSource> =
         std::sync::Arc::new(DeployDnsSource::new(deploy.clone()));
     let domain = cfg.dns_domain.clone();
+    // Shared managed-database names resolve to the relay on the gateway when the node runs it.
+    let db_relay = cfg.db_relay;
     Some(tokio::spawn(async move {
         if let Err(e) =
-            boatramp_container::dns_server::serve(gateway, upstream, domain, source).await
+            boatramp_container::dns_server::serve(gateway, upstream, domain, source, db_relay).await
         {
             tracing::warn!(%e, "internal DNS resolver exited (bind/setup error); \
                                 guests keep their static resolv.conf peers");
@@ -1113,6 +1116,12 @@ fn guest_host_ports(
         if let Some(port) = url_port(url) {
             ports.insert(port);
         }
+    }
+    // The database relay listens on the gateway, one port per shared server.
+    if cfg.db_relay
+        && let Some(range) = crate::config::parse_db_relay_ports(&cfg.db_relay_ports)
+    {
+        ports.extend(range);
     }
     ports
 }
@@ -2013,14 +2022,22 @@ mod tests {
         assert_eq!(url_port("http://[fd00::1]:9000/"), Some(9000));
         assert_eq!(url_port("http://u:p@10.0.0.1:81"), Some(81));
         assert_eq!(url_port("not a url"), None);
-        let cfg = crate::config::ComputeConfig {
+        let mut cfg = crate::config::ComputeConfig {
             sql_shim_url: Some("http://10.0.0.1:8082".into()),
             kv_shim_url: Some("http://10.0.0.1:8084".into()),
+            db_relay: false,
             ..Default::default()
         };
         assert_eq!(
             guest_host_ports(&cfg, &std::collections::BTreeSet::from([443])),
             std::collections::BTreeSet::from([443, 8082, 8084])
+        );
+        // With the database relay, its port range too.
+        cfg.db_relay = true;
+        cfg.db_relay_ports = "15432-15434".into();
+        assert_eq!(
+            guest_host_ports(&cfg, &std::collections::BTreeSet::from([443])),
+            std::collections::BTreeSet::from([443, 8082, 8084, 15432, 15433, 15434])
         );
     }
     use async_trait::async_trait;

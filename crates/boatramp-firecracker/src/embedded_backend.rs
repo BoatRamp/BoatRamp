@@ -1103,6 +1103,34 @@ impl ComputeBackend for EmbeddedVmmBackend {
             .map_err(|e| BackendError::Other(format!("per-project isolation: {e}")))
     }
 
+    async fn relay_guests(&self) -> Vec<boatramp_core::compute::RelayGuest> {
+        self.running
+            .lock()
+            .expect("running mutex")
+            .values()
+            .map(|vm| {
+                let (project, workload, replica) = vm.owner.clone();
+                boatramp_core::compute::RelayGuest::new(
+                    std::net::IpAddr::V4(vm.ip),
+                    None,
+                    project,
+                    workload,
+                    replica,
+                )
+            })
+            .collect()
+    }
+
+    async fn relay_endpoints(&self) -> Option<boatramp_core::compute::RelayEndpoints> {
+        let gateway = self.gateway.parse::<std::net::Ipv4Addr>().ok()?;
+        // Every tap carries the per-port anti-spoof filter (the VMM requires nft); addresses are
+        // trustworthy while the isolation tables are in force.
+        Some(boatramp_core::compute::RelayEndpoints::new(
+            vec![(Some(self.bridge.clone()), std::net::IpAddr::V4(gateway))],
+            self.isolation.in_force(),
+        ))
+    }
+
     async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
         let (rootfs_path, kernel_path) = match &req.artifact {
             Artifact::VmImages {

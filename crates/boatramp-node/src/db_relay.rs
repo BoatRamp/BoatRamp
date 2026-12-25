@@ -1,0 +1,640 @@
+//! The node side of the host-side database relay ([`boatramp_db_relay`]): the stable relay port of
+//! each shared managed-database server, the policy built every tick from control-plane state
+//! (verified tenancies, server endpoints, the backends' guest registries), and the supervisor that
+//! keeps one `boatramp __db-relay` process running and pushes it the policy.
+//!
+//! The relay is a separate, detached process: a node restart or upgrade leaves it — and every
+//! session it carries — running. On start the node adopts the relay it finds (same protocol and
+//! version), or starts a newer one that takes over the listening ports (`SO_REUSEPORT`) before the
+//! old one is told to drain.
+
+#![cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use boatramp_core::compute::{BackendRegistry, ReplicaPhase};
+use boatramp_core::deploy::DeployStore;
+use boatramp_core::envelope::KeyEnvelope;
+use boatramp_core::kv::KvStore;
+use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
+use boatramp_db_relay::control::{self, Request, Response};
+use boatramp_db_relay::policy::{Engine, Guest, Listener, Policy, Server, Tenant};
+use boatramp_storage::ExternalSqlKind;
+use boatramp_storage::tenant_provision::{
+    dynamic_role_name, sanitize_ident, tenant_db_name, tenant_owner_role_name, tenant_role_name,
+};
+
+use crate::config::{ExternalDatabaseConfig, TenantIsolation};
+use crate::managed_sql::{CredState, ManagedSqlCredentials};
+
+/// How often the node pushes the relay its policy.
+pub const TICK: Duration = Duration::from_secs(2);
+/// How long a pushed policy stays valid without a newer push (a node gone for longer leaves the
+/// relay refusing every new connection).
+pub const LEASE: Duration = Duration::from_secs(20);
+
+/// The KV prefix of the persisted relay port of each shared server (`db-relay-port/<server>`).
+pub const PORT_PREFIX: &str = "db-relay-port/";
+
+/// The relay's settings (`[compute]`: `db_relay`, `db_relay_ports`,
+/// `db_relay_max_sessions_per_tenant`).
+#[derive(Debug, Clone)]
+pub struct RelaySettings {
+    /// The range relay ports are allocated from (one per shared server, kept for good).
+    pub ports: std::ops::RangeInclusive<u16>,
+    /// The internal DNS domain (`<alias>.shared.<domain>`).
+    pub domain: String,
+    /// The most concurrent sessions one project may hold to one server (0 ⇒ unlimited).
+    pub max_sessions_per_tenant: u32,
+    /// How long a pushed policy stays valid without a newer push.
+    pub lease: Duration,
+}
+
+pub use crate::config::parse_db_relay_ports as parse_port_range;
+
+/// The relay port of shared server `server`: its persisted port, or the lowest free one in
+/// `range`, claimed atomically (compare-and-swap) and kept for good — running consumers carry it
+/// in their environment.
+pub async fn relay_port(
+    kv: &Arc<dyn KvStore>,
+    server: &str,
+    range: &std::ops::RangeInclusive<u16>,
+) -> Result<u16, String> {
+    // Serialized on this node (the DSN path and the policy builder may ask at once); the
+    // compare-and-swap settles a key written meanwhile by anyone else.
+    static ALLOCATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = ALLOCATE.lock().await;
+    let key = format!("{PORT_PREFIX}{server}");
+    let parse = |v: &[u8]| {
+        std::str::from_utf8(v)
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+    };
+    for _ in 0..8 {
+        if let Some(port) = kv
+            .get_fresh(&key)
+            .await
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            .and_then(parse)
+        {
+            return Ok(port);
+        }
+        let mut taken = BTreeSet::new();
+        for k in kv
+            .list_prefix(PORT_PREFIX)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if let Some(port) = kv
+                .get_fresh(&k)
+                .await
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                .and_then(parse)
+            {
+                taken.insert(port);
+            }
+        }
+        let Some(port) = range.clone().find(|p| !taken.contains(p)) else {
+            return Err(format!(
+                "no free database relay port left in {}-{} (compute.db_relay_ports)",
+                range.start(),
+                range.end()
+            ));
+        };
+        if kv
+            .compare_and_swap(&key, None, port.to_string().into_bytes())
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(port);
+        }
+    }
+    Err(format!(
+        "allocating a database relay port for {server} kept racing; retry"
+    ))
+}
+
+/// One shared server as configured: its workload and the binding that describes it.
+struct SharedServerConfig {
+    workload: String,
+    binding: ExternalDatabaseConfig,
+}
+
+/// Every shared managed server known to the configuration (a node binding's `compute`, and the
+/// derived server of every `tenant: shared` declaration in any project).
+async fn shared_servers(
+    databases: &BTreeMap<String, ExternalDatabaseConfig>,
+    deploy: &DeployStore,
+) -> Vec<SharedServerConfig> {
+    let mut out: BTreeMap<String, ExternalDatabaseConfig> = BTreeMap::new();
+    for cfg in databases.values() {
+        if let Some(compute) = cfg.compute.as_deref().filter(|c| !c.is_empty())
+            && cfg.is_managed_credential()
+            && matches!(cfg.tenant, TenantIsolation::Shared)
+            && ExternalSqlKind::parse(&cfg.kind).is_some()
+        {
+            out.entry(compute.to_string())
+                .or_insert_with(|| cfg.clone());
+        }
+    }
+    if let Ok(projects) = deploy.list_projects().await {
+        for owner in projects {
+            let Ok(declarations) = deploy
+                .list_project_databases(ProjectRef::new(&owner.name))
+                .await
+            else {
+                continue;
+            };
+            for db in &declarations {
+                let lowered = crate::managed_db_declare::lower(&owner.name, db);
+                if matches!(lowered.tenant, TenantIsolation::Shared)
+                    && ExternalSqlKind::parse(&lowered.kind).is_some()
+                {
+                    let derived =
+                        crate::managed_db_declare::derived_workload(&owner.name, &db.name);
+                    out.entry(derived).or_insert(lowered);
+                }
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(workload, binding)| SharedServerConfig { workload, binding })
+        .collect()
+}
+
+/// Server → (project → tenant idents) for every tenancy whose credential carries a valid
+/// ownership marker of the project's CURRENT incarnation (a leftover or foreign credential key
+/// counts for nothing). Read with cached (not linearizable) reads: this runs every tick.
+async fn verified_tenancies(
+    kv: &Arc<dyn KvStore>,
+    envelope: &Arc<dyn KeyEnvelope>,
+) -> Result<BTreeMap<String, BTreeMap<String, BTreeSet<String>>>, String> {
+    let creds = ManagedSqlCredentials::new(kv.clone(), envelope.clone());
+    let prefix = boatramp_core::managed_sql_state::CRED_PREFIX;
+    let mut out: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
+    for key in kv.list_prefix(prefix).await.map_err(|e| e.to_string())? {
+        let Some(rest) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        let mut segs = rest.splitn(4, '/');
+        let (Some(project), Some(server), Some(ident)) = (segs.next(), segs.next(), segs.next())
+        else {
+            continue; // a two-segment key is a server's own credential, not a tenancy
+        };
+        if project.is_empty() || server.is_empty() || ident.is_empty() || project == DEFAULT_PROJECT
+        {
+            continue;
+        }
+        if segs.next().is_some() {
+            continue; // the owner credential of a tenancy; its primary key decides
+        }
+        let workload = format!("{server}/{ident}");
+        if matches!(
+            creds.state_cached(project, &workload).await,
+            Ok(CredState::Owned { .. })
+        ) {
+            out.entry(server.to_string())
+                .or_default()
+                .entry(project.to_string())
+                .or_default()
+                .insert(ident.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Build the relay policy from control-plane state.
+pub struct PolicyBuilder {
+    /// The control-plane store.
+    pub deploy: DeployStore,
+    /// Its KV.
+    pub kv: Arc<dyn KvStore>,
+    /// Unseals ownership markers.
+    pub envelope: Arc<dyn KeyEnvelope>,
+    /// The node's `[handlers.sql]` bindings.
+    pub databases: BTreeMap<String, ExternalDatabaseConfig>,
+    /// The compute backends (guest registries, listeners).
+    pub backends: BackendRegistry,
+    /// The relay settings.
+    pub settings: RelaySettings,
+}
+
+impl PolicyBuilder {
+    /// The policy for generation `generation`. A tenancy read failure is an `Err`: the caller
+    /// pushes nothing, so the relay keeps its last policy until the lease expires, then refuses.
+    pub async fn build(&self, generation: u64) -> Result<Policy, String> {
+        let mut guests: Vec<Guest> = Vec::new();
+        let mut listeners: BTreeSet<Listener> = BTreeSet::new();
+        let mut isolation_in_force = true;
+        for backend in self.backends.values() {
+            let Some(endpoints) = backend.relay_endpoints().await else {
+                continue;
+            };
+            isolation_in_force &= endpoints.isolation_in_force;
+            for (device, addr) in endpoints.listeners {
+                listeners.insert(Listener { device, addr });
+            }
+            for g in backend.relay_guests().await {
+                guests.push(Guest {
+                    ip: g.ip,
+                    device: g.device,
+                    project: g.project,
+                    workload: g.workload,
+                    replica: g.replica,
+                });
+            }
+        }
+        let tenancies = verified_tenancies(&self.kv, &self.envelope).await?;
+        let states = self
+            .deploy
+            .list_all_replica_states()
+            .await
+            .map_err(|e| e.to_string())?;
+        let default_bound = self.default_consumers().await;
+        let mut servers = BTreeMap::new();
+        for shared in shared_servers(&self.databases, &self.deploy).await {
+            let Some(kind) = ExternalSqlKind::parse(&shared.binding.kind) else {
+                continue;
+            };
+            let engine = match kind {
+                ExternalSqlKind::Postgres => Engine::Postgres,
+                ExternalSqlKind::Mysql => Engine::Mysql,
+            };
+            let port = relay_port(&self.kv, &shared.workload, &self.settings.ports).await?;
+            let upstream: Vec<SocketAddr> = states
+                .iter()
+                .filter(|s| {
+                    s.handle.project == DEFAULT_PROJECT
+                        && s.handle.workload == shared.workload
+                        && s.phase == ReplicaPhase::Running
+                })
+                .filter_map(|s| {
+                    let ip = s.endpoint.host.parse::<std::net::IpAddr>().ok()?;
+                    Some(SocketAddr::new(ip, s.endpoint.port))
+                })
+                .collect();
+            let base_db = shared.binding.database.clone().unwrap_or_default();
+            let mut tenants = BTreeMap::new();
+            for (project, idents) in tenancies.get(&shared.workload).into_iter().flatten() {
+                let mut t = Tenant::default();
+                for ident in idents {
+                    let ident = sanitize_ident(ident);
+                    t.databases.insert(tenant_db_name(&base_db, &ident));
+                    if engine == Engine::Mysql {
+                        t.users.insert(tenant_role_name(&shared.workload, &ident));
+                        t.users
+                            .insert(tenant_owner_role_name(&shared.workload, &ident));
+                        // The per-replica dynamic users of this project's guests.
+                        for g in guests.iter().filter(|g| &g.project == project) {
+                            let instance = boatramp_core::compute::compute_instance_id(
+                                &g.project,
+                                &g.workload,
+                                g.replica,
+                            );
+                            t.users
+                                .insert(dynamic_role_name(&shared.workload, &ident, &instance));
+                        }
+                    }
+                }
+                tenants.insert(project.clone(), t);
+            }
+            // The `default` project reaches its own server only through a workload bound to it
+            // (its tenant is the server's own database).
+            if default_bound.contains(&shared.workload) {
+                let mut t = Tenant::default();
+                t.databases.insert(base_db.clone());
+                if engine == Engine::Mysql
+                    && let Some(user) = shared.binding.user.clone()
+                {
+                    t.users.insert(user);
+                }
+                tenants.insert(DEFAULT_PROJECT.to_string(), t);
+            }
+            servers.insert(
+                port,
+                Server {
+                    name: shared.workload.clone(),
+                    engine,
+                    upstream,
+                    tenants,
+                },
+            );
+        }
+        Ok(Policy {
+            generation,
+            lease_secs: self.settings.lease.as_secs().max(1),
+            isolation_in_force,
+            listeners: listeners.into_iter().collect(),
+            servers,
+            guests,
+            max_sessions_per_tenant: self.settings.max_sessions_per_tenant,
+        })
+    }
+
+    /// The shared servers a `default`-project workload is bound to.
+    async fn default_consumers(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let Ok(workloads) = self
+            .deploy
+            .list_compute_workloads(ProjectRef::DEFAULT)
+            .await
+        else {
+            return out;
+        };
+        for wl in workloads {
+            let Ok(Some(spec)) = self.deploy.get_compute_spec(&wl.active).await else {
+                continue;
+            };
+            for b in spec
+                .bindings
+                .iter()
+                .filter(|b| b.kind == boatramp_core::compute::BindingKind::Sql)
+            {
+                if let Ok(Some(cfg)) = crate::managed_db_declare::resolve_binding(
+                    &self.databases,
+                    &self.deploy,
+                    DEFAULT_PROJECT,
+                    &b.name,
+                )
+                .await
+                    && matches!(cfg.tenant, TenantIsolation::Shared)
+                    && let Some(compute) = cfg.compute.filter(|c| !c.is_empty())
+                {
+                    out.insert(compute);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Keeps one relay process running and pushes it the policy.
+pub struct RelaySupervisor {
+    dir: PathBuf,
+    exe: PathBuf,
+    version: String,
+    current: tokio::sync::Mutex<Option<PathBuf>>,
+}
+
+impl RelaySupervisor {
+    /// A supervisor keeping its relay's sockets and log under `dir` (created 0700), starting
+    /// relays from `exe` (`<exe> __db-relay --control <socket>`).
+    pub fn new(dir: PathBuf, exe: PathBuf) -> Self {
+        Self {
+            dir,
+            exe,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            current: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn current_file(&self) -> PathBuf {
+        self.dir.join("current")
+    }
+
+    async fn status(path: &Path) -> Option<Response> {
+        control::request(path, &Request::Status).await.ok()
+    }
+
+    /// The control socket of a running relay of our protocol and version: the one in use, the one
+    /// a previous node process left running (adopted, sessions untouched), or a new one (taking
+    /// over from an older relay, which is told to drain once the new one holds the ports).
+    async fn ensure(&self, policy: &Policy) -> Result<PathBuf, String> {
+        let mut current = self.current.lock().await;
+        if let Some(path) = current.as_ref()
+            && Self::status(path).await.is_some()
+        {
+            return Ok(path.clone());
+        }
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("create {}: {e}", self.dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let previous = std::fs::read_to_string(self.current_file())
+            .ok()
+            .map(|p| PathBuf::from(p.trim()));
+        let mut old = None;
+        if let Some(prev) = previous {
+            match Self::status(&prev).await {
+                Some(s)
+                    if s.protocol == control::PROTOCOL
+                        && s.version == self.version
+                        && !s.draining =>
+                {
+                    tracing::info!(
+                        pid = s.pid,
+                        sessions = s.sessions,
+                        "db relay: adopted the running relay"
+                    );
+                    *current = Some(prev.clone());
+                    return Ok(prev);
+                }
+                Some(s) => old = Some((prev, s)),
+                None => {}
+            }
+        }
+        let socket = self.dir.join(format!(
+            "relay-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis())
+        ));
+        self.spawn(&socket)?;
+        let mut ready = false;
+        for _ in 0..100 {
+            if Self::status(&socket).await.is_some() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !ready {
+            return Err("the database relay did not come up".into());
+        }
+        // Hand over: the new relay binds the ports first, then the old one drains.
+        let answer = control::request(
+            &socket,
+            &Request::Push {
+                policy: Box::new(policy.clone()),
+            },
+        )
+        .await
+        .map_err(|e| format!("push to the new relay: {e}"))?;
+        if let Some(e) = answer.error {
+            tracing::warn!(%e, "db relay: the new relay could not bind every listener");
+        }
+        if let Some((path, status)) = old {
+            tracing::info!(
+                old_version = %status.version,
+                old_pid = status.pid,
+                sessions = status.sessions,
+                "db relay: handing over to a newer relay; the old one drains"
+            );
+            let _ = control::request(&path, &Request::Drain).await;
+        }
+        std::fs::write(self.current_file(), socket.to_string_lossy().as_bytes())
+            .map_err(|e| format!("record the relay socket: {e}"))?;
+        *current = Some(socket.clone());
+        Ok(socket)
+    }
+
+    fn spawn(&self, socket: &Path) -> Result<(), String> {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("relay.log"))
+            .map_err(|e| format!("open the relay log: {e}"))?;
+        let mut cmd = std::process::Command::new(&self.exe);
+        cmd.arg(boatramp_db_relay::SUBCOMMAND)
+            .arg("--control")
+            .arg(socket)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(log);
+        // Its own session: a node restart (or its process group being signalled) leaves it, and
+        // the sessions it carries, running.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("start the database relay ({}): {e}", self.exe.display()))
+    }
+
+    /// Push `policy` (starting or adopting the relay as needed); the relay's answer.
+    pub async fn push(&self, policy: &Policy) -> Result<Response, String> {
+        let socket = self.ensure(policy).await?;
+        match control::request(
+            &socket,
+            &Request::Push {
+                policy: Box::new(policy.clone()),
+            },
+        )
+        .await
+        {
+            Ok(answer) => Ok(answer),
+            Err(e) => {
+                // Gone: start (or adopt) one again next time.
+                *self.current.lock().await = None;
+                Err(format!("push to the database relay: {e}"))
+            }
+        }
+    }
+}
+
+/// Run the relay loop until the process exits: every `tick`, while this node leads, build the
+/// policy and push it; record the relay's counters and forward its audit events.
+pub fn spawn(
+    builder: PolicyBuilder,
+    supervisor: RelaySupervisor,
+    is_leader: impl Fn() -> bool + Send + Sync + 'static,
+    tick: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut generation = 0u64;
+        let mut interval = tokio::time::interval(tick);
+        loop {
+            interval.tick().await;
+            if !is_leader() {
+                continue;
+            }
+            generation += 1;
+            let policy = match builder.build(generation).await {
+                Ok(p) => p,
+                Err(e) => {
+                    // Nothing pushed: the relay keeps the last policy until its lease runs out.
+                    tracing::error!(%e, "db relay: cannot build the policy (tenancies unreadable?)");
+                    continue;
+                }
+            };
+            if policy.servers.is_empty() && policy.guests.is_empty() {
+                continue; // nothing to relay on this node
+            }
+            match supervisor.push(&policy).await {
+                Ok(answer) => {
+                    if let Some(e) = &answer.error {
+                        tracing::warn!(%e, "db relay: policy applied with errors");
+                    }
+                    for ev in &answer.audit {
+                        tracing::info!(
+                            target: "boatramp::db_relay::audit",
+                            event = %ev.event,
+                            reason = ev.reason.as_deref().unwrap_or(""),
+                            source = %ev.source,
+                            project = ev.project.as_deref().unwrap_or(""),
+                            workload = ev.workload.as_deref().unwrap_or(""),
+                            server = ev.server.as_deref().unwrap_or(""),
+                            "db relay"
+                        );
+                    }
+                    if answer.audit_dropped > 0 {
+                        tracing::warn!(
+                            dropped = answer.audit_dropped,
+                            "db relay: audit events dropped"
+                        );
+                    }
+                    boatramp_core::compute::db_relay_metrics::record(
+                        answer
+                            .stats
+                            .iter()
+                            .map(|s| boatramp_core::compute::db_relay_metrics::Row {
+                                project: s.project.clone(),
+                                server: s.server.clone(),
+                                accepted: s.accepted,
+                                refused: s.refused.clone(),
+                                revoked: s.revoked,
+                                bytes_up: s.bytes_up,
+                                bytes_down: s.bytes_down,
+                                active: s.active,
+                                uninspected: s.uninspected,
+                            })
+                            .collect(),
+                    );
+                }
+                Err(e) => tracing::error!(%e, "db relay: push failed"),
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boatramp_core::kv::MemoryKv;
+
+    #[test]
+    fn a_port_range_is_first_dash_last() {
+        assert_eq!(parse_port_range("15432-15531"), Some(15432..=15531));
+        assert_eq!(parse_port_range(" 2000 - 2000 "), Some(2000..=2000));
+        assert_eq!(parse_port_range("3000-2000"), None);
+        assert_eq!(parse_port_range("0-10"), None);
+        assert_eq!(parse_port_range("x"), None);
+    }
+
+    #[tokio::test]
+    async fn each_server_keeps_one_distinct_port() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let range = 20000..=20002;
+        let a = relay_port(&kv, "pg", &range).await.unwrap();
+        let b = relay_port(&kv, "mysql", &range).await.unwrap();
+        assert_ne!(a, b);
+        assert_eq!(relay_port(&kv, "pg", &range).await.unwrap(), a, "stable");
+        let _ = relay_port(&kv, "third", &range).await.unwrap();
+        assert!(
+            relay_port(&kv, "fourth", &range).await.is_err(),
+            "range exhausted"
+        );
+    }
+}

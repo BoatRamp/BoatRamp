@@ -400,6 +400,8 @@ mcp = ["dep:boatramp-mcp", "boatramp-server/mcp"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
+# The host-side database relay process (`boatramp __db-relay`).
+boatramp-db-relay.workspace = true
 # Optional non-default global allocator (behind the `jemalloc` feature):
 # tikv-jemallocator is the maintained jemalloc binding. Installs a
 # `#[global_allocator]` in main.rs; not compiled unless the feature is set.

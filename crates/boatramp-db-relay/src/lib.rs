@@ -21,6 +21,10 @@ pub mod proto;
 pub mod relay;
 
 pub use policy::{Engine, Guest, Listener, Policy, Server, Tenant};
+
+/// The hidden `boatramp` subcommand that runs the relay process
+/// (`boatramp __db-relay --control <socket>`).
+pub const SUBCOMMAND: &str = "__db-relay";
 pub use relay::{AuditEvent, Relay, TenantStats};
 
 /// The relay process: serve `control` (a Unix socket path) until drained and idle.
