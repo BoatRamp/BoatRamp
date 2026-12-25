@@ -636,6 +636,38 @@ async fn native_projects_are_isolated_and_one_shots_reach_only_their_target() {
             ));
         }
         eprintln!("== a wiped ruleset is back within one tick ==");
+        // 3c. A host-published port (DNAT on the host to A's second replica): A's own guest
+        //     reaches it through the host (a same-project DNAT hairpin), B's guest does not.
+        let dnat = format!(
+            "table ip boatramp_gate_dnat {{\n  chain pre {{\n    type nat hook prerouting priority -100; policy accept;\n    ip daddr {GATEWAY} tcp dport 18100 dnat to {ip_a1}:{WEB_PORT}\n  }}\n}}\n"
+        );
+        let installed = {
+            use std::io::Write;
+            std::process::Command::new("nft")
+                .args(["-f", "-"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .ok()
+                .and_then(|mut c| {
+                    c.stdin.take()?.write_all(dnat.as_bytes()).ok()?;
+                    c.wait().ok()
+                })
+                .is_some_and(|st| st.success())
+        };
+        if !installed {
+            return Err("could not install the gate's DNAT rule".into());
+        }
+        let published = must_reach("A -> a host-published port forwarding to A (same project)", || {
+            tcp(&a0, &GATEWAY.to_string(), 18100)
+        })
+        .await;
+        let cross = must_block("B -> a host-published port forwarding to A (another project)", || {
+            tcp(&b0, &GATEWAY.to_string(), 18100)
+        });
+        host(&["nft", "delete", "table", "ip", "boatramp_gate_dnat"]);
+        published?;
+        cross?;
+
         // 4. The shared server is a `default` guest: no other project reaches it — not even A
         //    once a workload of A is provisioned as its tenant — and it opens nothing to them.
         register(&deploy, PROJECT_A, CLIENT, 1, true).await;

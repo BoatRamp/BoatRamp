@@ -110,6 +110,9 @@ pub struct IsolationModel {
     /// The ports of live operator one-shots → the one database (`address`, TCP port) each may
     /// reach. `None`: the target is not a guest on this bridge, so no guest is reachable.
     pub ephemeral: BTreeMap<String, Option<(Ipv4Addr, u16)>>,
+    /// Host-side port name → the guest's address (the per-project address sets of the host
+    /// table's DNAT-hairpin rule).
+    pub addresses: BTreeMap<String, Ipv4Addr>,
     /// The host-services guard, when the node declared it.
     pub host: Option<HostServices>,
     /// Bridge connection tracking is unavailable: the one-shots' reply rules cannot be expressed,
@@ -214,8 +217,30 @@ pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> Strin
             let list: Vec<String> = host.tcp_ports.iter().map(u16::to_string).collect();
             format!("        tcp dport {{ {} }} accept\n", list.join(", "))
         };
+        // Per-project guest addresses: a DNAT hairpin (a guest reaching a host-published port that
+        // forwards to another guest) is allowed when both ends are in the same project.
+        let mut addr_sets = String::new();
+        let mut hairpins = String::new();
+        for (i, ports) in projects.values().enumerate() {
+            let addrs: BTreeSet<String> = ports
+                .iter()
+                .filter_map(|p| model.addresses.get(p))
+                .map(Ipv4Addr::to_string)
+                .collect();
+            if addrs.is_empty() {
+                continue;
+            }
+            addr_sets.push_str(&format!(
+                "    set a{i} {{ type ipv4_addr; elements = {{ {} }}; }}\n",
+                addrs.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+            hairpins.push_str(&format!(
+                "        iifname {br} oifname {br} ct status dnat ip saddr @a{i} ip daddr @a{i} accept\n"
+            ));
+        }
         out.push_str(&format!(
             "table inet {HOST_TABLE} {{\n\
+             {addr_sets}\
              \x20   chain iso_host_input {{\n\
              \x20       type filter hook input priority 0; policy accept;\n\
              \x20       iifname {br} ip saddr {subnet} jump iso_guest_host\n\
@@ -236,6 +261,7 @@ pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> Strin
              \x20   }}\n\
              \x20   chain iso_host_forward {{\n\
              \x20       type filter hook forward priority 0; policy accept;\n\
+             {hairpins}\
              \x20       iifname {br} oifname {br} ct status dnat counter drop\n\
              \x20       iifname {br} oifname {br} accept\n\
              \x20       oifname {br} ct state established,related accept\n\
@@ -293,6 +319,8 @@ impl FabricState {
             }
             m.conflicted
                 .extend(slice.members.conflicted.iter().cloned());
+            m.addresses
+                .extend(slice.members.addresses.iter().map(|(p, a)| (p.clone(), *a)));
             m.ephemeral
                 .extend(slice.ephemeral.iter().map(|(k, (t, _))| (k.clone(), *t)));
         }
@@ -311,6 +339,7 @@ impl FabricState {
 pub struct OwnerMembership {
     members: BTreeMap<String, String>,
     conflicted: BTreeSet<String>,
+    addresses: BTreeMap<String, Ipv4Addr>,
 }
 
 impl OwnerMembership {
@@ -325,6 +354,15 @@ impl OwnerMembership {
                 self.members.insert(port, project);
             }
         }
+    }
+
+    /// Record that `port` is a guest of `project` reachable at `addr` (its address joins the
+    /// project's address set: a DNAT hairpin through the host is allowed within a project).
+    pub fn insert_member_at(&mut self, port: String, project: String, addr: Option<Ipv4Addr>) {
+        if let Some(addr) = addr {
+            self.addresses.insert(port.clone(), addr);
+        }
+        self.insert_member(port, project);
     }
 }
 
@@ -699,6 +737,12 @@ mod tests {
                 ("vth-x".to_string(), "acme".to_string()),
             ]),
             conflicted: BTreeSet::from(["vth-x".to_string()]),
+            addresses: BTreeMap::from([
+                ("vth-a1".to_string(), Ipv4Addr::new(10, 0, 0, 2)),
+                ("tap-a2".to_string(), Ipv4Addr::new(10, 0, 0, 3)),
+                ("vth-b1".to_string(), Ipv4Addr::new(10, 0, 0, 4)),
+                ("vth-x".to_string(), Ipv4Addr::new(10, 0, 0, 99)),
+            ]),
             ephemeral: BTreeMap::from([
                 (
                     "vth-eph1".to_string(),
@@ -777,6 +821,19 @@ mod tests {
         assert!(s.contains(
             "iifname \"br-boatramp\" oifname \"br-boatramp\" ct status dnat counter drop"
         ));
+        // A DNAT hairpin within one project is allowed (its address set), across projects not.
+        assert!(s.contains("set a0 { type ipv4_addr; elements = { 10.0.0.2, 10.0.0.3 }; }"));
+        assert!(s.contains("set a1 { type ipv4_addr; elements = { 10.0.0.4 }; }"));
+        assert!(s.contains(
+            "iifname \"br-boatramp\" oifname \"br-boatramp\" ct status dnat ip saddr @a0 ip daddr @a0 accept"
+        ));
+        assert!(!s.contains("ip saddr @a0 ip daddr @a1"));
+        assert!(
+            !s.contains("10.0.0.99"),
+            "a conflicted port's address is in no set"
+        );
+        let same = s.find("ip saddr @a0 ip daddr @a0 accept").unwrap();
+        assert!(same < s.find("ct status dnat counter drop").unwrap());
         // Bridged frames reach this hook under br_netfilter: they pass (the bridge table filters
         // them), before the catch-all drop of host-routed traffic.
         let bridged = s

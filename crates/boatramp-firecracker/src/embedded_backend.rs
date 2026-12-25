@@ -1039,7 +1039,11 @@ impl ComputeBackend for EmbeddedVmmBackend {
             };
             let port =
                 TapNetwork::for_vm(&vm_id(project, workload, *replica), &self.bridge).tap_name;
-            membership.insert_member(port, project.to_string());
+            let addr = view
+                .addresses
+                .get(&(project.to_string(), workload.clone(), *replica))
+                .copied();
+            membership.insert_member_at(port, project.to_string(), addr);
         }
         self.isolation
             .sync(ISOLATION_OWNER, membership)
