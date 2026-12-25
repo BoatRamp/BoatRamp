@@ -1025,9 +1025,9 @@ managed **Postgres** DSN it gets — the runtime DSN, the migration DSN, `{{sql.
 `{{sql.migration_dsn}}`. A client that enforces it then refuses a server that does not prove it
 knows the password, so a server impersonating the database never collects it. It is off by
 default because several common drivers reject the parameter. The managed servers themselves
-already accept only SCRAM on network connections; this is a client-side check. Protection
-against impersonation for every client, whatever its driver, comes from the network side (the
-node-side relay planned for the next release).
+already accept only SCRAM on network connections; this is a client-side check. For a
+`tenant: shared` database, protection for every client, whatever its driver, comes from the
+network side: containers reach it only through the [database relay](#the-database-relay-shared-managed-databases).
 
 ```ron
 bindings: [ ( kind: sql, name: "app", require_auth: true ) ]
@@ -1162,12 +1162,81 @@ tier 3) — a tenant can never disable redaction of its own, or any other tenant
   workload can never compose another tenant's DSN — it is the same per-tenant database
   + credential a handler for that project's `sql.open("app")` would get.
 - A **`tenant: shared`** managed DB runs one server under the reserved `default` project,
-  holding one database per tenant project. From **compute containers**, it is reachable only
-  in the `default` project in this release: a container in another project gets a DSN it
-  cannot reach (both backends keep projects' networks apart). Handlers in any project reach
-  their own tenant database as before. Reaching it from containers in other projects is
-  planned through a node-side relay in a later release; until then use the default
-  `tenant: single` for a compute-bound managed DB outside `default`.
+  holding one database per tenant project. Compute containers in **any** project reach their
+  own tenant database through the [database relay](#the-database-relay-shared-managed-databases)
+  on the node (on by default); the DSN names `<server>.shared.<internal domain>` and the relay
+  port. With the relay off (`compute.db_relay = false`) only containers in the `default`
+  project reach it.
+
+### The database relay (shared managed databases)
+
+A shared managed database server holds every tenant project's database, so no tenant's
+container is put on its network. The server runs on its own network, and a container reaches
+it only through the **database relay**: a small host-side process (`boatramp __db-relay`) that
+listens on the compute bridges and forwards each connection that passes its checks.
+
+**What a container sees.** Its DSN (`{{sql.dsn}}`, the binding's `url_env`) names
+`<server>.shared.<internal dns domain>` (for example `pg.shared.boatramp.internal`) and the
+server's relay port. The node's DNS answers that name with the container's own bridge gateway
+(docker: an `ExtraHosts` entry, plus an unroutable IPv6 entry so a client never tries an
+upstream resolver; native: the node's internal DNS), so the name never leaves the host. Each
+shared server keeps one port from `compute.db_relay_ports` (default `15432-15531`) for good.
+
+**What the relay checks, per connection:**
+
+- **Who is calling.** The source address identifies the container: on docker, a container
+  boatramp launched (by its labels) on the bridge the connection arrived on (the listener is
+  bound to that bridge, with strict reverse-path filtering where the kernel allows it); on the
+  native backend, the address the node allocated to that replica (the anti-spoof rules make the
+  address trustworthy). An unknown source is refused.
+- **Whether its project is a tenant** of that server. A project with no tenancy is refused.
+- **Whether it logs in as itself.** Postgres: the startup packet's `user` (when the policy names
+  users) and `database` must be the project's own; MySQL: the login `user`. Another tenant's
+  database or user is refused, before any byte reaches the server.
+- **Whether the isolation it relies on is in force** (native: the per-project tables; if they
+  have been flushed, nothing new is admitted until a tick re-applies them) and whether its
+  policy is fresh (the node pushes it every 2 seconds with a 20-second lease; a relay whose
+  lease ran out refuses everything).
+- **A per-project session cap** (`compute.db_relay_max_sessions_per_tenant`, default 256).
+
+Removing a project's tenancy resets its open sessions within one tick. Every refusal is
+counted (`boatramp_db_relay_refused_total{project,server,reason}`) and written to the audit log
+(tracing target `boatramp::db_relay::audit`); accepted sessions, open sessions, bytes and
+revocations have their own counters.
+
+**TLS.** Postgres clients first ask whether the server speaks TLS (`SSLRequest`). The relay
+always answers "no" itself, so it can read the startup packet: managed servers serve plaintext on
+their private network anyway, so a client with `sslmode=prefer` (the default) continues in
+plaintext, and one with `sslmode=require` fails, exactly as it would against the server
+directly. A MySQL client that starts TLS hides its login from the relay: the session is still
+checked for source and tenancy but not for the user, and is counted in
+`boatramp_db_relay_uninspected_total`.
+
+**Fail-closed cases.** If the relay is not running, containers cannot reach the shared server
+(there is no other path). A remote docker daemon, rootless docker or Docker Desktop has bridges
+the node cannot see, so the node runs no relay for it and its containers get no reach.
+
+**Restarts.** The relay is a separate process, so restarting the node keeps every open session:
+the restarted node adopts the running relay. A new boatramp version starts a new relay, which
+takes over the listening ports (`SO_REUSEPORT`) while the old one finishes its open sessions and
+exits. A host firewall flush does not break the path either: the server publishes no port, and
+the relay reaches it directly on its network.
+
+**Running the relay.** Without further setup the node starts the relay as a detached child (its
+own process group, so stopping the node's process group leaves it running) and finds it again
+after a restart. Under an init system you can run it as its own service instead and point the
+node at its control socket with `compute.db_relay_socket`: the node then only pushes the policy
+and never starts or replaces it. The NixOS module does this for you: `services.boatramp.dbRelay`
+(on by default) runs the `boatramp-db-relay` unit (`boatramp __db-relay --control
+/run/boatramp-db-relay/control.sock`, not restarted on a configuration switch, so sessions
+survive it), sets `compute.db_relay_socket`, and opens `dbRelayPorts` on the compute bridges.
+Elsewhere, run the same command under your init (systemd, runit, s6, …) as root (it binds to
+the compute bridges), and allow the relay port range from the compute bridges in your host
+firewall.
+
+**Upgrading.** A shared server started by an earlier release stays where it is (on the default
+project's network) and is not restarted for the upgrade; the node logs a warning, and the relay
+reaches it there too. It moves to its own network at its next restart.
 
 ### Dynamic per-replica credential
 

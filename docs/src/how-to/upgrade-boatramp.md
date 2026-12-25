@@ -107,6 +107,27 @@ crossing.
   form. The same applies to the `BOATRAMP_ON_DEMAND_TLS_CHALLENGE` environment
   variable.
 
+## Upgrading 0.79.x → 0.80.x
+
+### Shared managed databases go through the database relay
+
+Compute containers in every project now reach a `tenant: shared` managed database through the
+node's [database relay](./compute.md#the-database-relay-shared-managed-databases) (on by
+default, `compute.db_relay`). What to check:
+
+- **Firewall.** Allow the relay port range (`compute.db_relay_ports`, default `15432-15531`)
+  from the compute bridges to the host. The NixOS module opens it.
+- **Running the relay.** By default the node runs it as a detached child process. To run it under
+  your init system instead, see the compute guide; the NixOS module does this
+  (`boatramp-db-relay` unit).
+- **Existing containers.** A shared server started by 0.79 is not restarted for the upgrade, and
+  consumers already running keep the DSN they were launched with. Restart a shared database's
+  consumers (`boatramp compute restart <workload> <replica>`, one replica at a time) to move them to the relay DSN before the server itself
+  restarts: at its next restart the server moves to its own network, which an old-DSN consumer
+  cannot reach.
+- **Postgres `sslmode=require`.** A client that insists on TLS fails through the relay (as it does
+  against the plaintext managed server directly); use the default `prefer`, or `disable`.
+
 ## Upgrading 0.78.x → 0.79.x
 
 ### Compute bindings: shim-bound replicas are relaunched once after the upgrade restart
@@ -156,8 +177,8 @@ flush Docker's rules). `single-tenant` only warns. Watch
 A `tenant: shared` managed database stays reachable from compute containers only in the
 `default` project; handlers in any project reach their own tenant database as before. A
 container in another project gets a DSN it cannot reach, on both backends. Use
-`tenant: single` for a compute-bound managed database outside `default`; cross-project reach is
-planned through a node-side relay in a later release.
+`tenant: single` for a compute-bound managed database outside `default`. (From 0.80 containers
+in every project reach it through the node's database relay.)
 
 ### Native compute: projects are isolated from each other
 
