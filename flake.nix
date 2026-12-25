@@ -3761,7 +3761,15 @@
             test-boatramp-docker = vmtest.mkBoatrampVmTest {
               name = "boatramp-test-docker";
               kind = "gate";
-              memoryMB = 4096;
+              # Tolerance for a starved, nested pool (the export-import-live set): a pool run of the
+              # managed-DB drop/re-provision step ended in a silent guest reset ~10 min in under
+              # CPU PSI ~89%. Two vCPUs so dockerd, the DB container and the test binary don't
+              # serialize behind the host's steal, the matching RAM, and 2 h overall + generous
+              # per-step guards so steal stretches the run but never fails it (hang guards, not a
+              # pass/fail bar).
+              globalTimeout = 7200;
+              cores = 2;
+              memoryMB = 6144;
               services = {
                 services.boatramp.enable = false;
                 # Docker + a SYSTEMD-managed containerd (event-driven readiness, no dockerd
@@ -3811,7 +3819,7 @@
                 machine.wait_for_unit("seed-registry.service")
 
                 # 1) Pre-pull the alpine test-double image (mirrors the hosted job's own step).
-                machine.succeed("docker pull alpine:3.20")
+                machine.succeed("docker pull alpine:3.20", timeout=1800)
 
                 # 2) Per-project-net DNS + cross-project isolation + recreate/resolution +
                 # ephemeral default-bridge + long managed-DB SD + alias-upgrade heal + stale-
@@ -3819,7 +3827,7 @@
                 # (exactly as the hosted job runs it: a plain "test result: ok" + every marker).
                 out = machine.succeed(
                     "BOATRAMP_TEST_DOCKER=1 docker_live --ignored --nocapture 2>&1",
-                    timeout=600,
+                    timeout=2400,
                 )
                 print(out)
                 assert re.search(r"test result: ok", out), (
@@ -3838,7 +3846,8 @@
                 # 3) Guest-log forwarding to the shared sink (isolated by test name — it owns the
                 # process-global tracing subscriber the assertion captures).
                 out = machine.succeed(
-                    "BOATRAMP_TEST_DOCKER=1 docker_live docker_log_forwarding --ignored --nocapture 2>&1"
+                    "BOATRAMP_TEST_DOCKER=1 docker_live docker_log_forwarding --ignored --nocapture 2>&1",
+                    timeout=1200,
                 )
                 print(out)
                 assert re.search(r"test result: ok", out), (
@@ -3850,7 +3859,8 @@
 
                 # 4) Guest-log secret redaction (same isolation reasoning).
                 out = machine.succeed(
-                    "BOATRAMP_TEST_DOCKER=1 docker_live docker_log_redaction --ignored --nocapture 2>&1"
+                    "BOATRAMP_TEST_DOCKER=1 docker_live docker_log_redaction --ignored --nocapture 2>&1",
+                    timeout=1200,
                 )
                 print(out)
                 assert re.search(r"test result: ok", out), (
@@ -3861,15 +3871,15 @@
                 )
 
                 # 5) Pre-pull the managed-Postgres (pgvector) image.
-                machine.succeed("docker pull pgvector/pgvector:pg16")
+                machine.succeed("docker pull pgvector/pgvector:pg16", timeout=1800)
 
                 # 6) Managed-DB drop/re-provision volume reclaim on the docker backend (the FLAT
                 # named-volume layout, Finding 1 sibling) — --test-threads=1 so the one launch
-                # does not contend; generous timeout (ci.yml wraps this in `timeout -k 30 600`).
+                # does not contend; a generous hang guard (steal on a loaded pool stretches it).
                 out = machine.succeed(
                     "BOATRAMP_TEST_DOCKER=1 single_reconcile_docker_live "
                     "--ignored --test-threads=1 --nocapture 2>&1",
-                    timeout=650,
+                    timeout=2400,
                 )
                 print(out)
                 assert re.search(r"test result: ok", out), (
@@ -3889,7 +3899,7 @@
                 out = machine.succeed(
                     "BOATRAMP_TEST_DOCKER=1 compute_readiness_docker_live "
                     "--ignored --test-threads=1 --nocapture 2>&1",
-                    timeout=650,
+                    timeout=1800,
                 )
                 print(out)
                 assert re.search(r"test result: ok\. 2 passed", out), (
