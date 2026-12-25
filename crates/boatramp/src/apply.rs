@@ -337,6 +337,36 @@ impl SiteBuilder for CliSiteBuilder<'_> {
     }
 }
 
+/// For each `sites[]` entry of a manifest document, the top-level keys its `config` wrote (`None`
+/// for a site without `config`, or when the document can't be read generically).
+fn site_config_keys(
+    text: &str,
+    fmt: crate::config::ConfigFormat,
+) -> Vec<Option<std::collections::BTreeSet<String>>> {
+    let doc: Option<serde_json::Value> = match fmt {
+        crate::config::ConfigFormat::Json => serde_json::from_str(text).ok(),
+        crate::config::ConfigFormat::Ron => crate::config::ron_options()
+            .from_str::<ron::Value>(text)
+            .ok()
+            .and_then(|v| v.into_rust::<serde_json::Value>().ok()),
+    };
+    let Some(sites) = doc
+        .as_ref()
+        .and_then(|d| d.get("sites"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    sites
+        .iter()
+        .map(|site| {
+            site.get("config")
+                .and_then(serde_json::Value::as_object)
+                .map(|config| config.keys().cloned().collect())
+        })
+        .collect()
+}
+
 /// The manifest schema version this build writes and parses **as current**. A
 /// manifest that OMITS `version:` is parsed strictly against the current typed
 /// schema (see [`ApplyManifest::parse`]); declaring `version: N` with `N` **older**
@@ -457,6 +487,15 @@ impl ApplyManifest {
                 }
             },
         };
+        let mut manifest = manifest;
+        // Which top-level `config` keys each site actually wrote (only for a current-schema
+        // document — a migrated one keeps the default-means-unset reading).
+        if declared.is_none_or(|v| v == CURRENT_MANIFEST_VERSION) {
+            let keys = site_config_keys(text, fmt);
+            for (site, keys) in manifest.sites.iter_mut().zip(keys) {
+                site.config_keys = keys;
+            }
+        }
         manifest.compile_check_sites()?;
         manifest.check_tenancy_sources()?;
         manifest.check_token_claims()?;
@@ -823,6 +862,37 @@ mod tests {
     /// The tenancy schema round-trips through the RON manifest surface — proving the
     /// internally-tagged `TableScope` enum (`kind: "tenant" | "tenant_keyed" | "unscoped"`)
     /// deserializes from RON, not only JSON, so `boatramp apply` can declare it inline.
+    /// The parser records which `config` keys each site wrote, so `domains: ()` (written, empty)
+    /// differs from leaving `domains` out.
+    #[test]
+    fn the_manifest_records_which_config_keys_a_site_wrote() {
+        let m = ApplyManifest::parse(
+            r#"(
+                sites: [
+                    (name: "a", config: (domains: (), access: ())),
+                    (name: "b", config: (access: ())),
+                    (name: "c"),
+                ],
+            )"#,
+        )
+        .unwrap();
+        let keys = |i: usize| m.sites[i].config_keys.clone();
+        assert_eq!(
+            keys(0),
+            Some(
+                ["access", "domains"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            )
+        );
+        assert_eq!(
+            keys(1),
+            Some(["access"].into_iter().map(String::from).collect())
+        );
+        assert_eq!(keys(2), None);
+    }
+
     #[test]
     fn manifest_parses_a_tenancy_schema() {
         use boatramp_core::tenancy::TableScope;

@@ -248,6 +248,13 @@ pub struct ApplySite {
     /// Site-scoped mutable config (domains/access/…), PUT after the deploy activates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<SiteConfig>,
+    /// The top-level keys the manifest's `config` actually wrote (filled in by the manifest parser;
+    /// never part of the document). A field it wrote replaces the stored one — even when empty
+    /// (`domains: ()` detaches every domain, `gateway: None` removes the gateway) — and a field it
+    /// left out keeps the stored value. `None` (unknown) falls back to treating a field left at its
+    /// default as left out.
+    #[serde(skip)]
+    pub config_keys: Option<std::collections::BTreeSet<String>>,
 }
 
 /// One top-level function in the manifest.
@@ -624,7 +631,7 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
         // pre-store validations a real config PUT does (`?dry_run=true`) without storing anything, so
         // the tenant's pre-deploy gate fails non-zero here instead of taking a site down at activation.
         if let Some(site_config) = &site.config {
-            let effective = effective_site_config(cp, &site.name, site_config).await?;
+            let effective = effective_site_config(cp, site, site_config).await?;
             cp.validate_site_config(&site.name, &effective).await?;
         }
         return Ok(Some(PlanSite {
@@ -649,7 +656,7 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
              deployment stays live"
         );
         if let Some(site_config) = &site.config {
-            put_effective_site_config(cp, &site.name, site_config).await?;
+            put_effective_site_config(cp, site, site_config).await?;
             tracing::info!(site = %site.name, "applied site config (no content: no deployment published)");
         }
         apply_safelists(cp, site, manifest_dir, false).await?;
@@ -688,7 +695,7 @@ pub async fn apply_site<C: ControlPlane, B: SiteBuilder>(
     // so a handler-shipping deployment is refused (422) if its config has not landed
     // yet. Configure the site, then flip it live.
     if let Some(site_config) = &site.config {
-        put_effective_site_config(cp, &site.name, site_config).await?;
+        put_effective_site_config(cp, site, site_config).await?;
         tracing::info!(site = %site.name, "applied site config");
     }
 
@@ -900,31 +907,105 @@ pub async fn apply_compute<C: ControlPlane>(
 /// kept from the stored config — the gateway (`gateway apply` state), the gateway caps, and the
 /// domains. A manifest `config` replaces the site config wholesale on the server, so without this
 /// an apply that only sets (say) `access` silently wiped a gateway set with `boatramp gateway`.
-/// "Not mentioned" is the field's unset/default value; to clear a gateway, set it explicitly
-/// (`gateway: {}`) or use `boatramp gateway`.
+///
+/// `written` is the set of top-level keys the manifest's `config` wrote ([`ApplySite::config_keys`]):
+/// a written field replaces the stored one even when empty (`domains: ()` detaches every domain,
+/// `gateway: None` removes the gateway, `gateway_caps: ()` lifts the caps), an unwritten one keeps
+/// the stored value. With `written` unknown (`None`), a field left at its default counts as unwritten.
 #[must_use]
-pub fn preserve_unset_site_config(desired: &SiteConfig, stored: &SiteConfig) -> SiteConfig {
+pub fn preserve_unset_site_config(
+    desired: &SiteConfig,
+    stored: &SiteConfig,
+    written: Option<&std::collections::BTreeSet<String>>,
+) -> SiteConfig {
+    let unwritten = |key: &str, at_default: bool| match written {
+        Some(keys) => !keys.contains(key),
+        None => at_default,
+    };
     let mut merged = desired.clone();
-    if merged.gateway.is_none() {
+    if unwritten("gateway", merged.gateway.is_none()) {
         merged.gateway.clone_from(&stored.gateway);
     }
-    if merged.gateway_caps == boatramp_core::gateway::GatewaySiteCaps::default() {
+    if unwritten(
+        "gateway_caps",
+        merged.gateway_caps == boatramp_core::gateway::GatewaySiteCaps::default(),
+    ) {
         merged.gateway_caps.clone_from(&stored.gateway_caps);
     }
-    if merged.domains == boatramp_core::config::DomainConfig::default() {
+    if unwritten(
+        "domains",
+        merged.domains == boatramp_core::config::DomainConfig::default(),
+    ) {
         merged.domains.clone_from(&stored.domains);
     }
     merged
 }
 
+/// Warn when a site's content path points outside the manifest's directory (an absolute path, or one
+/// climbing out with `..`): it may be legitimate, but `apply` publishes whatever the path names that
+/// the CLI's account can read — so a manifest must be trusted.
+fn warn_if_outside_manifest_dir(site: &str, path: &Path, manifest_dir: &Path) -> bool {
+    use std::path::Component;
+    let climbs = path.components().any(|c| matches!(c, Component::ParentDir));
+    let outside = if path.is_absolute() {
+        match (
+            std::fs::canonicalize(path),
+            std::fs::canonicalize(if manifest_dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                manifest_dir
+            }),
+        ) {
+            (Ok(p), Ok(base)) => !p.starts_with(base),
+            _ => true,
+        }
+    } else {
+        climbs
+    };
+    if outside {
+        tracing::warn!(
+            site,
+            path = %path.display(),
+            "the site's content path is outside the manifest's directory: apply publishes whatever it \
+             names that this account can read — only apply manifests you trust"
+        );
+    }
+    outside
+}
+
+/// Say so when `apply` keeps domains the stored config has but the manifest's `config` doesn't
+/// mention — an apply can't silently detach them, but the operator should know they stay.
+fn warn_kept_domains(
+    site: &str,
+    stored: &SiteConfig,
+    written: Option<&std::collections::BTreeSet<String>>,
+) -> bool {
+    let has_domains = stored.domains.primary.is_some()
+        || !stored.domains.aliases.is_empty()
+        || !stored.domains.wildcards.is_empty();
+    let omitted = written.is_some_and(|keys| !keys.contains("domains"));
+    if has_domains && omitted {
+        tracing::warn!(
+            site,
+            "the manifest's `config` doesn't set `domains`: keeping the site's stored domains. \
+             Write `domains: ()` to detach them all"
+        );
+    }
+    has_domains && omitted
+}
+
 /// The site config to write for `site` (see [`preserve_unset_site_config`]).
 async fn effective_site_config<C: ControlPlane>(
     cp: &C,
-    site: &str,
+    site: &ApplySite,
     desired: &SiteConfig,
 ) -> ReconcileResult<SiteConfig> {
-    let (stored, _) = cp.get_site_config(site).await?;
-    Ok(preserve_unset_site_config(desired, &stored))
+    let (stored, _) = cp.get_site_config(site.name.as_str()).await?;
+    Ok(preserve_unset_site_config(
+        desired,
+        &stored,
+        site.config_keys.as_ref(),
+    ))
 }
 
 /// How many times `apply` re-reads and re-merges a site config that changed concurrently.
@@ -936,12 +1017,16 @@ pub const SITE_CONFIG_RETRIES: usize = 5;
 /// edit landing between the read and the write is never overwritten.
 async fn put_effective_site_config<C: ControlPlane>(
     cp: &C,
-    site: &str,
+    apply_site: &ApplySite,
     desired: &SiteConfig,
 ) -> ReconcileResult<()> {
-    for _ in 0..SITE_CONFIG_RETRIES {
+    let site = apply_site.name.as_str();
+    for attempt in 0..SITE_CONFIG_RETRIES {
         let (stored, etag) = cp.get_site_config(site).await?;
-        let merged = preserve_unset_site_config(desired, &stored);
+        if attempt == 0 {
+            let _ = warn_kept_domains(site, &stored, apply_site.config_keys.as_ref());
+        }
+        let merged = preserve_unset_site_config(desired, &stored, apply_site.config_keys.as_ref());
         if cp
             .put_site_config_if_match(site, &merged, etag.as_deref())
             .await?
@@ -974,6 +1059,7 @@ fn site_content_dir(site: &ApplySite, manifest_dir: &Path) -> ReconcileResult<Op
     match declared {
         Some(path) => {
             let path = Path::new(path);
+            let _ = warn_if_outside_manifest_dir(&site.name, path, manifest_dir);
             // (A manifest in the working directory keeps the path as written.)
             let here = manifest_dir.as_os_str().is_empty() || manifest_dir == Path::new(".");
             Ok(Some(if path.is_absolute() || here {
@@ -1447,6 +1533,7 @@ mod tests {
             build: None,
             routing: None,
             config: Some(site_config),
+            config_keys: None,
         }
     }
 
@@ -1583,6 +1670,7 @@ mod tests {
             build: None,
             routing: None,
             config: Some(SiteConfig::default()),
+            config_keys: None,
         };
         apply_site(&mock, &builder, &site, Path::new("."), false, false)
             .await
@@ -1650,6 +1738,7 @@ mod tests {
             build: None,
             routing: None,
             config: Some(SiteConfig::default()),
+            config_keys: None,
         };
         apply_site(&cp, &builder, &site, Path::new("."), false, false)
             .await
@@ -1679,6 +1768,7 @@ mod tests {
             build: None,
             routing: None,
             config: None, // ships no config → nothing is PUT before activate
+            config_keys: None,
         };
         let err = apply_site(&cp, &builder, &site, Path::new("."), false, false)
             .await
@@ -1871,6 +1961,7 @@ mod tests {
             build: None,
             routing: None,
             config: Some(desired.clone()),
+            config_keys: None,
         };
         apply_site(
             &mock,
@@ -1900,6 +1991,7 @@ mod tests {
                 ..Default::default()
             },
             &stored,
+            None,
         );
         assert_eq!(
             cleared.gateway,
@@ -1931,6 +2023,7 @@ mod tests {
             build: None,
             routing: None,
             config: Some(desired.clone()),
+            config_keys: None,
         };
         apply_site(
             &mock,
@@ -1957,6 +2050,83 @@ mod tests {
             stored.access.trusted_proxies,
             desired.access.trusted_proxies
         );
+    }
+
+    /// With the manifest's written keys known, a field it WROTE replaces the stored one even when
+    /// empty (`domains: ()` detaches every domain, `gateway: None` removes the gateway), and one it
+    /// left out keeps the stored value.
+    #[test]
+    fn written_fields_replace_even_when_empty() {
+        let stored = SiteConfig {
+            gateway: Some(boatramp_core::gateway::GatewayConfig {
+                routes: vec![boatramp_core::gateway::GatewayRoute {
+                    matches: "/**".into(),
+                    upstream: "app".into(),
+                }],
+                ..Default::default()
+            }),
+            domains: boatramp_core::config::DomainConfig {
+                primary: Some("www.example.com".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let keys = |k: &[&str]| -> std::collections::BTreeSet<String> {
+            k.iter().map(|s| (*s).to_string()).collect()
+        };
+        let desired = SiteConfig::default();
+        let cleared =
+            preserve_unset_site_config(&desired, &stored, Some(&keys(&["domains", "gateway"])));
+        assert_eq!(
+            cleared.domains,
+            boatramp_core::config::DomainConfig::default(),
+            "detached"
+        );
+        assert_eq!(cleared.gateway, None, "removed");
+        let kept = preserve_unset_site_config(&desired, &stored, Some(&keys(&["access"])));
+        assert_eq!(kept.domains, stored.domains);
+        assert_eq!(kept.gateway, stored.gateway);
+    }
+
+    /// `apply` warns when it keeps stored domains the manifest omits, and when a content path
+    /// points outside the manifest's directory.
+    #[test]
+    fn apply_warns_about_kept_domains_and_outside_paths() {
+        let stored = SiteConfig {
+            domains: boatramp_core::config::DomainConfig {
+                primary: Some("www.example.com".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let keys = |k: &[&str]| -> std::collections::BTreeSet<String> {
+            k.iter().map(|s| (*s).to_string()).collect()
+        };
+        assert!(warn_kept_domains("www", &stored, Some(&keys(&["access"]))));
+        assert!(
+            !warn_kept_domains("www", &stored, Some(&keys(&["domains"]))),
+            "written: no warning"
+        );
+        assert!(
+            !warn_kept_domains("www", &SiteConfig::default(), Some(&keys(&[]))),
+            "nothing kept"
+        );
+        let here = std::env::temp_dir();
+        assert!(warn_if_outside_manifest_dir(
+            "www",
+            Path::new("../elsewhere"),
+            &here
+        ));
+        assert!(!warn_if_outside_manifest_dir(
+            "www",
+            Path::new("dist"),
+            &here
+        ));
+        assert!(warn_if_outside_manifest_dir(
+            "www",
+            Path::new("/"),
+            &here.join("deploy")
+        ));
     }
 
     /// A builder that records the content directory it was asked to hash.
@@ -1995,6 +2165,7 @@ mod tests {
                 }),
                 routing: None,
                 config: None,
+                config_keys: None,
             };
             apply_site(
                 &MockCp::default(),
@@ -2022,6 +2193,7 @@ mod tests {
             build: None,
             routing: None,
             config: Some(SiteConfig::default()),
+            config_keys: None,
         };
         apply_site(&mock, &builder, &site, Path::new("/repo"), false, false)
             .await
@@ -2075,6 +2247,7 @@ mod tests {
                 build,
                 routing,
                 config: None,
+                config_keys: None,
             };
             let err = apply_site(
                 &MockCp::default(),
@@ -2101,6 +2274,7 @@ mod tests {
             build: None,
             routing: None,
             config: Some(SiteConfig::default()),
+            config_keys: None,
         }
     }
 

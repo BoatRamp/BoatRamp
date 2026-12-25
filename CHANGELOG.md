@@ -26,6 +26,9 @@ versions.
 
 - **`boatramp-core`:** `DeployError` gains `PreconditionFailed` (HTTP 412).
 
+- **`boatramp-node`:** `reconcile::ApplySite` gains `config_keys` (the `config` keys a manifest
+  wrote, filled by the parser) and `preserve_unset_site_config` takes them.
+
 - **`boatramp-node`:** `reconcile::ReconcileError` gains `SiteNeedsContent` (a site that declares
   `routing` or a `build` but no content directory).
 
@@ -374,7 +377,9 @@ versions.
   apply` (and the gateway caps, and the primary domain) vanished on the next `apply` whose
   `config` didn't repeat them. `apply` now keeps the `gateway`, `gateway_caps` and `domains` a
   manifest's `config` leaves unset; what it sets still wins, and `gateway: {}` clears a gateway
-  explicitly. `apply` now reads the site config first, so its token needs read as well as write,
+  explicitly. A field the manifest's `config` writes replaces the stored one even when empty
+  (`domains: ()` detaches every domain, `gateway: None` removes the gateway), and `apply` warns
+  when it keeps stored domains the manifest doesn't write. `apply` now reads the site config first, so its token needs read as well as write,
   and writes it back conditionally (see the `If-Match` entry).
   `boatramp-node` gains `ControlPlane::get_site_config` and `reconcile::preserve_unset_site_config`.
 
@@ -385,7 +390,8 @@ versions.
   there too, and there is no implicit `.`: a site with neither `path` nor `build.output`
   publishes no deployment and `apply` only applies its `config` (a gateway-only site needs
   nothing else). A site that declares `routing`, or a `build` without `output`, but no `path` is
-  refused with an error naming the site. Sites that set `path` behave as before when `apply`
+  refused with an error naming the site. `apply` warns when a content path resolves outside the
+  manifest's directory (only apply manifests you trust). Sites that set `path` behave as before when `apply`
   runs from the manifest's directory. `boatramp-node` gains `ReconcileError::SiteNeedsContent`.
 
 - **A gateway-only site serves without a deployment.** A site whose gateway routes were set with

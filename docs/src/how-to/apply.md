@@ -65,9 +65,13 @@ left untouched. There is deliberately no `--prune`.
 Each `sites[]` entry is a slug plus:
 
 - `path` — the content directory to publish, relative to the manifest file's directory (or
-  absolute). Defaults to the site build's `output` (same resolution). There is no implicit
+  absolute). Only apply manifests you trust: a content path may point anywhere your account
+  can read, and `apply` publishes it. `apply` warns when a path resolves outside the
+  manifest's directory. Defaults to the site build's `output` (same resolution). There is no implicit
   `.`: a site with neither publishes **no deployment** — `apply` only applies its `config`.
   That's what a gateway-only site wants (it serves through its gateway without a deployment).
+  Such a site keeps serving with no deployment at all, so to take it down, delete the site or
+  clear its gateway.
   A site that declares `routing`, or a `build` without `output`, but no `path` is refused,
   since both ship with a deployment.
 - `build` — an optional per-site build command run before publishing, in the manifest file's
@@ -77,11 +81,15 @@ Each `sites[]` entry is a slug plus:
   crons …), folded into the deployment so it is atomic with the content and rolls
   back with it. Same schema as `project.cfg`'s `routing`.
 - `config` — the mutable [`SiteConfig`](../reference/siteconfig.md) (domains, access,
-  handlers enablement …), PUT after the deployment activates. Parts it doesn't mention are
-  kept as stored: the `gateway` (for example one set with `boatramp gateway apply`), the
-  `gateway_caps` and the `domains`. Everything it does set replaces what's stored. To clear
-  a gateway from `apply`, set it explicitly (`gateway: {}`), or use `boatramp gateway`.
-  The merge is per field: a `config` that sets anything under `domains` (even only
+  handlers enablement …), PUT after the deployment activates. The `gateway`, `gateway_caps`
+  and `domains` it doesn't write are kept as stored (for example a gateway set with
+  `boatramp gateway apply`); `apply` warns when it keeps stored domains this way. A field it
+  does write replaces what's stored, even when empty:
+  - `domains: ()` detaches every domain;
+  - `gateway: None` removes the gateway (`"gateway": null` in JSON);
+  - `gateway_caps: ()` lifts the caps.
+
+  The merge is per field: a `config` that writes anything under `domains` (even only
   `canonical_redirect`) replaces the whole `domains` block, so repeat `primary` there.
   `apply` reads the stored config first, so its token needs read as well as write on the
   site. The write is conditional on what it read (`If-Match`): a `boatramp gateway` change
