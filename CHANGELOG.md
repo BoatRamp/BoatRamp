@@ -620,8 +620,9 @@ versions.
 
 - **A transient registry error no longer fails a docker image pull.** A registry 5xx relayed by
   the daemon (for example a `502 Bad Gateway` on the manifest `HEAD`), a gateway timeout or a reset
-  connection is retried up to four times with backoff, and an attempt whose stream stalls is
-  abandoned after 10 minutes (and retried); not-found, unauthorized and denied are final at once.
+  connection is retried up to four times with backoff, and an attempt whose progress stream goes
+  quiet for 2 minutes is abandoned and retried (a slow but progressing pull is left alone, up to
+  an hour per attempt); not-found, unauthorized and denied are final at once.
 
 - **Smaller isolation fixes:** a veth named by the pre-0.79 digest is reused only while the very
   container that owns it is live; a very recent instance-id claim whose workload is not written yet

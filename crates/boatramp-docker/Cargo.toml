@@ -40,6 +40,8 @@ tokio = { workspace = true, features = [
   "rt-multi-thread",
   "time",
   "fs",
+  # `start_paused` for the pull stall-timer test.
+  "test-util",
 ] }
 boatramp-types.workspace = true
 serde_json.workspace = true

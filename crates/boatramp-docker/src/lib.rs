@@ -859,15 +859,48 @@ fn classify_project_network(net: &Network, expected: &str) -> ProjectNetworkBrid
 /// How many times an image pull is attempted when the registry answers with a transient error.
 const PULL_ATTEMPTS: u32 = 4;
 
-/// The longest one image-pull attempt may take before it is abandoned (and retried).
-const PULL_ATTEMPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a pull attempt may go without any progress event from the daemon before it counts as
+/// stalled (abandoned, and retried as transient). The daemon reports download and extraction
+/// progress continuously, so a quiet stream this long is a stuck registry connection.
+const PULL_STALL: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The error of a pull attempt abandoned at [`PULL_ATTEMPT_DEADLINE`] (retried as transient).
-fn stalled_pull_error() -> String {
-    format!(
-        "pull stalled: no completion within {}s (timed out)",
-        PULL_ATTEMPT_DEADLINE.as_secs()
-    )
+/// The longest one pull attempt may take in all, however steadily it progresses (a backstop).
+const PULL_ATTEMPT_CAP: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Drain one pull attempt's progress stream: `None` when it completed, `Some(error)` when the
+/// daemon reported an error, the stream went [`PULL_STALL`] without an event, or the attempt ran
+/// past [`PULL_ATTEMPT_CAP`].
+async fn drain_pull<S, T, E>(
+    stream: S,
+    stall: std::time::Duration,
+    cap: std::time::Duration,
+) -> Option<String>
+where
+    S: futures::Stream<Item = Result<T, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    let mut stream = stream;
+    let drain = async {
+        loop {
+            match tokio::time::timeout(stall, stream.next()).await {
+                Ok(None) => return None,
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(e))) => return Some(e.to_string()),
+                Err(_) => {
+                    return Some(format!(
+                        "pull stalled: no progress for {}s (timed out)",
+                        stall.as_secs()
+                    ));
+                }
+            }
+        }
+    };
+    tokio::time::timeout(cap, drain).await.unwrap_or_else(|_| {
+        Some(format!(
+            "pull did not finish within {}s (timed out)",
+            cap.as_secs()
+        ))
+    })
 }
 
 /// Whether a daemon pull error is a registry blip worth retrying: a 5xx (or a gateway/timeout
@@ -2848,18 +2881,9 @@ impl DockerBackend {
             let mut pull =
                 self.docker
                     .create_image(Some(options.clone()), None, credentials.clone());
-            // Each attempt has an overall deadline: a registry stream that stalls mid-pull fails the
-            // attempt (and is retried) instead of hanging the deploy.
-            let drained = tokio::time::timeout(PULL_ATTEMPT_DEADLINE, async {
-                while let Some(step) = pull.next().await {
-                    if let Err(e) = step {
-                        return Some(e.to_string());
-                    }
-                }
-                None
-            })
-            .await;
-            let failed = drained.unwrap_or_else(|_| Some(stalled_pull_error()));
+            // A registry stream that stops making progress fails the attempt (and is retried)
+            // instead of hanging the deploy; a slow but progressing pull is left to finish.
+            let failed = drain_pull(&mut pull, PULL_STALL, PULL_ATTEMPT_CAP).await;
             let Some(e) = failed else { break };
             attempt += 1;
             if attempt >= PULL_ATTEMPTS || !is_transient_pull_error(&e) {
@@ -3260,6 +3284,49 @@ mod tests {
     /// (`Status: "restarting"`, kept alive in place by its restart policy) must report
     /// `Unhealthy`, NOT the masked `Healthy` the old `Running`-bool-only check produced —
     /// so `compute status` surfaces a crash loop instead of a dead workload reading "up".
+    /// A pull that keeps reporting progress is never abandoned, however long it takes in all
+    /// (below the cap); one that goes quiet for the stall window is; an error is passed on.
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_is_abandoned_only_when_its_progress_stalls() {
+        use std::time::Duration;
+        let stall = Duration::from_secs(120);
+        let cap = Duration::from_secs(3600);
+        // 30 events, 100 s apart: 50 minutes in all, never quiet for 120 s.
+        let slow = futures::stream::unfold(0u32, |n| async move {
+            if n == 30 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(100)).await;
+            Some((Ok::<u32, String>(n), n + 1))
+        });
+        assert_eq!(drain_pull(Box::pin(slow), stall, cap).await, None);
+        // Three events, then silence.
+        let stuck = futures::stream::iter(vec![Ok::<u32, String>(1), Ok(2), Ok(3)])
+            .chain(futures::stream::pending());
+        let e = drain_pull(Box::pin(stuck), stall, cap)
+            .await
+            .expect("stalled");
+        assert!(e.contains("stalled") && is_transient_pull_error(&e), "{e}");
+        // Steady progress past the cap is cut by the cap.
+        let endless = futures::stream::unfold(0u32, |n| async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Some((Ok::<u32, String>(n), n + 1))
+        });
+        let e = drain_pull(Box::pin(endless), stall, cap)
+            .await
+            .expect("capped");
+        assert!(
+            e.contains("did not finish") && is_transient_pull_error(&e),
+            "{e}"
+        );
+        let failing =
+            futures::stream::iter(vec![Ok::<u32, String>(1), Err("manifest unknown".into())]);
+        assert_eq!(
+            drain_pull(Box::pin(failing), stall, cap).await.as_deref(),
+            Some("manifest unknown")
+        );
+    }
+
     #[test]
     fn health_maps_restarting_and_exited_to_unhealthy() {
         use ContainerStateStatusEnum::*;
@@ -4051,7 +4118,12 @@ mod tests {
         ));
         assert!(is_transient_pull_error("net/http: TLS handshake timeout"));
         // A stalled attempt (the per-attempt deadline) is retried.
-        assert!(is_transient_pull_error(&stalled_pull_error()));
+        assert!(is_transient_pull_error(
+            "pull stalled: no progress for 120s (timed out)"
+        ));
+        assert!(is_transient_pull_error(
+            "pull did not finish within 3600s (timed out)"
+        ));
         assert!(!is_transient_pull_error(
             "Docker responded with status code 404: pull access denied for nope, repository does \
              not exist"
