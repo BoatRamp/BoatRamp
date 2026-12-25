@@ -635,6 +635,74 @@ async fn base_path_mount_cannot_shadow_an_operator_gateway_route() {
     );
 }
 
+/// A site with an operator (site-config) gateway and NO active deployment serves through its
+/// gateway — `/` included — as an empty deployment; a site with neither is still a 404.
+#[tokio::test]
+async fn a_gateway_only_site_serves_without_a_deployment() {
+    let port = spawn_mock_upstream().await;
+    let deploy = DeployStore::new(Arc::new(MemStorage::default()), Arc::new(MemoryKv::new()));
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "gwonly",
+            &SiteConfig {
+                domains: DomainConfig {
+                    primary: Some("gwonly.local".into()),
+                    ..Default::default()
+                },
+                gateway: Some(GatewayConfig {
+                    upstreams: BTreeMap::from([(
+                        "app".to_string(),
+                        Upstream {
+                            target: format!("http://127.0.0.1:{port}"),
+                            ..Default::default()
+                        },
+                    )]),
+                    routes: vec![GatewayRoute {
+                        matches: "/**".into(),
+                        upstream: "app".into(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "bare",
+            &SiteConfig {
+                domains: DomainConfig {
+                    primary: Some("bare.local".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for path in ["/", "/api/x"] {
+        let mut req = get(path);
+        req.headers_mut()
+            .insert(header::HOST, "gwonly.local".parse().unwrap());
+        let (status, headers, body) = send_gw(&deploy, req).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(headers["x-upstream"], "mock", "{path}");
+        assert_eq!(String::from_utf8_lossy(&body), format!("UP:{path}"));
+    }
+    let mut req = get("/");
+    req.headers_mut()
+        .insert(header::HOST, "bare.local".parse().unwrap());
+    let (status, _, _) = send_gw(&deploy, req).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "no deployment, no gateway: 404"
+    );
+}
+
 #[tokio::test]
 async fn conditional_304() {
     let deploy = seed().await;

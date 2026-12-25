@@ -26,6 +26,11 @@ Requests to `/api/*` now forward to the backend. List what's declared:
 boatramp gateway ls --site my-site
 ```
 
+A site doesn't need a deployment to use the gateway. A site with gateway routes
+and nothing deployed serves through the gateway as if it had an empty
+deployment: `/**` routed to an upstream forwards every path, `/` included. A
+site with neither a deployment nor gateway routes answers `404`.
+
 ## Load-balance across a pool
 
 Give several `--backend` URLs and a policy. `round-robin` (default) or `random`:

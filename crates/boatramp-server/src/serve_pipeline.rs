@@ -641,7 +641,14 @@ async fn serve_request(
     }
 
     let manifest = match deploy.current_manifest(project_ref, site).await {
-        Ok(Some(manifest)) => manifest,
+        Ok(Some(manifest)) => std::borrow::Cow::Owned(manifest),
+        // No active deployment: a site whose operator (site-config) gateway declares routes still
+        // serves through that gateway — as an EMPTY deployment (no files, no handlers, no project
+        // gateway), so every other step of the pipeline behaves exactly as for a deployment that
+        // ships nothing. A site with neither a deployment nor a gateway is a 404.
+        Ok(None) if site_has_gateway(site_config.as_deref()) => {
+            std::borrow::Cow::Borrowed(empty_manifest())
+        }
         Ok(None) => return not_found(),
         Err(err) => return deploy_error_response(err),
     };
@@ -676,6 +683,19 @@ async fn serve_request(
         _ => response,
     };
     response
+}
+
+/// Whether the site's operator (site-config) gateway declares any route.
+fn site_has_gateway(site_config: Option<&SiteConfig>) -> bool {
+    site_config
+        .and_then(|c| c.gateway.as_ref())
+        .is_some_and(boatramp_core::gateway::GatewayConfig::is_enabled)
+}
+
+/// The deployment a gateway-only site is served as: no files, default config.
+fn empty_manifest() -> &'static Manifest {
+    static EMPTY: std::sync::OnceLock<Manifest> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(Manifest::default)
 }
 
 /// When previews are protected, require a valid control-plane token. Returns

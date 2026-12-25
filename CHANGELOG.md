@@ -213,6 +213,13 @@ versions.
 
 ### Fixed
 
+- **A gateway-only site serves without a deployment.** A site whose gateway routes were set with
+  `boatramp gateway` (the site config) but that had no active deployment answered `404` for every
+  path: the deployment lookup ran before gateway resolution. Such a site now serves as an empty
+  deployment (no files, handlers or project gateway), so its routes forward — `/` included. A site
+  with neither a deployment nor gateway routes is still a `404`, and redirects, access rules,
+  transport and security headers apply as before.
+
 - **One tenant can no longer exhaust the node's on-demand TLS budget.** A DNS-verified zone covers
   its whole subtree, so a tenant with one verified zone could request certificates for unbounded
   names, spend the node-wide hourly CA budget (which a budget refusal then negative-cached for every
