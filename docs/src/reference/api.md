@@ -371,6 +371,9 @@ single JSON report (not NDJSON — a reconcile is a bounded one-pass operation):
 | `POST` | `/api/cluster/join-token` | Mint a single-use bearer mesh join token (admin). |
 | `POST` | `/api/cluster/join` | Admit a joining node (gated by the join token in the body + a possession proof, not admin RBAC). |
 | `GET` | `/api/cluster/members` | List the Raft membership (node, voter, caught-up, leader, address). |
+| `GET` | `/api/cluster/protocol` | The cluster wire protocol: `active`, `ceiling`, `supported` (this binary), `target`, each node's advertisement (`nodes[].advert` = `{protocol, version, boot_ts_ms}`), and the `blocking` node ids. |
+| `POST` | `/api/cluster/protocol` | Pin (`{"ceiling": 0}`) or clear (`{"ceiling": null}`) the protocol ceiling (the first step of a downgrade); returns the status. |
+| `POST` | `/api/cluster/protocol/compact` | Downgrade drain on **this** node: snapshot, purge its Raft log, and report `{active, snapshot_index, purged_index, undecodable_entries, ready}`. |
 | `POST` | `/api/cluster/promote` | Promote a caught-up learner to a voter (leader-only). |
 | `POST` | `/api/cluster/rotate-key` | Rotate this node's mesh key (make-before-break). |
 | `POST` | `/api/cluster/revoke` | Revoke a node from the mesh (durable tombstone + drop from quorum). |

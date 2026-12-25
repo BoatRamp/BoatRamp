@@ -11,6 +11,16 @@ versions.
 
 - **`boatramp-sdk`:** `SqlError` gains `Unsupported`.
 
+- **`boatramp-cluster`:** the replicated `raft::WriteOp` gains `Txn { guards, ops }` (a conditional
+  transaction; match it in an exhaustive `match`). `node::ClusterNode::admit` takes a trailing
+  `joiner_protocol: u32` (pass `raft::PROTOCOL` for a current joiner), and `BootstrapError` gains
+  `ProtocolTooOld`.
+
+- **`boatramp-server`:** `MeshControl::admit` takes a trailing `joiner_protocol: u32`, and
+  `JoinOutcome` gains `ProtocolTooOld(String)` (the join route answers it with `409`).
+  `MeshControl` gains `protocol_status`, `pin_protocol` and `compact_protocol`, each with a default
+  that reports "not supported".
+
 - **`boatramp-core`:** `secret_store::SecretError` gains `EmptyValue` and is now
   `#[non_exhaustive]` (match it with a wildcard arm).
 
@@ -44,6 +54,19 @@ versions.
   are unaffected; a guest built against the new WIT names `@0.2.10`.
 
 ### Breaking changes (operators)
+
+- **Clusters: once every node runs 0.79, the cluster switches to wire protocol 1, and from then on
+  a 0.78 node can't join or be rolled back to without a drain.** The leader raises the protocol
+  within seconds of the last node advertising it, and `boatramp cluster status` shows
+  `protocol: active 1`. After that, a 0.78 joiner is refused with `409`, and its token is not
+  spent. A node rolled back to 0.78 stops at startup with a log-decode error; it does not apply
+  anything wrongly. **To downgrade:**
+  1. Run `boatramp cluster protocol pin 0` against the leader.
+  2. Run `boatramp cluster protocol compact` against each node until it reports `ready`.
+  3. Roll the nodes back one at a time.
+
+  See the upgrade guide and
+  [The cluster wire protocol](docs/src/how-to/deploy-cluster.md#the-cluster-wire-protocol).
 
 - **`apply`: a site's `path` / `build.output` resolve against the manifest file's directory, and
   there is no implicit `.`.** Run from the manifest's directory, a site that sets `path` behaves
@@ -95,6 +118,22 @@ versions.
 
 ### Added
 
+- **Cluster wire protocol** (generic gate for replicated operations older binaries can't decode):
+  - Each node advertises the protocol its binary supports.
+  - The leader raises the cluster's active protocol to the lowest advertisement. It never lowers
+    it on its own.
+  - Writers use a newer operation only when the active protocol allows it, and fall back
+    otherwise (logged once).
+  - Join admission refuses a joiner below the active protocol, before its token is spent. The
+    check is serialized with the raise.
+  - Visibility and control: `boatramp cluster status` shows the active protocol and the nodes
+    holding it back; `boatramp cluster protocol show|pin|unpin|compact` and
+    `GET|POST /api/cluster/protocol` (+ `/compact`) cover the downgrade drain.
+  - Protocol 1 adds `Txn`: a guarded batch applied as one Raft entry, so
+    `RaftKv::write_batch_if` is atomic cluster-wide once the protocol is raised. Tested on a real
+    3-node cluster: racing writers commit exactly one batch; a mixed-version cluster replicates
+    only entries a 0.78 replica decodes, then flips after the rolling upgrade; the drain leaves
+    no undecodable entry in any log.
 - **`KvStore::write_batch_if(guards, ops)`** (library, additive): a conditional batch that
   applies `ops` all-or-nothing only if every `Guard` (a key and its expected value, or absent)
   still holds, returning `false` and writing nothing otherwise. `atomic_batch_if()` reports whether

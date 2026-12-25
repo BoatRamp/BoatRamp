@@ -113,6 +113,113 @@ enum ClusterCommand {
         /// The node id to revoke.
         node: u64,
     },
+    /// Show or pin the cluster **wire protocol** — the replicated-op set every member can
+    /// decode. The leader raises it once every node runs a binary that supports it; pin a lower
+    /// ceiling before downgrading (see the cluster docs' downgrade procedure).
+    #[command(subcommand)]
+    Protocol(ProtocolCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum ProtocolCommand {
+    /// Show the active protocol, the ceiling, and each node's advertised protocol.
+    Show,
+    /// Pin a protocol ceiling: the active protocol drops to it now and is never raised above it.
+    /// The first step of a downgrade.
+    Pin {
+        /// The ceiling (e.g. `0` before rolling back to a v0.78 binary).
+        ceiling: u32,
+    },
+    /// Clear the ceiling; the leader raises the protocol again once every node supports it.
+    Unpin,
+    /// Downgrade drain on the `--server` node: snapshot its state, purge its Raft log, and report
+    /// whether any entry an older binary can't decode remains. Run against EVERY node after `pin 0`
+    /// and before rolling any node back; repeat until each reports ready.
+    Compact,
+}
+
+/// `POST /api/cluster/protocol/compact` (mirrors the cluster's `CompactReport`).
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub(crate) struct CompactRow {
+    active: u32,
+    #[serde(default)]
+    snapshot_index: Option<u64>,
+    #[serde(default)]
+    purged_index: Option<u64>,
+    undecodable_entries: usize,
+    ready: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ProtocolPinRequest {
+    ceiling: Option<u32>,
+}
+
+/// One node's advertisement in `GET /api/cluster/protocol`.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub(crate) struct ProtocolAdvertRow {
+    protocol: u32,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    boot_ts_ms: u64,
+}
+
+/// One node in `GET /api/cluster/protocol`.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub(crate) struct NodeProtocolRow {
+    node: u64,
+    #[serde(default)]
+    advert: Option<ProtocolAdvertRow>,
+}
+
+/// `GET /api/cluster/protocol` (mirrors the cluster's `ProtocolStatus`).
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub(crate) struct ProtocolStatusRow {
+    active: u32,
+    #[serde(default)]
+    ceiling: Option<u32>,
+    supported: u32,
+    target: u32,
+    #[serde(default)]
+    nodes: Vec<NodeProtocolRow>,
+    #[serde(default)]
+    blocking: Vec<u64>,
+}
+
+/// Render the protocol summary (a pure fn so it is unit-tested).
+fn format_protocol(p: &ProtocolStatusRow) -> String {
+    let mut out = format!("protocol: active {}", p.active);
+    if let Some(ceiling) = p.ceiling {
+        out.push_str(&format!(", pinned at {ceiling}"));
+    }
+    out.push_str(&format!(" (this node supports {})\n", p.supported));
+    if !p.blocking.is_empty() && p.active < p.supported {
+        out.push_str("waiting on:\n");
+        for node in &p.blocking {
+            let advert = p
+                .nodes
+                .iter()
+                .find(|n| n.node == *node)
+                .and_then(|n| n.advert.as_ref());
+            match advert {
+                Some(a) => out.push_str(&format!(
+                    "  {:016x}  protocol {}  {}\n",
+                    node,
+                    a.protocol,
+                    if a.version.is_empty() {
+                        "(version not yet reported)"
+                    } else {
+                        &a.version
+                    },
+                )),
+                None => out.push_str(&format!(
+                    "  {node:016x}  no advertisement (runs a release before 0.79)\n"
+                )),
+            }
+        }
+    }
+    out
 }
 
 #[derive(serde::Serialize)]
@@ -239,8 +346,18 @@ pub enum ClusterOutput {
         token: String,
         expires_at: Option<u64>,
     },
-    /// `cluster status` — the mesh membership.
-    Status { members: Vec<MemberRow>, full: bool },
+    /// `cluster status` — the mesh membership, plus the wire protocol when the node reports it
+    /// (`None` from a node older than 0.79).
+    Status {
+        members: Vec<MemberRow>,
+        full: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        protocol: Option<ProtocolStatusRow>,
+    },
+    /// `cluster protocol show|pin|unpin` — the cluster wire protocol.
+    Protocol { protocol: ProtocolStatusRow },
+    /// `cluster protocol compact` — the downgrade drain on one node.
+    Compacted { report: CompactRow },
     /// `cluster remove` — a node removed from the cluster.
     Removed { target: String, node: u64 },
     /// `cluster promote` — a learner promoted to a voter.
@@ -260,7 +377,41 @@ impl crate::output::Rendered for ClusterOutput {
                 None => writeln!(w, "{token}"),
             },
             Self::JoinToken { token, .. } => writeln!(w, "{token}"),
-            Self::Status { members, full } => write!(w, "{}", format_status(members, *full)),
+            Self::Status {
+                members,
+                full,
+                protocol,
+            } => {
+                write!(w, "{}", format_status(members, *full))?;
+                match protocol {
+                    Some(p) => write!(w, "\n{}", format_protocol(p)),
+                    None => Ok(()),
+                }
+            }
+            Self::Protocol { protocol } => write!(w, "{}", format_protocol(protocol)),
+            Self::Compacted { report } => {
+                if report.ready {
+                    writeln!(
+                        w,
+                        "ready: this node's log holds nothing an older binary can't read"
+                    )
+                } else if report.active > 0 {
+                    writeln!(
+                        w,
+                        "not ready: the cluster protocol is still {} — run `cluster protocol pin 0` first",
+                        report.active
+                    )
+                } else {
+                    writeln!(
+                        w,
+                        "not ready: {} newer entries remain in this node's log (purged up to {}); run it again shortly",
+                        report.undecodable_entries,
+                        report
+                            .purged_index
+                            .map_or_else(|| "nothing".to_string(), |i| i.to_string())
+                    )
+                }
+            }
             Self::Removed { target, node } => {
                 writeln!(w, "removed {target} (node {node}) from the cluster")
             }
@@ -354,7 +505,47 @@ pub async fn run(args: ClusterArgs, config: &ProjectConfig) -> Result<ClusterOut
                 .error_for_status()?
                 .json()
                 .await?;
-            ClusterOutput::Status { members, full }
+            // A node older than 0.79 has no protocol endpoint — show membership alone.
+            let protocol = match http
+                .get(format!("{server}/api/cluster/protocol"))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
+                _ => None,
+            };
+            ClusterOutput::Status {
+                members,
+                full,
+                protocol,
+            }
+        }
+        ClusterCommand::Protocol(command) => {
+            let status_at = format!("{server}/api/cluster/protocol");
+            let request = match command {
+                ProtocolCommand::Compact => {
+                    let report: CompactRow = http
+                        .post(format!("{status_at}/compact"))
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    return Ok(ClusterOutput::Compacted { report });
+                }
+                ProtocolCommand::Show => http.get(status_at),
+                ProtocolCommand::Pin { ceiling } => {
+                    http.post(status_at).json(&ProtocolPinRequest {
+                        ceiling: Some(ceiling),
+                    })
+                }
+                ProtocolCommand::Unpin => http
+                    .post(status_at)
+                    .json(&ProtocolPinRequest { ceiling: None }),
+            };
+            let protocol: ProtocolStatusRow =
+                request.send().await?.error_for_status()?.json().await?;
+            ClusterOutput::Protocol { protocol }
         }
         ClusterCommand::Remove { target } => {
             let node = resolve_node(&http, &server, &target).await?;
@@ -437,5 +628,52 @@ mod tests {
         // `--full` shows the entire id.
         let full = format_status(&members, true);
         assert!(full.contains(&0x1122_3344_5566_7788u64.to_string()));
+    }
+
+    /// The protocol summary names the active protocol and, while a raise is pending, every node
+    /// holding it back — including one that advertises nothing (a pre-0.79 binary).
+    #[test]
+    fn protocol_summary_names_the_nodes_holding_it_back() {
+        let status = ProtocolStatusRow {
+            active: 0,
+            ceiling: None,
+            supported: 1,
+            target: 0,
+            nodes: vec![
+                NodeProtocolRow {
+                    node: 1,
+                    advert: Some(ProtocolAdvertRow {
+                        protocol: 1,
+                        version: "0.79.0".into(),
+                        boot_ts_ms: 1,
+                    }),
+                },
+                NodeProtocolRow {
+                    node: 2,
+                    advert: None,
+                },
+            ],
+            blocking: vec![2],
+        };
+        let text = format_protocol(&status);
+        assert!(
+            text.contains("protocol: active 0 (this node supports 1)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("0000000000000002  no advertisement"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("0000000000000001"),
+            "a ready node isn't listed: {text}"
+        );
+
+        let pinned = ProtocolStatusRow {
+            ceiling: Some(0),
+            blocking: vec![],
+            ..status
+        };
+        assert!(format_protocol(&pinned).contains("pinned at 0"));
     }
 }

@@ -146,9 +146,10 @@ pub(crate) use content::{
 use control_api::{BootstrapRequest, CreateJoinTokenRequest, JoinRequest};
 pub(crate) use control_api::{
     add_root_anchor, auth_whoami, bootstrap_token, cluster_join, cluster_members, cluster_promote,
-    cluster_revoke, cluster_rotate_key, create_join_token, create_token, delete_email_profile,
-    delete_secret, delete_tenant_secret, get_authz_policy, get_overlay_policy, kv_checkpoint,
-    kv_export, kv_import, kv_status, list_email_profiles, list_root_anchors, list_secrets,
+    cluster_protocol, cluster_protocol_compact, cluster_protocol_pin, cluster_revoke,
+    cluster_rotate_key, create_join_token, create_token, delete_email_profile, delete_secret,
+    delete_tenant_secret, get_authz_policy, get_overlay_policy, kv_checkpoint, kv_export,
+    kv_import, kv_status, list_email_profiles, list_root_anchors, list_secrets,
     list_tenant_secrets, list_tokens, node_version, overlay_dial, overlay_enroll, overlay_expose,
     overlay_invite, overlay_pair_code, overlay_pair_relay, overlay_services, put_authz_policy,
     put_overlay_policy, remove_root_anchor, revoke_token, set_email_profile, set_secret,
@@ -3607,6 +3608,11 @@ pub trait MeshControl: Send + Sync {
     /// the key cluster-wide, add it to membership (id derived from the key), and
     /// return the current members as **root-signed** assertions. `Err` is a
     /// human-readable failure (e.g. this node has no root key to vouch for members).
+    ///
+    /// `joiner_protocol` is the cluster protocol the joiner's binary supports (`0` = it predates
+    /// the protocol gate); a joiner below the cluster's active protocol is refused
+    /// ([`JoinOutcome::ProtocolTooOld`]) before the token is spent.
+    #[allow(clippy::too_many_arguments)]
     async fn admit(
         &self,
         mesh_pubkey_hex: &str,
@@ -3615,7 +3621,27 @@ pub trait MeshControl: Send + Sync {
         proof_iat: u64,
         now: u64,
         advertise_addr: Option<&str>,
+        joiner_protocol: u32,
     ) -> Result<JoinOutcome, String>;
+
+    /// The cluster wire-protocol status (`GET /api/cluster/protocol`) as JSON: the active
+    /// protocol, the operator ceiling, this binary's protocol, and each node's advertisement.
+    async fn protocol_status(&self) -> Result<serde_json::Value, String> {
+        Err("cluster protocol status is not supported by this node".to_string())
+    }
+
+    /// Set (`Some`) or clear (`None`) the operator protocol ceiling
+    /// (`POST /api/cluster/protocol`), returning the status afterwards.
+    async fn pin_protocol(&self, ceiling: Option<u32>) -> Result<serde_json::Value, String> {
+        let _ = ceiling;
+        Err("cluster protocol pinning is not supported by this node".to_string())
+    }
+
+    /// The downgrade drain on THIS node (`POST /api/cluster/protocol/compact`): snapshot, purge
+    /// the log, and report whether any entry an older binary can't decode remains.
+    async fn compact_protocol(&self) -> Result<serde_json::Value, String> {
+        Err("cluster protocol compaction is not supported by this node".to_string())
+    }
 
     /// Rotate **this node's** mesh identity (make-before-break) and return the new
     /// public key (SPKI hex). Node-local: only the node itself can mint + persist
@@ -3654,6 +3680,9 @@ pub enum JoinOutcome {
     /// The presented key is revoked (a durable tombstone bars it, F6) — an
     /// explicit un-revoke is required before it can rejoin → `403`.
     Revoked,
+    /// The joiner's binary supports a lower cluster protocol than the cluster runs (it could not
+    /// decode the log) → `409` with the message; the token is NOT spent.
+    ProtocolTooOld(String),
 }
 
 /// One node's Raft membership, reported by `GET /api/cluster/members`.
@@ -5117,6 +5146,7 @@ mod tests {
             _proof_iat: u64,
             _now: u64,
             _advertise_addr: Option<&str>,
+            _joiner_protocol: u32,
         ) -> Result<JoinOutcome, String> {
             self.admits
                 .lock()
@@ -5161,6 +5191,7 @@ mod tests {
             possession_proof: proof.to_string(),
             proof_iat: now_unix(),
             advertise_addr: Some("https://joiner:7000".into()),
+            protocol: 1,
         };
 
         // Admitted → 200 + the signed members, and the admitter saw the jti.

@@ -14,6 +14,9 @@ pub mod raft;
 pub mod persist;
 
 #[cfg(feature = "raft")]
+pub mod protocol;
+
+#[cfg(feature = "raft")]
 pub mod messaging;
 
 #[cfg(feature = "http")]

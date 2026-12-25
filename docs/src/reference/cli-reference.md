@@ -1709,6 +1709,40 @@ Revoke a node from the mesh by raw node id (low-level; prefer `remove`, which ac
 | --- | --- | --- | --- | --- |
 | `<NODE>` | — | — | — | The node id to revoke |
 
+### `boatramp cluster protocol`
+
+Show or pin the cluster **wire protocol** — the replicated-op set every member can decode. The leader raises it once every node runs a binary that supports it; pin a lower ceiling before downgrading (see the cluster docs' downgrade procedure)
+
+**Usage:** `boatramp cluster protocol <COMMAND>`
+
+#### `boatramp cluster protocol show`
+
+Show the active protocol, the ceiling, and each node's advertised protocol
+
+**Usage:** `boatramp cluster protocol show`
+
+#### `boatramp cluster protocol pin`
+
+Pin a protocol ceiling: the active protocol drops to it now and is never raised above it. The first step of a downgrade
+
+**Usage:** `boatramp cluster protocol pin <CEILING>`
+
+| Argument | Env | Default | Values | Description |
+| --- | --- | --- | --- | --- |
+| `<CEILING>` | — | — | — | The ceiling (e.g. `0` before rolling back to a v0.78 binary) |
+
+#### `boatramp cluster protocol unpin`
+
+Clear the ceiling; the leader raises the protocol again once every node supports it
+
+**Usage:** `boatramp cluster protocol unpin`
+
+#### `boatramp cluster protocol compact`
+
+Downgrade drain on the `--server` node: snapshot its state, purge its Raft log, and report whether any entry an older binary can't decode remains. Run against EVERY node after `pin 0` and before rolling any node back; repeat until each reports ready
+
+**Usage:** `boatramp cluster protocol compact`
+
 ## `boatramp security`
 
 Inspect the operator security posture (`security explain`)

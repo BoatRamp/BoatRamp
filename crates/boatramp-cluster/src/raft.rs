@@ -292,6 +292,123 @@ pub enum WriteOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         addr: Option<String>,
     },
+    /// **Conditional transaction** (cluster protocol 1, v0.79): apply `ops` all-or-nothing IFF
+    /// every guard holds against the applied state — one entry, one apply, so it is linearizable
+    /// cluster-wide. Responds [`WriteResponse::Cas`] with whether it applied. Determinism: a pure
+    /// byte comparison of replicated state.
+    ///
+    /// **Protocol-gated**: a replica older than protocol 1 cannot decode this variant (it stops
+    /// with a log-decode error rather than diverging), so it is proposed ONLY once the cluster's
+    /// active protocol is ≥ [`TXN_MIN_PROTOCOL`] (see [`PROTOCOL`]).
+    Txn {
+        /// Every precondition; all must hold.
+        guards: Vec<TxnGuard>,
+        /// The writes, applied in order when every guard holds. Puts and deletes only — no
+        /// nested ops, so the response is unambiguous.
+        ops: Vec<TxnOp>,
+    },
+}
+
+impl WriteOp {
+    /// The lowest cluster protocol whose binaries decode this op (see [`PROTOCOL`]).
+    pub fn min_protocol(&self) -> u32 {
+        match self {
+            Self::Txn { .. } => TXN_MIN_PROTOCOL,
+            Self::Batch(ops) => ops.iter().map(Self::min_protocol).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+}
+
+/// One precondition of a [`WriteOp::Txn`]: `key`'s applied value must equal `expected`
+/// (`None` = absent).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TxnGuard {
+    /// The guarded key.
+    pub key: String,
+    /// Its required applied value (`None` = absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<Vec<u8>>,
+}
+
+/// One write of a [`WriteOp::Txn`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TxnOp {
+    /// Set `key` to `value`.
+    Put {
+        /// The key.
+        key: String,
+        /// The value.
+        value: Vec<u8>,
+    },
+    /// Delete `key`.
+    Delete {
+        /// The key.
+        key: String,
+    },
+}
+
+/// This binary's **cluster wire protocol** — the highest replicated-op set it can decode and
+/// apply. Each node advertises it ([`protocol_node_key`]); the leader raises the cluster's ACTIVE
+/// protocol ([`PROTOCOL_ACTIVE_KEY`]) to the lowest protocol any member advertises, never
+/// downward on its own; an op that an older replica can't decode is proposed only once the active
+/// protocol reaches the op's minimum. History:
+///
+/// - `0` — every op through v0.78 (the implicit baseline; a v0.78 node advertises nothing).
+/// - `1` — [`WriteOp::Txn`] (v0.79).
+///
+/// **Rule for future changes:** a new op, OR a new field that changes what apply does for an
+/// existing op (an old replica would silently ignore a `serde(default)` field and diverge), bumps
+/// this and is gated on it.
+pub const PROTOCOL: u32 = 1;
+
+/// The minimum active protocol for proposing a [`WriteOp::Txn`].
+pub const TXN_MIN_PROTOCOL: u32 = 1;
+
+/// The replicated key holding the cluster's **active protocol** (decimal). Absent = `0`. Raised by
+/// the leader; lowered only by an operator pin (`boatramp cluster protocol pin`).
+pub const PROTOCOL_ACTIVE_KEY: &str = "cluster/protocol/active";
+
+/// The replicated key holding an operator **protocol ceiling** (decimal): the leader never raises
+/// the active protocol above it. Set for a downgrade; absent = no ceiling.
+pub const PROTOCOL_CEILING_KEY: &str = "cluster/protocol/ceiling";
+
+/// The replicated-KV prefix of each node's protocol advertisement ([`ProtocolAdvert`] JSON).
+pub const PROTOCOL_NODE_PREFIX: &str = "cluster/protocol/node/";
+
+/// The key of `node`'s protocol advertisement.
+pub fn protocol_node_key(node: NodeId) -> String {
+    format!("{PROTOCOL_NODE_PREFIX}{node}")
+}
+
+/// A node's protocol advertisement, stored at [`protocol_node_key`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProtocolAdvert {
+    /// The highest protocol the node's binary supports ([`PROTOCOL`]).
+    pub protocol: u32,
+    /// The node's binary version (display only).
+    #[serde(default)]
+    pub version: String,
+    /// When the advertising process started (unix ms; display only — a stale value after a
+    /// rollback is the tell that a downgraded binary left its old advertisement behind).
+    #[serde(default)]
+    pub boot_ts_ms: u64,
+}
+
+/// The first boatramp release supporting cluster `protocol` (for operator messages).
+pub fn protocol_min_version(protocol: u32) -> &'static str {
+    match protocol {
+        0 => "0.1.0",
+        1 => "0.79.0",
+        _ => "a newer release",
+    }
+}
+
+/// Parse a decimal protocol value (absent or malformed = `0`).
+pub fn parse_protocol(raw: Option<&[u8]>) -> u32 {
+    raw.and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 /// The replicated-KV prefix for the mesh trust set: one entry per accepted key,
@@ -403,6 +520,21 @@ pub(crate) fn apply_op(target: &mut ApplyTarget, op: WriteOp) -> WriteResponse {
                 target.put(key, value);
             }
             WriteResponse::Cas(swapped)
+        }
+        WriteOp::Txn { guards, ops } => {
+            // All-or-nothing, decided purely on replicated bytes inside this one apply.
+            let holds = guards
+                .iter()
+                .all(|g| target.data.get(&g.key).map(Vec::as_slice) == g.expected.as_deref());
+            if holds {
+                for op in ops {
+                    match op {
+                        TxnOp::Put { key, value } => target.put(key, value),
+                        TxnOp::Delete { key } => target.remove(key),
+                    }
+                }
+            }
+            WriteResponse::Cas(holds)
         }
         WriteOp::MqPublish {
             topic,
@@ -1494,13 +1626,30 @@ pub struct RaftKv {
     /// This node's applied state machine (the local read path) — in-memory or
     /// durable, behind [`AppliedState`].
     state: Arc<dyn AppliedState>,
+    /// The last active cluster protocol this facade read ([`PROTOCOL_ACTIVE_KEY`]) — the
+    /// synchronous answer for [`atomic_batch_if`](boatramp_core::kv::KvStore::atomic_batch_if).
+    /// Every conditional batch re-reads the authoritative applied value.
+    active_protocol: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl RaftKv {
     /// Build over a leader [`Forwarder`] (writes) and the local applied
     /// [`AppliedState`] (reads).
     pub fn new(forward: Arc<dyn Forwarder>, state: Arc<dyn AppliedState>) -> Self {
-        Self { forward, state }
+        Self {
+            forward,
+            state,
+            active_protocol: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        }
+    }
+
+    /// The cluster's active protocol per this node's applied state ([`PROTOCOL_ACTIVE_KEY`];
+    /// absent = `0`).
+    pub async fn active_protocol(&self) -> u32 {
+        let active = parse_protocol(self.state.get(PROTOCOL_ACTIVE_KEY).await.as_deref());
+        self.active_protocol
+            .store(active, std::sync::atomic::Ordering::Relaxed);
+        active
     }
 
     /// Convenience: build with in-process leader forwarding via the [`Registry`]
@@ -1911,6 +2060,44 @@ impl boatramp_core::kv::KvStore for RaftKv {
         true
     }
 
+    fn atomic_batch_if(&self) -> bool {
+        self.active_protocol
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= TXN_MIN_PROTOCOL
+    }
+
+    async fn write_batch_if(
+        &self,
+        guards: &[boatramp_core::kv::Guard],
+        ops: Vec<boatramp_core::kv::WriteOp>,
+    ) -> Result<bool, boatramp_core::kv::KvError> {
+        if self.active_protocol().await >= TXN_MIN_PROTOCOL {
+            // Every member decodes `Txn`: one entry, one apply — atomic cluster-wide.
+            let resp = self
+                .propose_with_response(WriteOp::Txn {
+                    guards: guards
+                        .iter()
+                        .map(|g| TxnGuard {
+                            key: g.key.clone(),
+                            expected: g.expected.clone(),
+                        })
+                        .collect(),
+                    ops: ops
+                        .into_iter()
+                        .map(|op| match op {
+                            boatramp_core::kv::WriteOp::Put(key, value) => {
+                                TxnOp::Put { key, value }
+                            }
+                            boatramp_core::kv::WriteOp::Delete(key) => TxnOp::Delete { key },
+                        })
+                        .collect(),
+                })
+                .await?;
+            return Ok(matches!(resp, WriteResponse::Cas(true)));
+        }
+        fallback_batch_if(self, guards, ops).await
+    }
+
     async fn compare_and_swap(
         &self,
         key: &str,
@@ -1933,6 +2120,55 @@ impl boatramp_core::kv::KvStore for RaftKv {
             _ => Ok(false),
         }
     }
+}
+
+/// The **pre-protocol-1 path** for a conditional batch (a member still runs a binary that can't
+/// decode [`WriteOp::Txn`]): best-effort, built only from ops every replica decodes. It checks the
+/// guards with a linearizable read, then claims the first guard the batch writes with a
+/// [`WriteOp::CompareAndSwap`] (so two writers that read the same guard value can't both proceed)
+/// and commits the rest as one [`WriteOp::Batch`]. Not atomic: another write can land between the
+/// claim and the batch. Logged once per process; `boatramp cluster status` shows the active
+/// protocol.
+async fn fallback_batch_if(
+    kv: &RaftKv,
+    guards: &[boatramp_core::kv::Guard],
+    mut ops: Vec<boatramp_core::kv::WriteOp>,
+) -> Result<bool, boatramp_core::kv::KvError> {
+    use boatramp_core::kv::{KvStore, WriteOp as KvWriteOp};
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            required = TXN_MIN_PROTOCOL,
+            "cluster protocol below {TXN_MIN_PROTOCOL}: conditional writes use the best-effort \
+             (non-atomic) path until every member runs a binary that supports it \
+             (see `boatramp cluster status`)"
+        );
+    }
+    for guard in guards {
+        if !guard.holds(kv.get_fresh(&guard.key).await?.as_deref()) {
+            return Ok(false);
+        }
+    }
+    let claim = guards.iter().find_map(|g| {
+        ops.iter().rev().find_map(|op| match op {
+            KvWriteOp::Put(key, value) if *key == g.key => Some((g, value.clone())),
+            _ => None,
+        })
+    });
+    if let Some((guard, value)) = claim {
+        if !kv
+            .compare_and_swap(&guard.key, guard.expected.as_deref(), value)
+            .await?
+        {
+            return Ok(false);
+        }
+        let key = guard.key.clone();
+        ops.retain(|op| !matches!(op, KvWriteOp::Put(k, _) if *k == key));
+    }
+    if !ops.is_empty() {
+        kv.write_batch(ops).await?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -2499,6 +2735,19 @@ mod tests {
         BTreeMap<NodeId, Raft<TypeConfig>>,
         BTreeMap<NodeId, StateMachineStore>,
     ) {
+        let (registry, rafts, sms, _logs) = cluster_with_logs(n).await;
+        (registry, rafts, sms)
+    }
+
+    /// [`cluster`], also returning each node's log store (to inspect what was replicated).
+    async fn cluster_with_logs(
+        n: u64,
+    ) -> (
+        Registry,
+        BTreeMap<NodeId, Raft<TypeConfig>>,
+        BTreeMap<NodeId, StateMachineStore>,
+        BTreeMap<NodeId, LogStore>,
+    ) {
         let registry = Registry::default();
         let config = Arc::new(
             Config {
@@ -2512,13 +2761,15 @@ mod tests {
         );
         let mut rafts = BTreeMap::new();
         let mut sms = BTreeMap::new();
+        let mut logs = BTreeMap::new();
         for id in 1..=n {
             let sm = StateMachineStore::default();
+            let log = LogStore::default();
             let raft = Raft::new(
                 id,
                 config.clone(),
                 NetworkFactory::new(registry.clone()),
-                LogStore::default(),
+                log.clone(),
                 sm.clone(),
             )
             .await
@@ -2526,6 +2777,7 @@ mod tests {
             registry.register(id, raft.clone());
             rafts.insert(id, raft);
             sms.insert(id, sm);
+            logs.insert(id, log);
         }
         let members: BTreeMap<NodeId, BasicNode> =
             (1..=n).map(|id| (id, BasicNode::default())).collect();
@@ -2535,7 +2787,334 @@ mod tests {
             .metrics(|m| m.current_leader.is_some(), "leader elected")
             .await
             .unwrap();
-        (registry, rafts, sms)
+        (registry, rafts, sms, logs)
+    }
+
+    // ---- conditional transactions + the cluster protocol gate ----
+
+    /// The variant tags a v0.78 replica's `WriteOp` decodes (frozen: the enum as shipped in
+    /// v0.78.1). Anything else is an "unknown variant" decode error on that replica — which stops
+    /// it — so no such tag may reach the log until every member supports it.
+    const V078_WRITE_OPS: &[&str] = &[
+        "Put",
+        "Delete",
+        "Batch",
+        "CompareAndSwap",
+        "MqPublish",
+        "MqClaim",
+        "MqAck",
+        "MqNack",
+        "MqSetLastError",
+        "MqClaimGrouped",
+        "MqAckGrouped",
+        "MqNackGrouped",
+        "MqRedriveGroupedDead",
+        "MqResetGroup",
+        "MqDeleteGroup",
+        "MqSetPaused",
+        "MqSweepGrouped",
+        "MeshAdmit",
+    ];
+
+    /// Whether a v0.78 replica could decode `op`, judged on its serialized (log/wire) form.
+    fn v078_decodes(op: &WriteOp) -> bool {
+        fn check(v: &serde_json::Value) -> bool {
+            let Some((tag, body)) = v.as_object().and_then(|o| o.iter().next()) else {
+                return false;
+            };
+            V078_WRITE_OPS.contains(&tag.as_str())
+                && (tag != "Batch" || body.as_array().is_some_and(|ops| ops.iter().all(check)))
+        }
+        check(&serde_json::to_value(op).unwrap())
+    }
+
+    /// Every normal entry in `log`.
+    async fn logged_ops(log: &LogStore) -> Vec<WriteOp> {
+        let mut log = log.clone();
+        log.try_get_log_entries(..)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                openraft::EntryPayload::Normal(op) => Some(op),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn txn_count(ops: &[WriteOp]) -> usize {
+        ops.iter()
+            .filter(|op| matches!(op, WriteOp::Txn { .. }))
+            .count()
+    }
+
+    fn kv_of(
+        rafts: &BTreeMap<NodeId, Raft<TypeConfig>>,
+        sms: &BTreeMap<NodeId, StateMachineStore>,
+        registry: &Registry,
+        id: NodeId,
+    ) -> Arc<RaftKv> {
+        Arc::new(RaftKv::in_process(
+            rafts[&id].clone(),
+            registry.clone(),
+            Arc::new(sms[&id].clone()),
+        ))
+    }
+
+    /// `Txn` applies all-or-nothing on replicated bytes and reports whether it applied.
+    #[test]
+    fn txn_applies_all_or_nothing() {
+        let mut data = BTreeMap::new();
+        data.insert("rev".to_string(), b"1".to_vec());
+        data.insert("old".to_string(), b"x".to_vec());
+        let txn = |expected: &[u8]| WriteOp::Txn {
+            guards: vec![
+                TxnGuard {
+                    key: "rev".into(),
+                    expected: Some(expected.to_vec()),
+                },
+                TxnGuard {
+                    key: "claim".into(),
+                    expected: None,
+                },
+            ],
+            ops: vec![
+                TxnOp::Put {
+                    key: "rev".into(),
+                    value: b"2".to_vec(),
+                },
+                TxnOp::Put {
+                    key: "cfg".into(),
+                    value: b"new".to_vec(),
+                },
+                TxnOp::Delete { key: "old".into() },
+            ],
+        };
+        let stale = apply_op(&mut ApplyTarget::new(&mut data), txn(b"0"));
+        assert_eq!(stale, WriteResponse::Cas(false));
+        assert_eq!(data.get("cfg"), None, "a failed guard writes nothing");
+        assert_eq!(data.get("old").map(Vec::as_slice), Some(&b"x"[..]));
+
+        let won = apply_op(&mut ApplyTarget::new(&mut data), txn(b"1"));
+        assert_eq!(won, WriteResponse::Cas(true));
+        assert_eq!(data.get("rev").map(Vec::as_slice), Some(&b"2"[..]));
+        assert_eq!(data.get("cfg").map(Vec::as_slice), Some(&b"new"[..]));
+        assert_eq!(data.get("old"), None);
+
+        // The same proposal again (a retried forward) now fails its guard: no double apply.
+        let again = apply_op(&mut ApplyTarget::new(&mut data), txn(b"1"));
+        assert_eq!(again, WriteResponse::Cas(false));
+    }
+
+    /// The `Txn` wire tag is one a v0.78 replica can't decode — the reason it is gated.
+    #[test]
+    fn a_v078_replica_cannot_decode_txn() {
+        let txn = WriteOp::Txn {
+            guards: vec![],
+            ops: vec![],
+        };
+        assert!(!v078_decodes(&txn));
+        assert!(v078_decodes(&WriteOp::Batch(vec![
+            WriteOp::CompareAndSwap {
+                key: "k".into(),
+                expected: None,
+                value: vec![],
+            }
+        ])));
+    }
+
+    /// GATE — on a real 3-node raft cluster with the protocol active, two writers on DIFFERENT
+    /// nodes that read the same guard value race conditional batches: exactly one commits, every
+    /// replica converges on the winner's whole batch, and the loser's keys never land.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_conditional_batches_on_a_cluster_commit_exactly_one() {
+        let (registry, rafts, sms, logs) = cluster_with_logs(3).await;
+        let kvs: BTreeMap<NodeId, Arc<RaftKv>> = (1..=3u64)
+            .map(|id| (id, kv_of(&rafts, &sms, &registry, id)))
+            .collect();
+        kvs[&1]
+            .write_batch(vec![
+                boatramp_core::kv::WriteOp::Put(PROTOCOL_ACTIVE_KEY.into(), b"1".to_vec()),
+                boatramp_core::kv::WriteOp::Put("rev".into(), b"7".to_vec()),
+            ])
+            .await
+            .unwrap();
+        for kv in kvs.values() {
+            // Every node must see the raise before proposing.
+            for _ in 0..200 {
+                if kv.active_protocol().await >= TXN_MIN_PROTOCOL {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(kv.atomic_batch_if());
+        }
+        let guard = [boatramp_core::kv::Guard::new("rev", Some(b"7".to_vec()))];
+        let attempt = |id: NodeId| {
+            let kv = kvs[&id].clone();
+            let guard = guard.clone();
+            async move {
+                kv.write_batch_if(
+                    &guard,
+                    vec![
+                        boatramp_core::kv::WriteOp::Put(
+                            "rev".into(),
+                            format!("8-{id}").into_bytes(),
+                        ),
+                        boatramp_core::kv::WriteOp::Put(format!("by/{id}"), b"1".to_vec()),
+                    ],
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let (a, b, c) = tokio::join!(attempt(1), attempt(2), attempt(3));
+        assert_eq!(
+            [a, b, c].iter().filter(|w| **w).count(),
+            1,
+            "exactly one racing conditional batch commits"
+        );
+        let winner = [(1, a), (2, b), (3, c)]
+            .into_iter()
+            .find(|(_, w)| *w)
+            .unwrap()
+            .0;
+        for id in 1..=3u64 {
+            let fresh = kvs[&id].get_fresh("rev").await.unwrap();
+            assert_eq!(fresh, Some(format!("8-{winner}").into_bytes()), "node {id}");
+            for other in (1..=3u64).filter(|o| *o != winner) {
+                assert_eq!(sms[&id].get(&format!("by/{other}")).await, None);
+            }
+            assert!(sms[&id].get(&format!("by/{winner}")).await.is_some());
+        }
+        assert_eq!(
+            txn_count(&logged_ops(&logs[&1]).await),
+            3,
+            "all three went as Txn"
+        );
+        for raft in rafts.into_values() {
+            raft.shutdown().await.unwrap();
+        }
+    }
+
+    /// GATE — the mixed-version cluster and the rolling upgrade. Two of three nodes run a binary
+    /// that predates the gate (they advertise nothing): the active protocol stays 0, conditional
+    /// batches take the fallback path, and EVERY replicated entry is one a v0.78 replica decodes.
+    /// Upgrading those two nodes (they advertise protocol 1) lets the leader raise the protocol;
+    /// conditional batches then go as one `Txn`. A node whose advertisement later disappears
+    /// never lowers it (sticky), and an operator pin does.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mixed_version_falls_back_then_flips_after_the_rolling_upgrade() {
+        use crate::protocol::ProtocolGate;
+        let (registry, rafts, sms, logs) = cluster_with_logs(3).await;
+        let kvs: BTreeMap<NodeId, Arc<RaftKv>> = (1..=3u64)
+            .map(|id| (id, kv_of(&rafts, &sms, &registry, id)))
+            .collect();
+        let gate = |id: NodeId, supported: u32| {
+            ProtocolGate::new(id, rafts[&id].clone(), kvs[&id].clone()).with_supported(supported)
+        };
+        let tick_all = |gates: &[ProtocolGate]| {
+            let gates = gates.to_vec();
+            async move {
+                for g in &gates {
+                    g.tick().await;
+                }
+                // A second pass so the leader sees adverts written by followers in pass one.
+                for g in &gates {
+                    g.tick().await;
+                }
+            }
+        };
+
+        // Phase 1: nodes 2 and 3 run the old binary.
+        let old = [gate(1, PROTOCOL), gate(2, 0), gate(3, 0)];
+        tick_all(&old).await;
+        for kv in kvs.values() {
+            assert_eq!(
+                kv.active_protocol().await,
+                0,
+                "a pre-gate member holds it at 0"
+            );
+            assert!(!kv.atomic_batch_if());
+        }
+        let status = old[0].status().await.unwrap();
+        assert_eq!(status.blocking, vec![2, 3]);
+
+        kvs[&2].put("rev", b"1".to_vec()).await.unwrap();
+        let bump = |to: &str, tag: &str| {
+            vec![
+                boatramp_core::kv::WriteOp::Put("rev".into(), to.as_bytes().to_vec()),
+                boatramp_core::kv::WriteOp::Put(format!("cfg/{tag}"), b"v".to_vec()),
+            ]
+        };
+        let g1 = [boatramp_core::kv::Guard::new("rev", Some(b"1".to_vec()))];
+        assert!(kvs[&2].write_batch_if(&g1, bump("2", "a")).await.unwrap());
+        assert!(
+            !kvs[&3].write_batch_if(&g1, bump("2", "b")).await.unwrap(),
+            "the fallback still refuses a stale guard"
+        );
+        for id in 1..=3u64 {
+            let ops = logged_ops(&logs[&id]).await;
+            assert_eq!(txn_count(&ops), 0, "node {id}: no Txn before the flip");
+            assert!(
+                ops.iter().all(v078_decodes),
+                "node {id}: every entry decodes on a v0.78 replica"
+            );
+        }
+
+        // Phase 2: roll nodes 2 and 3 onto the new binary; the leader raises the protocol.
+        let new = [gate(1, PROTOCOL), gate(2, PROTOCOL), gate(3, PROTOCOL)];
+        tick_all(&new).await;
+        for kv in kvs.values() {
+            let mut active = 0;
+            for _ in 0..200 {
+                active = kv.active_protocol().await;
+                if active >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(active, 1, "raised once every member advertises");
+        }
+        let g2 = [boatramp_core::kv::Guard::new("rev", Some(b"2".to_vec()))];
+        assert!(kvs[&3].write_batch_if(&g2, bump("3", "c")).await.unwrap());
+        assert_eq!(txn_count(&logged_ops(&logs[&1]).await), 1, "now one Txn");
+
+        // Sticky: a vanished advertisement doesn't lower it.
+        kvs[&1].delete(&protocol_node_key(3)).await.unwrap();
+        new[0].tick().await;
+        new[1].tick().await;
+        let leader = rafts[&1].metrics().borrow().current_leader.unwrap();
+        let leader_gate = &new[usize::try_from(leader - 1).unwrap()];
+        assert_eq!(
+            leader_gate.ratchet().await.unwrap(),
+            1,
+            "never lowered on its own"
+        );
+
+        // The operator pin lowers it (downgrade step 1) and holds it there.
+        let pinned = leader_gate.pin(Some(0)).await.unwrap();
+        assert_eq!((pinned.active, pinned.ceiling), (0, Some(0)));
+        tick_all(&new).await;
+        assert_eq!(
+            leader_gate.ratchet().await.unwrap(),
+            0,
+            "the ceiling holds it"
+        );
+        let unpinned = leader_gate.pin(None).await.unwrap();
+        assert_eq!(unpinned.ceiling, None);
+        tick_all(&new).await;
+        assert_eq!(
+            leader_gate.ratchet().await.unwrap(),
+            1,
+            "raised again once unpinned"
+        );
+
+        for raft in rafts.into_values() {
+            raft.shutdown().await.unwrap();
+        }
     }
 
     /// The networked forwarders' local linearize step: on the LEADER a read-index that also waits

@@ -148,6 +148,20 @@ pub enum BootstrapError {
     /// Adding a learner during bootstrap failed.
     #[error("add learner: {0}")]
     AddLearner(#[from] ClientWriteRaftError),
+    /// The joiner's binary supports a lower cluster protocol than the cluster already runs, so
+    /// it could not decode the log — refused before the token is spent.
+    #[error(
+        "the cluster runs protocol {required} but the joining node supports only {joiner}: \
+         upgrade the joining node (protocol {required} needs boatramp >= {min_version})"
+    )]
+    ProtocolTooOld {
+        /// The joiner's protocol.
+        joiner: u32,
+        /// The cluster's active protocol.
+        required: u32,
+        /// The first release that supports `required`.
+        min_version: &'static str,
+    },
     /// A trust-set KV write (genesis seed, or a join admission) failed.
     #[error("trust-set write: {0}")]
     TrustWrite(#[from] boatramp_core::kv::KvError),
@@ -241,6 +255,26 @@ pub struct ClusterNode {
     /// record a joiner's advertised address (the leader must know where to dial
     /// it for replication) and so the join response can report member addresses.
     peers: Peers,
+    /// The cluster protocol gate (advertise / raise / admission check).
+    pub protocol: crate::protocol::ProtocolGate,
+    /// A reader over this node's own durable Raft log (for the downgrade drain check).
+    log_reader: PersistentLogStore,
+}
+
+/// The result of [`ClusterNode::compact_for_downgrade`] on one node.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct CompactReport {
+    /// The cluster's active protocol (must be `0` — pinned — before a downgrade).
+    pub active: u32,
+    /// The log index this node's snapshot now covers.
+    pub snapshot_index: Option<u64>,
+    /// The highest log index purged from this node's log.
+    pub purged_index: Option<u64>,
+    /// Entries still in this node's log that a v0.78 binary could not decode.
+    pub undecodable_entries: usize,
+    /// Whether this node can be rolled back to a v0.78 binary now (protocol pinned to 0 and no
+    /// undecodable entry left in its log).
+    pub ready: bool,
 }
 
 impl ClusterNode {
@@ -319,19 +353,36 @@ impl ClusterNode {
     /// and re-admit-proof. The mesh-admit KV write forwards from a follower, but
     /// the `add_learner` membership step needs the leader, so a join is directed
     /// there (the control-plane route forwards it).
+    ///
+    /// `joiner_protocol` is the cluster protocol the joiner's binary supports (`0` for a binary
+    /// that predates the protocol gate): a joiner below the active protocol could not decode the
+    /// log, so it is refused ([`BootstrapError::ProtocolTooOld`]) BEFORE the token is spent. The
+    /// check, the admission and the joiner's protocol record run under the gate's admission lock,
+    /// so a concurrent protocol raise can't slip between them.
     pub async fn admit(
         &self,
         pubkey_hex: &str,
         jti: &str,
         advertise_addr: Option<&str>,
+        joiner_protocol: u32,
     ) -> Result<crate::raft::AdmitOutcome, BootstrapError> {
         use crate::raft::AdmitOutcome;
+        use boatramp_core::kv::KvStore;
         // The joining node is identified by its own key: its Raft id is derived from
         // the mesh public key (dynamic-join self-identity), not assigned by config.
         let Ok(spki) = crate::mesh::parse_public_key(pubkey_hex) else {
             return Ok(AdmitOutcome::Revoked); // a malformed key admits nothing
         };
         let node = crate::raft::derive_node_id(&spki);
+        let _admission = self.protocol.admission_lock().await;
+        let required = self.kv.active_protocol().await;
+        if joiner_protocol < required {
+            return Err(BootstrapError::ProtocolTooOld {
+                joiner: joiner_protocol,
+                required,
+                min_version: crate::raft::protocol_min_version(required),
+            });
+        }
         let resp = self
             .kv
             .propose_with_response(WriteOp::MeshAdmit {
@@ -355,6 +406,20 @@ impl ClusterNode {
             // covers followers + restart). Advisory — mesh TLS re-auths by key.
             if let Some(addr) = advertise_addr {
                 self.peers.insert(node, addr.to_string());
+            }
+            // Record the joiner's protocol before it can receive entries (the joiner rewrites it
+            // with its version once it runs); a pre-gate joiner has none — absent reads as 0.
+            if joiner_protocol > 0 {
+                let advert = crate::raft::ProtocolAdvert {
+                    protocol: joiner_protocol,
+                    version: String::new(),
+                    boot_ts_ms: 0,
+                };
+                let raw = serde_json::to_vec(&advert)
+                    .map_err(|e| boatramp_core::kv::KvError::backend(e.to_string()))?;
+                self.kv
+                    .put(&crate::raft::protocol_node_key(node), raw)
+                    .await?;
             }
             if self.is_leader() && !self.is_member(node) {
                 self.raft
@@ -484,6 +549,9 @@ impl ClusterNode {
         // Also drop the node's advisory address (the `MeshAddrObserver` removes it
         // from every node's live directory as the delete replicates).
         batch.push(KvWriteOp::Delete(crate::raft::addr_key(node)));
+        // And its protocol advertisement (a removed node no longer gates the protocol; the gate
+        // ignores untrusted nodes anyway — this keeps status tidy).
+        batch.push(KvWriteOp::Delete(crate::raft::protocol_node_key(node)));
         // And its messaging linearize-barrier keys (`mqlinearize/<node>/…`): per-node coordination
         // state only that node's barriers ever clean up, so a removed node's would otherwise linger.
         let barrier_prefix = format!("{}{node}/", boatramp_core::messaging::LINEARIZE_KEY_PREFIX);
@@ -564,6 +632,61 @@ impl ClusterNode {
                 }
             })
             .collect()
+    }
+
+    /// **Downgrade drain** for THIS node: snapshot its applied state, purge its log up to the
+    /// snapshot, and report whether any entry a pre-protocol-1 binary can't decode remains in its
+    /// log. Run it on every node after `boatramp cluster protocol pin 0` and before rolling any node
+    /// back; repeat until each reports `ready`.
+    pub async fn compact_for_downgrade(&self) -> Result<CompactReport, BootstrapError> {
+        use openraft::RaftLogReader;
+        let applied = self.raft.metrics().borrow().last_applied.map(|id| id.index);
+        self.raft.trigger().snapshot().await?;
+        let wait = Duration::from_secs(30);
+        if let Some(applied) = applied {
+            self.raft
+                .wait(Some(wait))
+                .metrics(
+                    |m| m.snapshot.is_some_and(|s| s.index >= applied),
+                    "snapshot covers the applied log",
+                )
+                .await?;
+        }
+        let snapshot_index = self.raft.metrics().borrow().snapshot.map(|s| s.index);
+        if let Some(upto) = snapshot_index {
+            self.raft.trigger().purge_log(upto).await?;
+            // The purge can be delayed while a replication task still streams those entries;
+            // report whatever it reached (the operator re-runs until `ready`).
+            let _ = self
+                .raft
+                .wait(Some(wait))
+                .metrics(
+                    |m| m.purged.is_some_and(|p| p.index >= upto),
+                    "log purged up to the snapshot",
+                )
+                .await;
+        }
+        let purged_index = self.raft.metrics().borrow().purged.map(|p| p.index);
+        let mut reader = self.log_reader.clone();
+        let undecodable_entries = reader
+            .try_get_log_entries(..)
+            .await?
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.payload,
+                    openraft::EntryPayload::Normal(op) if op.min_protocol() > 0
+                )
+            })
+            .count();
+        let active = self.kv.active_protocol().await;
+        Ok(CompactReport {
+            active,
+            snapshot_index,
+            purged_index,
+            undecodable_entries,
+            ready: active == 0 && undecodable_entries == 0,
+        })
     }
 
     /// Promote a caught-up learner `node` to a voter (leader-only; a no-op on a
@@ -662,6 +785,7 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
     // Durable Raft log + state machine over the node-local store. The state
     // machine mirrors committed `mesh/trust/*` writes into the live trust set.
     let log = PersistentLogStore::new(durable_kv.clone());
+    let log_reader = log.clone();
     let mut sm = PersistentStateMachine::new(durable_kv)
         .await?
         .with_observer(Arc::new(MeshTrustObserver {
@@ -788,6 +912,10 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
 
     // Control-plane KvStore facade (writes→leader, reads→local durable state).
     let kv = Arc::new(RaftKv::new(forward.clone(), Arc::new(sm.clone())));
+    // The cluster protocol gate: advertise this binary's protocol and, on the leader, raise the
+    // active one once every node supports it. Runs until the Raft handle shuts down.
+    let protocol = crate::protocol::ProtocolGate::new(node_id, raft.clone(), kv.clone());
+    protocol.clone().spawn();
 
     // Messaging coordinator over the shared fan-out bus + hubs.
     let messaging = Arc::new(RaftMessaging::new(
@@ -810,6 +938,8 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
         genesis_trust,
         mesh,
         peers,
+        protocol,
+        log_reader,
     })
 }
 
@@ -1296,11 +1426,55 @@ mod tests {
             assert!(!trusts[&id].contains(joiner_id, joiner.public_key()));
         }
 
+        // The nodes' own gate tasks raise the cluster protocol once all three advertise it.
+        let mut active = 0;
+        for _ in 0..600 {
+            active = nodes[&leader].kv.active_protocol().await;
+            if active == crate::raft::PROTOCOL {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            active,
+            crate::raft::PROTOCOL,
+            "the gate raises the protocol"
+        );
+
+        // A joiner whose binary predates the protocol is refused — and the refusal does NOT
+        // spend the token (the same token admits the upgraded joiner below).
+        let refused = nodes[&leader]
+            .admit(&joiner_hex, "jti-join-1", None, 0)
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(BootstrapError::ProtocolTooOld {
+                    joiner: 0,
+                    required: 1,
+                    ..
+                })
+            ),
+            "an old joiner is refused after the flip: {refused:?}"
+        );
+
         // The leader admits the joiner from a (pretend-verified) token handle.
         let admitted = nodes[&leader]
-            .admit(&joiner_hex, "jti-join-1", None)
+            .admit(&joiner_hex, "jti-join-1", None, crate::raft::PROTOCOL)
             .await
             .unwrap();
+        // Its protocol is on record before it receives entries.
+        {
+            use boatramp_core::kv::KvStore;
+            assert!(
+                nodes[&leader]
+                    .kv
+                    .get(&crate::raft::protocol_node_key(joiner_id))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
         assert_eq!(
             admitted,
             crate::raft::AdmitOutcome::Admitted,
@@ -1334,7 +1508,7 @@ mod tests {
 
         // Single-use: replaying the same token admits nothing.
         let replay = nodes[&leader]
-            .admit(&joiner_hex, "jti-join-1", None)
+            .admit(&joiner_hex, "jti-join-1", None, crate::raft::PROTOCOL)
             .await
             .unwrap();
         assert_eq!(
@@ -1342,6 +1516,110 @@ mod tests {
             crate::raft::AdmitOutcome::Spent,
             "a replayed join token must be refused"
         );
+
+        for (_, node) in nodes {
+            node.raft.shutdown().await.unwrap();
+        }
+    }
+
+    /// GATE — the downgrade drain. On a real 3-node cluster whose gate raised the protocol, a
+    /// conditional write goes as a `Txn`; after the operator pins protocol 0, `compact` on every
+    /// node snapshots + purges its log until nothing a v0.78 binary can't decode is left — and
+    /// writers no longer emit `Txn` (the next conditional write takes the fallback path).
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn downgrade_drain_leaves_no_undecodable_entry_in_any_log() {
+        use boatramp_core::kv::{Guard, KvStore, WriteOp as KvWriteOp};
+        let meshes = mesh_cluster(3);
+        let mut listeners = Vec::new();
+        let mut peers = BTreeMap::new();
+        for id in 1..=3u64 {
+            let (listener, url) = mesh_listener();
+            peers.insert(id, url);
+            listeners.push((id, listener));
+        }
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let mut nodes = BTreeMap::new();
+        for (id, listener) in listeners {
+            let node = build_node(ClusterParams {
+                node_id: id,
+                peers: peers.clone(),
+                voters: BTreeSet::new(),
+                durable_kv: Arc::new(MemoryKv::new()),
+                storage: storage.clone(),
+                mesh: meshes[&id].clone(),
+                cluster_write_capability: None,
+                extra_observers: Vec::new(),
+                transport: MeshTransport::Http,
+            })
+            .await
+            .unwrap();
+            serve_over_tls(listener, node.router.clone(), &meshes[&id]);
+            nodes.insert(id, node);
+        }
+        nodes[&1].bootstrap().await.unwrap();
+        let mut leader = None;
+        for _ in 0..600 {
+            leader = nodes[&1].raft.metrics().borrow().current_leader;
+            if let Some(l) = leader
+                && nodes[&l].kv.active_protocol().await == crate::raft::PROTOCOL
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let leader = leader.unwrap();
+        assert_eq!(
+            nodes[&leader].kv.active_protocol().await,
+            crate::raft::PROTOCOL
+        );
+
+        let kv = nodes[&leader].kv.clone();
+        kv.put("rev", b"1".to_vec()).await.unwrap();
+        assert!(
+            kv.write_batch_if(
+                &[Guard::new("rev", Some(b"1".to_vec()))],
+                vec![KvWriteOp::Put("rev".into(), b"2".to_vec())],
+            )
+            .await
+            .unwrap()
+        );
+
+        // Before the pin, compact refuses to call any node ready.
+        let early = nodes[&leader].compact_for_downgrade().await.unwrap();
+        assert!(!early.ready && early.active == 1, "{early:?}");
+
+        let pinned = nodes[&leader].protocol.pin(Some(0)).await.unwrap();
+        assert_eq!(pinned.active, 0);
+        for id in 1..=3u64 {
+            let mut report = None;
+            for _ in 0..20 {
+                let r = nodes[&id].compact_for_downgrade().await.unwrap();
+                let ready = r.ready;
+                report = Some(r);
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let report = report.unwrap();
+            assert!(report.ready, "node {id}: {report:?}");
+            assert_eq!(report.undecodable_entries, 0);
+        }
+
+        // Writers stopped emitting Txn: a conditional write now leaves every log decodable.
+        assert!(
+            kv.write_batch_if(
+                &[Guard::new("rev", Some(b"2".to_vec()))],
+                vec![KvWriteOp::Put("rev".into(), b"3".to_vec())],
+            )
+            .await
+            .unwrap()
+        );
+        for id in 1..=3u64 {
+            let report = nodes[&id].compact_for_downgrade().await.unwrap();
+            assert!(report.ready, "node {id} after a pinned write: {report:?}");
+        }
 
         for (_, node) in nodes {
             node.raft.shutdown().await.unwrap();
@@ -1413,7 +1691,12 @@ mod tests {
         // mesh-wide, records the joiner's address so it can replicate to it, and
         // adds it as a learner.
         let admitted = node1
-            .admit(&id2.public_key_hex(), "jti-dyn-join", Some(&url2))
+            .admit(
+                &id2.public_key_hex(),
+                "jti-dyn-join",
+                Some(&url2),
+                crate::raft::PROTOCOL,
+            )
             .await
             .unwrap();
         assert_eq!(admitted, crate::raft::AdmitOutcome::Admitted);

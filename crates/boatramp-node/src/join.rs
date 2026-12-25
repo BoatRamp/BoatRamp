@@ -197,6 +197,8 @@ struct JoinRequestBody {
     proof_iat: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     advertise_addr: Option<String>,
+    /// The cluster wire protocol this binary supports (a v0.78 seed ignores it).
+    protocol: u32,
 }
 
 /// The join response (mirrors the server's `JoinResponse`).
@@ -288,6 +290,7 @@ async fn join_via_seed(
             possession_proof: proof.to_string(),
             proof_iat,
             advertise_addr: advertise_addr.map(str::to_string),
+            protocol: boatramp_cluster::raft::PROTOCOL,
         })
         .send()
         .await?;

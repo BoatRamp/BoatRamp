@@ -122,6 +122,15 @@ https://10.0.0.3:7000         learner   1b4f0e98          lagging
 
 Add `--full` for whole node ids.
 
+Below the table, `status` shows the cluster's **wire protocol** (from 0.79):
+
+```text
+protocol: active 1 (this node supports 1)
+```
+
+While a rolling upgrade is in progress it also lists the nodes still holding the protocol back;
+see [The cluster wire protocol](#the-cluster-wire-protocol).
+
 ## 4. Publish and verify replication
 
 Publish to any node — writes forward to the leader — and read from another:
@@ -148,6 +157,68 @@ A node that already has durable Raft state **resumes** from it on restart — it
 never re-founds and never re-joins. A former member whose volume was wiped must
 **rejoin** via a seed (it refuses to re-found), which closes the split-brain
 footgun.
+
+## The cluster wire protocol
+
+Some replicated operations can only be read by newer binaries. A node running an older binary
+can't decode them, and stops with a log-decode error instead of applying them. The **wire
+protocol** makes sure no such operation reaches the log until every node can read it:
+
+- Each node advertises the highest protocol its binary supports.
+- The leader raises the cluster's **active protocol** to the lowest protocol any node advertises.
+  It never lowers it on its own.
+- Writers check the active protocol before each write. Until it is high enough, they use the
+  older path every node can read.
+- A joining node whose binary supports less than the active protocol is refused (`409`), and its
+  join token is not spent. Upgrade the node, then join again with the same ticket.
+
+| Protocol | Release | Adds |
+| --- | --- | --- |
+| 0 | ≤ 0.78 | (baseline; a 0.78 node advertises nothing) |
+| 1 | 0.79 | conditional transactions: a guarded batch of writes applies as one atomic step cluster-wide |
+
+```sh
+boatramp cluster protocol show --server https://10.0.0.1:8080
+```
+
+During a rolling upgrade from 0.78, the protocol stays at `0` until the last node runs 0.79.
+Until then, conditional writes use the best-effort path, which is not atomic. Each node logs one
+`WARN` about it. The leader raises the protocol within a few seconds of the last node
+advertising it.
+
+### Downgrading after the protocol was raised
+
+Once the protocol is `1`, the Raft logs hold entries a 0.78 binary can't read. Drain them before
+you roll any node back:
+
+1. Pin the protocol to `0`. Writers stop emitting protocol-1 entries at once, and the leader won't
+   raise it again while the pin holds:
+
+   ```sh
+   boatramp cluster protocol pin 0 --server <leader-api>
+   ```
+
+2. Drain **every** node's log. This snapshots the node's state and purges its log, then reports
+   whether anything a 0.78 binary can't read is left:
+
+   ```sh
+   boatramp cluster protocol compact --server <each-node-api>
+   ```
+
+   Repeat for each node until it reports `ready`. Right after the pin, a node may report a few
+   remaining entries while its log purge catches up; run it again.
+3. Roll nodes back to 0.78 one at a time, as in a rolling upgrade.
+
+A node that was rolled back without the drain stops at startup with a log-decode error. Upgrade it
+again, drain it, then downgrade it.
+
+A 0.78 binary can't remove the protocol advertisement a 0.79 binary left behind. If you rolled a
+node back without pinning first, `cluster protocol show` still lists it at protocol 1. The
+version and boot time in that row are the giveaway: they belong to the earlier 0.79 process.
+Pin `0` before rolling a node back, and the stale row can do no harm.
+
+To return to protocol 1 after the downgrade, upgrade every node, then run
+`boatramp cluster protocol unpin`.
 
 ## Certificates in a cluster
 

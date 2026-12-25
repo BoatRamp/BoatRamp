@@ -420,6 +420,14 @@ fn build_app_routers(
         // List the Raft membership + promote a caught-up learner (the Kubernetes
         // operator's scale reconciler). Admin-scoped (deny-safe default).
         .route("/api/cluster/members", get(cluster_members))
+        .route(
+            "/api/cluster/protocol",
+            get(cluster_protocol).post(cluster_protocol_pin),
+        )
+        .route(
+            "/api/cluster/protocol/compact",
+            post(cluster_protocol_compact),
+        )
         .route("/api/cluster/promote", post(cluster_promote))
         .route("/api/prune", get(prune_report).post(prune_delete))
         .route("/api/scrub", post(scrub_blobs))

@@ -133,6 +133,7 @@ impl boatramp_server::MeshControl for ClusterMeshControl {
         proof_iat: u64,
         now: u64,
         advertise_addr: Option<&str>,
+        joiner_protocol: u32,
     ) -> std::result::Result<boatramp_server::JoinOutcome, String> {
         use boatramp_server::JoinOutcome;
 
@@ -161,12 +162,18 @@ impl boatramp_server::MeshControl for ClusterMeshControl {
         // (idempotent replay ⇒ already-spent) and refuses a revoked key (F6). A
         // stale/spent token or a revoked key that survived (3) stops here.
         use boatramp_cluster::raft::AdmitOutcome;
-        match self
+        let outcome = match self
             .node
-            .admit(mesh_pubkey_hex, jti, advertise_addr)
+            .admit(mesh_pubkey_hex, jti, advertise_addr, joiner_protocol)
             .await
-            .map_err(|e| e.to_string())?
         {
+            Ok(outcome) => outcome,
+            Err(err @ boatramp_cluster::node::BootstrapError::ProtocolTooOld { .. }) => {
+                return Ok(JoinOutcome::ProtocolTooOld(err.to_string()));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        match outcome {
             AdmitOutcome::Admitted => {}
             AdmitOutcome::Spent => return Ok(JoinOutcome::TokenSpent),
             AdmitOutcome::Revoked => return Ok(JoinOutcome::Revoked),
@@ -228,6 +235,38 @@ impl boatramp_server::MeshControl for ClusterMeshControl {
 
     async fn promote(&self, node: u64) -> std::result::Result<(), String> {
         self.node.promote(node).await.map_err(|e| e.to_string())
+    }
+
+    async fn protocol_status(&self) -> std::result::Result<serde_json::Value, String> {
+        let status = self
+            .node
+            .protocol
+            .status()
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(status).map_err(|e| e.to_string())
+    }
+
+    async fn pin_protocol(
+        &self,
+        ceiling: Option<u32>,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let status = self
+            .node
+            .protocol
+            .pin(ceiling)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(status).map_err(|e| e.to_string())
+    }
+
+    async fn compact_protocol(&self) -> std::result::Result<serde_json::Value, String> {
+        let report = self
+            .node
+            .compact_for_downgrade()
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(report).map_err(|e| e.to_string())
     }
 }
 

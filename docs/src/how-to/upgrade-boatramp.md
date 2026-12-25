@@ -109,6 +109,21 @@ crossing.
 
 ## Upgrading 0.78.x → 0.79.x
 
+### Clusters: the wire protocol flips after the last node is upgraded
+
+0.79 adds a cluster **wire protocol** (see
+[The cluster wire protocol](./deploy-cluster.md#the-cluster-wire-protocol)). A rolling upgrade
+from 0.78 is safe: the cluster stays on protocol 0 until every node runs 0.79. Meanwhile,
+conditional writes use the older path, which is not atomic. Each node logs one `WARN` about it.
+Once the last node runs 0.79, the leader raises the protocol to `1` within a few seconds, and
+`boatramp cluster status` shows `protocol: active 1`.
+
+From then on, **a 0.78 node can't join or rejoin**: a join is refused with `409` (the token is not
+spent). Rolling a node back to 0.78 needs the drain in
+[Downgrading after the protocol was raised](./deploy-cluster.md#downgrading-after-the-protocol-was-raised)
+first. Without it, the 0.78 node stops at startup with a log-decode error. It does not apply
+anything wrongly.
+
 ### Docker under `multi-tenant` needs nftables on the docker host
 
 Docker keeps projects' networks apart with its own firewall rules, and a firewall reload or
@@ -556,7 +571,11 @@ never drops below quorum. See [Rolling upgrades](./kubernetes.md#rolling-upgrade
 
 ## Rollback
 
-There is **no in-place downgrade**. An older binary may refuse a store a newer
+A cluster on 0.79 or later must drain the newer wire-protocol entries before any node runs an
+older binary. See
+[Downgrading after the protocol was raised](./deploy-cluster.md#downgrading-after-the-protocol-was-raised).
+
+Otherwise there is **no in-place downgrade**. An older binary may refuse a store a newer
 release has migrated forward, and pre-1.0 the keyspace can change between
 versions — so rolling back is **restore-from-backup**, not a version flag:
 

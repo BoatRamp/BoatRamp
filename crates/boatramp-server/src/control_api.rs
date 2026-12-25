@@ -292,6 +292,10 @@ pub(super) struct JoinRequest {
     /// address (the leader still admits it, but can't replicate until it learns one).
     #[serde(default)]
     pub(super) advertise_addr: Option<String>,
+    /// The cluster wire protocol the joiner's binary supports. Absent (`0`) from a binary that
+    /// predates the protocol gate — refused once the cluster runs a newer protocol.
+    #[serde(default)]
+    pub(super) protocol: u32,
 }
 
 #[derive(Serialize)]
@@ -368,6 +372,7 @@ pub(super) async fn cluster_join(
             request.proof_iat,
             now,
             request.advertise_addr.as_deref(),
+            request.protocol,
         )
         .await
     {
@@ -392,6 +397,9 @@ pub(super) async fn cluster_join(
             "this mesh key is revoked; an explicit un-revoke is required before it can rejoin\n",
         )
             .into_response(),
+        Ok(JoinOutcome::ProtocolTooOld(message)) => {
+            (StatusCode::CONFLICT, format!("{message}\n")).into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("admit failed: {err}\n"),
@@ -480,6 +488,80 @@ pub(super) async fn cluster_members(
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("listing membership failed: {err}\n"),
+        )
+            .into_response(),
+    }
+}
+
+/// The cluster wire-protocol status (`GET /api/cluster/protocol`): the active protocol, the
+/// operator ceiling, this binary's protocol, and each node's advertisement. Admin-scoped (the
+/// deny-safe `Right::required` default). `501` on a non-cluster node.
+pub(super) async fn cluster_protocol(
+    Extension(mesh_control): Extension<MeshControlHandle>,
+) -> Response {
+    let Some(control) = mesh_control.0 else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "this node is not a cluster node\n",
+        )
+            .into_response();
+    };
+    match control.protocol_status().await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("reading the cluster protocol failed: {err}\n"),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ProtocolPinRequest {
+    /// The ceiling to pin (`null` clears it).
+    ceiling: Option<u32>,
+}
+
+/// Pin (or clear) the operator protocol ceiling (`POST /api/cluster/protocol`) — the first step
+/// of a downgrade. Admin-scoped. `501` on a non-cluster node.
+pub(super) async fn cluster_protocol_pin(
+    Extension(mesh_control): Extension<MeshControlHandle>,
+    Json(request): Json<ProtocolPinRequest>,
+) -> Response {
+    let Some(control) = mesh_control.0 else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "this node is not a cluster node\n",
+        )
+            .into_response();
+    };
+    match control.pin_protocol(request.ceiling).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("pinning the cluster protocol failed: {err}\n"),
+        )
+            .into_response(),
+    }
+}
+
+/// The downgrade drain on this node (`POST /api/cluster/protocol/compact`). Admin-scoped.
+/// `501` on a non-cluster node.
+pub(super) async fn cluster_protocol_compact(
+    Extension(mesh_control): Extension<MeshControlHandle>,
+) -> Response {
+    let Some(control) = mesh_control.0 else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "this node is not a cluster node\n",
+        )
+            .into_response();
+    };
+    match control.compact_protocol().await {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("compacting the raft log failed: {err}\n"),
         )
             .into_response(),
     }
