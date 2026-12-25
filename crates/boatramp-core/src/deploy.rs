@@ -5031,7 +5031,7 @@ impl DeployStore {
         Ok(out)
     }
 
-    /// Remove a replica's observed state.
+    /// Remove a replica's observed state (and its launched-env record).
     pub async fn delete_replica_state(
         &self,
         project: ProjectRef<'_>,
@@ -5044,6 +5044,53 @@ impl DeployStore {
                 workload,
                 replica,
             ))
+            .await?;
+        self.kv
+            .delete(&crate::compute::replica_env_key(
+                project.as_str(),
+                workload,
+                replica,
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// The launched-env record of a replica (see `compute::EnvRecord`), if any.
+    pub async fn replica_env_record(
+        &self,
+        project: ProjectRef<'_>,
+        workload: &str,
+        replica: u32,
+    ) -> Result<Option<crate::compute::EnvRecord>, DeployError> {
+        Ok(
+            match self
+                .kv
+                .get(&crate::compute::replica_env_key(
+                    project.as_str(),
+                    workload,
+                    replica,
+                ))
+                .await?
+            {
+                Some(bytes) => serde_json::from_slice(&bytes).ok(),
+                None => None,
+            },
+        )
+    }
+
+    /// Store the launched-env record of a replica.
+    pub async fn set_replica_env_record(
+        &self,
+        project: ProjectRef<'_>,
+        workload: &str,
+        replica: u32,
+        record: &crate::compute::EnvRecord,
+    ) -> Result<(), DeployError> {
+        self.kv
+            .put(
+                &crate::compute::replica_env_key(project.as_str(), workload, replica),
+                serde_json::to_vec(record)?,
+            )
             .await?;
         Ok(())
     }

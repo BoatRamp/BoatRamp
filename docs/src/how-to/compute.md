@@ -1086,9 +1086,31 @@ env: {
 
 The DB password and any referenced secret are unsealed **server-side** at launch and
 injected only into this workload's env; rendered secret values are never logged. A
-hand-set **literal** env value (no `{{…}}`) is left untouched; a template that can't
-be fully rendered (an unknown placeholder, an unset secret) is left in place and
-logged, so a typo is diagnosable rather than silently half-filled.
+hand-set **literal** env value (no `{{…}}`) is left untouched. A replica whose template can't
+be fully rendered (an unknown placeholder, an unset secret, a database tenancy not provisioned
+yet) is **not launched**: it waits, retried every reconcile pass, and `compute status` shows the
+reason (`waiting for env template(s) to render: <VARS>`), so it never starts with a literal
+`{{…}}`.
+
+#### When a rendered value changes, the replica is relaunched
+
+The env is rendered at launch. If what a running replica's bindings render changes afterwards
+(a rotated credential or secret, a database that moved, a DSN that now goes through the
+[database relay](#the-database-relay-shared-managed-databases)), the reconcile relaunches the
+replica so it picks up the new values:
+
+- the change must be seen on two consecutive passes (a transient lookup failure relaunches
+  nothing);
+- the new render must be complete and still provide every variable the replica was launched
+  with (a binding that stopped resolving never takes a working replica down);
+- one replica of a workload is relaunched at a time, and only once every other replica is
+  healthy, ready and past its startup grace, so a multi-replica workload rolls without dropping
+  more than one replica (a single-replica workload restarts, like a redeploy).
+
+Only a digest and the variable names of the launch render are stored, never the values. A
+replica started by a release without this record adopts its current render and is not
+relaunched for it; a managed database server is never relaunched this way (its init env only
+matters on first boot).
 
 #### Guest-log secret redaction
 

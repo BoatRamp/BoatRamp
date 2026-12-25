@@ -121,10 +121,12 @@ default, `compute.db_relay`). What to check:
   your init system instead, see the compute guide; the NixOS module does this
   (`boatramp-db-relay` unit).
 - **Existing containers.** A shared server started by 0.79 is not restarted for the upgrade, and
-  consumers already running keep the DSN they were launched with. Restart a shared database's
-  consumers (`boatramp compute restart <workload> <replica>`, one replica at a time) to move them to the relay DSN before the server itself
-  restarts: at its next restart the server moves to its own network, which an old-DSN consumer
-  cannot reach.
+  consumers already running keep the DSN they were launched with. From 0.80 a replica whose
+  rendered env changes is relaunched on its own, but a replica started by 0.79 has no record of
+  what it was launched with, so it is not. Restart a shared database's consumers
+  (`boatramp compute restart <workload> <replica>`, one replica at a time) to move them to the
+  relay DSN before the server itself restarts: at its next restart the server moves to its own
+  network, which an old-DSN consumer cannot reach.
 - **Postgres `sslmode=require`.** A client that insists on TLS fails through the relay (as it does
   against the plaintext managed server directly); use the default `prefer`, or `disable`.
 

@@ -1546,6 +1546,14 @@ pub trait ComputeBackend: Send + Sync {
     /// route to (the `Published` docker endpoint mode). `None` (the default) means the
     /// operator endpoint is already directly reachable (external DSNs, `Bridge` mode),
     /// so the caller uses it verbatim.
+    /// The network a one-shot [`run_ephemeral`](Self::run_ephemeral) client must join to reach
+    /// a running replica directly, when the backend places workloads on separate networks (the
+    /// docker backend: a per-project network, or a shared database server's own network). `None`
+    /// (the default): the caller's own choice, or no join needed.
+    async fn replica_network(&self, _handle: &InstanceHandle) -> Option<String> {
+        None
+    }
+
     async fn replica_direct_host(&self, _handle: &InstanceHandle) -> Option<String> {
         None
     }
@@ -3299,6 +3307,97 @@ pub fn replica_state_key(project: &str, workload: &str, replica: u32) -> String 
     format!("project/{project}/compute_state/{workload}/{replica}")
 }
 
+/// The key of a replica's launched-env record ([`EnvRecord`]): outside the `compute_state/`
+/// prefix, so replica-state listings never see it.
+pub fn replica_env_key(project: &str, workload: &str, replica: u32) -> String {
+    format!("project/{project}/compute_env/{workload}/{replica}")
+}
+
+/// What a running replica's binding-rendered env was at launch: a digest of the folded env (no
+/// value is stored) and its variable names, plus a changed render seen on consecutive passes
+/// (`pending`). A replica whose current render differs from its launch render for two passes in
+/// a row, and still provides every variable it was launched with, is relaunched (one replica of
+/// a workload at a time, once the others are ready) so it picks up the new values — a rotated
+/// credential, a moved database endpoint, a changed secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
+pub struct EnvRecord {
+    /// SHA-256 over the folded launch env (sorted `key=value` lines).
+    pub digest: String,
+    /// The folded env's variable names.
+    pub keys: Vec<String>,
+    /// A differing current render, and on how many consecutive passes it was seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<(String, u32)>,
+}
+
+impl EnvRecord {
+    /// The record of `env` (already folded).
+    #[must_use]
+    pub fn of(env: &BTreeMap<String, String>) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for (k, v) in env {
+            h.update(k.as_bytes());
+            h.update([0]);
+            h.update(v.as_bytes());
+            h.update([0]);
+        }
+        Self {
+            digest: hex::encode(h.finalize()),
+            keys: env.keys().cloned().collect(),
+            pending: None,
+        }
+    }
+}
+
+/// Fold binding-resolved `extra` env into an operator `env` the way a launch does: a template
+/// value is replaced by its rendered value, an operator literal wins, an unset key is injected.
+/// Returns the values applied from `extra` (secret-sourced) and the keys whose binding value could
+/// not reach the workload (a duplicate binding key, or one an operator literal shadows).
+fn fold_binding_env(
+    env: &mut BTreeMap<String, String>,
+    extra: &[(String, String)],
+) -> (Vec<String>, std::collections::BTreeSet<String>) {
+    let mut applied_values = Vec::new();
+    let mut applied: BTreeMap<String, String> = BTreeMap::new();
+    let mut unreachable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (k, v) in extra {
+        if let Some(prev) = applied.get(k) {
+            if prev != v {
+                unreachable.insert(k.clone());
+            }
+            continue;
+        }
+        applied.insert(k.clone(), v.clone());
+        match env.get(k) {
+            // Operator templated this var — take the rendered (secret-sourced) value.
+            Some(existing) if crate::compute::is_env_template(existing) => {
+                env.insert(k.clone(), v.clone());
+                applied_values.push(v.clone());
+            }
+            // Hand-set literal — operator wins, keep it (NOT secret-sourced).
+            Some(existing) => {
+                if existing != v {
+                    unreachable.insert(k.clone());
+                }
+            }
+            // Unset — inject the binding default (secret-sourced).
+            None => {
+                env.insert(k.clone(), v.clone());
+                applied_values.push(v.clone());
+            }
+        }
+    }
+    (applied_values, unreachable)
+}
+
+/// Whether a workload's env depends on binding renders, so a changed render can make a running
+/// replica stale: it declares bindings or templates a value.
+fn env_follows_bindings(spec: &ComputeSpec) -> bool {
+    !spec.bindings.is_empty() || spec.env.values().any(|v| is_env_template(v))
+}
+
 /// The key prefix listing one workload's replica states within a project.
 pub fn replica_state_prefix(project: &str, workload: &str) -> String {
     format!("project/{project}/compute_state/{workload}/")
@@ -4370,6 +4469,9 @@ pub struct ReconcileReport {
     /// marks each ready ([`mark_replica_ready`]) once it passes, so held requests are released as
     /// soon as the app answers.
     pub awaiting_readiness: Vec<AwaitingReadiness>,
+    /// Replicas (`workload/ordinal`) relaunched this pass because their binding-rendered env
+    /// changed since launch.
+    pub env_rotated: Vec<String>,
 }
 
 /// A launched replica waiting for its [`ReadinessProbe`] to pass (see
@@ -6593,6 +6695,34 @@ pub async fn reconcile_once(
             }
         };
 
+        // A running replica whose binding-rendered env changed since its launch (a rotated
+        // credential, a moved database endpoint, a changed secret) is relaunched to pick it up —
+        // deliberately: one replica of the workload per pass, only once every other replica is
+        // ready (see `env_rotation`).
+        if let Some(r) = resolver
+            && env_follows_bindings(&spec)
+            && let Some(ord) = env_rotation(
+                deploy,
+                r,
+                project,
+                &project_name,
+                &workload,
+                &spec,
+                &observed,
+                crate::time::now_unix(),
+            )
+            .await
+        {
+            tracing::info!(
+                project = %project_name,
+                workload = %workload.name,
+                replica = ord,
+                "compute: the replica's binding env changed since launch — relaunching it",
+            );
+            report.env_rotated.push(format!("{}/{ord}", workload.name));
+            force_recreate.insert(ord);
+        }
+
         let workload_activity = activity.activity(&workload.name).await;
         let plan = reconcile_plan_in(
             &workload,
@@ -6864,7 +6994,7 @@ pub async fn reconcile_once(
                     }
                     // Resolve declared bindings → env injected into the guest (registers
                     // the shim token for this replica).
-                    let mut launch_env = match resolver {
+                    let binding_env = match resolver {
                         Some(r) if !spec.bindings.is_empty() => {
                             r.resolve_with_env(
                                 &project_name,
@@ -6877,13 +7007,17 @@ pub async fn reconcile_once(
                         }
                         _ => Vec::new(),
                     };
+                    let mut launch_env = binding_env.clone();
                     // If this workload is a managed database, inject its server-init
                     // env (POSTGRES_*/MYSQL_*) from the sealed managed credential, so it
                     // initializes on first boot with the user/password the handler will
                     // connect as. Empty for a non-managed workload (idempotent).
-                    if let Some(m) = managed_db {
-                        launch_env.extend(m.managed_db_env(&project_name, &wl).await);
-                    }
+                    let server_init = match managed_db {
+                        Some(m) => m.managed_db_env(&project_name, &wl).await,
+                        None => Vec::new(),
+                    };
+                    let is_managed_server = !server_init.is_empty();
+                    launch_env.extend(server_init);
                     // Fail closed on an env template nothing rendered (a managed database's
                     // tenancy not provisioned yet because its server is still starting, an
                     // unavailable secret): the workload would otherwise start with the literal
@@ -6972,6 +7106,25 @@ pub async fn reconcile_once(
                             match deploy.set_replica_state(project, &state).await {
                                 Ok(()) => {
                                     report.launched += 1;
+                                    // What this replica was launched with (a digest, never the
+                                    // values), so a later change of its binding render is noticed.
+                                    // Not for a managed database server: its init env only matters
+                                    // on first boot.
+                                    if !is_managed_server && env_follows_bindings(&spec) {
+                                        let mut env = spec.env.clone();
+                                        let _ = fold_binding_env(&mut env, &binding_env);
+                                        if let Err(e) = deploy
+                                            .set_replica_env_record(
+                                                project,
+                                                &wl,
+                                                replica,
+                                                &EnvRecord::of(&env),
+                                            )
+                                            .await
+                                        {
+                                            tracing::debug!(workload = %wl, replica, error = %e, "compute: persist the launched-env record");
+                                        }
+                                    }
                                     if let Some(watch) =
                                         awaiting_readiness_for(&project_name, &state, &spec)
                                     {
@@ -7702,6 +7855,120 @@ fn unrendered_env(
         .collect()
 }
 
+/// Decide which running replica of `workload` (if any) to relaunch this pass because its
+/// binding-rendered env differs from the one it was launched with.
+///
+/// For each in-range running replica the current render is folded and compared with its
+/// [`EnvRecord`]. A replica without a record (launched before records existed) adopts the current
+/// render as its own and is not relaunched. A difference must be seen on two consecutive passes
+/// (a transient resolver error does not relaunch anything), the render must be complete (no
+/// template left unrendered) and still provide every variable the replica was launched with (a
+/// binding that stopped resolving never takes a working replica down). At most one replica is
+/// returned, and only while every other in-range replica is healthy, ready and past its startup
+/// grace, so a multi-replica workload rolls one replica at a time and never drops below its
+/// ready count by more than one.
+#[allow(clippy::too_many_arguments)]
+async fn env_rotation(
+    deploy: &DeployStore,
+    resolver: &dyn ComputeBindingResolver,
+    project: ProjectRef<'_>,
+    project_name: &str,
+    workload: &ComputeWorkload,
+    spec: &ComputeSpec,
+    observed: &[ObservedInstance],
+    now: u64,
+) -> Option<u32> {
+    let in_range: Vec<&ObservedInstance> = observed
+        .iter()
+        .filter(|s| {
+            s.handle.workload == workload.name
+                && s.handle.replica < workload.replicas
+                && s.phase == ReplicaPhase::Running
+                && !matches!(
+                    s.readiness,
+                    Readiness::LaunchFailed { .. } | Readiness::Preempted { .. }
+                )
+        })
+        .collect();
+    let settled = |s: &ObservedInstance| {
+        s.healthy
+            && matches!(
+                s.readiness,
+                Readiness::ServiceReady | Readiness::Provisioned
+            )
+            && s.started_at
+                .is_none_or(|t| now.saturating_sub(t) >= u64::from(spec.startup_grace_secs))
+    };
+    let mut candidates = Vec::new();
+    for state in &in_range {
+        let replica = state.handle.replica;
+        let rendered = resolver
+            .resolve_with_env(
+                project_name,
+                &workload.name,
+                replica,
+                &spec.bindings,
+                &spec.env,
+            )
+            .await;
+        if !unrendered_env(&spec.env, &rendered).is_empty() {
+            continue;
+        }
+        let mut env = spec.env.clone();
+        let _ = fold_binding_env(&mut env, &rendered);
+        let current = EnvRecord::of(&env);
+        let record = match deploy
+            .replica_env_record(project, &workload.name, replica)
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let Some(mut record) = record else {
+            let _ = deploy
+                .set_replica_env_record(project, &workload.name, replica, &current)
+                .await;
+            continue;
+        };
+        if current.digest == record.digest {
+            if record.pending.is_some() {
+                record.pending = None;
+                let _ = deploy
+                    .set_replica_env_record(project, &workload.name, replica, &record)
+                    .await;
+            }
+            continue;
+        }
+        if !record.keys.iter().all(|k| current.keys.contains(k)) {
+            tracing::warn!(
+                project = %project_name,
+                workload = %workload.name,
+                replica,
+                "compute: the replica's binding env changed but no longer provides every variable \
+                 it was launched with — not relaunching it",
+            );
+            continue;
+        }
+        let seen = match &record.pending {
+            Some((digest, n)) if *digest == current.digest => n + 1,
+            _ => 1,
+        };
+        record.pending = Some((current.digest.clone(), seen));
+        let _ = deploy
+            .set_replica_env_record(project, &workload.name, replica, &record)
+            .await;
+        if seen >= 2 {
+            candidates.push(replica);
+        }
+    }
+    let &first = candidates.iter().min()?;
+    in_range
+        .iter()
+        .filter(|s| s.handle.replica != first)
+        .all(|s| settled(s))
+        .then_some(first)
+}
+
 /// Launch one replica from an ALREADY-MATERIALIZED artifact, returning its observed state. This
 /// is the half of a launch that runs AFTER the (now decoupled) image pull: fold the resolved
 /// binding env into the spec, apply any managed-DB privilege, launch on the backend, and probe
@@ -7745,34 +8012,9 @@ async fn launch_with_artifact(
     // at `PUT …/compute` now (`ComputeSpec::validate_binding_env`), but one stored before keeps
     // running as it did (the first value wins) and raises an alert naming the variables, so the
     // operator fixes the spec instead of the workload dying on upgrade.
-    let mut applied: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut unreachable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for (k, v) in extra_env {
-        if let Some(prev) = applied.get(k.as_str()) {
-            if *prev != v.as_str() {
-                unreachable.insert(k.clone());
-            }
-            continue;
-        }
-        applied.insert(k.as_str(), v.as_str());
-        match spec.env.get(k) {
-            // Operator templated this var — take the rendered (secret-sourced) value.
-            Some(existing) if crate::compute::is_env_template(existing) => {
-                spec.env.insert(k.clone(), v.clone());
-                redaction.push(v.clone());
-            }
-            // Hand-set literal — operator wins, keep it (NOT secret-sourced).
-            Some(existing) => {
-                if existing != v {
-                    unreachable.insert(k.clone());
-                }
-            }
-            // Unset — inject the binding default (secret-sourced).
-            None => {
-                spec.env.insert(k.clone(), v.clone());
-                redaction.push(v.clone());
-            }
-        }
+    let (applied_values, unreachable) = fold_binding_env(&mut spec.env, extra_env);
+    for v in applied_values {
+        redaction.push(v);
     }
     if !unreachable.is_empty() {
         tracing::error!(
@@ -8071,6 +8313,134 @@ mod tests {
         );
         assert_eq!(compute_volume_scope("a", "b-c"), "a@b-c");
         assert_eq!(compute_volume_scope("a-b", "c"), "a-b@c");
+    }
+
+    /// A changed binding render relaunches running replicas deliberately: a replica launched
+    /// before records existed adopts the current render; a change must be seen on two passes;
+    /// one replica rotates at a time; a render that drops a variable rotates nothing.
+    #[tokio::test]
+    async fn a_changed_binding_env_rotates_replicas_one_at_a_time() {
+        struct Dsn(std::sync::Mutex<Vec<(String, String)>>);
+        #[async_trait]
+        impl ComputeBindingResolver for Dsn {
+            async fn resolve(
+                &self,
+                _project: &str,
+                _workload: &str,
+                _replica: u32,
+                _bindings: &[ComputeBinding],
+            ) -> Vec<(String, String)> {
+                self.0.lock().unwrap().clone()
+            }
+            async fn release(
+                &self,
+                _project: &str,
+                _workload: &str,
+                _replica: u32,
+                _bindings: &[ComputeBinding],
+            ) {
+            }
+        }
+        let policy = BackendPolicy::default();
+        let kv: Arc<dyn crate::kv::KvStore> = Arc::new(crate::kv::MemoryKv::new());
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let bound = ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 64, 80)
+            .kernel("k".repeat(64))
+            .startup_grace_secs(0)
+            .env(BTreeMap::from([(
+                "DATABASE_URL".to_string(),
+                "{{sql.dsn}}".to_string(),
+            )]))
+            .bindings(vec![ComputeBinding::new(BindingKind::Sql)])
+            .build();
+        let hash = deploy.put_compute_spec(&bound).await.unwrap();
+        deploy
+            .set_compute_workload(
+                crate::project::ProjectRef::DEFAULT,
+                &ComputeWorkload {
+                    version: 1,
+                    name: "w".into(),
+                    active: hash,
+                    replicas: 2,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), Arc::new(FakeBackend));
+        let nodes = vec![fake_node()];
+        let resolver = Dsn(std::sync::Mutex::new(vec![(
+            "DATABASE_URL".into(),
+            "postgres://old/app".into(),
+        )]));
+        let set = |v: Vec<(&str, &str)>| {
+            *resolver.0.lock().unwrap() = v
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        };
+        let pass = || {
+            reconcile_once(
+                &deploy,
+                &backends,
+                &nodes,
+                &policy,
+                &FixedActivity(WorkloadActivity::Active),
+                Some(&resolver),
+                None,
+                None,
+                None,
+                BinPackTuning::default(),
+                None,
+                None,
+            )
+        };
+        let r = pass().await.unwrap();
+        assert_eq!(r.launched, 2);
+        // Settle readiness, then nothing rotates while the render is unchanged.
+        for _ in 0..3 {
+            assert!(pass().await.unwrap().env_rotated.is_empty());
+        }
+        let p = crate::project::ProjectRef::DEFAULT;
+        // A replica without a record (launched by an older release) adopts the current render.
+        kv.delete(&replica_env_key("default", "w", 1))
+            .await
+            .unwrap();
+        assert!(pass().await.unwrap().env_rotated.is_empty());
+        assert!(
+            deploy
+                .replica_env_record(p, "w", 1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // The DSN changes: not on the first pass that sees it…
+        set(vec![("DATABASE_URL", "postgres://new/app")]);
+        assert!(pass().await.unwrap().env_rotated.is_empty());
+        // …on the second, ONE replica is relaunched.
+        let r = pass().await.unwrap();
+        assert_eq!(r.env_rotated.len(), 1, "{:?}", r.env_rotated);
+        let first = r.env_rotated[0].clone();
+        // The relaunched replica records the new render; the other follows once it is ready.
+        let mut rotated = vec![first.clone()];
+        for _ in 0..6 {
+            rotated.extend(pass().await.unwrap().env_rotated);
+        }
+        rotated.sort();
+        rotated.dedup();
+        assert_eq!(rotated, vec!["w/0".to_string(), "w/1".to_string()]);
+        for _ in 0..3 {
+            assert!(pass().await.unwrap().env_rotated.is_empty(), "converged");
+        }
+
+        // A render that no longer provides a launched variable never rotates anything.
+        set(vec![]);
+        for _ in 0..4 {
+            assert!(pass().await.unwrap().env_rotated.is_empty());
+        }
     }
 
     #[test]
