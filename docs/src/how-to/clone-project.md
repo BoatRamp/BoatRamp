@@ -86,7 +86,10 @@ recovery** of the original project (identity intact), export with `--full
 A bundle never carries managed-database credentials, domain-ownership proofs or replica
 state: the target provisions its own database credentials, re-verifies its domains and
 derives its own replica state. Every control-plane record in a full bundle must decode as
-the target's types, or the import is refused (`400`) and nothing is written.
+the target's types, or the import is refused (`400`) and nothing is written. The import is
+refused the same way when a compute workload in the bundle would get the same replica ids as
+another workload on the target (see
+[Known constraints](./compute.md#known-constraints)).
 
 ## Streaming clone (pull from a live source node)
 
@@ -360,7 +363,9 @@ similar) execute arbitrary code on restore. Instead:
 - **Postgres/MySQL**: the dump is applied through a freshly-minted, import-scoped,
   **non-superuser** role that exists only for the duration of one import's shadow apply (a
   random password, dropped once the swap completes or the shadow is torn down). A fail-closed
-  probe refuses the apply outright if the resolved role turns out to be a superuser.
+  probe refuses the apply outright if the resolved role turns out to be a superuser. The
+  `mysql` client that reads a MySQL dump runs with `--binary-mode`, so a client command in the
+  dump (`\!`/`system`, `connect`, `tee`) fails the run instead of executing inside the one-shot.
 - **libsql/SQLite**: the restore connection runs under a SQLite *authorizer* that confines a
   streamed `.dump` to the shadow's own schema — denying `ATTACH`/`DETACH`/every `PRAGMA` at
   prepare time, so a crafted `ATTACH DATABASE '/some/other/file'` is refused before the target

@@ -92,7 +92,8 @@ enum SubgraphCommand {
         file: PathBuf,
     },
     /// Register (or refresh) a function subgraph by introspecting the deployed
-    /// function of the same name — no SDL, no body.
+    /// function of the same name — no SDL, no body. The host marks its `_service`
+    /// fetch as host-initiated, so an SDK subgraph that guards `_service` registers too.
     Function {
         /// Subgraph / function name.
         name: String,

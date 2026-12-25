@@ -100,7 +100,7 @@ http(async (_ctx, req) => {
     if (e instanceof migrate.MigrateError) return text(e.kind, 500);
     throw e;
   }
-});
+}, { authorize: "public" });
 ```
 
 (The repository's `examples/handlers/migrate-fn` and `migrate-fn-js` are TEST fixtures that run

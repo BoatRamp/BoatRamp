@@ -59,8 +59,11 @@ TLS edge:
    authorized name, holds the handshake briefly while it loads the name's stored
    certificate or, for a brand-new name, issues one. The handshake then completes
    with that certificate.
-4. If the certificate isn't ready within `handshake_wait_secs` (default 10), the
-   handshake fails and the client retries; by then the certificate is warm.
+4. If the certificate isn't ready within `handshake_wait_secs` (default 10, at
+   most 60 — a larger value is refused at config load; `0` never holds), the handshake fails and the
+   client retries; by then the certificate is warm. At most 64 handshakes wait at
+   once; past that a miss fails at once. The whole TLS handshake, wait included,
+   has a 75-second deadline.
 
 So the very first connection to a brand-new domain takes as long as the issuance
 (a few seconds with TLS-ALPN-01); every connection after that is instant.
@@ -89,8 +92,9 @@ So the very first connection to a brand-new domain takes as long as the issuance
   preview wildcard) or a `[serve.cert_sources]` entry serves: it neither issues,
   loads, renews nor deletes a certificate for it, even before that source has
   its first certificate. On a cluster, keep `--acme-domain` and
-  `[serve.cert_sources]` identical on every node: the leader logs a warning when
-  it finds an on-demand claim on a name it serves statically.
+  `[serve.cert_sources]` identical on every node: every node logs a warning when
+  it finds an on-demand claim on a name it serves statically (only the leader
+  drops the claim).
 
 ## The authorization gate (read this)
 
@@ -116,7 +120,8 @@ certificates for any number of names under it. Three bounds keep that fair:
   renewals. A tenth stays reserved for every project even once the node-wide
   budget is spent; those reserved orders share their own hourly ceiling of
   `rate_limit_per_hour`, so with many projects the node places at most twice
-  `rate_limit_per_hour` orders an hour. A name refused only because the budget
+  `rate_limit_per_hour` first-issuance orders an hour, and at most as many
+  renewals. A name refused only because the budget
   is spent is not negatively cached: it rests for 45 seconds (a waiting first
   handshake for it returns at once), then the next handshake, sweep or
   cross-node request retries it.
@@ -170,8 +175,10 @@ configured ACME DNS provider and the `propagation_wait_secs` /
 
 ### 2. Start `serve` in `acme-dns` mode
 
-On-demand issuance runs alongside the `--tls acme-dns` certificate path. Start
-the server as you would for DNS-01, pointing it at your DNS provider:
+On-demand issuance runs alongside the `--tls acme-dns` certificate path, and only
+there: under any other `--tls` mode the engine is not built, even with
+`enabled: true`, and `serve` logs a `WARN` saying so at startup. Start the server as you would for DNS-01, pointing it at your DNS
+provider:
 
 ```sh
 boatramp serve --tls acme-dns \

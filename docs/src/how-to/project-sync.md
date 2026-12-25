@@ -109,7 +109,9 @@ The selectable pieces:
 - observed replica, placement, metering and managed-DNS records (re-derived).
 
 Every other carried record must decode as the target's types, or the whole slice is refused
-(`400`) and nothing is written.
+(`400`) and nothing is written. A carried compute workload whose replica ids would equal another
+workload's on the target is refused too, before anything is written (see
+[Known constraints](./compute.md#known-constraints)).
 
 **Excluded pieces are preserved verbatim.** `sync` never reads, writes, or prunes an excluded
 piece on the target. This is what makes the staging pattern safe: `--exclude-domains` carries

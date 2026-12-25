@@ -58,6 +58,13 @@ re-keying (a migration — see [Upgrade a store to project scoping](../how-to/up
 | `authz/revoked/<id>` | a revocation marker (presence ⇒ revoked) |
 | `auth/root/<alg:hex>` | an extra trusted **root anchor** (`auth rotate-root`, make-before-break) |
 | `cert/<domain>` | a stored cert (chain + key + expiry) — cluster-managed |
+| `ondemand-cert/<domain>` | the on-demand TLS engine's ownership marker for `cert/<domain>`: `issued:<sha256 of the leaf>` for a cert it issued, `adopted` for one it found stored. The renewal sweep and the startup pre-warm walk only these, never the static control-plane certs |
+| `ondemand-served/<domain>` | when the edge last served an on-demand name (unix seconds, refreshed at most daily); a name unserved for `unserved_expiry_secs` is no longer renewed |
+| `ondemand-zone/<zone>/<name>` | one key per distinct name the on-demand engine issued a cert for under a DNS-verified zone, counted against `max_names_per_zone` |
+| `ondemand-zoneof/<name>` | reverse index: an on-demand name → its zone |
+| `ondemand-config/max_names_per_zone` | the per-zone cap a node with on-demand TLS publishes (decimal; `0` = no cap), read by `GET /api/sites/:site/domain-ondemand` |
+| `certreq/<domain>` | a follower's cross-node on-demand issuance request, drained and issued by the leader |
+| `acme-account/<sha256 of directory URL>` | the on-demand engine's persisted ACME account credentials (per directory) |
 
 ### Global — domain-routing index (key global, value carries the owner)
 
@@ -109,6 +116,7 @@ every node (and a restart) converges. See
 | `cluster/protocol/node/<node>` | a node's advertised wire protocol `{protocol, version, boot_ts_ms}` |
 | `cluster/protocol/active` | the cluster's active wire protocol (raised by the leader; see [The cluster wire protocol](../how-to/deploy-cluster.md#the-cluster-wire-protocol)) |
 | `cluster/protocol/ceiling` | an operator protocol ceiling (`cluster protocol pin`), for a downgrade |
+| `cluster/protocol/raise` | the leader's latest raise request (target, members, each node's live answer); a node raises `cluster/protocol/active` only if the request still holds when it applies the entry |
 
 ### Messaging (handler `wasi:messaging`)
 

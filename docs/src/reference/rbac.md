@@ -119,6 +119,7 @@ path scopes to `<proj>` (or `<proj>/<site>` for its sites).
 | `GET` | `/api/auth/whoami` | none (any valid token) |
 | `POST` | `/api/tokens/bootstrap` | none (bootstrap secret) |
 | `POST` | `/api/cluster/join` | none (single-use join token) |
+| any | `/api/cluster/…` (every other cluster route, including `protocol` and `protocol/compact`) | `system` · `admin` |
 | `PUT` | `/api/blobs/<hash>` | `blobs` · `deploy` |
 | `POST` | `/api/blob-mint-upload` | `blob_upload` · `write` *(proj, from the request path)* — `blob-upload` feature |
 | `POST` | `/api/blob-drain` | `system` · `admin` (node-level: drains the node's **own** configured `[serve.blob_fallback]` pair, never a client-named backend) |

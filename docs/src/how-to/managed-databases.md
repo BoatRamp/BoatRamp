@@ -296,9 +296,15 @@ compute: [
 ]
 ```
 
-The default injects `BOATRAMP_SQL_URL` (runtime) + `BOATRAMP_SQL_URL_MIGRATION`
-(DDL); the operator can instead template the exact env vars the workload wants from
-`{{sql.host}}` / `{{sql.user}}` / `{{sql.password}}` / … (+ sealed secrets). See
+The default injects `BOATRAMP_SQL_URL` (runtime); the migration/DDL DSN is injected
+only when the binding names a `migration_url_env`. The operator can instead template the
+exact env vars the workload wants from `{{sql.host}}` / `{{sql.user}}` / `{{sql.password}}` /
+… (+ sealed secrets).
+
+From a compute container, a `tenant: shared` database is reachable only in the `default`
+project in this release (its server is a `default`-project guest, and projects' networks are
+kept apart); in any other project declare a compute-bound database `tenant: single`. Handlers
+in every project reach their own tenant database either way. See
 [Use a managed Postgres/MySQL from a compute workload](./compute.md#use-a-managed-postgresmysql-from-a-compute-workload-a-real-dsn).
 
 ## See also

@@ -46,12 +46,20 @@ route *and* a cron:
 | Queue | *consumer* | a message on a topic |
 | Timer | *cron* | a schedule |
 | Invoke | *(the FaaS verb)* | a call by function name |
+| Blob | — | an object change under a storage prefix |
 | Webhook | — | a signature-verified inbound POST |
 | Stream | *stream* | host-native SSE / WebSocket fan-out (no component) |
 
 A site's `handlers`, `consumers`, `crons`, and `streams` in `project.cfg` *are*
 functions with triggers — they desugar to exactly that, with no behavioural
 change. You keep authoring them the familiar way; the engine runs one path.
+
+A top-level function written on the SDK can also **declare** the cron, queue, blob and
+webhook triggers it expects; the component registers nothing itself, and a deploy
+registers each one only when the deploy grants it
+([Declared triggers](../how-to/functions.md#declared-triggers-deploy-granted)). A site
+route's triggers stay its site config: a site route whose component declares triggers is
+refused at activation.
 
 ## Site-scoped vs. top-level functions
 

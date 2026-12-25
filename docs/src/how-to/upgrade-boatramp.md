@@ -146,6 +146,59 @@ container in another project gets a DSN it cannot reach, on both backends. Use
 `tenant: single` for a compute-bound managed database outside `default`; cross-project reach is
 planned through a node-side relay in a later release.
 
+### Native compute: projects are isolated from each other
+
+Every guest on the native compute bridge (containers and embedded-VMM guests) now sits behind a
+per-project nftables table (`boatramp_iso`). Traffic between two projects' guests that used to get
+through by IP is dropped; publish a service another project needs through a gateway route. From
+the bridge, a guest reaches on the host only the internal DNS, ping on the gateway, the configured
+binding-shim ports and the node's public edge ports. The table follows the anti-spoof posture:
+wherever nftables is usable it is enforced and a launch whose rules cannot be installed is
+refused; a `single-tenant` node without nftables runs without it, with a warning.
+
+A new compute workload whose replica ids would equal another workload's is refused with `409` (for
+example project `acme-prod` workload `web` next to project `acme` workload `prod-web`), and
+workload ids starting with `bramp-db-` are reserved outside the `default` project. Existing
+workloads are not touched, but a collision an older release allowed is reported every reconcile
+tick: rename one of the two.
+
+### `require_auth` on managed Postgres DSNs is opt-in
+
+Managed Postgres DSNs handed to compute containers are unchanged unless a `sql` binding sets
+`require_auth: true`, which appends `?require_auth=scram-sha-256`. Several drivers reject that
+parameter, so check the driver table in the [compute guide](./compute.md) before you turn it on.
+The managed servers already accept only SCRAM on network connections.
+
+### `apply`: content paths, kept config and token scope
+
+- A site's `path` and `build.output` resolve against the **manifest file's directory** (an absolute
+  path is kept), a site build runs there, and there is no implicit `.`. Run from the manifest's
+  directory, a site that sets `path` behaves as before. A site that relied on the implicit `.` now
+  publishes nothing (only its `config` is applied): set `path` explicitly. A site that declares
+  `routing`, or a `build` without `output`, but no `path` is refused.
+- `apply` keeps the `gateway`, `gateway_caps` and `domains` a manifest's `config` leaves unset,
+  instead of wiping them. To clear one, write it: `domains: ()` detaches every domain,
+  `gateway: None` removes the gateway.
+- `apply` reads the site config before it writes it (conditionally, with `If-Match`), so the token
+  it runs with needs read as well as write.
+
+### Functions and handlers
+
+- **Rename any operator trigger whose id starts with `decl-`** before upgrading: the prefix is
+  reserved for deploy-managed (declared) triggers, and a `PUT` or `DELETE` of such a trigger is
+  refused (`400`).
+- **A site route's component that declares triggers is refused at activation.** Build it without
+  `triggers`, or deploy it as a top-level function.
+- **Roles are issuer-bound.** Under multi-issuer `issuer_trust`, a bare `role(x)` no longer
+  matches; name the issuers the app accepts roles from with `role_issuers`. Single-issuer trust is
+  unchanged.
+- **A SQL-writing `wasi:http` handler is answered only after its transaction commits.** A failed
+  commit, or a guest that traps after responding, is now a `500`; a guest that never finishes is
+  answered `504`. Expect slightly later first bytes for such handlers; streaming handlers and
+  bodies over 4 MiB pass through as before.
+- **A function webhook whose secret resolves to an empty value is refused at deploy (`400`)**, and
+  `boatramp secrets set` refuses an empty value. Set a real secret before upgrading.
+
 ### MySQL binlog delta exports from 0.78 cannot be imported
 
 0.79 verifies a MySQL binlog delta on import against the transaction count its export recorded.

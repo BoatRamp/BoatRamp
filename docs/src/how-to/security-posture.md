@@ -6,7 +6,9 @@ The **security posture** is the operator's trust model, resolved at startup from
 `boatramp.cfg`. It decides defaults for hazards a site writer must not control:
 whether a public bind may run without auth, upload and component size caps,
 whether a site may reach private-network upstreams, whether compute may share
-the host kernel, and whether a database-opening handler may skip an in-site
+the host kernel, whether a compute launch is refused while its network isolation cannot be
+installed (the native bridge's nftables tables, the docker inter-network guard; see
+[Run compute workloads](./compute.md#node-networking-nftables-anti-spoof-required-for-multi-tenant)), and whether a database-opening handler may skip an in-site
 [tenancy declaration](./tenant-isolation.md) or reach across tenants. The posture
 is operator-only — it is never part of site config,
 so a `site-write` principal cannot relax it. For why the model exists, see

@@ -231,6 +231,13 @@ crafted SQL dump, and is confined the same way:
   a foreign schema, a write to another tenant's database, a changeset touching a table outside
   the base — is **refused** fail-closed: the shadow is dropped, nothing swaps, and the target
   (and every other tenant) is left byte-unchanged.
+- A Postgres WAL delta is rendered to SQL and fed to `psql`, whose line reader stops at a NUL
+  byte. A decoded name or value carrying a NUL (Postgres text never holds one) is refused before
+  anything runs, so a crafted value cannot end a quoted literal early and reach `psql`'s own
+  backslash commands; the import fails and the target is untouched.
+- Every `mysql` client that reads SQL from stdin (the full-dump restore and the binlog replay)
+  runs with `--binary-mode`, so a client command in the stream (`\!`/`system`, `connect`, `tee`)
+  fails the run instead of executing inside the one-shot container.
 - This is proven live by a **crafted-escape gate** per engine (including through a multi-delta
   chain), seeding a second isolated unit — a second tenant database for Postgres/MySQL, a second
   site for libsql — and asserting zero foreign bytes in it after a refused crafted delta.

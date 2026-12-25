@@ -118,6 +118,18 @@ pending verification:
   gamma.example.com  (dns, unverified)
 ```
 
+On a node with [on-demand TLS](./on-demand-tls.md), `domain ls` also lists each
+DNS-verified zone with how many names under it have on-demand certificates,
+against the node's `max_names_per_zone` cap:
+
+```text
+on-demand TLS names per verified zone:
+  example.com  3 of 100 names
+```
+
+A zone at its cap is marked `AT CAP`: new names under it get no certificate
+until the cap is raised or the zone is served from a DNS-01 wildcard certificate.
+
 ## Verification is mandatory (and self-completing)
 
 boatramp **refuses to serve a public hostname until it is verified**. A request

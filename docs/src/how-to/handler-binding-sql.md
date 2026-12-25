@@ -290,8 +290,10 @@ It covers the shapes an app realistically uses without dropping to raw SQL: `SEL
 portable function set; `RETURNING` (Postgres/SQLite — MySQL has none, so a write carrying it is
 refused with a typed error rather than silently dropped: re-read with a `SELECT`); `ON CONFLICT`
 upserts (on MySQL the host renders `ON DUPLICATE KEY UPDATE`, with `excluded.<col>` as `VALUES(<col>)`
-and `DO NOTHING` as a no-op update — note MySQL matches a conflict on *any* unique key, and a
-tenant-scoped upsert stays bounded to the tenant's own rows); `UNION`; `CASE` (and a boolean/comparison
+and `DO NOTHING` as a no-op update — note MySQL matches a conflict on *any* unique key, so a
+tenant-scoped upsert is refused there unless every unique key of the table includes the tenant
+column or the host can verify the table has no `UPDATE` trigger; the SDKs report both MySQL
+refusals as `SqlError::Unsupported` / kind `"unsupported"`); `UNION`; `CASE` (and a boolean/comparison
 `ORDER BY` via `CASE`); `DISTINCT ON` (Postgres, fails closed elsewhere); JSON — static-key-path
 extract, a bound-key `->>`, and jsonb `||` merge; a narrow correlated roll-up
 (`related-aggregate`), a narrow scalar subquery, and an `IN`-subquery (all single-named-table,

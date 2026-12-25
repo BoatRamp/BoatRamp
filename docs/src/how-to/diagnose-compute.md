@@ -93,6 +93,22 @@ Fix it by installing the `nft` binary and granting the node `CAP_NET_ADMIN` (on 
 a startup WARN and proceeds instead. See
 [Node networking: nftables anti-spoof](./compute.md#node-networking-nftables-anti-spoof-required-for-multi-tenant).
 
+## Docker launches refused: inter-network guard not in force
+
+On the `docker` backend under `multi-tenant`, a launch is refused while boatramp's
+inter-network guard (`inet boatramp_dkr_guard` on the docker host) is not in force, with a
+reason starting `the inter-network guard is required under the multi-tenant posture`. The
+`boatramp_docker_network_guard_active{state="required-failing"}` gauge is `1`. Two causes:
+
+- **The guard cannot be installed** on a local daemon: give the node `nft` and
+  `CAP_NET_ADMIN` (on NixOS, `services.boatramp.compute = true`).
+- **The daemon's bridges are not visible on this host** (a remote daemon, rootless Docker,
+  Docker Desktop): run a local rootful daemon, or — only once that host's firewall cannot
+  flush Docker's rules — set `compute.docker_network_guard = "remote-acknowledged"`.
+
+A `single-tenant` node logs a warning and launches anyway. See
+[Reach a sibling workload by name](./compute.md#reach-a-sibling-workload-by-name-internal-dns).
+
 ## Image pull refused: private registry on an internal address
 
 A pull from a registry (or an auth realm / redirect) that resolves to a loopback, private

@@ -14,6 +14,11 @@ The tiers, contrasted:
 | Lifecycle | Immutable, rolls back with content | Mutable, independent |
 | Edited via | `project.cfg` + `sync` | `boatramp domain` / `access` / `gateway` / API |
 
+The whole config is read and replaced at `/api/sites/<site>/config`. The `GET` returns an
+`ETag`; a `PUT` carrying it as `If-Match` lands only if the config is unchanged since, and
+answers `412` otherwise. `apply` and `boatramp gateway` write this way, so a concurrent change is
+re-read and merged instead of overwritten. See the [API reference](./api.md) for the full rules.
+
 ## Top-level fields
 
 | Field | Type | Default | Managed by |
@@ -25,6 +30,7 @@ The tiers, contrasted:
 | `handlers` | HandlersSiteConfig? | `None` (disabled) | [handler caps](#handlers) |
 | `compression` | CompressionConfig | off | [`boatramp compression`](../how-to/compression.md) |
 | `gateway` | GatewayConfig? | `None` | [`boatramp gateway`](../how-to/gateway.md) |
+| `gateway_caps` | GatewaySiteCaps | no ceiling | [`boatramp gateway apply`](../how-to/gateway.md) (its `caps`) — the site's ceilings on what the project gateway tier (`project.cfg`) may declare under this site: `max_project_upstreams`, `max_backends` (per-upstream backend fan-out) and `project_egress_hosts` (host globs a project raw-target upstream may reach). |
 
 ## `domains`
 

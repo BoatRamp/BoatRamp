@@ -367,7 +367,7 @@ Reconcile a whole project (sites + functions + compute) to a declarative manifes
 | `--format <FORMAT>` | — | — | ron \| json | Manifest file format: RON or JSON, auto-detected by extension (`.json` ⇒ JSON, everything else ⇒ RON). Set explicitly for Nickel/JSON piped to a non-`.json` path (`nickel export \| boatramp apply -f - --format json` is the intended interop path) |
 | `--server <SERVER>` | `BOATRAMP_SERVER` | — | — | boatramp server base URL (overrides `[publish].server`) |
 | `--dry-run` | — | — | — | Print the plan (what would be built/deployed/activated) and mutate nothing |
-| `--build` | — | — | — | Run each site's configured build command before publishing it |
+| `--build` | — | — | — | Also build sites that declare no `build` of their own, with the project's build command (`boatramp.toml`), run in the working directory. A site's own `build` always runs, in the manifest's directory, with or without this flag; a site with no content builds nothing |
 
 ## `boatramp build`
 
@@ -1245,7 +1245,7 @@ Publish (or replace) a SQL subgraph from a request JSON file (`{site, config}`)
 
 #### `boatramp graphql subgraph function`
 
-Register (or refresh) a function subgraph by introspecting the deployed function of the same name — no SDL, no body
+Register (or refresh) a function subgraph by introspecting the deployed function of the same name — no SDL, no body. The host marks its `_service` fetch as host-initiated, so an SDK subgraph that guards `_service` registers too
 
 **Usage:** `boatramp graphql subgraph function <NAME>`
 

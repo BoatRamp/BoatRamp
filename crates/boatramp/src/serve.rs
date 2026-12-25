@@ -2866,6 +2866,25 @@ async fn serve_assembled(s: SharedServe<'_>) -> Result<()> {
              (fail-closed). Serve with `--tls rpk`, or disable require_channel_bound_tokens."
         );
     }
+    // `[serve.on_demand_tls]` runs only under `--tls acme-dns` (the per-SNI engine needs the ACME DNS
+    // provider that mode builds). Under any other mode an enabled section is inert, so say so — the
+    // same treatment as `require_channel_bound_tokens` without `--tls rpk` above — and clear the
+    // per-zone cap a previous on-demand run published, so `domain ls` shows none.
+    #[cfg(feature = "acme-dns")]
+    if !matches!(args.tls, TlsMode::AcmeDns) {
+        if on_demand_enabled_but_inert(args.tls, serve_cfg.on_demand_tls.as_ref()) {
+            tracing::warn!(
+                tls = ?args.tls,
+                "[serve.on_demand_tls] enabled = true has no effect: on-demand TLS runs only under \
+                 `--tls acme-dns`, so no certificate is issued per SNI on this node. Serve with \
+                 `--tls acme-dns`, or set enabled = false."
+            );
+        }
+        let kv = deploy.kv().clone();
+        tokio::spawn(async move {
+            crate::on_demand_tls::publish_zone_cap(kv.as_ref(), None).await;
+        });
+    }
     // TLS dispatch. Off/Custom/Acme/Rpk are identical on both paths; the AcmeDns arm is the ONE
     // unified `serve_acme_dns` driven by `cert_refresh` (filesystem vs replicated static set) +
     // `on_demand` (the per-SNI engine ingredients) — the Pair-1 consolidation, single by construction.
@@ -5246,6 +5265,16 @@ fn single_node_on_demand_enabled(
     matches!(tls, TlsMode::AcmeDns) && cfg.is_some_and(|c| c.enabled)
 }
 
+/// Whether an enabled `[serve.on_demand_tls]` is inert because the node does not serve
+/// `--tls acme-dns` (the only mode that builds the per-SNI engine): the startup WARN's condition.
+#[cfg(feature = "acme-dns")]
+fn on_demand_enabled_but_inert(
+    tls: TlsMode,
+    cfg: Option<&boatramp_node::config::OnDemandTlsConfig>,
+) -> bool {
+    cfg.is_some_and(|c| c.enabled) && !matches!(tls, TlsMode::AcmeDns)
+}
+
 /// Whether an empty STATIC cert set is fatal for the AcmeDns serve arm: it is, UNLESS something else
 /// serves certificates — an on-demand engine issuing per SNI, or explicit `[serve.cert_sources]`.
 /// This preserves the cluster follower-awaiting-leader semantics (nothing else to serve ⇒ bail with
@@ -5545,6 +5574,14 @@ async fn serve_acme_dns(
             )
         })
         .map(Arc::new);
+    // No engine on this node (on-demand disabled or absent): clear the per-zone cap an earlier run
+    // published, so `domain ls` shows none (a running engine publishes, and re-publishes, its own).
+    if on_demand_engine.is_none() {
+        let kv = deploy.kv().clone();
+        tokio::spawn(async move {
+            crate::on_demand_tls::publish_zone_cap(kv.as_ref(), None).await;
+        });
+    }
     // Pre-warm (v0.79.0): load every stored, still-authorized on-demand cert into the serving cache
     // BEFORE the edge accepts a connection, so a restart never fails the first handshake for a name
     // that already has a cert.
@@ -6748,7 +6785,7 @@ mod tests {
     mod consolidation {
         use super::super::{
             CertRefresh, TlsMode, acme_dns_needs_static_names, no_static_certs_is_fatal,
-            single_node_on_demand_enabled,
+            on_demand_enabled_but_inert, single_node_on_demand_enabled,
         };
         use boatramp_node::config::OnDemandTlsConfig;
 
@@ -6757,6 +6794,24 @@ mod tests {
                 enabled,
                 ..Default::default()
             }
+        }
+
+        /// An enabled `[serve.on_demand_tls]` under any mode but `--tls acme-dns` is inert, and is
+        /// the startup WARN's condition; a disabled or absent section, or acme-dns, is not.
+        #[test]
+        fn enabled_on_demand_outside_acme_dns_is_flagged_inert() {
+            for tls in [TlsMode::Off, TlsMode::Custom, TlsMode::Acme, TlsMode::Rpk] {
+                assert!(on_demand_enabled_but_inert(tls, Some(&od(true))), "{tls:?}");
+                assert!(
+                    !on_demand_enabled_but_inert(tls, Some(&od(false))),
+                    "{tls:?}"
+                );
+                assert!(!on_demand_enabled_but_inert(tls, None), "{tls:?}");
+            }
+            assert!(!on_demand_enabled_but_inert(
+                TlsMode::AcmeDns,
+                Some(&od(true))
+            ));
         }
 
         /// ANTI-INERT guard: single-node MUST build the on-demand engine for `--tls acme-dns` + an

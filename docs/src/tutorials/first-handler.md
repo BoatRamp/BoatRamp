@@ -89,6 +89,7 @@ built target/wasm32-wasip2/release/hello.wasm
   handlers: 2 registered (all declared handlers present)
   requires: (none)
   imports: (none to grant)
+  deploy: boatramp function deploy <name> --component target/wasm32-wasip2/release/hello.wasm
 ```
 
 `function build` compiled the component, checked that both handlers made it in, and worked out

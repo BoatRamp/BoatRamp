@@ -176,8 +176,9 @@ protocol** makes sure no such operation reaches the log until every node can rea
   older path every node can read. The leader also refuses to append a newer operation while the
   protocol is lower, and the writer then falls back.
 - A joining node whose binary supports less than the active protocol is refused (`409`), and its
-  join token is not spent. Upgrade the node, then join again with the same ticket. The check is
-  repeated when the admission is applied, so a join racing a raise can't slip in.
+  join token is not spent. Upgrade the node, then join again with the same ticket (while it is
+  still within its TTL). The check is repeated when the admission is applied, so a join racing a
+  raise can't slip in.
 
 | Protocol | Release | Adds |
 | --- | --- | --- |

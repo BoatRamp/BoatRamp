@@ -920,6 +920,16 @@ impl OnDemandIssuer {
             }
             let cert = self.issuer.issue(sni).await;
             ordered.store(cert.is_ok(), std::sync::atomic::Ordering::SeqCst);
+            if cert.is_ok() {
+                boatramp_server::server_metrics().record_cert_renewal(
+                    boatramp_server::CertSource::OnDemand,
+                    if renewal {
+                        boatramp_server::CertOrderKind::Renewal
+                    } else {
+                        boatramp_server::CertOrderKind::Issue
+                    },
+                );
+            }
             cert
         })
         .await;
@@ -1162,6 +1172,24 @@ pub struct OnDemandTls {
     alpn_challenge: bool,
 }
 
+/// How often a running engine re-publishes its per-zone cap (see [`publish_zone_cap`]).
+const ZONE_CAP_REPUBLISH: Duration = Duration::from_secs(300);
+
+/// Publish this node's per-zone name cap at [`boatramp_core::cert::ONDEMAND_ZONE_CAP_KEY`] (what
+/// `GET /api/sites/{site}/domain-ondemand` and `boatramp domain ls` show), or — `None`, a node
+/// that runs no on-demand engine — remove it, so turning on-demand off never leaves a stale cap
+/// behind. Best-effort: a store error is logged, never fatal (the key is display-only).
+pub(crate) async fn publish_zone_cap(kv: &dyn boatramp_core::kv::KvStore, cap: Option<u32>) {
+    let key = boatramp_core::cert::ONDEMAND_ZONE_CAP_KEY;
+    let result = match cap {
+        Some(cap) => kv.put(key, cap.to_string().into_bytes()).await,
+        None => kv.delete(key).await,
+    };
+    if let Err(err) = result {
+        tracing::debug!(target: "boatramp::acme", %err, ?cap, "on-demand TLS: could not publish the per-zone cap");
+    }
+}
+
 impl OnDemandTls {
     /// Start the issuer worker and return the engine handle.
     #[allow(clippy::too_many_arguments)]
@@ -1176,16 +1204,17 @@ impl OnDemandTls {
         certreq_kv: Arc<dyn boatramp_core::kv::KvStore>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(TRIGGER_QUEUE);
-        // Publish the per-zone name cap for `GET /api/sites/{site}/domain-ondemand` (`domain ls`).
+        // Publish the per-zone name cap for `GET /api/sites/{site}/domain-ondemand` (`domain ls`),
+        // and keep re-publishing it: a node that runs WITHOUT on-demand clears the key at startup
+        // (see [`publish_zone_cap`]), so on a cluster whose nodes differ this engine restores it
+        // within one [`ZONE_CAP_REPUBLISH`] interval.
         {
             let (kv, cap) = (Arc::clone(&certreq_kv), cfg.max_names_per_zone);
             tokio::spawn(async move {
-                let _ = kv
-                    .put(
-                        boatramp_core::cert::ONDEMAND_ZONE_CAP_KEY,
-                        cap.to_string().into_bytes(),
-                    )
-                    .await;
+                loop {
+                    publish_zone_cap(kv.as_ref(), Some(cap)).await;
+                    tokio::time::sleep(ZONE_CAP_REPUBLISH).await;
+                }
             });
         }
         let sem = Arc::new(Semaphore::new(cfg.max_inflight.max(1)));
@@ -1902,6 +1931,34 @@ impl boatramp_acme::acme::ChallengeSolver for TlsAlpn01Solver {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A node with on-demand publishes its per-zone cap; a node without it (on-demand turned off)
+    /// clears it, so `domain-ondemand` / `domain ls` report no cap instead of a stale one.
+    #[tokio::test]
+    async fn zone_cap_is_published_and_cleared_when_on_demand_is_off() {
+        use boatramp_core::kv::KvStore as _;
+        let kv = boatramp_core::kv::MemoryKv::new();
+        kv.put(
+            &boatramp_core::cert::ondemand_zone_key("z.example", "a.z.example"),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        publish_zone_cap(&kv, Some(250)).await;
+        let usage = boatramp_core::cert::ondemand_zone_usage(&kv, "z.example", 100)
+            .await
+            .unwrap();
+        assert_eq!((usage.issued, usage.cap), (1, Some(250)));
+        publish_zone_cap(&kv, None).await;
+        let usage = boatramp_core::cert::ondemand_zone_usage(&kv, "z.example", 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            (usage.issued, usage.cap),
+            (1, None),
+            "on-demand off: the stale cap is gone, the issued count is still reported"
+        );
+    }
 
     /// A stub allowlist: authorizes exactly the SNIs it was given, and counts lookups (to prove the
     /// negative cache avoids re-querying).
@@ -3631,6 +3688,34 @@ mod tests {
             None,
         );
         assert!(!dns_config.alpn_protocols.iter().any(|p| p == b"acme-tls/1"));
+    }
+
+    #[tokio::test]
+    async fn on_demand_orders_count_on_cert_renewals_total() {
+        use boatramp_server::{CertOrderKind, CertSource};
+        // The counter is process-global and other tests order too, so assert it GREW (this engine
+        // is the only on-demand recorder, so without the count neither cell would move).
+        let m = boatramp_server::server_metrics();
+        let issues = m.cert_renewals(CertSource::OnDemand, CertOrderKind::Issue);
+        let renewals = m.cert_renewals(CertSource::OnDemand, CertOrderKind::Renewal);
+        let orders = Arc::new(AtomicUsize::new(0));
+        let eng = engine(
+            &["new.example.com", "old.example.com"],
+            orders.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        eng.issue_one("new.example.com").await;
+        seed_owned(&eng, "old.example.com", 1_000_000 + 86_400).await;
+        eng.sweep_once().await;
+        assert_eq!(orders.load(Ordering::SeqCst), 2, "one issue, one renewal");
+        assert!(
+            m.cert_renewals(CertSource::OnDemand, CertOrderKind::Issue) > issues,
+            "a first on-demand issuance counts as source=on_demand,kind=issue"
+        );
+        assert!(
+            m.cert_renewals(CertSource::OnDemand, CertOrderKind::Renewal) > renewals,
+            "an on-demand renewal counts as source=on_demand,kind=renewal"
+        );
     }
 
     #[tokio::test]

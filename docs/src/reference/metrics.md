@@ -18,8 +18,8 @@ Exported at `/api/metrics`.
 | `boatramp_http_response_bytes_total` | counter | — | Total response body bytes streamed. |
 | `boatramp_deployments_total` | counter | — | Deployment manifests created. |
 | `boatramp_activations_total` | counter | — | Activations (live / alias pointer flips). |
-| `boatramp_cert_renewals_total` | counter | — | ACME certificate issues and renewals. |
-| `boatramp_ondemand_refusals_total` | counter | `reason`, `scope` | On-demand TLS orders not placed: `reason="budget"` (the project's or node's issuance budget is spent; `scope` = project) or `reason="zone_cap"` (the zone reached `max_names_per_zone`; `scope` = zone). |
+| `boatramp_cert_renewals_total` | counter | `source`, `kind` | Certificates the ACME CA issued. `source`: `static` (the `--acme-domain` set) or `on_demand` (the per-SNI engine); `kind`: `issue` (the name's first certificate) or `renewal` (a stored certificate replaced). Every combination is always exported, so a `0` is a real zero. Before 0.79 the metric had no labels and counted only the static set. |
+| `boatramp_ondemand_refusals_total` | counter | `reason`, `scope` | On-demand TLS orders not placed: `reason="budget"` (the project's or node's issuance budget is spent; `scope` = project, or `-` for a name with no known project) or `reason="zone_cap"` (the zone reached `max_names_per_zone`; `scope` = zone). |
 | `boatramp_daemon_config_info` | gauge | `generation` | Always `1`; the `generation` label is the active [dynamic-config](./daemon-config.md) content address (`none` on the pure file baseline). Scrape it fleet-wide to confirm every node converged. |
 | `boatramp_isolation_apply_failures_total` | counter | — | Failed applies of a compute isolation table (the native per-project table, the docker inter-network guard). |
 | `boatramp_isolation_grant_revocations_total` | counter | — | Times every export/import grant was dropped (fail closed: the table failed to apply three times in a row). Alert on any increase. |

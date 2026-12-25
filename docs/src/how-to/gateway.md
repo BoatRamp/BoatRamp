@@ -16,8 +16,8 @@ boatramp gateway route add /api api --site my-site
 ```
 
 ```text
-upstream api → http://10.0.0.5:8080
-route /api → api
+upstream api set
+route added
 ```
 
 Requests to `/api/*` now forward to the backend. List what's declared:
@@ -50,6 +50,8 @@ boatramp gateway route add '/**' cad --site my-site
 upstream cad set
 route added
 ```
+
+`gateway ls` lists the upstream as `cad → compute:cad`, followed by its options.
 
 A project can declare the same thing itself in its `routing.gateway` (an upstream there
 may target only the project's own workloads). For the whole path — the workload, the
@@ -127,18 +129,16 @@ boatramp gateway upstream add api \
   --site my-site
 ```
 
-These checks cover an upstream's listed backends. A **compute** upstream (`compute:
-<workload>`) is health-checked by the workload itself: a replica gets traffic only once it is
-ready (its port accepts, and its `readiness` probe passes when one is declared), and requests
-arriving while it starts are held rather than failed. Configure that on the workload — see
-[Expose an HTTP port](./compute.md#expose-an-http-port-readiness).
-
 The probe path must be a request path starting with a single `/`, and a probe never
 follows a redirect (a `3xx` counts as a failed probe unless it is the expected status).
 
-Active probing works the same on a `--compute` upstream: each pass probes the workload's
-current replicas (refreshed as requests route through it), so a replica that stops
-answering leaves rotation before client traffic finds it.
+Both checks work the same on a **compute** upstream (`compute: <workload>`, `--compute`): each
+active pass probes the workload's current replicas (refreshed as requests route through it), so
+a replica that stops answering leaves rotation before client traffic finds it. On top of that,
+the workload itself decides which replicas are in the pool at all: a replica gets traffic only
+once it is ready (its port accepts, and its `readiness` probe passes when one is declared), and
+requests arriving while it starts are held rather than failed. Configure that on the workload —
+see [Expose an HTTP port](./compute.md#expose-an-http-port-readiness).
 
 ## Rewrite the forwarded request
 
