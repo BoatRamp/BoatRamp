@@ -64,7 +64,7 @@ pub enum Error {
     #[error(transparent)]
     Client(#[from] crate::client::ClientError),
     /// `upstream add` was given no backend source.
-    #[error("give a positional target, one or more --backend, or --discover-host")]
+    #[error("give a positional target, one or more --backend, --discover-host, or --compute")]
     NoBackendSource,
     /// Only one of the two passive-health flags was given.
     #[error("passive health needs both --health-max-fails and --health-timeout-ms")]
@@ -159,8 +159,9 @@ enum GatewayCommand {
 #[allow(clippy::large_enum_variant)]
 enum UpstreamCommand {
     /// Declare or replace an upstream. Give a single positional `target`, a pool
-    /// of `--backend` URLs, or `--discover-host`/`--discover-port` for a
-    /// DNS-discovered pool.
+    /// of `--backend` URLs, `--discover-host`/`--discover-port` for a
+    /// DNS-discovered pool, or `--compute <workload>` to route to a compute
+    /// workload's live replicas.
     Add {
         /// Upstream name (referenced by routes).
         name: String,
@@ -209,6 +210,15 @@ enum UpstreamCommand {
         /// Port for DNS-discovered backends.
         #[arg(long)]
         discover_port: Option<u16>,
+        /// Route to a compute workload's live, healthy replicas (its `port`), resolved on every
+        /// request — replicas come and go with the reconcile loop, and a parked (scaled-to-zero)
+        /// workload is woken. Replaces the positional target, `--backend` and `--discover-host`.
+        #[arg(
+            long,
+            value_name = "WORKLOAD",
+            conflicts_with_all = ["target", "backends", "discover_host"]
+        )]
+        compute: Option<String>,
         /// Scheme for DNS-discovered backends.
         #[arg(long, default_value = "http")]
         discover_scheme: String,
@@ -438,104 +448,9 @@ async fn run_once(
         }
         // Handled above (before the `get_or_insert` borrow).
         GatewayCommand::Apply { .. } | GatewayCommand::Export { .. } => unreachable!(),
-        GatewayCommand::Upstream(UpstreamCommand::Add {
-            name,
-            target,
-            backends,
-            lb,
-            max_retries,
-            health_max_fails,
-            health_timeout_ms,
-            probe_path,
-            probe_interval_ms,
-            probe_timeout_ms,
-            probe_unhealthy_threshold,
-            probe_healthy_threshold,
-            probe_expected_status,
-            discover_host,
-            discover_port,
-            discover_scheme,
-            discover_refresh_secs,
-            host_header,
-            preserve_host,
-            strip_prefix,
-            connect_timeout_ms,
-            request_timeout_ms,
-            tls_insecure,
-            read_buffer_bytes,
-            buffer_requests,
-            max_buffer_bytes,
-            buffer_read_timeout_ms,
-            buffer_min_rate_bytes_per_sec,
-            buffer_min_rate_window_ms,
-            buffer_total_timeout_ms,
-            client_region_header,
-            regions,
-        }) => {
-            let discover = discover_host.map(|host| Discovery {
-                host,
-                port: discover_port.unwrap_or(0),
-                scheme: discover_scheme,
-                refresh_secs: discover_refresh_secs,
-            });
-            // Exactly one backend source must be given.
-            if target.is_none() && backends.is_empty() && discover.is_none() {
-                return Err(Error::NoBackendSource);
-            }
-            let passive_health = match (health_max_fails, health_timeout_ms) {
-                (Some(max_fails), Some(fail_timeout_ms)) => Some(PassiveHealth {
-                    max_fails,
-                    fail_timeout_ms,
-                }),
-                (None, None) => None,
-                _ => return Err(Error::PassiveHealthIncomplete),
-            };
-            // `--probe-path` turns on active probing; the other --probe-* flags
-            // override the defaults.
-            let active_health = probe_path.map(|path| {
-                let d = ActiveHealth::default();
-                ActiveHealth {
-                    path,
-                    interval_ms: probe_interval_ms.unwrap_or(d.interval_ms),
-                    timeout_ms: probe_timeout_ms.unwrap_or(d.timeout_ms),
-                    healthy_threshold: probe_healthy_threshold.unwrap_or(d.healthy_threshold),
-                    unhealthy_threshold: probe_unhealthy_threshold.unwrap_or(d.unhealthy_threshold),
-                    expected_status: probe_expected_status.unwrap_or(d.expected_status),
-                }
-            });
-            // Parse the `--region URL=REGION` tags into the per-backend map (FA-8).
-            let region_tags = regions
-                .iter()
-                .map(|t| parse_region_tag(t))
-                .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-            gateway.upstreams.insert(
-                name.clone(),
-                Upstream {
-                    target: target.unwrap_or_default(),
-                    targets: backends,
-                    lb: lb.into(),
-                    max_retries,
-                    passive_health,
-                    active_health,
-                    discover,
-                    host_header,
-                    preserve_host,
-                    strip_prefix,
-                    connect_timeout_ms,
-                    request_timeout_ms,
-                    tls_insecure,
-                    read_buffer_bytes,
-                    buffer_requests,
-                    max_buffer_bytes,
-                    buffer_read_timeout_ms,
-                    buffer_min_rate_bytes_per_sec,
-                    buffer_min_rate_window_ms,
-                    buffer_total_timeout_ms,
-                    regions: region_tags,
-                    client_region_header,
-                    ..Default::default()
-                },
-            );
+        GatewayCommand::Upstream(cmd @ UpstreamCommand::Add { .. }) => {
+            let (name, upstream) = upstream_from_add(cmd)?;
+            gateway.upstreams.insert(name.clone(), upstream);
             GatewayOutput::UpstreamSet { name }
         }
         GatewayCommand::Upstream(UpstreamCommand::Rm { name }) => {
@@ -671,6 +586,113 @@ async fn apply_gateway(
     }))
 }
 
+/// Build the upstream an `upstream add` declares (its name + config).
+fn upstream_from_add(cmd: UpstreamCommand) -> Result<(String, Upstream)> {
+    let UpstreamCommand::Add {
+        name,
+        target,
+        backends,
+        lb,
+        max_retries,
+        health_max_fails,
+        health_timeout_ms,
+        probe_path,
+        probe_interval_ms,
+        probe_timeout_ms,
+        probe_unhealthy_threshold,
+        probe_healthy_threshold,
+        probe_expected_status,
+        discover_host,
+        discover_port,
+        compute,
+        discover_scheme,
+        discover_refresh_secs,
+        host_header,
+        preserve_host,
+        strip_prefix,
+        connect_timeout_ms,
+        request_timeout_ms,
+        tls_insecure,
+        read_buffer_bytes,
+        buffer_requests,
+        max_buffer_bytes,
+        buffer_read_timeout_ms,
+        buffer_min_rate_bytes_per_sec,
+        buffer_min_rate_window_ms,
+        buffer_total_timeout_ms,
+        client_region_header,
+        regions,
+    } = cmd
+    else {
+        unreachable!("upstream_from_add takes an `upstream add`");
+    };
+    let discover = discover_host.map(|host| Discovery {
+        host,
+        port: discover_port.unwrap_or(0),
+        scheme: discover_scheme,
+        refresh_secs: discover_refresh_secs,
+    });
+    // Exactly one backend source must be given.
+    if target.is_none() && backends.is_empty() && discover.is_none() && compute.is_none() {
+        return Err(Error::NoBackendSource);
+    }
+    let passive_health = match (health_max_fails, health_timeout_ms) {
+        (Some(max_fails), Some(fail_timeout_ms)) => Some(PassiveHealth {
+            max_fails,
+            fail_timeout_ms,
+        }),
+        (None, None) => None,
+        _ => return Err(Error::PassiveHealthIncomplete),
+    };
+    // `--probe-path` turns on active probing; the other --probe-* flags
+    // override the defaults.
+    let active_health = probe_path.map(|path| {
+        let d = ActiveHealth::default();
+        ActiveHealth {
+            path,
+            interval_ms: probe_interval_ms.unwrap_or(d.interval_ms),
+            timeout_ms: probe_timeout_ms.unwrap_or(d.timeout_ms),
+            healthy_threshold: probe_healthy_threshold.unwrap_or(d.healthy_threshold),
+            unhealthy_threshold: probe_unhealthy_threshold.unwrap_or(d.unhealthy_threshold),
+            expected_status: probe_expected_status.unwrap_or(d.expected_status),
+        }
+    });
+    // Parse the `--region URL=REGION` tags into the per-backend map (FA-8).
+    let region_tags = regions
+        .iter()
+        .map(|t| parse_region_tag(t))
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    Ok((
+        name,
+        Upstream {
+            target: target.unwrap_or_default(),
+            targets: backends,
+            lb: lb.into(),
+            max_retries,
+            passive_health,
+            active_health,
+            discover,
+            compute,
+            host_header,
+            preserve_host,
+            strip_prefix,
+            connect_timeout_ms,
+            request_timeout_ms,
+            tls_insecure,
+            read_buffer_bytes,
+            buffer_requests,
+            max_buffer_bytes,
+            buffer_read_timeout_ms,
+            buffer_min_rate_bytes_per_sec,
+            buffer_min_rate_window_ms,
+            buffer_total_timeout_ms,
+            regions: region_tags,
+            client_region_header,
+            ..Default::default()
+        },
+    ))
+}
+
 fn write_gateway(gateway: &GatewayConfig, w: &mut dyn std::io::Write) -> std::io::Result<()> {
     if gateway.upstreams.is_empty() && gateway.routes.is_empty() {
         writeln!(w, "no gateway configured")?;
@@ -744,7 +766,9 @@ fn write_gateway(gateway: &GatewayConfig, w: &mut dyn std::io::Write) -> std::io
         };
         // Describe the backend source: a DNS-discovered pool, a static pool, or
         // the single target.
-        let dest = if let Some(d) = &up.discover {
+        let dest = if let Some(workload) = &up.compute {
+            format!("compute:{workload}")
+        } else if let Some(d) = &up.discover {
             format!("dns:{}:{} ({} backends)", d.host, d.port, d.scheme)
         } else if !up.targets.is_empty() {
             up.targets.join(", ")
@@ -817,6 +841,53 @@ mod tests {
         // The round-tripped doc still passes the shared validator the `apply` path runs — so
         // export→apply is a faithful loop, not a config that drops or mutates under serialization.
         validate_site_gateway(&from_ron.gateway).expect("round-tripped gateway validates");
+    }
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: UpstreamCommand,
+    }
+
+    #[test]
+    fn upstream_add_compute_declares_a_compute_backed_upstream() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["x", "add", "app", "--compute", "web"]).expect("parse");
+        let (name, up) =
+            upstream_from_add(cli.cmd).expect("a compute upstream is a backend source");
+        assert_eq!(name, "app");
+        assert_eq!(up.compute.as_deref(), Some("web"));
+        assert!(up.target.is_empty() && up.targets.is_empty() && up.discover.is_none());
+        // One backend source only: a compute upstream takes no target, pool or discovery.
+        for extra in [
+            &["http://h:1"][..],
+            &["--backend", "http://h:1"][..],
+            &["--discover-host", "h", "--discover-port", "1"][..],
+        ] {
+            let mut argv = vec!["x", "add", "app", "--compute", "web"];
+            argv.extend_from_slice(extra);
+            assert!(
+                Cli::try_parse_from(argv).is_err(),
+                "{extra:?} must conflict"
+            );
+        }
+        // The human listing names the workload.
+        let mut gw = GatewayConfig::default();
+        gw.upstreams.insert(
+            "app".into(),
+            Upstream {
+                compute: Some("web".into()),
+                ..Default::default()
+            },
+        );
+        let mut out = Vec::new();
+        write_gateway(&gw, &mut out).unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("app → compute:web")
+        );
+        validate_site_gateway(&gw).expect("a compute upstream validates");
     }
 
     #[test]

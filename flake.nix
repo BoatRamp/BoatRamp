@@ -1532,6 +1532,7 @@
                 "rls_session_mysql_live"
                 "single_volume_live"
                 "single_reconcile_live"
+                "native_project_isolation_live"
               ];
 
           # The native container backend's OWN live seam (boatramp-container `container_live`):
@@ -2985,9 +2986,9 @@
             native-container-live = vmtest.mkBoatrampVmTest {
               name = "boatramp-native-container-live";
               kind = "gate";
-              # Five serial node gates (30 min each under load) + the six-test container_live
+              # Six serial node gates (30 min each under load) + the six-test container_live
               # battery (60 min): generous hang guards, never a pass/fail bar.
-              globalTimeout = 14400;
+              globalTimeout = 16200;
               cores = 2;
               memoryMB = 6144;
               services = {
@@ -3005,6 +3006,9 @@
                   pkgs.iproute2
                   pkgs.nftables
                   pkgs.iptables
+                  # The isolation gate probes from inside each container's network namespace.
+                  pkgs.util-linux
+                  pkgs.iputils
                 ];
                 # Unpack each image the gates launch from its pinned nix-store tarball into
                 # /var/lib/offline-images/<name>/{ref,rootfs,config.json} (see the test support
@@ -3086,6 +3090,10 @@
                     ("rls_session_mysql_live", "", 1, ["RLS SESSION GUARD OK (mysql)"], 1800),
                     ("single_volume_live", "", 1, ["SINGLE VOLUME ISOLATION OK"], 1800),
                     ("single_reconcile_live", "", 1, ["SINGLE RECONCILE OK:", "SINGLE REPROVISION OK:"], 1800),
+                    ("native_project_isolation_live", "", 1, [
+                        "NATIVE PROJECT ISOLATION OK:",
+                        "NATIVE SHARED SERVER + ONE-SHOT ISOLATION OK:",
+                    ], 1800),
                     # The backend's own live seam: run_ephemeral (the export/import engine), the
                     # co-located pgvector in both id-mapping modes, and the co-located managed-DB
                     # volume isolation / legacy single-claimant adoption / F4 turnkey gates.
@@ -3789,7 +3797,11 @@
                   dockerSingleReconcileTestBin
                   dockerComputeReadinessTestBin
                   pkgs.skopeo
+                  # The inter-network guard gate installs and flushes nftables tables.
+                  pkgs.nftables
                 ];
+                # The guard gate's stand-in binding shim on the host (a container must reach it).
+                networking.firewall.allowedTCPPorts = [ 18093 ];
                 systemd.services.seed-registry = {
                   wantedBy = [ "multi-user.target" ];
                   after = [ "docker-registry.service" ];
@@ -3910,6 +3922,22 @@
                     "COMPUTE PORT READINESS LIVE OK:",
                 ]:
                     assert marker in out, f"compute readiness: missing marker: {marker}"
+
+                # 8) LAST (it flushes the host's whole nftables ruleset, Docker's own rules
+                # included): boatramp's inter-network guard keeps two projects apart after the
+                # flush, back within one tick, same-project and container->host reach unaffected.
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER_GUARD=1 BOATRAMP_TEST_SHIM_PORT=18093 docker_live "
+                    "docker_network_guard --ignored --test-threads=1 --nocapture 2>&1",
+                    timeout=1200,
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 1 passed", out), (
+                    "docker inter-network guard gate did not pass (a failure or silent skip)"
+                )
+                assert "DOCKER NETWORK GUARD OK" in out, (
+                    "docker inter-network guard never reached its marker"
+                )
               '';
             };
           }

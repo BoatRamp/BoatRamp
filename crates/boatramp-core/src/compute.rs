@@ -493,17 +493,39 @@ impl InstanceHandle {
 /// ([`validate_resource_name`]).
 ///
 /// NOTE — the `-` join is NOT injective: because a slug may contain an interior `-`,
-/// `("a","b-c")` and `("a-b","c")` both derive `a-b-c-<replica>`. So two *distinct*
-/// non-`default` `(project, workload)` pairs can, for crafted names, collapse to the same
-/// id/cgroup/veth/hostname. This pre-existing identity keying inherits that collision; it is
-/// NOT changed here (re-encoding would move every existing container's on-disk cgroup/veth/
-/// hostname). The per-volume scope ([`compute_volume_scope`]) uses an injective `@` join
-/// instead, since it is new and data-at-rest keying must not alias across tenants.
+/// `("a","b-c")` and `("a-b","c")` both derive `a-b-c-<replica>`, and a `default` workload
+/// `pg-shared` derives the same id as project `pg`'s workload `shared`. The encoding is kept
+/// (re-encoding would move every existing container's on-disk cgroup/veth/hostname); instead
+/// the deploy store refuses to register a workload whose [`compute_instance_stem`] another
+/// workload already has, so two live workloads never share an id. The per-volume scope
+/// ([`compute_volume_scope`]) uses an injective `@` join, since data-at-rest keying must not
+/// alias across tenants.
 pub fn compute_instance_id(project: &str, workload: &str, replica: u32) -> String {
+    format!("{}-{replica}", compute_instance_stem(project, workload))
+}
+
+/// The reserved prefix of a DERIVED managed-database server workload (registered under the
+/// `default` project). A non-`default` workload whose [`compute_instance_stem`] starts with it is
+/// refused, so a tenant can never pre-empt (or impersonate) a server's instance ids.
+pub const DERIVED_MANAGED_DB_PREFIX: &str = "bramp-db-";
+
+/// A reserved environment pair the node attaches to an export/import one-shot
+/// ([`ComputeBackend::run_ephemeral`]): `host:port` of the one database the client connects to.
+/// A backend consumes and strips it (it never reaches the client); the native backend lets the
+/// one-shot reach exactly that address on its bridge and no other guest.
+pub const EPHEMERAL_TARGET_ENV: &str = "BOATRAMP_EPHEMERAL_TARGET";
+
+/// The `(project, workload)` part of every [`compute_instance_id`]: `<workload>` for `default`,
+/// `<project>-<workload>` otherwise. Two replica ids are equal exactly when their stems are equal
+/// and the replica numbers are (the replica is the final, all-digit `-` segment), so the deploy
+/// store keeps stems unique across all workloads (`set_compute_workload`): two `(project,
+/// workload)` pairs that would share a stem never coexist, so they never share a cgroup, veth,
+/// hostname or isolation identity.
+pub fn compute_instance_stem(project: &str, workload: &str) -> String {
     if project.is_empty() || project == crate::project::DEFAULT_PROJECT {
-        format!("{workload}-{replica}")
+        workload.to_string()
     } else {
-        format!("{project}-{workload}-{replica}")
+        format!("{project}-{workload}")
     }
 }
 
@@ -583,6 +605,16 @@ pub fn managed_db_alias(workload: &str) -> String {
         "bramp-db-{}",
         String::from_utf8(buf.to_vec()).expect("base-36 digits are ASCII")
     )
+}
+
+/// The per-project isolation picture a backend enforces between its guests
+/// ([`ComputeBackend::sync_isolation`]), derived by the reconcile from control-plane state each
+/// tick: which replicas belong to which project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IsolationView {
+    /// Every replica this backend may be running: `(project, workload, replica)`.
+    pub members: Vec<(String, String, u32)>,
 }
 
 /// The **per-(project, workload) scope** a backend keys a persistent volume's host
@@ -1238,6 +1270,15 @@ pub trait ComputeBackend: Send + Sync {
     /// default to a no-op. Conservative by construction: a key is reclaimed only when
     /// the backend is sure the container is gone.
     async fn gc_ip_pool(&self, _parked: &[(String, String, u32)]) {}
+
+    /// Enforce per-project isolation between this backend's guests from `view` (the reconcile
+    /// calls it once per tick, BEFORE launching anything, with the whole picture rebuilt from
+    /// control-plane state — so it survives a restart and drops what is gone). A backend whose
+    /// guests are already isolated by its substrate (a per-project docker network, a VM) keeps the
+    /// default no-op.
+    async fn sync_isolation(&self, _view: &IsolationView) -> Result<(), BackendError> {
+        Ok(())
+    }
 
     /// Launch one replica; returns its handle + routable endpoint.
     async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError>;
@@ -5704,6 +5745,56 @@ pub async fn reconcile_once(
         }
         v
     };
+
+    // PER-PROJECT ISOLATION: hand each backend the whole picture — its replicas by project —
+    // BEFORE anything launches this tick. Rebuilt from control-plane state every tick (survives a
+    // restart, drops what is gone). A backend that cannot enforce it keeps the no-op; a failure is
+    // reported (the backend fails closed on its own launches).
+    {
+        // Colliding replica ids among EXISTING workloads (created before the deploy store refused
+        // them, e.g. by an older release): name every pair to the operator each tick.
+        {
+            let mut by_stem: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for wi in &tick_inputs {
+                by_stem
+                    .entry(compute_instance_stem(&wi.project_name, &wi.workload.name))
+                    .or_default()
+                    .push(format!("{}/{}", wi.project_name, wi.workload.name));
+            }
+            for (stem, owners) in by_stem.into_iter().filter(|(_, o)| o.len() > 1) {
+                tracing::error!(
+                    %stem,
+                    workloads = ?owners,
+                    "compute workloads share replica ids; rename all but one (their containers \
+                     are isolated from every guest while both exist)"
+                );
+                report.errors.push(format!(
+                    "workloads {owners:?} share replica ids `{stem}-<n>`: rename all but one"
+                ));
+            }
+        }
+        for (id, b) in backends {
+            let members: Vec<(String, String, u32)> = tick_inputs
+                .iter()
+                .flat_map(|wi| {
+                    wi.replica_states
+                        .iter()
+                        .filter(|st| st.backend == *id)
+                        .map(|st| {
+                            (
+                                wi.project_name.clone(),
+                                wi.workload.name.clone(),
+                                st.handle.replica,
+                            )
+                        })
+                })
+                .collect();
+            let view = IsolationView { members };
+            if let Err(e) = b.sync_isolation(&view).await {
+                report.errors.push(format!("{id}: isolation sync: {e}"));
+            }
+        }
+    }
 
     // DECOUPLED-PULL GC: prune any cached/in-flight image pull whose workload is no longer live
     // (deleted, or respec'd to a new active spec), aborting its background task so a vanished
@@ -11711,6 +11802,62 @@ mod tests {
         async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, crate::error::KvError> {
             self.inner.list_prefix(prefix).await
         }
+    }
+
+    /// Review LOW-12: workloads that already share replica ids (written before the deploy store
+    /// refused them) are reported to the operator every tick, naming both.
+    #[tokio::test]
+    async fn pre_existing_colliding_workloads_are_reported_each_tick() {
+        let kv: Arc<dyn crate::kv::KvStore> = Arc::new(crate::kv::MemoryKv::new());
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        let hash = deploy.put_compute_spec(&spec(1, 128)).await.unwrap();
+        for (p, w) in [("acme", "prod-web"), ("acme-prod", "web")] {
+            // Written straight to the store, as an older release could have.
+            kv.put(
+                &workload_key(p, w),
+                serde_json::to_vec(&ComputeWorkload {
+                    version: 1,
+                    name: w.into(),
+                    active: hash.clone(),
+                    replicas: 0,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            kv.put(&format!("project/{p}/meta"), b"{}".to_vec())
+                .await
+                .unwrap();
+        }
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), Arc::new(FakeBackend));
+        let nodes = vec![fake_node()];
+        let policy = BackendPolicy::default();
+        let r = reconcile_once(
+            &deploy,
+            &backends,
+            &nodes,
+            &policy,
+            &AlwaysActive,
+            None,
+            None,
+            None,
+            None,
+            BinPackTuning::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            r.errors.iter().any(|e| e.contains("share replica ids")
+                && e.contains("acme/prod-web")
+                && e.contains("acme-prod/web")),
+            "{:?}",
+            r.errors
+        );
     }
 
     /// MUST-FIX (v0.67.0 Security review): a per-project-policy read ERROR must FAIL CLOSED —

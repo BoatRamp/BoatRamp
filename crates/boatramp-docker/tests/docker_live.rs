@@ -257,6 +257,141 @@ async fn docker_per_project_network_dns_and_cross_project_isolation() {
     );
 }
 
+/// The **inter-network guard** live gate. Docker keeps two networks apart with its own firewall
+/// rules, which a firewall reload or `nft flush ruleset` removes until dockerd restarts. boatramp's
+/// guard table must keep two projects' networks apart regardless, and come back within one tick
+/// (`sync_isolation`) after such a flush — without touching same-project traffic or a container's
+/// reach to a service on the host (the binding shims).
+///
+/// Needs root + `nft` on the docker host (it flushes that host's ruleset: run it on a disposable
+/// host — the docker VM check, or docker-in-docker). Env-gated by `BOATRAMP_TEST_DOCKER_GUARD`.
+#[tokio::test]
+#[ignore = "flushes the docker host's nftables ruleset; set BOATRAMP_TEST_DOCKER_GUARD=1 on a disposable host"]
+async fn docker_network_guard_keeps_projects_apart_through_a_ruleset_flush() {
+    if std::env::var("BOATRAMP_TEST_DOCKER_GUARD").is_err() {
+        eprintln!(
+            "skipping: set BOATRAMP_TEST_DOCKER_GUARD=1 (root, nft, a disposable docker host)"
+        );
+        return;
+    }
+    let backend = DockerBackend::connect()
+        .expect("connect to docker")
+        .with_network_guard_required(true);
+    async fn launch(
+        backend: &DockerBackend,
+        project: &str,
+        workload: &str,
+        spec: &ComputeSpec,
+    ) -> boatramp_core::compute::Instance {
+        let artifact = backend
+            .materialize(project, workload, spec, None)
+            .await
+            .expect("materialize");
+        let req = LaunchRequest::new(project.into(), workload.into(), 0, spec.clone(), artifact)
+            .with_redaction(Default::default())
+            .with_priority_class(None);
+        backend.launch(&req).await.expect("launch")
+    }
+    // Bridged frames through the IP hooks too (`br_netfilter`, which docker hosts commonly have):
+    // same-network traffic then crosses the guard's forward chain and must still pass.
+    let br_nf = std::path::Path::new("/proc/sys/net/bridge/bridge-nf-call-iptables");
+    if br_nf.exists() {
+        std::fs::write(br_nf, "1").expect("enable bridge-nf-call-iptables");
+    } else {
+        eprintln!(
+            "br_netfilter not loaded: the same-network path through the guard is not exercised"
+        );
+    }
+    // A service on the host (like a binding shim), reached from a container via its gateway.
+    // `BOATRAMP_TEST_SHIM_PORT` pins its port (a host firewall must admit it); default: any.
+    let shim_port: u16 = std::env::var("BOATRAMP_TEST_SHIM_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    let shim = std::net::TcpListener::bind(("0.0.0.0", shim_port)).expect("bind a host listener");
+    let shim_port = shim.local_addr().unwrap().port();
+    std::thread::spawn(move || for _ in shim.incoming() {});
+
+    let a_db = launch(&backend, "guarda", "db", &server_spec("HELLO")).await;
+    let a_app = launch(&backend, "guarda", "app", &client_spec()).await;
+    let b_db = launch(&backend, "guardb", "db", &server_spec("WORLD")).await;
+    let b_ip = backend
+        .replica_direct_host(&b_db.handle)
+        .await
+        .expect("guardb/db bridge IP");
+    let sh = |cmd: String| vec!["sh".to_string(), "-c".to_string(), cmd];
+    let same_project =
+        sh("for i in $(seq 1 30); do nc -z -w3 db 8080 && exit 0; sleep 1; done; exit 1".into());
+    let cross = sh(format!("nc -z -w5 {b_ip} 8080"));
+    let to_host = sh(format!(
+        "nc -z -w5 $(ip route | awk '/default/ {{print $3}}') {shim_port}"
+    ));
+    let run = |argv: Vec<String>| {
+        let h = a_app.handle.clone();
+        let backend = &backend;
+        async move { backend.exec(&h, &argv, None).await.expect("exec").exit_code }
+    };
+    let flush = || {
+        let ok = std::process::Command::new("nft")
+            .args(["flush", "ruleset"])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "nft flush ruleset (root + nft needed)");
+    };
+
+    assert_eq!(run(same_project.clone()).await, 0, "same-project by name");
+    assert_eq!(
+        run(to_host.clone()).await,
+        0,
+        "a container reaches a host service"
+    );
+    assert_ne!(
+        run(cross.clone()).await,
+        0,
+        "cross-project by IP must be blocked"
+    );
+
+    // Flush everything: Docker's own isolation is gone, and so is the guard...
+    flush();
+    assert_eq!(
+        run(cross.clone()).await,
+        0,
+        "control: with every rule flushed the projects reach each other (the hole the guard closes)"
+    );
+    // ...until the next tick re-applies the guard (Docker's rules stay gone).
+    let before = boatramp_core::compute::isolation_metrics::REAPPLIED_AFTER_WIPE
+        .load(std::sync::atomic::Ordering::Relaxed);
+    backend
+        .sync_isolation(&boatramp_core::compute::IsolationView::default())
+        .await
+        .expect("one tick re-applies the guard");
+    assert!(
+        boatramp_core::compute::isolation_metrics::REAPPLIED_AFTER_WIPE
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > before,
+        "the re-apply after a wipe is counted"
+    );
+    assert_ne!(
+        run(cross.clone()).await,
+        0,
+        "cross-project by IP must be blocked again one tick after the flush"
+    );
+    assert_eq!(
+        run(same_project).await,
+        0,
+        "same-project traffic unaffected"
+    );
+    assert_eq!(run(to_host).await, 0, "host services unaffected");
+
+    for h in [&a_app.handle, &a_db.handle, &b_db.handle] {
+        let _ = backend.stop(h).await;
+    }
+    println!(
+        "DOCKER NETWORK GUARD OK: projects stay apart after `nft flush ruleset` (blocked again \
+         within one tick, re-apply counted); same-project and container->host reach unaffected"
+    );
+}
+
 /// The **long managed-DB workload SD** live gate (Bug D — Docker 29 RFC 1035 63-octet label cap).
 ///
 /// The cross-project gate above launches a SHORT server workload (`db`), which registers an

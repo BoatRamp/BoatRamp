@@ -75,8 +75,18 @@ impl PgConnection {
                 net.clone(),
             ));
         }
+        env.push(ephemeral_target_hint(&self.host, self.port));
         env
     }
+}
+
+/// The reserved one-shot target hint (`host:port`, consumed and stripped by the backend): on the
+/// native backend the client may reach exactly that database on the bridge.
+fn ephemeral_target_hint(host: &str, port: u16) -> (String, String) {
+    (
+        boatramp_core::compute::EPHEMERAL_TARGET_ENV.to_string(),
+        format!("{host}:{port}"),
+    )
 }
 
 /// A fully-built client invocation: the `argv` (no credential) + the environment (the
@@ -339,6 +349,7 @@ impl MysqlConnection {
                 net.clone(),
             ));
         }
+        env.push(ephemeral_target_hint(&self.host, self.port));
         env
     }
 
@@ -399,6 +410,14 @@ pub fn mysqldump_invocation(conn: &MysqlConnection, data_only: bool) -> SqlInvoc
     }
 }
 
+/// `--binary-mode` on every `mysql` client that reads SQL from stdin. Without it the client
+/// interprets its own commands in the input even in batch mode — `\!`/`system` runs a SHELL
+/// command inside the client container, and `connect`/`tee`/`source` redirect it — so a crafted
+/// import bundle would run code in the export/import one-shot. With it the client passes every
+/// statement to the server and keeps only `charset` and `delimiter` (which dumps use); an input
+/// carrying a client command fails the run instead.
+const MYSQL_NO_CLIENT_COMMANDS: &str = "--binary-mode";
+
 /// Build the `mysql` invocation for an IMPORT (reads the SQL dump from stdin). Host/port/
 /// user are explicit ([`conn_args`](MysqlConnection::conn_args)) so the client connects
 /// over TCP, not the local socket. A FULL bundle's dump carries its own `USE <db>` (from
@@ -409,6 +428,7 @@ pub fn mysql_restore_invocation(conn: &MysqlConnection, data_only: bool) -> SqlI
     let mut argv = vec!["mysql".to_string()];
     argv.extend(conn.conn_args());
     argv.push(conn.connect_timeout_arg());
+    argv.push(MYSQL_NO_CLIENT_COMMANDS.to_string());
     if data_only {
         argv.push(conn.database.clone());
     }
@@ -637,6 +657,7 @@ pub fn mysql_shadow_invocation(conn: &MysqlConnection, shadow_db: &str) -> SqlIn
     argv.extend(conn.conn_args());
     argv.push(conn.connect_timeout_arg());
     argv.push("--local-infile=0".to_string());
+    argv.push(MYSQL_NO_CLIENT_COMMANDS.to_string());
     argv.push(shadow_db.to_string());
     SqlInvocation {
         argv,
@@ -656,6 +677,7 @@ pub fn mysql_admin_invocation(conn: &MysqlConnection) -> SqlInvocation {
     argv.push(conn.connect_timeout_arg());
     argv.push("-N".to_string());
     argv.push("--batch".to_string());
+    argv.push(MYSQL_NO_CLIENT_COMMANDS.to_string());
     SqlInvocation {
         argv,
         env: conn.env(),
@@ -665,6 +687,25 @@ pub fn mysql_admin_invocation(conn: &MysqlConnection) -> SqlInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every `mysql` client that reads SQL from stdin refuses client commands (`\!` would run a
+    /// shell in the one-shot).
+    #[test]
+    fn every_stdin_mysql_client_refuses_client_commands() {
+        let c = myconn();
+        for inv in [
+            mysql_restore_invocation(&c, false),
+            mysql_restore_invocation(&c, true),
+            mysql_shadow_invocation(&c, "shadow"),
+            mysql_admin_invocation(&c),
+        ] {
+            assert!(
+                inv.argv.iter().any(|a| a == "--binary-mode"),
+                "{:?}",
+                inv.argv
+            );
+        }
+    }
 
     fn conn() -> PgConnection {
         PgConnection {
@@ -1202,12 +1243,20 @@ mod tests {
     #[test]
     fn mysql_env_carries_the_discrete_connection() {
         let c = myconn();
-        // The ENV carries ONLY the password (the sole secret) — mysqldump ignores
-        // MYSQL_HOST, so host/port/user must NOT be relied on via env.
+        // The ENV carries the password (the sole secret) and the backend's reserved one-shot
+        // target hint (stripped before the client runs) — mysqldump ignores MYSQL_HOST, so
+        // host/port/user must NOT be relied on via env.
         let e = c.env();
-        assert_eq!(e.len(), 1, "env carries only MYSQL_PWD");
+        assert_eq!(e.len(), 2, "env carries MYSQL_PWD + the target hint: {e:?}");
         assert_eq!(e[0].0, "MYSQL_PWD");
         assert_eq!(e[0].1, "sup3r-s3cret-pw");
+        assert_eq!(
+            e[1],
+            (
+                boatramp_core::compute::EPHEMERAL_TARGET_ENV.to_string(),
+                "10.0.0.6:3306".to_string()
+            )
+        );
         // Host/port/user travel in argv (so both mysql and mysqldump connect over TCP),
         // and never the password.
         let a = c.conn_args();

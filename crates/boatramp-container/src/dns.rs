@@ -166,6 +166,13 @@ where
             return Decision::Forward;
         }
         let Some((query_project, workload)) = self.classify_internal(&parsed.q.name) else {
+            // A name under the internal domain that is none of our forms (`a.b.c.<domain>`, …) is
+            // answered here, never forwarded upstream: an upstream answer for an internal name is
+            // exactly what a spoofer would hand a guest.
+            let lowered = parsed.q.name.trim_end_matches('.').to_ascii_lowercase();
+            if lowered == self.domain || lowered.ends_with(&format!(".{}", self.domain)) {
+                return Decision::Reply(error_reply(query, rcode::REFUSED));
+            }
             // Not one of our internal names ⇒ forward (an external name, or a name
             // in some other domain the guest asked for).
             return Decision::Forward;
@@ -546,6 +553,31 @@ mod tests {
             vec![Ipv4Addr::new(10, 0, 0, 3)],
             "the bare name resolves within the caller's own project only"
         );
+    }
+
+    /// A name under the internal domain that is none of the resolver's forms is refused, never
+    /// forwarded upstream (an upstream answer for an internal name is what a spoofer would give).
+    #[test]
+    fn an_unknown_internal_name_is_refused_never_forwarded() {
+        let (owners, addrs) = fleet();
+        let r = resolver(owners, addrs);
+        for name in ["x.pg.shared.boatramp.internal", "a.b.c.boatramp.internal"] {
+            let Decision::Reply(reply) = r.handle_query(
+                Ipv4Addr::new(10, 0, 0, 2),
+                &encode_query(0xc, name, TYPE_A, CLASS_IN),
+            ) else {
+                panic!("{name} must not be forwarded");
+            };
+            assert_eq!(rcode_of(&reply), rcode::REFUSED, "{name}");
+        }
+        // An external name is still forwarded.
+        assert!(matches!(
+            r.handle_query(
+                Ipv4Addr::new(10, 0, 0, 2),
+                &encode_query(0xd, "example.com", TYPE_A, CLASS_IN),
+            ),
+            Decision::Forward
+        ));
     }
 
     #[test]

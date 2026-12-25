@@ -12,7 +12,7 @@ upstream) per site. To proxy to a container or microVM boatramp runs, first
 
 ```sh
 boatramp gateway upstream add api http://10.0.0.5:8080 --site my-site
-boatramp gateway route add /api --upstream api --site my-site
+boatramp gateway route add /api api --site my-site
 ```
 
 ```text
@@ -31,6 +31,29 @@ and nothing deployed serves through the gateway as if it had an empty
 deployment: `/**` routed to an upstream forwards every path, `/` included. A
 site with neither a deployment nor gateway routes answers `404`.
 
+## Proxy a route to a compute workload
+
+Point an upstream at a workload boatramp runs with `--compute <workload>`: the gateway
+routes to that workload's live, healthy replicas (on the workload's `port`), follows them
+as the reconcile loop replaces them, and wakes a scaled-to-zero workload on the first
+request:
+
+```sh
+boatramp gateway upstream add cad --compute cad \
+  --health-max-fails 3 --health-timeout-ms 10000 --max-retries 1 --site my-site
+boatramp gateway route add '/**' cad --site my-site
+```
+
+```text
+upstream cad set
+route added
+```
+
+A project can declare the same thing itself in its `routing.gateway` (an upstream there
+may target only the project's own workloads). For the whole path — the workload, the
+upstream, sealing its secrets, and attaching the domain — see
+[Expose a container's HTTP port on a domain](./compute.md#expose-a-containers-http-port-on-a-domain).
+
 ## Load-balance across a pool
 
 Give several `--backend` URLs and a policy. `round-robin` (default) or `random`:
@@ -39,10 +62,10 @@ Give several `--backend` URLs and a policy. `round-robin` (default) or `random`:
 boatramp gateway upstream add api \
   --backend http://10.0.0.5:8080 \
   --backend http://10.0.0.6:8080 \
-  --lb round-robin --retries 1 --site my-site
+  --lb round-robin --max-retries 1 --site my-site
 ```
 
-`--retries` tries another backend on a connect failure (body-less requests only).
+`--max-retries` tries another backend on a connect failure (body-less requests only).
 
 ### Route to the nearest region
 
@@ -55,7 +78,7 @@ request header your CDN/edge sets with the client's region via
 boatramp gateway upstream add api \
   --backend http://us.internal:8080 --region http://us.internal:8080=us-east \
   --backend http://eu.internal:8080 --region http://eu.internal:8080=eu-west \
-  --lb nearest --client-region-header fly-region --retries 1 --site my-site
+  --lb nearest --client-region-header fly-region --max-retries 1 --site my-site
 ```
 
 Selection is **health-first, then by distance**: an unhealthy nearest backend is
@@ -77,7 +100,7 @@ record set:
 
 ```sh
 boatramp gateway upstream add api \
-  --discover-host api.internal --discover-port 8080 --discover-ttl 30 \
+  --discover-host api.internal --discover-port 8080 --discover-refresh-secs 30 \
   --site my-site
 ```
 
@@ -89,7 +112,7 @@ after a cooldown:
 ```sh
 boatramp gateway upstream add api \
   --backend http://10.0.0.5:8080 --backend http://10.0.0.6:8080 \
-  --health-timeout-ms 5000 --site my-site
+  --health-max-fails 3 --health-timeout-ms 5000 --site my-site
 ```
 
 **Active** probing checks a path on an interval and requires a healthy status:
@@ -98,7 +121,7 @@ boatramp gateway upstream add api \
 boatramp gateway upstream add api \
   --backend http://10.0.0.5:8080 \
   --probe-path /healthz --probe-interval-ms 10000 \
-  --probe-healthy 2 --probe-unhealthy 3 --probe-status 200 \
+  --probe-healthy-threshold 2 --probe-unhealthy-threshold 3 --probe-expected-status 200 \
   --site my-site
 ```
 
@@ -107,6 +130,13 @@ These checks cover an upstream's listed backends. A **compute** upstream (`compu
 ready (its port accepts, and its `readiness` probe passes when one is declared), and requests
 arriving while it starts are held rather than failed. Configure that on the workload — see
 [Expose an HTTP port](./compute.md#expose-an-http-port-readiness).
+
+The probe path must be a request path starting with a single `/`, and a probe never
+follows a redirect (a `3xx` counts as a failed probe unless it is the expected status).
+
+Active probing works the same on a `--compute` upstream: each pass probes the workload's
+current replicas (refreshed as requests route through it), so a replica that stops
+answering leaves rotation before client traffic finds it.
 
 ## Rewrite the forwarded request
 

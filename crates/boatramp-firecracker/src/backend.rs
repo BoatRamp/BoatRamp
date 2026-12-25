@@ -46,8 +46,38 @@ fn blob_key(hash: &str) -> String {
 /// project — byte-identical to pre-v0.3.12 ids. Delegates to the host-tested
 /// [`compute_instance_id`].
 fn vm_id(project: &str, workload: &str, replica: u32) -> String {
-    compute_instance_id(project, workload, replica)
+    firecracker_safe_id(&compute_instance_id(project, workload, replica))
 }
+
+/// Firecracker's (and the jailer's) `--id` accepts at most [`FC_ID_MAX`] characters, ASCII
+/// alphanumeric or `-` only. A per-tenant `Single` id embeds the project twice and carries the
+/// sanitized tenant ident (with `_`), so it can be both too long and outside that charset. An id
+/// that already conforms is returned verbatim (every VM that launched before keeps its id); any
+/// other is mapped `_`→`-` and bounded with a digest of the ORIGINAL id
+/// ([`boatramp_types::compute::clamp_identifier`]), so distinct ids stay distinct.
+fn firecracker_safe_id(id: &str) -> String {
+    let conforms =
+        id.len() <= FC_ID_MAX && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if conforms {
+        return id.to_string();
+    }
+    let mapped: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let head_len = FC_ID_MAX - 1 - boatramp_types::compute::IDENTIFIER_DIGEST_LEN;
+    let head = &mapped[..head_len.min(mapped.len())];
+    format!(
+        "{head}-{}",
+        boatramp_types::compute::stable_b36_digest(
+            id,
+            boatramp_types::compute::IDENTIFIER_DIGEST_LEN
+        )
+    )
+}
+
+/// The firecracker / jailer `--id` length limit.
+const FC_ID_MAX: usize = 64;
 
 /// Encode a launched VM's recovery info into the handle's `backend_ref`
 /// (`<pid>@<ip>:<port>`) so `stop`/`health` work without in-memory state.
@@ -452,6 +482,38 @@ mod tests {
         // A non-`default` project qualifies the id, and differs per project.
         assert_eq!(vm_id("acme", "web", 0), "acme-web-0");
         assert_ne!(vm_id("acme", "web", 0), vm_id("beta", "web", 0));
+    }
+
+    #[test]
+    fn vm_id_is_a_valid_firecracker_id_at_any_length() {
+        let ok = |id: &str| {
+            id.len() <= FC_ID_MAX && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        // A conforming id is untouched (63 / 64 bytes included).
+        let w63 = "w".repeat(61); // "<w>-0" = 63
+        assert_eq!(vm_id("default", &w63, 0), format!("{w63}-0"));
+        let w64 = "w".repeat(62);
+        assert_eq!(vm_id("default", &w64, 0), format!("{w64}-0"));
+        // 65 bytes: bounded, digest-suffixed.
+        let w65 = "w".repeat(63);
+        let id = vm_id("default", &w65, 0);
+        assert!(ok(&id) && id.len() == FC_ID_MAX, "{id}");
+        // A per-tenant Single id for a long project: `_` mapped, bounded, distinct per tenant.
+        let a = vm_id(
+            "construens-preview",
+            "pg-construens_preview_0123456789abcdefghijklmno",
+            0,
+        );
+        let b = vm_id(
+            "construens-preview",
+            "pg-construens_preview_0123456789abcdefghijklmnp",
+            0,
+        );
+        assert!(ok(&a) && ok(&b), "{a} / {b}");
+        assert_ne!(a, b, "distinct ids must stay distinct");
+        // Short ids with `_` are mapped too (firecracker refuses `_`), and stay distinct.
+        assert!(ok(&vm_id("acme", "pg-acme_x", 0)));
+        assert_ne!(vm_id("acme", "pg-acme_x", 0), vm_id("acme", "pg-acme-x", 0));
     }
 
     #[test]

@@ -7101,6 +7101,11 @@ pub(super) async fn kv_stratum_write(
         Ok(v) => v,
         Err(msg) => return (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response(),
     };
+    // The deploy store's instance-id guard, over the workloads this slice would create (this
+    // path writes the slice directly, so `set_compute_workload` never sees them).
+    if let Err(e) = deploy.check_imported_compute_workloads(pr, &entries).await {
+        return (StatusCode::CONFLICT, format!("{e}\n")).into_response();
+    }
 
     // Coherence: drop any entry under an engine-supplied exclude prefix (uncarried-site dependants),
     // and — for the HISTORY piece — any per-site pointer whose site has no config body on the dest

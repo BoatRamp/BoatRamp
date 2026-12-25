@@ -42,6 +42,7 @@ pub mod criu;
 /// Data-dir-ownership scanning — the pure, host-testable detection half of the managed-
 /// database data-dir health signal (`db status`). Cross-platform; the backend wires it.
 pub mod data_dir;
+
 /// Per-project internal DNS — the pure, host-testable query-handling core
 /// (parse question → decide answer/NXDOMAIN/refused/forward). Cross-platform.
 pub mod dns;
@@ -53,6 +54,9 @@ pub mod dns_server;
 /// container's namespaces + `execvp` a one-shot command, capturing its output.
 #[cfg(target_os = "linux")]
 pub mod exec;
+/// Per-project L3 isolation on the shared compute bridge (shared with the embedded VMM).
+#[cfg(target_os = "linux")]
+pub use boatramp_firecracker::isolation;
 /// The guest-log sink: drain the worker's (guest's) stdout/stderr to `tracing` + a
 /// per-container log file. Lifted into the shared [`boatramp_guestlog`] crate
 /// (v0.64.0) so the remote-Docker backend forwards guest logs through the SAME sink

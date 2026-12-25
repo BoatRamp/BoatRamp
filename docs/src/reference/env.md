@@ -139,6 +139,7 @@ over its file value; an unset one defers to the file/default). See
 | `BOATRAMP_COMPUTE_MANAGED_DB_PRIVILEGE` | `compute.managed_db_privilege` | How a managed DB image runs on a shared-kernel backend: `rootless` (default) or `caps`. |
 | `BOATRAMP_COMPUTE_DOCKER_ENDPOINT` | `compute.docker_endpoint` | Remote-Docker endpoint mode: `published` (default) or `bridge`. |
 | `BOATRAMP_COMPUTE_DOCKER_VOLUME_MODE` | `compute.docker_volume_mode` | Remote-Docker volume mode: `named` (default) or `bind`. |
+| `BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD` | `compute.docker_network_guard` | `auto` (default) or `remote-acknowledged` (run without the inter-network guard on a daemon whose bridges are not visible here). |
 | `BOATRAMP_COMPUTE_KERNEL_SIGNING_PUBKEYS` | `compute.kernel_signing_pubkeys` | Comma-separated `<alg>:<hex>` kernel-signing trust anchors (replaces, not appends to, the defaults). |
 | `BOATRAMP_COMPUTE_KERNEL_ALLOWED_HASHES` | `compute.kernel_allowed_hashes` | Comma-separated sha256-hex allow-list of kernel content hashes (replaces the defaults). |
 | `BOATRAMP_COMPUTE_INTERNAL_DNS` | `compute.internal_dns` | Run the per-project internal DNS resolver on the bridge gateway so a guest resolves a sibling workload by name (default `true`; Linux + container backend). See [internal name resolution](../how-to/compute.md#reach-a-sibling-workload-by-name-internal-dns). |

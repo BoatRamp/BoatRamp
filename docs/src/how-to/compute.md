@@ -311,6 +311,43 @@ single-tenant. A refused multi-tenant launch reports it plainly (see
 The Kubernetes backend does not use this bridge — it isolates workloads with
 [NetworkPolicies](#network-isolation-networkpolicy--cni) instead.
 
+### Per-project isolation on the bridge
+
+The same nftables gate also walls projects off from each other at layer 3. One table
+(`bridge boatramp_iso`) governs every container veth and microVM tap on the bridge and
+allows only:
+
+- traffic between guests of the **same project** (any protocol);
+- boatramp's own export/import clients reaching the one database they work on.
+
+Everything else between guests is dropped: another project's container or microVM by IP
+(TCP, UDP, ICMP, IPv6), and routing through the host to reach one. Nothing the host routes
+INTO the bridge from another interface (a docker network, the uplink, an overlay) reaches a
+guest either, except the replies to a connection the guest opened. Replies are matched by
+connection tracking, which also reassembles fragmented packets before the rules see them.
+
+Towards the host itself, a guest may reach only the services meant for it: the internal
+DNS (and ping) on the bridge gateway, the configured binding-shim ports, and the node's
+public edge ports. Any other port on any of the host's addresses is dropped (replies to
+connections the host opened are unaffected). The table is rebuilt
+from control-plane state on every reconcile tick, so it survives a node restart and drops
+removed workloads; a guest is added to it before its port joins the bridge, and a launch
+whose rules cannot be installed is refused. Every tick also checks that the tables are still
+installed and complete (a firewall reload, `nft flush ruleset` or `nft flush table` removes
+or empties them) and re-applies them. If the table fails to apply three times in a row,
+every export/import grant is dropped (fail closed) and the node logs an alert. The
+`boatramp_isolation_*` metrics count these events. A released guest address's connection-tracking entries are
+flushed (`conntrack` from conntrack-tools; on NixOS `compute = true` puts it on the path).
+
+It follows the anti-spoof posture above: enforced wherever nftables is usable; without
+nftables a `multi-tenant` node refuses every launch anyway; a `single-tenant` / `dev` node
+without nftables (one operator owns every project) runs without it and logs a warning.
+The `docker` backend gets the same separation from its per-project networks (see
+[Reach a sibling workload by name](#reach-a-sibling-workload-by-name-internal-dns)).
+
+A [`tenant: shared` managed database](#reachability--tenancy) server is a guest of the
+`default` project like any other, so containers in other projects do not reach it.
+
 > **The microVM (`firecracker`/VMM) backend hard-requires `nft` under every posture.** Beyond
 > the per-port anti-spoof filter above, the microVM backend also builds its guest **egress
 > NAT** with `nft` (an `nft` NAT table per node). So even on a `single-tenant` / `dev` node a
@@ -915,7 +952,11 @@ workload receives two env vars:
 | Env var | What it holds |
 | --- | --- |
 | `BOATRAMP_SQL_URL` (or the binding's `url_env`) | the full **runtime** DSN — `postgres://<user>:<pass>@<host>:<port>/<db>` |
-| `BOATRAMP_SQL_URL_MIGRATION` (or the binding's `migration_url_env`) | the **migration/DDL** DSN (the owner-role identity) |
+| the binding's `migration_url_env`, **only when you set it** | the **migration/DDL** DSN (the owner-role identity) |
+
+The migration DSN is opt-in: a long-running replica does not carry the owner login unless
+the binding names a `migration_url_env` (an app with a separate migration step). The
+`{{sql.migration_dsn}}` template (below) reaches it either way.
 
 ```ron
 // project.cfg (apply manifest)
@@ -937,11 +978,37 @@ The workload's env then carries (password redacted):
 
 ```text
 BOATRAMP_SQL_URL=postgres://app:***@pg-acme_3f9c…:5432/appdb
-BOATRAMP_SQL_URL_MIGRATION=postgres://app:***@pg-acme_3f9c…:5432/appdb
 ```
 
-Override the var NAMES on the binding (defaults: `BOATRAMP_SQL_URL` and
-`<url_env>_MIGRATION`):
+#### Require SCRAM from the client (opt-in)
+
+Set `require_auth: true` on a binding to append `?require_auth=scram-sha-256` to every
+managed **Postgres** DSN it gets — the runtime DSN, the migration DSN, `{{sql.dsn}}` and
+`{{sql.migration_dsn}}`. A client that enforces it then refuses a server that does not prove it
+knows the password, so a server impersonating the database never collects it. It is off by
+default because several common drivers reject the parameter. The managed servers themselves
+already accept only SCRAM on network connections; this is a client-side check. Protection
+against impersonation for every client, whatever its driver, comes from the network side (the
+node-side relay planned for the next release).
+
+```ron
+bindings: [ ( kind: sql, name: "app", require_auth: true ) ]
+```
+
+Tested in December 2026 with the then-current release of each, against a SCRAM server and a
+server that asks for no password:
+
+| Client | With `require_auth: true` |
+| --- | --- |
+| **Enforces it** (refuses a server that skips SCRAM): libpq 16 or newer (`psql` 16+; the psycopg2 / psycopg 3 binary wheels, which bundle libpq 17+; diesel on libpq 16+), pgx v5 (Go), postgres.js | turn it on |
+| **Ignores it** (connects, checks nothing): sqlx 0.8 / 0.7 (also via SeaORM; 0.8 logs `ignoring unrecognized connect parameter key=require_auth`), node-postgres (`pg`), pgjdbc 42.7 | no effect |
+| **Rejects it** (cannot connect): tokio-postgres 0.7 (`UnknownOption("require_auth")`; also deadpool-postgres, bb8-postgres), libpq 15 or older (`invalid URI query parameter`; also diesel on it, e.g. Debian 12), asyncpg and Go's lib/pq (`unrecognized configuration parameter`) | leave it off |
+
+A MySQL DSN never
+carries it: the common MySQL clients already refuse to send a password in cleartext by default
+(`--enable-cleartext-plugin`, `allowCleartextPasswords=true`), so do not turn those on.
+
+Rename the runtime var, and opt in to the migration DSN under a name of your choice:
 
 ```ron
 bindings: [ ( kind: sql, name: "app",
@@ -1056,20 +1123,30 @@ tier 3) — a tenant can never disable redaction of its own, or any other tenant
 - The DB is resolved for the workload's **own project** (from the workload key), so a
   workload can never compose another tenant's DSN — it is the same per-tenant database
   + credential a handler for that project's `sql.open("app")` would get.
-- Phase-1 limit: a `shared`-tenant managed DB in a **non-default project** runs under
-  the reserved default project, which that project's container cannot resolve by
-  internal name — use the default `tenant: single` for a compute-bound managed DB.
+- A **`tenant: shared`** managed DB runs one server under the reserved `default` project,
+  holding one database per tenant project. From **compute containers**, it is reachable only
+  in the `default` project in this release: a container in another project gets a DSN it
+  cannot reach (both backends keep projects' networks apart). Handlers in any project reach
+  their own tenant database as before. Reaching it from containers in other projects is
+  planned through a node-side relay in a later release; until then use the default
+  `tenant: single` for a compute-bound managed DB outside `default`.
 
 ### Dynamic per-replica credential
 
-For a **`shared`**, non-default, project-scoped managed DB the runtime DSN carries a
-**dynamic, per-replica role** minted at launch and dropped at stop, anchored to a
-stable per-tenant owner role (so schema ownership never orphans across rotations).
-The workload contract is unchanged — it still just reads a DSN from its env — but the
-password is now short-lived and scoped to that one replica. Every other cell (the
-default tenant, a `single`-isolation DB, a bring-your-own `url_env` binding) keeps the
-static per-tenant credential. The **migration/DDL** identity always stays the stable
-owner role.
+For a **`shared`**, non-default, project-scoped managed DB **served as the owner**
+(`serve_as: owner` on the database) the runtime DSN carries a **dynamic, per-replica
+role** minted at launch and dropped at stop. It logs in as itself but operates AS the
+stable per-tenant owner role, so the app can run its own schema changes with the runtime
+DSN and every object it creates is owned by that owner (dropping the replica's role never
+orphans anything). The workload contract is unchanged — it still just reads a DSN from its
+env — but the password is short-lived and scoped to that one replica.
+
+Under the default `serve_as: non-owner`, the runtime DSN is the tenant's static
+**non-owner** role: it reads and writes data (row-level security binds it) but cannot
+create or alter tables. Run schema changes with the migration identity — set the binding's
+`migration_url_env`, or use `{{sql.migration_dsn}}`. Every other cell (the default
+tenant, a `single`-isolation DB, a bring-your-own `url_env` binding) keeps the static
+per-tenant credential. The **migration/DDL** identity always stays the stable owner role.
 
 ## Templatable env for `kv`, `blob`, and `messaging`
 
@@ -1181,11 +1258,117 @@ project's workloads, never another project's, by name or by IP. The `compute.int
 knobs above apply to the native bridge resolver; the `docker` backend needs no configuration for
 this. (Published-port host reach and the direct bridge-IP path for export/import are unchanged.)
 
+Docker's own isolation rules disappear when the host's firewall is reloaded or flushed (`nft
+flush ruleset`) and come back only when dockerd restarts. So boatramp installs its own guard on
+the docker host — an nftables table, `inet boatramp_dkr_guard`, listing the bridge of every
+docker network boatramp owns — that drops any new connection forwarded from one of those
+networks to another. Traffic inside one network, to services on the host (the binding shims)
+and out to the internet is not touched. The guard is checked every reconcile tick and
+re-applied when it is missing or emptied (counted in `boatramp_isolation_reapplied_after_wipe_total`).
+Under `multi-tenant` a launch is refused while the guard is not in force: on a local daemon the
+node needs `nft` and `CAP_NET_ADMIN`; on a daemon whose bridges are not visible on this host (a
+remote daemon, rootless Docker, Docker Desktop) boatramp cannot install it at all, so launches are
+refused there unless you set `compute.docker_network_guard = "remote-acknowledged"` to vouch that
+host's firewall cannot flush Docker's rules. `single-tenant` only warns. The
+`boatramp_docker_network_guard_active{state}` gauge says which case holds (`active`,
+`required-failing`, `single-tenant-warn`, `remote-acknowledged`).
+
 Each per-project network draws a subnet from the Docker daemon's address pool; a network is
 reclaimed when the project's last workload stops. On a host expected to run **many concurrent
 projects** on the `docker` backend, size the daemon's `default-address-pools` (in
 `/etc/docker/daemon.json`) for the peak number of simultaneously-active projects so new launches
 never hit "all predefined address pools have been fully subnetted".
+
+## Expose a container's HTTP port on a domain
+
+A workload's `port` is reachable only on the node's compute bridge. To serve it on a
+public hostname, point a gateway upstream at the workload (`compute: "<workload>"`): the
+gateway then routes to the workload's live, healthy replicas, follows them across
+restarts, and wakes a scaled-to-zero workload. The example below serves a container that
+listens on port `8090`, uses a managed Postgres under its own env var name, pulls from a
+private registry and reads one sealed secret, on `cad.example.com`.
+
+```ron
+// apply.cfg
+(
+    project: "tokenfield",
+    databases: [ ( name: "app", kind: postgres, size: medium ) ],
+    compute: [
+        ( name: "cad",
+          spec: (
+            root: image("ghcr.io/example/cad:1"), vcpus: 2, mem_mib: 1024,
+            port: 8090,                       // the port the container listens on
+            pull_secret: "ghcr-pull",         // a sealed {"username","password"} project secret
+            bindings: [ ( kind: sql, name: "app", url_env: "CAD_DATABASE_URL" ) ],
+            env: { "CAD_SIGNING_KEY": "{{secret.cad_signing_key}}" },
+          ),
+          replicas: 1 ),
+    ],
+    sites: [
+        ( name: "cad", path: "public",
+          routing: (
+            // The project-tier gateway: an upstream may target this project's own workload.
+            gateway: (
+              upstreams: {
+                "cad": (
+                  compute: "cad",
+                  // Take a replica out after 3 straight failures; retry a body-less request once.
+                  passive_health: ( max_fails: 3, fail_timeout_ms: 10000 ),
+                  max_retries: 1,
+                ),
+              },
+              routes: [ ( match: "/**", upstream: "cad" ) ],
+            ),
+          ) ),
+    ],
+)
+```
+
+The forwarded `Host` is rewritten to the upstream's own address by default
+(`preserve_host` off); set `preserve_host: true` only for a backend that routes by the
+public hostname. An operator can declare the same upstream on a site with
+`boatramp gateway upstream add cad --compute cad` (see
+[Load-balance & proxy upstreams](./gateway.md#proxy-a-route-to-a-compute-workload)).
+
+Then, in this order:
+
+```sh
+export BOATRAMP_PROJECT=tokenfield
+
+# 1. Create the project first: the secret commands below answer
+#    "no project `tokenfield`; create it first" until it exists.
+boatramp project create tokenfield
+
+# 2. Seal every secret the manifest references BEFORE the first apply.
+printf '%s' "$GHCR_TOKEN" | boatramp compute registry-auth set ghcr-pull \
+  --username example-bot --password-stdin
+boatramp secrets set cad_signing_key --stdin < signing.key
+
+# 3. Apply.
+boatramp apply -f apply.cfg
+
+# 4. Attach the domain to the site.
+boatramp domain add cad.example.com --site cad
+```
+
+Things to know:
+
+- **Seal secrets before you apply.** A `{{secret.<NAME>}}` whose secret does not exist
+  yet is not rendered: the container starts with the literal `{{secret.…}}` text in that
+  var and the node logs a warning — never a half-filled value. A missing pull secret fails
+  the pull closed. If you sealed late, restart the workload after sealing.
+- **`domain add` finishes in one step when the name already points here.** If
+  `cad.example.com` already resolves to this node's edge, the command verifies and
+  attaches it immediately; otherwise it prints the challenge to complete (see
+  [Attach a custom domain](./custom-domain.md)). The attached host then gets a
+  certificate the way your node issues them (see
+  [Get an automatic certificate](./acme-cert.md)).
+- **Expect a short `502` window after every (re)start.** There is no HTTP readiness
+  check yet, so the gateway can route to a new replica before the app inside answers
+  HTTP; requests in that window get `502 Bad Gateway` (about 50 s was observed for an app
+  with a slow boot). Passive health plus a retry, as above, keeps most requests off a
+  replica that is still booting; a client that retries idempotent requests rides out the
+  rest.
 
 ## Known constraints
 
@@ -1194,6 +1377,15 @@ never hit "all predefined address pools have been fully subnetted".
   yet span cluster nodes — a workload's endpoints are node-local bridge IPs on the
   node that runs it. Run compute (and managed databases) on a single node, or on
   the cluster leader, until multi-node replica spreading lands.
+- **Workload names must give distinct replica ids.** A replica's id joins project,
+  workload and replica with `-` (the `default` project's are just `<workload>-<n>`), so a
+  new workload whose ids would equal an existing one's — project `acme-prod` workload `web`
+  next to project `acme` workload `prod-web`, or project `pg` workload `shared` next to the
+  `default` workload `pg-shared` — is refused (also on import and sync); pick another name.
+  Names whose ids would start with `bramp-db-` are reserved for managed-database servers.
+  Workloads an older release let collide are named in the node's error log every reconcile
+  tick until one is renamed. Long ids, and interface names, are shortened with a SHA-256
+  digest; containers an older release started keep their old names until relaunched.
 - **Internal name resolution is within a project.** By design, a name resolves only
   inside the querying container's own project — there is no cross-project name
   resolution. That is the tenant-isolation boundary, not a limitation to work

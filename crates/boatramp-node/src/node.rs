@@ -576,6 +576,12 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
         options.daemon_runtime.clone(),
         worker_exe.as_deref(),
         legacy_data_claimant.clone(),
+        serve_addr
+            .iter()
+            .copied()
+            .chain(config.serve.as_ref().and_then(|s| s.http_redirect_addr))
+            .map(|a| a.port())
+            .collect(),
     )
     .await;
     // Adopt the IPs of already-running replicas into each backend's fresh-on-boot

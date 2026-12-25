@@ -366,6 +366,11 @@ pub async fn build_compute(
     // per-workload scoped layout safely, and a contender fails closed rather than fresh-init
     // over an unclaimed neighbor's cluster. See [`crate::managed_sql::legacy_data_volume_claimant`].
     legacy_data_claimant: Option<(String, String)>,
+    // The TCP ports of this node's public edge (the serve listeners) — together with the
+    // configured binding-shim ports, the only host ports a compute guest may reach on the
+    // host's own addresses (the per-project isolation's host guard).
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    edge_ports: std::collections::BTreeSet<u16>,
 ) -> (
     boatramp_core::compute::BackendRegistry,
     boatramp_core::compute::Node,
@@ -501,6 +506,10 @@ pub async fn build_compute(
                     .with_writable_root_allowed(!strict)
                     .with_cap_add_allowed(!strict)
                     .with_local_image_reuse_allowed(!strict)
+                    // Multi-tenant: refuse a launch while the inter-network guard (projects'
+                    // networks kept apart even after a firewall reload) cannot be installed.
+                    .with_network_guard_required(strict)
+                    .with_network_guard_mode(cfg.docker_network_guard)
                     // Node-global guest-log secret redaction (System·Admin opt-out; on by
                     // default). Never a tenant knob. The admission gate (tier 2) decides whether
                     // a per-project opt-out is honored — default off.
@@ -545,6 +554,16 @@ pub async fn build_compute(
                 None
             }
         };
+    // The ONE per-project isolation table for the compute bridge, shared by every backend whose
+    // guests sit on it (container veths + embedded-VMM taps): each contributes its slice, the
+    // table is rendered from the union (see `boatramp_firecracker::isolation`).
+    #[cfg(target_os = "linux")]
+    let isolation_fabric: Option<boatramp_firecracker::isolation::IsolationFabric> =
+        shared_ip_authority.as_ref().map(|a| {
+            boatramp_firecracker::isolation::IsolationFabric::new(&cfg.subnet, a.gateway())
+                .with_host_services(&cfg.bridge, guest_host_ports(cfg, &edge_ports))
+                .with_bridge_conntrack(bridge_conntrack_available())
+        });
     // Under the kubernetes backend, skip the bridge entirely — the native container +
     // embedded-VMM backends are suppressed, and creating a host bridge inside a pod is
     // neither possible (no CAP_NET_ADMIN) nor wanted.
@@ -589,7 +608,8 @@ pub async fn build_compute(
                     reason = %e,
                     "multi-tenant node: nftables bridge anti-spoof is UNAVAILABLE; the native \
                      container backend will REFUSE every launch (a container veth cannot be \
-                     given per-port L2 isolation from its neighbors on the shared bridge). \
+                     given per-port L2 isolation from its neighbors on the shared bridge, nor \
+                     per-project L3 isolation from other projects' containers). \
                      Install nftables and grant this node CAP_NET_ADMIN, or run it single-tenant."
                 );
                 boatramp_container::AntiSpoof::RefuseMultiTenant
@@ -598,7 +618,8 @@ pub async fn build_compute(
                 tracing::warn!(
                     reason = %e,
                     "single-tenant node: nftables bridge anti-spoof is unavailable; container \
-                     veths will have NO per-port L2/L3 anti-spoof (operator-trusted posture). \
+                     veths will have NO per-port L2/L3 anti-spoof and NO per-project L3 \
+                     isolation (operator-trusted posture: one tenant owns every project). \
                      A MULTI-TENANT host REQUIRES nftables + CAP_NET_ADMIN for this backend."
                 );
                 boatramp_container::AntiSpoof::DisabledSingleTenant
@@ -636,6 +657,11 @@ pub async fn build_compute(
                     // embedded-VMM guest and a container can never get the same address.
                     let c = match &shared_ip_authority {
                         Some(a) => c.with_ip_authority(a.clone()),
+                        None => c,
+                    };
+                    // ONE per-project isolation table with the co-located embedded VMM.
+                    let c = match &isolation_fabric {
+                        Some(f) => c.with_isolation_fabric(f.clone()),
                         None => c,
                     };
                     // Air-gap override for project export/import's `run_ephemeral`: map
@@ -698,6 +724,10 @@ pub async fn build_compute(
                         // so a tap and a veth on the same L2 never collide on an address.
                         let vmm = match &shared_ip_authority {
                             Some(a) => vmm.with_ip_authority(a.clone()),
+                            None => vmm,
+                        };
+                        let vmm = match &isolation_fabric {
+                            Some(f) => vmm.with_isolation_fabric(f.clone()),
                             None => vmm,
                         };
                         // Boot sweep (U17): SIGKILL prior-incarnation `__vmm-run` workers
@@ -1042,6 +1072,69 @@ impl boatramp_container::dns_server::InternalDnsSource for DeployDnsSource {
             }
         }
         fleet
+    }
+}
+
+/// Whether bridge connection tracking works here (the one-shots' reply rules need it), probed
+/// once at startup; an alert when it does not (those grants are then off).
+#[cfg(target_os = "linux")]
+fn bridge_conntrack_available() -> bool {
+    match boatramp_firecracker::isolation::probe_bridge_conntrack() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(
+                %e,
+                "compute isolation: bridge connection tracking is unavailable — project \
+                 export/import one-shots cannot reach their database until `nf_conntrack_bridge` \
+                 is loaded (fail closed)"
+            );
+            false
+        }
+    }
+}
+
+/// The TCP ports a compute guest may reach on the host's own addresses: the configured
+/// binding shims' ports and the public edge's (the internal DNS on the gateway is always allowed).
+#[cfg(target_os = "linux")]
+fn guest_host_ports(
+    cfg: &crate::config::ComputeConfig,
+    edge_ports: &std::collections::BTreeSet<u16>,
+) -> std::collections::BTreeSet<u16> {
+    let mut ports = edge_ports.clone();
+    for url in [
+        &cfg.sql_shim_url,
+        &cfg.blob_shim_url,
+        &cfg.kv_shim_url,
+        &cfg.messaging_shim_url,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(port) = url_port(url) {
+            ports.insert(port);
+        }
+    }
+    ports
+}
+
+/// The port of an `http(s)://host[:port][/…]` URL (the scheme default when absent).
+#[cfg(target_os = "linux")]
+fn url_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let explicit = if let Some(v6) = hostport.strip_prefix('[') {
+        v6.split_once("]:").map(|(_, p)| p)
+    } else {
+        hostport.rsplit_once(':').map(|(_, p)| p)
+    };
+    match explicit {
+        Some(p) => p.parse().ok(),
+        None => match scheme {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        },
     }
 }
 
@@ -1910,6 +2003,26 @@ mod tests {
         assert!(!r.in_use("@pg"), "the default project's scoped volume too");
     }
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_host_ports_are_the_shims_and_the_edge() {
+        assert_eq!(url_port("http://10.0.0.1:8082"), Some(8082));
+        assert_eq!(url_port("http://10.0.0.1:8083/x?y"), Some(8083));
+        assert_eq!(url_port("https://shim.internal"), Some(443));
+        assert_eq!(url_port("http://[fd00::1]:9000/"), Some(9000));
+        assert_eq!(url_port("http://u:p@10.0.0.1:81"), Some(81));
+        assert_eq!(url_port("not a url"), None);
+        let cfg = crate::config::ComputeConfig {
+            sql_shim_url: Some("http://10.0.0.1:8082".into()),
+            kv_shim_url: Some("http://10.0.0.1:8084".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            guest_host_ports(&cfg, &std::collections::BTreeSet::from([443])),
+            std::collections::BTreeSet::from([443, 8082, 8084])
+        );
+    }
     use async_trait::async_trait;
     use boatramp_core::compute::{
         Artifact, BackendError, Capabilities, ComputeBackend, ComputeSpec, ComputeVolumes,

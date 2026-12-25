@@ -107,6 +107,30 @@ crossing.
   form. The same applies to the `BOATRAMP_ON_DEMAND_TLS_CHALLENGE` environment
   variable.
 
+## Upgrading 0.78.x → 0.79.x
+
+### Docker under `multi-tenant` needs nftables on the docker host
+
+Docker keeps projects' networks apart with its own firewall rules, and a firewall reload or
+`nft flush ruleset` removes them until dockerd restarts. boatramp now installs its own guard
+table (`inet boatramp_dkr_guard`) on the docker host and re-applies it every reconcile tick.
+Under the `multi-tenant` posture with a local docker daemon, a launch is refused while the
+guard cannot be installed, so the node needs `nft` on its path and `CAP_NET_ADMIN` (as the
+native backend already does; on NixOS `compute = true` provides both). A daemon whose bridges are
+not visible on this host (a remote daemon, rootless Docker, Docker Desktop) cannot get the guard:
+under `multi-tenant` its launches are refused unless you set
+`compute.docker_network_guard = "remote-acknowledged"` (only once that host's firewall cannot
+flush Docker's rules). `single-tenant` only warns. Watch
+`boatramp_docker_network_guard_active{state="required-failing"}`.
+
+### Shared managed databases from compute containers
+
+A `tenant: shared` managed database stays reachable from compute containers only in the
+`default` project; handlers in any project reach their own tenant database as before. A
+container in another project gets a DSN it cannot reach, on both backends. Use
+`tenant: single` for a compute-bound managed database outside `default`; cross-project reach is
+planned through a node-side relay in a later release.
+
 ## Upgrading 0.77.x → 0.78.x
 
 0.78 needs no store migration. It does tighten several checks, so some configs,

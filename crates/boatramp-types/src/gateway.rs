@@ -422,6 +422,23 @@ fn check_upstream_buffering(name: &str, up: &Upstream) -> Result<(), crate::Conf
     Ok(())
 }
 
+/// An active-health probe path is a request path (`/…`): the prober appends it to the backend URL,
+/// so anything else (`@host/…`, `//host/…`) would redirect the probe to another host.
+pub fn active_health_path_ok(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//") && !path.contains(['\\', '\r', '\n', '#'])
+}
+
+fn check_active_health(name: &str, up: &Upstream) -> Result<(), crate::ConfigError> {
+    match &up.active_health {
+        Some(h) if !active_health_path_ok(&h.path) => Err(crate::ConfigError::parse(format!(
+            "gateway upstream `{name}`: active health probe path {:?} must be a request path \
+             starting with a single `/`",
+            h.path
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Validate a **site/operator** gateway: every route references a declared upstream, and every route
 /// pattern + reserved-path glob compiles. (The private-upstream trust decision is the operator's to
 /// make, bounded by the node posture at serve — not refused here.)
@@ -429,6 +446,7 @@ pub fn validate_site_gateway(site: &GatewayConfig) -> Result<(), crate::ConfigEr
     for (name, up) in &site.upstreams {
         check_host_forward(name, up)?;
         check_upstream_buffering(name, up)?;
+        check_active_health(name, up)?;
     }
     for route in &site.routes {
         Pattern::compile(&route.matches)?;
@@ -486,6 +504,7 @@ pub fn validate_project_gateway(
     for (name, up) in &project.upstreams {
         check_host_forward(name, up)?;
         check_upstream_buffering(name, up)?;
+        check_active_health(name, up)?;
         if up.shared {
             return Err(crate::ConfigError::parse(format!(
                 "project gateway upstream `{name}` sets `shared` — only a site/operator upstream may \

@@ -51,14 +51,15 @@
 //!
 //! ## Dynamic per-replica credential (Phase 2, now WIRED)
 //!
-//! For a **Shared**, non-default, project-scoped managed binding the DSN's RUNTIME identity is a
+//! For a **Shared**, non-default, project-scoped managed binding served as the owner
+//! (`serve_as: owner`) the DSN's RUNTIME identity is a
 //! DYNAMIC, per-replica role minted at launch and dropped at stop (anchored to a stable owner
 //! role) — [`crate::dynamic_creds`]. The reconcile mints it (via
 //! [`ManagedDbEnvResolver::mint_dynamic_db_cred`](boatramp_core::compute::ManagedDbEnvResolver))
 //! BEFORE binding resolution; here [`resolve_dynamic_credential`] reads the freshly-sealed role
 //! back and the runtime DSN carries IT instead of the static per-tenant credential. Every cell
-//! where phase 2 does not apply (the reserved `default` tenant, `Single` isolation, a `Site`
-//! scope, a bring-your-own `url_env` binding) falls back to the static Runtime credential, exactly
+//! where phase 2 does not apply (the default `serve_as: non-owner` posture, the reserved `default`
+//! tenant, `Single` isolation, a `Site` scope, a bring-your-own `url_env` binding) falls back to the static Runtime credential, exactly
 //! as before. The migration/DDL identity always stays the static owner-role credential.
 
 #![cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
@@ -203,6 +204,10 @@ impl ManagedDbDsnResolver {
             runtime.password = dynamic.password;
             runtime.database = dynamic.database;
         }
+        // `require_auth=scram-sha-256` only when this binding opts in.
+        runtime.require_auth = binding.requires_auth();
+        let mut migration = migration;
+        migration.require_auth = binding.requires_auth();
         Ok(Some(ManagedBinding {
             binding: binding.clone(),
             runtime,
@@ -272,10 +277,12 @@ impl ManagedDbDsnResolver {
             }
         }
 
-        // 3. Defaults (simple case): the runtime `url_env` DSN is ALWAYS injected — a self-migrating
-        // app (WordPress-style) uses it, since the phase-2 runtime role operates AS the owner and can
-        // CREATE/ALTER its own schema, and because that is the per-replica dynamic role, revoke-on-stop
-        // cuts a stopped/compromised replica off. The separate owner-login MIGRATION DSN is OPT-IN:
+        // 3. Defaults (simple case): the runtime `url_env` DSN is ALWAYS injected. Under the owner
+        // serving posture (`serve_as: owner`) it is the phase-2 per-replica dynamic role operating AS
+        // the tenant's owner, so a self-migrating app (WordPress-style) can CREATE/ALTER its own
+        // schema with it (objects owned by the stable owner) and revoke-on-stop cuts a stopped or
+        // compromised replica off. Under the default non-owner posture it is the static NON-OWNER
+        // runtime role (plain `ENABLE` RLS binds it): DML only, DDL through the migration DSN. The separate owner-login MIGRATION DSN is OPT-IN:
         // injected ONLY when the workload EXPLICITLY names its `migration_url_env` (i.e. declares it
         // runs a distinct migration step). Off by default (MEDIUM-2) so a never-revoked owner login is
         // not left sitting in every long-running serving replica's env. The render stage still injects
@@ -696,9 +703,45 @@ mod tests {
             .await;
         let url = get(&out, "BOATRAMP_SQL_URL").expect("default DSN injected");
         assert!(url.contains("@pg-acme"));
-        assert!(url.ends_with(":5432/appdb"));
+        // `require_auth` is opt-in: the default DSN is plain.
+        assert!(url.ends_with(":5432/appdb"), "{url}");
         // MEDIUM-2: migration DSN is opt-in; unset `migration_url_env` ⇒ not injected by default.
         assert!(get(&out, "BOATRAMP_SQL_URL_MIGRATION").is_none());
+        let templates = BTreeMap::from([
+            ("T_DSN".to_string(), "{{sql.dsn}}".to_string()),
+            ("T_MIG".to_string(), "{{sql.migration_dsn}}".to_string()),
+        ]);
+        fn all(out: &[(String, String)]) -> Vec<String> {
+            ["BOATRAMP_SQL_URL", "MIGRATE_URL", "T_DSN", "T_MIG"]
+                .iter()
+                .map(|k| {
+                    get(out, k)
+                        .unwrap_or_else(|| panic!("{k} injected"))
+                        .to_string()
+                })
+                .collect()
+        }
+        // Not opted in: every managed DSN — runtime, migration, both templates — stays plain.
+        let plain = sql_binding("app").with_migration_url_env(Some("MIGRATE_URL".to_string()));
+        let out = resolver
+            .resolve_with_env("acme", "simertec", 0, &[plain], &templates)
+            .await;
+        for dsn in all(&out) {
+            assert!(!dsn.contains("require_auth"), "{dsn}");
+        }
+        // Opted in: every one of them carries it.
+        let opted = sql_binding("app")
+            .with_require_auth(Some(true))
+            .with_migration_url_env(Some("MIGRATE_URL".to_string()));
+        let out = resolver
+            .resolve_with_env("acme", "simertec", 0, &[opted], &templates)
+            .await;
+        for dsn in all(&out) {
+            assert!(
+                dsn.ends_with(":5432/appdb?require_auth=scram-sha-256"),
+                "{dsn}"
+            );
+        }
     }
 
     /// MEDIUM-2 opt-in: a workload that declares a distinct migration step by NAMING its

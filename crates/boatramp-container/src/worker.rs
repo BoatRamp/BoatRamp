@@ -391,11 +391,17 @@ fn jail_and_exec(plan: &SandboxPlan) -> Result<Infallible, WorkerError> {
     // remount needs the userns `CAP_SYS_ADMIN` we still hold). A no-op for a normal
     // launch. See [`SandboxPlan::readonly_root`](crate::sandbox::SandboxPlan).
     if plan.readonly_root {
+        // Inside a user namespace the kernel refuses (EPERM) a remount that would clear a
+        // LOCKED flag the root's backing mount carries (`nosuid`/`nodev`/`noexec`/atime — e.g.
+        // a data dir on a tmpfs or a `nosuid` partition), so carry them over.
+        let locked = nix::sys::statvfs::statvfs("/")
+            .map(|st| locked_mount_flags(st.flags()))
+            .unwrap_or_else(|_| MsFlags::empty());
         nix::mount::mount(
             None::<&str>,
             "/",
             None::<&str>,
-            MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY,
+            MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY | locked,
             None::<&str>,
         )
         .map_err(|e| WorkerError::Syscall("remount root ro", e))?;
@@ -477,6 +483,25 @@ fn jail_and_exec(plan: &SandboxPlan) -> Result<Infallible, WorkerError> {
     // It returns only on failure: its success type is uninhabited.
     let Err(e) = execve(&path, &argv, &envp);
     Err(WorkerError::Syscall("execve", e))
+}
+
+/// The per-mount flags a read-only bind remount must keep: the ones a user namespace cannot
+/// clear on a mount it inherited (`nosuid`, `nodev`, `noexec`, `noatime`/`nodiratime`; relatime is the kernel default).
+fn locked_mount_flags(st: nix::sys::statvfs::FsFlags) -> MsFlags {
+    use nix::sys::statvfs::FsFlags;
+    let mut out = MsFlags::empty();
+    for (fs, ms) in [
+        (FsFlags::ST_NOSUID, MsFlags::MS_NOSUID),
+        (FsFlags::ST_NODEV, MsFlags::MS_NODEV),
+        (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
+        (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
+        (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
+    ] {
+        if st.contains(fs) {
+            out |= ms;
+        }
+    }
+    out
 }
 
 /// Make the mount tree private, then `pivot_root` into `root`, detaching the old
@@ -802,6 +827,19 @@ fn exit_code(status: WaitStatus) -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_read_only_remount_keeps_the_locked_flags() {
+        use nix::sys::statvfs::FsFlags;
+        let f = super::locked_mount_flags(
+            FsFlags::ST_NOSUID | FsFlags::ST_NODEV | FsFlags::ST_NOATIME | FsFlags::ST_RDONLY,
+        );
+        assert!(f.contains(MsFlags::MS_NOSUID));
+        assert!(f.contains(MsFlags::MS_NODEV));
+        assert!(f.contains(MsFlags::MS_NOATIME));
+        assert!(!f.contains(MsFlags::MS_NOEXEC));
+        assert!(super::locked_mount_flags(FsFlags::empty()).is_empty());
+    }
     use super::*;
 
     #[test]

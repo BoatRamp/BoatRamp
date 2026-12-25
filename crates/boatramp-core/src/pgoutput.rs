@@ -271,7 +271,13 @@ pub fn relation_cache(changes: &[Change]) -> BTreeMap<u32, Relation> {
 /// A loud replay-render error. A delta that cannot be rendered to faithful SQL is REFUSED (the
 /// engine falls back to a full dump), never applied partially.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReplayError {
+    /// A decoded name or value carried a NUL byte. Postgres text never holds one, and the replay
+    /// script is fed to `psql`, whose line reader stops at a NUL — which could end a quoted
+    /// literal early and expose the rest of a crafted value to psql's own `\` commands.
+    #[error("a decoded name or value contains a NUL byte (malformed or crafted stream)")]
+    NulByte,
     /// A change referenced a relation id with no preceding `Relation` message.
     #[error("change references unknown relation id {0}")]
     UnknownRelation(u32),
@@ -349,6 +355,14 @@ fn lit(v: &TupleValue) -> Option<String> {
 /// relation cache from the `Relation` messages. Any change it cannot render faithfully is a loud
 /// [`ReplayError`] — the engine then falls back to a full dump rather than apply a partial.
 pub fn render_changes(changes: &[Change]) -> Result<Vec<String>, ReplayError> {
+    let out = render_changes_unchecked(changes)?;
+    if out.iter().any(|stmt| stmt.contains('\0')) {
+        return Err(ReplayError::NulByte);
+    }
+    Ok(out)
+}
+
+fn render_changes_unchecked(changes: &[Change]) -> Result<Vec<String>, ReplayError> {
     let mut cache: BTreeMap<u32, &Relation> = BTreeMap::new();
     let mut out = Vec::new();
     for c in changes {
@@ -835,6 +849,30 @@ mod tests {
         // string literal (the `'` doubled) — both inert.
         assert!(stmts[0].contains(r#""t""; DROP TABLE users; --""#));
         assert!(stmts[0].contains(r#"'x''); DROP TABLE users; --'"#));
+    }
+
+    #[test]
+    fn a_nul_byte_in_a_name_or_value_is_refused() {
+        // psql's line reader stops at a NUL, which could cut a quoted literal short and leave the
+        // rest of a crafted value outside the quotes, where psql runs its own `\!` commands.
+        let insert = |table: &str, value: &str| {
+            vec![
+                rel(9, "public", table, b'd', &[("id", true)]),
+                Change::Insert {
+                    rel_id: 9,
+                    new: tup(vec![txt(value)]),
+                },
+            ]
+        };
+        assert_eq!(
+            render_changes(&insert("t", "x\0'\n\\! touch /tmp/p")),
+            Err(ReplayError::NulByte)
+        );
+        assert_eq!(
+            render_changes(&insert("t\0", "x")),
+            Err(ReplayError::NulByte)
+        );
+        assert!(render_changes(&insert("t", "x\n\\! not a command, inside quotes")).is_ok());
     }
 
     #[test]

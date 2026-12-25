@@ -672,8 +672,9 @@ pub struct ComputeBinding {
     /// migrations) is injected as. **Setting this field is the OPT-IN to the separate
     /// owner-login migration DSN (MEDIUM-2).** When it is `None` the migration DSN is NOT
     /// injected by default: a self-migrating app (WordPress-style) leaves it unset and uses
-    /// the runtime DSN (`url_env`) — which under phase-2 operates AS the owner, so it can run
-    /// its own DDL, and which revoke-on-stop cuts off when the replica stops. Set it (to the
+    /// the runtime DSN (`url_env`) — which, under `serve_as: owner`, is the per-replica role
+    /// operating AS the owner (it can run its own DDL; revoke-on-stop cuts it off). Under the
+    /// default non-owner posture the runtime role cannot run DDL: set this field. Set it (to the
     /// desired env var name) only for a workload that runs a DISTINCT migration step. On a
     /// per-site libsql binding (the shim path) it is ignored. An operator `env:` template
     /// referencing `{{sql.migration_dsn}}` injects the migration DSN regardless of this field.
@@ -694,6 +695,15 @@ pub struct ComputeBinding {
     /// [`url_env`](Self::url_env) / `migration_url_env`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// For a `sql` binding to a managed co-located **Postgres** database: whether the injected
+    /// DSNs (`url_env`, `migration_url_env`, `{{sql.dsn}}`, `{{sql.migration_dsn}}`) carry
+    /// `require_auth=scram-sha-256`, so a client that enforces it refuses any server that does not
+    /// prove it knows the password (a spoofed server can never collect it). OPT-IN: `None` (the
+    /// default) or `false` leaves the DSNs plain, because several common drivers reject the
+    /// parameter (libpq older than 16, tokio-postgres, asyncpg, Go's lib/pq). Set `true` for a
+    /// client that enforces it (libpq 16+, pgx, postgres.js). Omitted from the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_auth: Option<bool>,
 }
 
 /// The managed-resource kinds a [`ComputeBinding`] may name. `Sql`/`Kv`/`Blob`/`Messaging` each
@@ -729,7 +739,21 @@ impl ComputeBinding {
             url_env: None,
             migration_url_env: None,
             site: None,
+            require_auth: None,
         }
+    }
+
+    /// Opt this binding's managed Postgres DSNs into (`Some(true)`) `require_auth=scram-sha-256`
+    /// (see [`require_auth`](Self::require_auth)).
+    #[must_use]
+    pub fn with_require_auth(mut self, require_auth: Option<bool>) -> Self {
+        self.require_auth = require_auth;
+        self
+    }
+
+    /// Whether the managed Postgres DSNs carry `require_auth=scram-sha-256` (only when opted in).
+    pub fn requires_auth(&self) -> bool {
+        self.require_auth.unwrap_or(false)
     }
 
     /// Set the named database/store within the kind (`""` = the site default).
@@ -1959,6 +1983,367 @@ impl ApplyDatabase {
     }
 }
 
+/// A stable, deterministic digest of `s`, `width` chars wide, for bounding a length-limited
+/// identifier (interface names, hostnames, VM ids): the leading bits of SHA-256 (so a name that
+/// collides with another's cannot be crafted), as one lower-case LETTER followed by base-36
+/// (`[0-9a-z]`) characters. The leading letter keeps a digested form distinct from every verbatim
+/// one: a verbatim instance id always ends in `-<replica digits>`, a digested one in `-<letter>…`,
+/// so the two can never be equal. Stable across builds and platforms.
+pub fn stable_b36_digest(s: &str, width: usize) -> String {
+    use sha2::{Digest, Sha256};
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if width == 0 {
+        return String::new();
+    }
+    let d = Sha256::digest(s.as_bytes());
+    let mut acc = u128::from_be_bytes(d[..16].try_into().expect("16 bytes"));
+    let mut buf = vec![b'0'; width];
+    buf[0] = b'a' + (acc % 26) as u8;
+    acc /= 26;
+    let mut i = width;
+    while acc > 0 && i > 1 {
+        i -= 1;
+        buf[i] = DIGITS[(acc % 36) as usize];
+        acc /= 36;
+    }
+    String::from_utf8(buf).expect("ASCII digest")
+}
+
+/// The FNV-based digest identifiers were bounded with before v0.79.0. Kept ONLY to find a
+/// resource a previous release created (a running container's cgroup or veth) so it is managed
+/// until it is relaunched under its new name; never used to name anything new.
+pub fn legacy_stable_b36_digest(s: &str, width: usize) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut lo = FNV_OFFSET;
+    let mut hi = FNV_OFFSET ^ 0x9e37_79b9_7f4a_7c15;
+    for &b in s.as_bytes() {
+        lo = (lo ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+        hi = (hi.wrapping_add(u64::from(b))).wrapping_mul(FNV_PRIME);
+    }
+    let mut acc = (u128::from(hi) << 64) | u128::from(lo);
+    let mut buf = vec![b'0'; width];
+    let mut i = width;
+    while acc > 0 && i > 0 {
+        i -= 1;
+        buf[i] = DIGITS[(acc % 36) as usize];
+        acc /= 36;
+    }
+    String::from_utf8(buf).expect("base-36 digits are ASCII")
+}
+
+/// The digest width [`clamp_identifier`] appends (11 base-36 chars ≈ 57 bits).
+pub const IDENTIFIER_DIGEST_LEN: usize = 11;
+
+/// Bound `id` to at most `max` bytes, collision-safe: an id that fits is returned verbatim
+/// (readable, and byte-identical for every deployment that already worked); a longer one keeps a
+/// readable head and appends `-` + a [`stable_b36_digest`] of the WHOLE id, so two distinct long
+/// ids never collapse to the same result (a plain truncate would). Deterministic. `max` must leave
+/// room for the digest (`max > IDENTIFIER_DIGEST_LEN + 1`).
+pub fn clamp_identifier(id: &str, max: usize) -> String {
+    if id.len() <= max {
+        return id.to_string();
+    }
+    debug_assert!(
+        max > IDENTIFIER_DIGEST_LEN + 1,
+        "max too small for the digest"
+    );
+    let head_len = max.saturating_sub(1 + IDENTIFIER_DIGEST_LEN);
+    // Ids are ASCII in practice; never split a multi-byte char.
+    let mut cut = head_len.min(id.len());
+    while !id.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}-{}",
+        &id[..cut],
+        stable_b36_digest(id, IDENTIFIER_DIGEST_LEN)
+    )
+}
+
+/// [`clamp_identifier`] as releases before v0.79.0 computed it (with
+/// [`legacy_stable_b36_digest`]) — only to find what an older release created.
+pub fn legacy_clamp_identifier(id: &str, max: usize) -> String {
+    if id.len() <= max {
+        return id.to_string();
+    }
+    let head_len = max.saturating_sub(1 + IDENTIFIER_DIGEST_LEN);
+    let mut cut = head_len.min(id.len());
+    while !id.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}-{}",
+        &id[..cut],
+        legacy_stable_b36_digest(id, IDENTIFIER_DIGEST_LEN)
+    )
+}
+
+/// Generation markers for boatramp's nftables tables: an applier stamps the script it installs
+/// with a digest of its content and, every tick, checks the installed table still carries that
+/// marker and every rule ([`in_force`](nft_generation::in_force)), re-applying when it does not —
+/// a firewall reload (`nft flush ruleset`, `nft flush table`) must never leave isolation silently
+/// off. Pure string logic; the caller runs `nft`.
+pub mod nft_generation {
+    use std::collections::BTreeMap;
+
+    const GEN_SET: &str = "set gen { type ifname; elements = { \"";
+
+    /// Stamp `script` (which defines `table <family> <table> {`) with a one-element `gen` set
+    /// holding a digest of the script.
+    pub fn stamp_generation(script: &str, table: &str, family: &str) -> String {
+        let marker = format!("g{}", super::stable_b36_digest(script, 14));
+        let head = format!("table {family} {table} {{\n");
+        script.replacen(
+            &head,
+            &format!("{head}    set gen {{ type ifname; elements = {{ \"{marker}\" }}; }}\n"),
+            1,
+        )
+    }
+
+    /// The generation marker [`stamp_generation`] put into `script`.
+    pub fn generation_of(script: &str) -> Option<String> {
+        let at = script.find(GEN_SET)?;
+        let rest = &script[at + GEN_SET.len()..];
+        Some(rest[..rest.find('"')?].to_string())
+    }
+
+    /// The number of rules each table `script` defines holds: `(family, table) -> rules`,
+    /// counting every line of a chain body but its hook declaration.
+    pub fn rule_counts(script: &str) -> BTreeMap<(String, String), usize> {
+        let mut out = BTreeMap::new();
+        let mut table: Option<(String, String)> = None;
+        let mut in_chain = false;
+        for line in script.lines().map(str::trim) {
+            if let Some(rest) = line.strip_prefix("table ")
+                && let Some(head) = rest.strip_suffix(" {")
+            {
+                let mut w = head.split_whitespace();
+                if let (Some(f), Some(t)) = (w.next(), w.next()) {
+                    let key = (f.to_string(), t.to_string());
+                    out.entry(key.clone()).or_insert(0);
+                    table = Some(key);
+                }
+            } else if line.starts_with("chain ") && line.ends_with('{') {
+                in_chain = true;
+            } else if line == "}" {
+                if in_chain {
+                    in_chain = false;
+                } else {
+                    table = None;
+                }
+            } else if in_chain
+                && !line.is_empty()
+                && !line.starts_with("type ")
+                && let Some(key) = &table
+            {
+                *out.entry(key.clone()).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+
+    /// Whether the tables `script` defines are installed as applied: the marked table
+    /// (`family`/`table`) carries this generation's marker, and every table holds exactly the
+    /// rules the script defines (a `flush table` keeps a table and its sets but empties its
+    /// chains). `run(args)` runs `nft <args>`, returning stdout on success.
+    pub fn in_force(
+        script: &str,
+        family: &str,
+        table: &str,
+        run: impl Fn(&[&str]) -> Option<String>,
+    ) -> bool {
+        let Some(marker) = generation_of(script) else {
+            return false;
+        };
+        run(&["list", "set", family, table, "gen"]).is_some_and(|out| out.contains(&marker))
+            && rule_counts(script).iter().all(|((f, t), want)| {
+                run(&["-j", "list", "table", f, t])
+                    .is_some_and(|out| out.matches("{\"rule\":").count() == *want)
+            })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const SCRIPT: &str = "table inet t {\n    set s { type ifname; }\n    chain c {\n        \
+                              type filter hook forward priority 0; policy accept;\n        \
+                              iifname @s accept\n        counter drop\n    }\n}\n";
+
+        #[test]
+        fn a_stamped_table_is_in_force_only_with_its_marker_and_every_rule() {
+            let s = stamp_generation(SCRIPT, "t", "inet");
+            let stamped = generation_of(&s).unwrap();
+            assert_eq!(rule_counts(&s)[&("inet".to_string(), "t".to_string())], 2);
+            let listing = |rules: usize, marker: &str| {
+                let marker = marker.to_string();
+                move |args: &[&str]| -> Option<String> {
+                    Some(if args[0] == "list" {
+                        format!("elements = {{ \"{marker}\" }}")
+                    } else {
+                        "{\"rule\":{}}".repeat(rules)
+                    })
+                }
+            };
+            assert!(in_force(&s, "inet", "t", listing(2, &stamped)));
+            assert!(
+                !in_force(&s, "inet", "t", listing(0, &stamped)),
+                "a flushed table"
+            );
+            assert!(
+                !in_force(&s, "inet", "t", listing(2, "gother")),
+                "another generation"
+            );
+            assert!(!in_force(&s, "inet", "t", |_: &[&str]| None), "no table");
+            assert_ne!(
+                generation_of(&stamp_generation(
+                    &SCRIPT.replace("drop", "accept"),
+                    "t",
+                    "inet"
+                )),
+                Some(stamped)
+            );
+        }
+    }
+}
+
+/// Process-wide counters of the native compute isolation firewall (the per-project table), exported on `/api/metrics` so an alert can fire on them.
+pub mod isolation_metrics {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Failed applies of an isolation table.
+    pub static APPLY_FAILURES: AtomicU64 = AtomicU64::new(0);
+    /// Times every one-shot grant was revoked (repeated apply failures).
+    pub static GRANT_REVOCATIONS: AtomicU64 = AtomicU64::new(0);
+    /// Times a table was found missing or changed (a wiped ruleset) and re-applied.
+    pub static REAPPLIED_AFTER_WIPE: AtomicU64 = AtomicU64::new(0);
+    /// 1 when bridge connection tracking is unavailable (grants are then off), else 0.
+    pub static BRIDGE_CONNTRACK_MISSING: AtomicU64 = AtomicU64::new(0);
+
+    /// The docker inter-network guard's state (`boatramp_docker_network_guard_active{state}`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum DockerGuardState {
+        /// Installed and in force.
+        Active = 1,
+        /// Required (multi-tenant) but not installable: launches are refused.
+        RequiredFailing = 2,
+        /// Not installable under single-tenant: running without it, with a warning.
+        SingleTenantWarn = 3,
+        /// The daemon's bridges are not visible here and the operator acknowledged it.
+        RemoteAcknowledged = 4,
+    }
+
+    impl DockerGuardState {
+        const ALL: [Self; 4] = [
+            Self::Active,
+            Self::RequiredFailing,
+            Self::SingleTenantWarn,
+            Self::RemoteAcknowledged,
+        ];
+
+        /// The gauge's `state` label.
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Active => "active",
+                Self::RequiredFailing => "required-failing",
+                Self::SingleTenantWarn => "single-tenant-warn",
+                Self::RemoteAcknowledged => "remote-acknowledged",
+            }
+        }
+    }
+
+    /// The current docker guard state (0 until a docker backend reports one).
+    static DOCKER_GUARD_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    /// Record the docker guard's current state.
+    pub fn set_docker_guard_state(state: DockerGuardState) {
+        DOCKER_GUARD_STATE.store(state as u8, Ordering::Relaxed);
+    }
+
+    /// Count one event.
+    pub fn inc(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The counters in Prometheus text format.
+    pub fn render_prometheus() -> String {
+        let mut out = String::new();
+        for (name, help, kind, v) in [
+            (
+                "boatramp_isolation_apply_failures_total",
+                "Failed applies of a compute isolation table.",
+                "counter",
+                &APPLY_FAILURES,
+            ),
+            (
+                "boatramp_isolation_grant_revocations_total",
+                "Times every one-shot grant was revoked (fail closed).",
+                "counter",
+                &GRANT_REVOCATIONS,
+            ),
+            (
+                "boatramp_isolation_reapplied_after_wipe_total",
+                "Times an isolation table was found missing or changed and re-applied.",
+                "counter",
+                &REAPPLIED_AFTER_WIPE,
+            ),
+            (
+                "boatramp_isolation_bridge_conntrack_missing",
+                "1 when bridge connection tracking is unavailable (one-shot grants are off).",
+                "gauge",
+                &BRIDGE_CONNTRACK_MISSING,
+            ),
+        ] {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {}\n",
+                v.load(Ordering::Relaxed)
+            ));
+        }
+        let current = DOCKER_GUARD_STATE.load(Ordering::Relaxed);
+        if current != 0 {
+            out.push_str(
+                "# HELP boatramp_docker_network_guard_active The docker inter-network guard's \
+                 state (1 for the current state).\n\
+                 # TYPE boatramp_docker_network_guard_active gauge\n",
+            );
+            for state in DockerGuardState::ALL {
+                out.push_str(&format!(
+                    "boatramp_docker_network_guard_active{{state=\"{}\"}} {}\n",
+                    state.label(),
+                    u8::from(state as u8 == current)
+                ));
+            }
+        }
+        out
+    }
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn counters_render_in_prometheus_text() {
+            super::inc(&super::GRANT_REVOCATIONS);
+            let text = super::render_prometheus();
+            assert!(text.contains("# TYPE boatramp_isolation_grant_revocations_total counter"));
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("boatramp_isolation_grant_revocations_total "))
+                .unwrap();
+            assert!(
+                line.ends_with(|c: char| c.is_ascii_digit() && c != '0') || !line.ends_with(" 0")
+            );
+            assert!(text.contains("boatramp_isolation_bridge_conntrack_missing "));
+            super::set_docker_guard_state(super::DockerGuardState::RequiredFailing);
+            let text = super::render_prometheus();
+            assert!(
+                text.contains("boatramp_docker_network_guard_active{state=\"required-failing\"} 1")
+            );
+            assert!(text.contains("boatramp_docker_network_guard_active{state=\"active\"} 0"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2532,6 +2917,7 @@ mod tests {
             url_env: None,
             migration_url_env: None,
             site: None,
+            require_auth: None,
         }];
         assert_ne!(a.id(), b.id(), "a declared binding changes the id");
         assert!(serde_json::to_string(&b).unwrap().contains("bindings"));
@@ -2581,6 +2967,7 @@ mod tests {
             url_env: None,
             migration_url_env: None,
             site: None,
+            require_auth: None,
         };
         assert_eq!(sql.url_env(), "BOATRAMP_SQL_URL");
         let custom = ComputeBinding {
@@ -2589,6 +2976,7 @@ mod tests {
             url_env: Some("ANALYTICS_URL".into()),
             migration_url_env: None,
             site: None,
+            require_auth: None,
         };
         assert_eq!(custom.url_env(), "ANALYTICS_URL");
         // The migration/DDL env var defaults to `<url_env>_MIGRATION`, or an explicit override.
@@ -2600,6 +2988,7 @@ mod tests {
             url_env: Some("ANALYTICS_URL".into()),
             migration_url_env: Some("ANALYTICS_DDL_URL".into()),
             site: None,
+            require_auth: None,
         };
         assert_eq!(explicit.migration_url_env(), "ANALYTICS_DDL_URL");
     }
@@ -2623,6 +3012,7 @@ mod tests {
             url_env: None,
             migration_url_env: None,
             site: None,
+            require_auth: None,
         };
         assert_eq!(invoke.url_env(), "BOATRAMP_INVOKE_URL");
         // Every kind's stable tag is distinct (the shim token HMAC relies on this).
@@ -2656,6 +3046,7 @@ mod tests {
             url_env: None,
             migration_url_env: None,
             site: None,
+            require_auth: None,
         }];
         assert_ne!(a.id(), b.id(), "a declared invoke binding changes the id");
         assert!(serde_json::to_string(&b).unwrap().contains("invoke"));
@@ -2895,5 +3286,40 @@ mod tests {
         // Unset knobs keep their defaults.
         assert_eq!(refined.size, ApplyDatabaseSize::Small);
         assert_eq!(refined.tenant_scope, ApplyDatabaseScope::Project);
+    }
+
+    #[test]
+    fn clamp_identifier_is_verbatim_up_to_max_and_digested_beyond() {
+        let at = |n: usize| "x".repeat(n);
+        for max in [63usize, 64] {
+            assert_eq!(clamp_identifier(&at(max - 1), max), at(max - 1));
+            assert_eq!(clamp_identifier(&at(max), max), at(max));
+            let over = clamp_identifier(&at(max + 1), max);
+            assert_eq!(over.len(), max, "bounded at {max}: {over}");
+            assert_ne!(over, at(max));
+        }
+        // Collision-safe: same head, different tail.
+        let a = clamp_identifier(&format!("{}a", at(80)), 64);
+        let b = clamp_identifier(&format!("{}b", at(80)), 64);
+        assert_ne!(a, b);
+        // Golden literals: the SHA-256-based digest every new identifier is bounded with, and the
+        // pre-v0.79.0 FNV digest still used to FIND what an older release created (changing
+        // either renames resources: a new value would orphan, a legacy one would lose track).
+        assert_eq!(stable_b36_digest("web-0", 11), "ia2fsxaie1y");
+        assert_eq!(legacy_stable_b36_digest("web-0", 11), "v8bps71qpgs");
+        assert_eq!(
+            clamp_identifier(&at(65), 64),
+            format!("{}-lkxlap4bxqh", at(52))
+        );
+        assert_eq!(
+            legacy_clamp_identifier(&at(65), 64),
+            format!("{}-u9kh445l5vr", at(52))
+        );
+        assert_eq!(stable_b36_digest("", 11).len(), 11);
+        // A digested form never equals a verbatim instance id: the digest leads with a letter,
+        // a verbatim id ends in `-<replica digits>`.
+        for s in ["a", "web-0", &at(200)] {
+            assert!(stable_b36_digest(s, 11).as_bytes()[0].is_ascii_lowercase());
+        }
     }
 }
