@@ -790,18 +790,21 @@ impl UpstreamClient {
                 Err(e) => return Err(e),
             }
         }
-        // A FRESH connection that fails before any response (the dial refused, or the upstream
-        // closed or reset it before answering) is retried once, after a short pause, for the same
+        // A FRESH connection that fails with ZERO response bytes (the dial refused, or the
+        // upstream closed or reset it before sending anything) is retried once, after a short pause, for the same
         // replayable requests: an app that just became ready (or is briefly starved) can drop a
         // connection without having acted on it, and a single such hiccup must not surface as a
         // `502` for a request that is safe to resend. Bodied or non-idempotent requests are never
         // replayed.
         let first = match self.dial().await {
-            Ok(conn) => self.attempt(conn, &head_bytes, plan, data, &method).await,
-            Err(()) => Err(UpstreamError::Failed),
+            Ok(conn) => {
+                self.attempt_reporting(conn, &head_bytes, plan, data, &method)
+                    .await
+            }
+            Err(()) => Err((UpstreamError::Failed, true)),
         };
         match first {
-            Err(UpstreamError::Failed) if retryable => {
+            Err((UpstreamError::Failed, true)) if retryable => {
                 tokio::time::sleep(FRESH_RETRY_PAUSE).await;
                 let conn = self.dial().await.map_err(|()| UpstreamError::Failed)?;
                 self.attempt(
@@ -813,7 +816,7 @@ impl UpstreamClient {
                 )
                 .await
             }
-            other => other,
+            other => other.map_err(|(e, _)| e),
         }
     }
 
@@ -822,12 +825,28 @@ impl UpstreamClient {
     /// connection to the pool. Bounded by the per-upstream request timeout (to the head).
     async fn attempt(
         &self,
+        conn: Conn<Upstream>,
+        head_bytes: &[u8],
+        plan: BodyPlan,
+        data: BodyData,
+        method: &Method,
+    ) -> Result<Response<ClientBody>, UpstreamError> {
+        self.attempt_reporting(conn, head_bytes, plan, data, method)
+            .await
+            .map_err(|(e, _)| e)
+    }
+
+    /// [`Self::attempt`], also saying on failure whether the upstream sent nothing at all
+    /// (`true`: zero response bytes were read — the only failure a replayable request is retried
+    /// after; a partial or malformed head is a `502`, never a replay).
+    async fn attempt_reporting(
+        &self,
         mut conn: Conn<Upstream>,
         head_bytes: &[u8],
         plan: BodyPlan,
         mut data: BodyData,
         method: &Method,
-    ) -> Result<Response<ClientBody>, UpstreamError> {
+    ) -> Result<Response<ClientBody>, (UpstreamError, bool)> {
         let exchange = async {
             conn.write_all(head_bytes).await?;
             match plan {
@@ -862,14 +881,17 @@ impl UpstreamClient {
         let head = match request_timeout {
             Some(dur) => match tokio::time::timeout(dur, exchange).await {
                 Ok(result) => result,
-                Err(_) => return Err(UpstreamError::Timeout),
+                Err(_) => return Err((UpstreamError::Timeout, false)),
             },
             None => exchange.await,
-        }
-        .map_err(|err| {
-            tracing::warn!(error = %err, "upstream request failed");
-            UpstreamError::Failed
-        })?;
+        };
+        let head = match head {
+            Ok(head) => head,
+            Err(err) => {
+                tracing::warn!(error = %err, "upstream request failed");
+                return Err((UpstreamError::Failed, conn.bytes_read() == 0));
+            }
+        };
 
         let reader = BodyReader::r#for(method, &head);
         let keep_alive = reader.keep_alive_possible() && response_keep_alive(&head);
@@ -4382,42 +4404,48 @@ Connection: close\r\n\r\n";
         );
     }
 
-    /// An upstream that drops a fresh connection before answering (here: the first connection
-    /// is accepted and closed unread) gets one retry for a replayable request — the GET is
-    /// served — but never for a bodied one, which still fails rather than being replayed. Two
-    /// drops in a row still fail.
+    /// An upstream whose first `drops` connections are closed after sending `sent` (nothing, or
+    /// the start of a response head) without answering; every later one is answered `200 ok`.
+    /// Returns its address and how many connections it accepted.
+    async fn flaky_upstream(
+        drops: usize,
+        sent: &'static [u8],
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    if n < drops {
+                        let _ = s.write_all(sent).await;
+                        return;
+                    }
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    /// An upstream that drops a fresh connection having sent NOTHING gets one retry for a
+    /// replayable request — the GET is served — but never for a bodied one, which still fails
+    /// rather than being replayed. Two such drops in a row still fail. A connection that sent
+    /// any response bytes (a partial or malformed head) is a failure, never a replay.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_fresh_connection_dropped_before_answering_is_retried_once_when_replayable() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        /// Accept `drops` connections and close them unanswered, then answer every next one.
-        async fn flaky(drops: usize) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = l.local_addr().unwrap();
-            let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let counter = seen.clone();
-            tokio::spawn(async move {
-                loop {
-                    let Ok((mut s, _)) = l.accept().await else {
-                        return;
-                    };
-                    let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if n < drops {
-                        drop(s);
-                        continue;
-                    }
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 4096];
-                        let _ = s.read(&mut buf).await;
-                        let _ = s
-                            .write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                            )
-                            .await;
-                    });
-                }
-            });
-            (addr, seen)
-        }
         let get = |addr: SocketAddr| {
             Request::builder()
                 .method(Method::GET)
@@ -4425,18 +4453,16 @@ Connection: close\r\n\r\n";
                 .body(Body::empty())
                 .unwrap()
         };
-        // One drop: the GET is retried and served.
-        let (addr, seen) = flaky(1).await;
+        let seen_n =
+            |s: &Arc<std::sync::atomic::AtomicUsize>| s.load(std::sync::atomic::Ordering::SeqCst);
+        // One silent drop: the GET is retried and served.
+        let (addr, seen) = flaky_upstream(1, b"").await;
         let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
         let resp = client.send(get(addr)).await.expect("retried and served");
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            seen.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "exactly one retry"
-        );
-        // One drop, a bodied POST: never replayed.
-        let (addr, seen) = flaky(1).await;
+        assert_eq!(seen_n(&seen), 2, "exactly one retry");
+        // One silent drop, a bodied POST: never replayed.
+        let (addr, seen) = flaky_upstream(1, b"").await;
         let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
         let post = Request::builder()
             .method(Method::POST)
@@ -4448,22 +4474,92 @@ Connection: close\r\n\r\n";
             client.send(post).await,
             Err(UpstreamError::Failed)
         ));
-        assert_eq!(
-            seen.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "no replay"
-        );
-        // Two drops: one retry only, then the failure stands.
-        let (addr, seen) = flaky(2).await;
+        assert_eq!(seen_n(&seen), 1, "no replay");
+        // Two silent drops: one retry only, then the failure stands.
+        let (addr, seen) = flaky_upstream(2, b"").await;
         let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
         assert!(matches!(
             client.send(get(addr)).await,
             Err(UpstreamError::Failed)
         ));
+        assert_eq!(seen_n(&seen), 2, "a single retry");
+        // Some response bytes, then a close (a partial head), or a malformed head: not replayed.
+        for sent in [&b"HTTP/1.1 2"[..], &b"NOT-HTTP garbage\r\n\r\n"[..]] {
+            let (addr, seen) = flaky_upstream(1, sent).await;
+            let client = cached_client("127.0.0.1", addr, None, None, false, None, false).unwrap();
+            assert!(matches!(
+                client.send(get(addr)).await,
+                Err(UpstreamError::Failed)
+            ));
+            assert_eq!(
+                seen_n(&seen),
+                1,
+                "a response that started is never replayed: {sent:?}"
+            );
+        }
+    }
+
+    /// Passive health counts ONE outcome per client request, not one per attempt: a silent
+    /// drop the fresh-connection retry absorbs (the request is served) never counts toward
+    /// ejection, even at `max_fails: 1`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hiccup_the_retry_absorbs_never_counts_toward_ejection() {
+        use boatramp_core::gateway::{LbPolicy, PassiveHealth, Upstream};
+        let client_ip: IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let (site, proj, name) = ("dispatch-retry-health-site", "proj-r", "up-r");
+        let (flaky, seen) = flaky_upstream(1, b"").await;
+        let b0 = format!("http://127.0.0.1:{}", flaky.port());
+        let b1 = format!("http://127.0.0.1:{}", free_dead_addr().await.port());
+        let up = Upstream {
+            targets: vec![b0.clone(), b1.clone()],
+            lb: LbPolicy::RoundRobin,
+            max_retries: 0, // the single-backend path: candidates[0] = b0
+            passive_health: Some(PassiveHealth {
+                max_fails: 1,
+                fail_timeout_ms: 60_000,
+            }),
+            ..Default::default()
+        };
+        let get = Request::builder()
+            .method(Method::GET)
+            .uri("http://edge.test/")
+            .body(Body::empty())
+            .unwrap();
+        let resp = dispatch_gateway(
+            get,
+            site,
+            Some(proj),
+            name,
+            &up,
+            GatewayTargetPolicy::ProjectOwnWorkload,
+            "/",
+            client_ip,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "the retry absorbed the drop");
         assert_eq!(
             seen.load(std::sync::atomic::Ordering::SeqCst),
             2,
-            "a single retry"
+            "two attempts"
+        );
+        let state = gateway::upstream_state(site, &format!("p\u{1}{proj}\u{1}{name}"));
+        let observe = Upstream {
+            targets: vec![b0.clone(), b1.clone()],
+            lb: LbPolicy::RoundRobin,
+            max_retries: 5,
+            ..Default::default()
+        };
+        let cands = state.candidates(
+            &[b0.clone(), b1.clone()],
+            &observe,
+            std::time::Instant::now(),
+            None,
+        );
+        assert!(
+            cands.contains(&b0),
+            "an absorbed hiccup is no failure: {cands:?}"
         );
     }
 

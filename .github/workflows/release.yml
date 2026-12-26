@@ -890,7 +890,10 @@ jobs:
 
       # Exercise the publish command's exact spec form (`./npm-dist/<tarball>`, relative to the
       # working directory) with a dry run, so a spec npm cannot resolve as a local tarball fails
-      # HERE, on every release and dispatch dry run, not at the credentialed publish.
+      # HERE, before the credentialed publish job runs. This job runs only on a `v*` tag push (a
+      # `workflow_dispatch` dry run never reaches it: `container` runs on a dispatch only with
+      # `multiarch_test`, which `registry-preflight` skips, and the version check reads the tag),
+      # so this catches a bad spec on the release run itself, one job ahead of the publish.
       - name: Dry-run the publish spec
         env:
           TARBALL: ${{ steps.pack.outputs.tarball }}
@@ -964,7 +967,7 @@ jobs:
           echo "$EXPECTED_SHA  npm-dist/$TARBALL" | sha256sum -c -
           # `./` is load-bearing: npm reads a bare `dir/file.tgz` as a GitHub `owner/repo`
           # shorthand and tries to `git ls-remote` it (the v0.79.0 publish failed exactly so).
-          # npm-pack's dry run below exercises this same spec form before any real publish.
+          # npm-pack's dry run exercises this same spec form earlier in the same release run.
           npm publish "./npm-dist/$TARBALL" --provenance --access public --ignore-scripts
 
   # ── Publish the docs (docs.boatramp.dev), as a RELEASE STEP ─────────────────

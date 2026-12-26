@@ -202,6 +202,8 @@ pub struct Conn<IO> {
     /// How much to reserve before each socket read (the per-connection read-buffer size —
     /// the proxy's `read_buffer_bytes`, defaulting to [`DEFAULT_READ_CHUNK`]).
     read_chunk: usize,
+    /// Every byte read from the transport so far (see [`Conn::bytes_read`]).
+    read_total: u64,
 }
 
 impl<IO> Conn<IO> {
@@ -218,6 +220,7 @@ impl<IO> Conn<IO> {
             io,
             buf: BytesMut::with_capacity(read_chunk.max(4096)),
             read_chunk: read_chunk.max(4096),
+            read_total: 0,
         }
     }
 
@@ -232,6 +235,13 @@ impl<IO> Conn<IO> {
     /// connection has none — anything left is out-of-band and makes reuse unsafe).
     pub fn buffered(&self) -> usize {
         self.buf.len()
+    }
+
+    /// How many bytes have been read from the transport since the connection was wrapped —
+    /// `0` after a failure means the peer sent nothing at all (a request on a fresh connection
+    /// that failed so is safe to replay if idempotent; one that got any response bytes is not).
+    pub fn bytes_read(&self) -> u64 {
+        self.read_total
     }
 }
 
@@ -252,6 +262,7 @@ impl<IO: AsyncRead + Unpin> Conn<IO> {
                 let n = rb.filled().len();
                 // SAFETY: `poll_read` initialized exactly `n` bytes of the spare capacity.
                 unsafe { self.buf.advance_mut(n) };
+                self.read_total += n as u64;
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),

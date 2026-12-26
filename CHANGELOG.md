@@ -90,7 +90,9 @@ notes below if you run the NixOS module or package boatramp.
 - **A backend dropping a fresh connection before answering is not a `502` for a replayable
   request.** The gateway retried only a stale pooled connection; a fresh one that the upstream
   refused, closed or reset before any response failed the request at once. A body-less idempotent
-  request now gets one retry on a fresh connection after 100 ms. This held up compute readiness
+  request whose fresh connection failed with zero response bytes now gets one retry after 100 ms
+  (a partial or malformed head is still a `502`), and passive health counts it once — a hiccup the
+  retry absorbs never counts toward ejection. This held up compute readiness
   under CPU contention, where a just-ready replica occasionally dropped one connection and a
   request that had been held until the replica was ready was then answered `502`. Requests with a
   body are never replayed.
