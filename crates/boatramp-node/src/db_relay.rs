@@ -507,6 +507,13 @@ pub struct RelaySupervisor {
     relay_ids: std::sync::Mutex<Option<(u32, u32)>>,
     /// How long a handed-over relay may drain before it is ended (its remaining sessions with it).
     drain_deadline: Duration,
+    /// The relays this node may end, by control socket: a pidfd pinned when this process
+    /// spawned it (before it could be reaped), or — for one a previous process of this node
+    /// spawned — from the kernel's record of who listens on its socket (`SO_PEERCRED`), checked
+    /// to run as the relay's uid. Never from anything a relay reports. An external relay has none.
+    pinned: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<privdrop::ProcessHandle>>>,
+    /// When this node told each draining relay to drain (its own clock, never the relay's).
+    drain_started: std::sync::Mutex<BTreeMap<PathBuf, std::time::Instant>>,
 }
 
 /// How long a relay handed over from (an older version) keeps carrying its open sessions before
@@ -559,6 +566,54 @@ impl RelaySupervisor {
             held: tokio::sync::Mutex::new(Held::default()),
             relay_ids: std::sync::Mutex::new(None),
             drain_deadline: DRAIN_DEADLINE,
+            pinned: std::sync::Mutex::new(BTreeMap::new()),
+            drain_started: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn pins(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<PathBuf, std::sync::Arc<privdrop::ProcessHandle>>> {
+        self.pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The uid a relay this supervisor starts runs as: its dedicated uid when dropped, else this
+    /// process's. `None`: unknown (it is then never ended).
+    fn relay_uid(&self) -> Option<u32> {
+        match self.dropped_ids() {
+            Ok(Some((uid, _))) => Some(uid),
+            Ok(None) => Some(privdrop::node_ids().0),
+            Err(_) => None,
+        }
+    }
+
+    /// Pin the relay listening on `socket` — one a previous process of this node started, found
+    /// in this node's own control directory — from the kernel's record of who listens there
+    /// (`SO_PEERCRED`), only if that process runs as the relay's uid (and is not this process).
+    /// An external relay is never pinned.
+    fn pin_listener(&self, socket: &Path) {
+        if self.external.is_some() || self.pins().contains_key(socket) {
+            return;
+        }
+        let Some(uid) = self.relay_uid() else { return };
+        let Ok((pid, peer_uid)) = control::peer_credentials(socket) else {
+            return;
+        };
+        if peer_uid != uid || pid == std::process::id() || pid <= 1 {
+            return;
+        }
+        let Ok(handle) = privdrop::ProcessHandle::open(pid) else {
+            return;
+        };
+        // Pinned first, then checked: the pidfd names one process for good, so the checks below
+        // are about the process it names (a pid reused meanwhile fails them, or the signal later).
+        if privdrop::process_runs_as(pid, uid)
+            && control::peer_credentials(socket).is_ok_and(|(p, u)| p == pid && u == uid)
+        {
+            self.pins()
+                .insert(socket.to_path_buf(), std::sync::Arc::new(handle));
         }
     }
 
@@ -722,6 +777,13 @@ impl RelaySupervisor {
                     && !draining.contains(&path)
                     && Self::status(&path).await.is_some_and(|s| s.draining)
                 {
+                    // Its drain deadline runs from now (this process did not see it start).
+                    self.pin_listener(&path);
+                    self.drain_started
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry(path.clone())
+                        .or_insert_with(std::time::Instant::now);
                     draining.push(path);
                 }
             }
@@ -781,7 +843,12 @@ impl RelaySupervisor {
                 sessions = status.sessions,
                 "db relay: handing over to a newer relay; the old one drains"
             );
+            self.pin_listener(&path);
             let _ = control::request(&path, &Request::Drain).await;
+            self.drain_started
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path.clone(), std::time::Instant::now());
             self.draining.lock().await.push(path);
         }
         privdrop::write_nofollow(
@@ -865,6 +932,16 @@ impl RelaySupervisor {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("start the database relay ({}): {e}", self.exe.display()))?;
+        // Pinned now, before the reaper can reap it: the only way this node ever signals it.
+        match privdrop::ProcessHandle::open(child.id()) {
+            Ok(handle) => {
+                self.pins()
+                    .insert(socket.to_path_buf(), std::sync::Arc::new(handle));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "db relay: cannot pin the relay (it is never ended)");
+            }
+        }
         // Reaped when it exits (a drained relay, one ended past its drain deadline, a crash), so
         // no exited relay lingers as a zombie of the node.
         std::thread::Builder::new()
@@ -940,39 +1017,92 @@ impl RelaySupervisor {
         Ok(answer)
     }
 
-    /// Let go of the relay's listening sockets this node holds, as a node process exiting does
-    /// (the relay keeps its own). A node that hands over to a newer relay passes them on instead.
-    pub async fn release_sockets(&self) {
-        let mut held = self.held.lock().await;
-        held.fds.clear();
-        held.given_to = None;
-    }
-
-    /// End the draining relay at `socket` (pid `pid`) that overran its drain deadline: the process
-    /// is pinned first, then confirmed over its control socket to still be that draining relay,
-    /// then killed — never a process that reused the pid. Whether it was ended.
-    async fn end_drained(socket: &Path, pid: u32) -> bool {
-        let Ok(handle) = privdrop::ProcessHandle::open(pid) else {
-            return false;
-        };
-        match Self::status(socket).await {
-            Some(s) if s.pid == pid && s.draining => match handle.kill() {
+    /// End the draining relay at `socket` that overran its drain deadline — only through the
+    /// pidfd this node pinned for it ([`Self::pinned`]), and only while the kernel says that very
+    /// process listens on the socket (`SO_PEERCRED`) and it runs as the relay's uid. Nothing the
+    /// relay reports (its pid, its draining state) is used. Whether it was ended. Linux only.
+    fn end_drained(&self, socket: &Path) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = socket;
+            false
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(handle) = self.pins().get(socket).cloned() else {
+                return false;
+            };
+            let Some(uid) = self.relay_uid() else {
+                return false;
+            };
+            let pid = handle.pid();
+            let serving =
+                control::peer_credentials(socket).is_ok_and(|(p, u)| p == pid && u == uid);
+            if !serving || !privdrop::process_runs_as(pid, uid) || pid == std::process::id() {
+                tracing::warn!(
+                    pid,
+                    "db relay: a drained relay overran its deadline but is not provably the relay \
+                     this node started; not ending it"
+                );
+                return false;
+            }
+            match handle.kill() {
                 Ok(()) => {
                     tracing::warn!(
                         pid,
-                        sessions = s.sessions,
                         "db relay: a handed-over relay overran its drain deadline; ended it"
                     );
                     let _ = std::fs::remove_file(socket);
+                    self.pins().remove(socket);
                     true
                 }
                 Err(e) => {
                     tracing::warn!(pid, error = %e, "db relay: cannot end a drained relay");
                     false
                 }
-            },
-            _ => false,
+            }
         }
+    }
+
+    /// Push `policy` to every draining relay (revocations reach the sessions they carry), forget
+    /// the ones that have exited, and end the ones past their drain deadline.
+    async fn push_draining(&self, policy: &Policy) {
+        let mut draining = self.draining.lock().await;
+        let mut alive = Vec::new();
+        for path in draining.drain(..) {
+            let Ok(_answer) = control::request(
+                &path,
+                &Request::Push {
+                    policy: Box::new(policy.clone()),
+                    held: Vec::new(),
+                },
+            )
+            .await
+            else {
+                self.forget(&path);
+                continue;
+            };
+            let overdue = self
+                .drain_started
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&path)
+                .is_some_and(|at| at.elapsed() >= self.drain_deadline);
+            if overdue && self.end_drained(&path) {
+                self.forget(&path);
+                continue;
+            }
+            alive.push(path);
+        }
+        *draining = alive;
+    }
+
+    fn forget(&self, socket: &Path) {
+        self.pins().remove(socket);
+        self.drain_started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(socket);
     }
 
     /// Push `policy` (starting or adopting the relay as needed); the relay's answer.
@@ -980,32 +1110,7 @@ impl RelaySupervisor {
         let socket = self.ensure(policy).await?;
         // Draining relays still apply revocations to the sessions they carry; one that has exited
         // (its last session ended) is forgotten.
-        {
-            let mut draining = self.draining.lock().await;
-            let mut alive = Vec::new();
-            for path in draining.drain(..) {
-                let Ok(answer) = control::request(
-                    &path,
-                    &Request::Push {
-                        policy: Box::new(policy.clone()),
-                        held: Vec::new(),
-                    },
-                )
-                .await
-                else {
-                    continue;
-                };
-                if answer
-                    .draining_secs
-                    .is_some_and(|s| s >= self.drain_deadline.as_secs())
-                    && Self::end_drained(&path, answer.pid).await
-                {
-                    continue;
-                }
-                alive.push(path);
-            }
-            *draining = alive;
-        }
+        self.push_draining(policy).await;
         match self.push_to(&socket, policy).await {
             Ok(answer) => Ok(answer),
             Err(e) => {
@@ -1165,6 +1270,78 @@ mod tests {
                 );
             }
         })
+    }
+
+    /// A fake relay that reports being `pid`, draining for ages (as a compromised relay could).
+    #[cfg(target_os = "linux")]
+    fn lying_relay(path: &Path, pid: u32) -> std::thread::JoinHandle<()> {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(8) {
+                let Ok(stream) = stream else { return };
+                if boatramp_db_relay::fdpass::recv(&stream).is_err() {
+                    continue;
+                }
+                let answer = serde_json::json!({
+                    "protocol": control::PROTOCOL, "version": "fake", "pid": pid,
+                    "generation": 0, "sessions": 1, "draining": true, "draining_secs": 999_999,
+                    "listening": [], "unbound": [], "stats": [], "audit": [], "audit_dropped": 0,
+                    "error": null, "fds": [],
+                });
+                let _ = boatramp_db_relay::fdpass::send(
+                    &stream,
+                    &serde_json::to_vec(&answer).unwrap(),
+                    &[],
+                );
+            }
+        })
+    }
+
+    /// R3-M1 — the node never signals a pid a relay reports. A draining relay past its deadline
+    /// that names another process (here a `sleep` the test owns: in production sshd, a database,
+    /// the node) is not ended, whether this node pinned nothing for it or pinned a process other
+    /// than the one the kernel says listens on its socket.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_relay_reporting_a_foreign_pid_is_never_signalled() {
+        let mut victim = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("relay-lying.sock");
+        let _fake = lying_relay(&sock, victim.id());
+        let supervisor =
+            RelaySupervisor::new(dir.path().join("state"), PathBuf::from("/nonexistent"))
+                .with_drain_deadline(Duration::ZERO);
+        let alive = |v: &mut std::process::Child| v.try_wait().ok().flatten().is_none();
+        // 1. Not pinned by this node: never ended, whatever it reports.
+        supervisor.draining.lock().await.push(sock.clone());
+        supervisor.drain_started.lock().unwrap().insert(
+            sock.clone(),
+            std::time::Instant::now() - Duration::from_secs(5),
+        );
+        supervisor.push_draining(&Policy::default()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(alive(&mut victim), "a reported pid is never signalled");
+        // 2. Pinned to a process that is not the one listening on the socket (the kernel says
+        //    the test process listens there): not ended either.
+        supervisor.pins().insert(
+            sock.clone(),
+            std::sync::Arc::new(privdrop::ProcessHandle::open(victim.id()).unwrap()),
+        );
+        supervisor.push_draining(&Policy::default()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            alive(&mut victim),
+            "a pinned process that does not listen there is not ended"
+        );
+        // 3. Rediscovery never pins the listener when it is this very process.
+        supervisor.pins().clear();
+        supervisor.pin_listener(&sock);
+        assert!(supervisor.pins().is_empty(), "this process is never pinned");
+        let _ = victim.kill();
+        let _ = victim.wait();
     }
 
     #[tokio::test]

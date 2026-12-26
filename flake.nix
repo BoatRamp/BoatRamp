@@ -2386,6 +2386,7 @@
                     relayUnit.serviceConfig.User == "boatramp-relay"
                   ) "relay: it runs as its own user, not the server's")
                   (a (has relayUnit.serviceConfig.ExecStart "--group-access") "relay: its control socket is group-accessible")
+                  (a (relayUnit.serviceConfig.RestrictNamespaces == true) "relay: it creates no namespace")
                   (a (lib.elem "CAP_NET_BIND_SERVICE" relayUnit.serviceConfig.AmbientCapabilities) "relay: it may hold a privileged relay range")
                 ];
               in

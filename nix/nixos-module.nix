@@ -539,6 +539,9 @@ in
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         SystemCallArchitectures = "native";
+        # No namespace of its own: every socket it holds or is handed lives in the host's network
+        # namespace (the node also refuses a handed descriptor from another one).
+        RestrictNamespaces = true;
       };
     };
   };

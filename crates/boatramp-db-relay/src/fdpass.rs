@@ -80,7 +80,7 @@ pub fn listens_for(fd: std::os::fd::BorrowedFd<'_>, key: &str) -> bool {
     // Listening (Linux: SO_ACCEPTCONN; elsewhere, where that option is not reported: a stream
     // socket with no peer).
     #[cfg(target_os = "linux")]
-    let listening = accepts_connections(fd.as_raw_fd());
+    let listening = accepts_connections(fd.as_raw_fd()) && in_own_netns(fd.as_raw_fd());
     #[cfg(not(target_os = "linux"))]
     let listening = sock.peer_addr().is_err();
     if !listening {
@@ -96,6 +96,70 @@ pub fn listens_for(fd: std::os::fd::BorrowedFd<'_>, key: &str) -> bool {
     #[cfg(not(target_os = "linux"))]
     let _ = device;
     true
+}
+
+/// Whether the socket lives in this process's network namespace: a listener from another
+/// namespace would accept connections that never cross the compute bridge this node guards.
+///
+/// Compared by the namespace cookie (`SO_NETNS_COOKIE`, Linux 5.14+, no privilege needed) of the
+/// socket and of a socket made here; on an older kernel by the namespace inode (`SIOCGSKNS` vs
+/// `/proc/self/ns/net`, which needs `CAP_NET_ADMIN`). Neither available: refused (the relay then
+/// binds its ports itself instead of taking the descriptor).
+#[cfg(target_os = "linux")]
+fn in_own_netns(fd: RawFd) -> bool {
+    match (netns_cookie(fd), own_netns_cookie()) {
+        (Ok(theirs), Ok(ours)) => return theirs == ours,
+        (Err(e), _) | (_, Err(e)) if e.raw_os_error() != Some(libc::ENOPROTOOPT) => return false,
+        _ => {}
+    }
+    netns_inode(fd).is_some_and(|theirs| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self/ns/net").is_ok_and(|m| (m.dev(), m.ino()) == theirs)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn netns_cookie(fd: RawFd) -> std::io::Result<u64> {
+    let mut cookie: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `cookie`.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NETNS_COOKIE,
+            (&raw mut cookie).cast(),
+            &mut len,
+        )
+    };
+    if r == 0 {
+        Ok(cookie)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The cookie of this process's (this thread's) network namespace, from a socket made here.
+#[cfg(target_os = "linux")]
+fn own_netns_cookie() -> std::io::Result<u64> {
+    let probe = std::os::unix::net::UnixDatagram::unbound()?;
+    netns_cookie(probe.as_raw_fd())
+}
+
+#[cfg(target_os = "linux")]
+fn netns_inode(fd: RawFd) -> Option<(u64, u64)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+    /// `SIOCGSKNS` (linux/sockios.h): a descriptor of the socket's network namespace.
+    const SIOCGSKNS: libc::c_ulong = 0x894C;
+    // SAFETY: SIOCGSKNS takes no argument and returns a new descriptor or -1.
+    let ns = unsafe { libc::ioctl(fd, SIOCGSKNS as _) };
+    if ns < 0 {
+        return None;
+    }
+    // SAFETY: `ns` was just returned by the ioctl and is owned here.
+    let ns = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(ns) });
+    ns.metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// `SO_ACCEPTCONN`: whether the socket is listening.
@@ -247,6 +311,32 @@ mod tests {
             "another device"
         );
         drop(accepted);
+    }
+
+    /// A listening socket from another network namespace is refused (Linux, needs the right to
+    /// create one: skipped where `unshare` is not permitted).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listener_from_another_netns_is_refused() {
+        use std::os::fd::AsFd;
+        let made = std::thread::spawn(|| {
+            // SAFETY: unshare of this thread's network namespace only.
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return None;
+            }
+            Some(std::net::TcpListener::bind("0.0.0.0:0").unwrap())
+        })
+        .join()
+        .unwrap();
+        let Some(foreign) = made else {
+            eprintln!("skipped: no permission to create a network namespace");
+            return;
+        };
+        let port = foreign.local_addr().unwrap().port();
+        assert!(!listens_for(foreign.as_fd(), &format!("|0.0.0.0|{port}")));
+        let own = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let own_port = own.local_addr().unwrap().port();
+        assert!(listens_for(own.as_fd(), &format!("|0.0.0.0|{own_port}")));
     }
 
     #[test]

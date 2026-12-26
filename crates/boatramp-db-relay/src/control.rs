@@ -254,6 +254,45 @@ fn connect_nofollow(path: &Path) -> std::io::Result<std::os::unix::net::UnixStre
     }
 }
 
+/// The kernel's record of who serves the control socket at `path` (`SO_PEERCRED`: the pid and uid
+/// of the process that listens on it) — never what the relay says about itself. Linux only.
+pub fn peer_credentials(path: &Path) -> std::io::Result<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let stream = connect_nofollow(path)?;
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: getsockopt writes at most `len` bytes into `cred`.
+        let r = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &mut len,
+            )
+        };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let pid = u32::try_from(cred.pid).map_err(std::io::Error::other)?;
+        Ok((pid, cred.uid))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "peer credentials are read on Linux only",
+        ))
+    }
+}
+
 /// Send `request` to the relay at `path` and read its answer.
 pub async fn request(path: &Path, request: &Request) -> std::io::Result<Response> {
     exchange(path, request, Vec::new()).await.map(|(r, _)| r)

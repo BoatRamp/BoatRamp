@@ -392,8 +392,12 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         std::os::unix::fs::symlink(&bait_file, relay_dir.path().join(name)).expect("plant");
     }
     // As the node does: the relay starts unprivileged (this gate runs as root).
-    let supervisor = RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
-        .with_socket_root(boatramp_core::compute::db_socket_root(&data_dir));
+    // In a cell so the node process it stands for can "exit" (step 7) — dropping it closes the
+    // listening sockets it holds, as a node process exiting does.
+    let supervisor_cell = std::cell::RefCell::new(Some(std::sync::Arc::new(
+        RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
+            .with_socket_root(boatramp_core::compute::db_socket_root(&data_dir)),
+    )));
     // A descriptor of the node process without close-on-exec (as a leaky library might leave
     // one): the relay must not inherit it (step 0b checks its descriptors).
     std::fs::create_dir_all(&data_dir).expect("data dir");
@@ -410,6 +414,10 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
     let push = || async {
         let g = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let policy = builder.build(g).await.expect("build the relay policy");
+        let supervisor = supervisor_cell
+            .borrow()
+            .clone()
+            .expect("the node's supervisor");
         let answer = supervisor
             .push(&policy)
             .await
@@ -691,7 +699,12 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         for _ in 0..10 {
             let g = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let policy = builder.build(g).await.map_err(|e| e.to_string())?;
-            if let Ok(answer) = supervisor.push(&policy).await {
+            let supervisor = supervisor_cell
+                .borrow()
+                .clone()
+                .expect("the node's supervisor");
+            let pushed = supervisor.push(&policy).await;
+            if let Ok(answer) = pushed {
                 boatramp_node::db_relay::note_push(&policy, Some(&answer), &availability);
                 after = Some(answer);
                 break;
@@ -964,7 +977,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         }
         // A node restarted on a newer version: the old process (and the listening sockets it
         // held) is gone; the new one requires the newer relay.
-        supervisor.release_sockets().await;
+        drop(supervisor_cell.borrow_mut().take());
         let next = RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
             .with_socket_root(boatramp_core::compute::db_socket_root(&data_dir))
             .with_version("drain-deadline-next")

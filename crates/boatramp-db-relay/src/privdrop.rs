@@ -222,6 +222,21 @@ pub fn reclaim_dir(path: &Path, owner: (u32, u32), mode: u32) -> std::io::Result
     own_dir(path, owner, mode)
 }
 
+/// Whether every uid of process `pid` (real, effective, saved, filesystem — `/proc/<pid>/status`)
+/// is `uid`. Linux only (`false` elsewhere).
+#[must_use]
+pub fn process_runs_as(pid: u32, uid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .is_some_and(|ids| {
+                let ids: Vec<&str> = ids.split_whitespace().collect();
+                ids.len() == 4 && ids.iter().all(|u| u.parse::<u32>().ok() == Some(uid))
+            })
+    })
+}
+
 /// A handle on a process that stays bound to it even if its pid is reused (Linux: a pidfd), for
 /// ending a relay that overran its drain deadline: open it, confirm (over the control socket)
 /// that it is still that relay, then [`kill`](Self::kill).

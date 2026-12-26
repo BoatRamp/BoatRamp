@@ -37,9 +37,18 @@ tenant's network, and without trusting anything a tenant controls.
   foreign-owned file at `current`, `relay.log` or `relay-ids`; a symlink in place of the directory
   itself) are unlinked — never followed — before the node writes its own files.
 - **Draining has a deadline.** A relay handed over from keeps carrying its open sessions for at
-  most `DRAIN_DEADLINE` (1 h; it reports how long it has been draining); after that the node ends
-  it — the process is pinned first (a pidfd), confirmed over its control socket to still be that
-  draining relay, then killed, so a reused pid is never signalled. Long-lived pooled connections
+  most `DRAIN_DEADLINE` (1 h, timed by the node's own clock from when it told the relay to drain,
+  or from when it found it draining); after that the node ends it. **Nothing a relay reports is
+  trusted for this** — not its pid, not its draining state:
+  - the node kills only through a pidfd it pinned itself: at spawn (`pidfd_open` on its own
+    child, before it can be reaped), or, for a relay a previous process of this node started,
+    found in this node's own control directory, from the kernel's record of who listens on its
+    socket (`SO_PEERCRED`), checked to run as the relay's uid (every uid in `/proc/<pid>/status`)
+    and not to be the node itself;
+  - at the kill, `SO_PEERCRED` must still name that pinned pid with the relay's uid, and
+    `/proc/<pid>/status` must show the relay's uid;
+  - an external relay (an init-system unit, the NixOS module's) is never killed.
+  A compromised relay can therefore at most get processes of its own uid ended. Long-lived pooled connections
   would otherwise keep an old relay (and its code) running forever; clients reconnect through the
   new one. The node reaps every relay it started, so none lingers as a zombie.
 - **The node holds the relay's listening sockets.** Each answer to a push attaches (`SCM_RIGHTS`)
@@ -48,8 +57,10 @@ tenant's network, and without trusting anything a tenant controls.
   its pid) before pushing: that relay listens on them instead of binding. A relay crash, restart
   or handover therefore never frees a port — clients queue on the held socket, and no other
   process can bind it in the gap. A descriptor is held, handed on or listened on only if it is a
-  listening TCP socket bound exactly as its key says (address, port, interface): a relay is not
-  trusted to hand the node anything else.
+  listening TCP socket bound exactly as its key says (address, port, interface) in the node's own
+  network namespace (`SO_NETNS_COOKIE`, or `SIOCGSKNS` on kernels before 5.14): a relay is not
+  trusted to hand the node anything else. The NixOS unit also forbids the relay any namespace of
+  its own (`RestrictNamespaces=true`).
 - **The relay holds its whole port range** (`Policy.reserve_ports`) on every listener address
   from its first policy; a port with no server refuses. Each answer reports the servers' ports it
   does not hold (`unbound`); the node routes no consumer to those (no DSN is rendered, so the
