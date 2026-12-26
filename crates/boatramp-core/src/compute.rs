@@ -6914,6 +6914,7 @@ pub async fn reconcile_once(
                 &workload,
                 &spec,
                 &observed,
+                &tokens_lost,
                 crate::time::now_unix(),
             )
             .await
@@ -8134,6 +8135,11 @@ fn env_check_due(project: &str, workload: &str) -> bool {
 /// returned, and only while every other in-range replica is healthy, ready and past its startup
 /// grace, so a multi-replica workload rolls one replica at a time and never drops below its
 /// ready count by more than one.
+///
+/// A replica whose binding tokens did not survive a node restart (`tokens_lost`) is not rendered
+/// at all: it is relaunched by the token path, and rendering it here would register a fresh token
+/// for it — making it look current to the next pass's re-registration, so it would never be
+/// relaunched.
 #[allow(clippy::too_many_arguments)]
 async fn env_rotation(
     deploy: &DeployStore,
@@ -8144,6 +8150,7 @@ async fn env_rotation(
     workload: &ComputeWorkload,
     spec: &ComputeSpec,
     observed: &[ObservedInstance],
+    tokens_lost: &[u32],
     now: u64,
 ) -> Option<u32> {
     let in_range: Vec<&ObservedInstance> = observed
@@ -8170,6 +8177,10 @@ async fn env_rotation(
     let mut candidates = Vec::new();
     for state in &in_range {
         let replica = state.handle.replica;
+        // Not rendered (see above); it still counts below as a replica that is not settled.
+        if tokens_lost.contains(&replica) {
+            continue;
+        }
         let rendered = resolver
             .resolve_with_env(
                 project_name,
@@ -8233,7 +8244,7 @@ async fn env_rotation(
     in_range
         .iter()
         .filter(|s| s.handle.replica != first)
-        .all(|s| settled(s))
+        .all(|s| settled(s) && !tokens_lost.contains(&s.handle.replica))
         .then_some(first)
 }
 
