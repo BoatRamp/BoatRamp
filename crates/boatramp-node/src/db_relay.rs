@@ -940,6 +940,14 @@ impl RelaySupervisor {
         Ok(answer)
     }
 
+    /// Let go of the relay's listening sockets this node holds, as a node process exiting does
+    /// (the relay keeps its own). A node that hands over to a newer relay passes them on instead.
+    pub async fn release_sockets(&self) {
+        let mut held = self.held.lock().await;
+        held.fds.clear();
+        held.given_to = None;
+    }
+
     /// End the draining relay at `socket` (pid `pid`) that overran its drain deadline: the process
     /// is pinned first, then confirmed over its control socket to still be that draining relay,
     /// then killed — never a process that reused the pid. Whether it was ended.

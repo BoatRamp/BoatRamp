@@ -962,6 +962,9 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         if a_long.try_wait().ok().flatten().is_some() {
             return Err("A's long session ended on its own".into());
         }
+        // A node restarted on a newer version: the old process (and the listening sockets it
+        // held) is gone; the new one requires the newer relay.
+        supervisor.release_sockets().await;
         let next = RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
             .with_socket_root(boatramp_core::compute::db_socket_root(&data_dir))
             .with_version("drain-deadline-next")
