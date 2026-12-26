@@ -5,7 +5,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::policy::Policy;
@@ -22,11 +21,21 @@ pub enum Request {
     Push {
         /// The new policy.
         policy: Box<Policy>,
+        /// The listeners (see [`listen_key`](crate::policy::listen_key)) whose sockets the node
+        /// already holds: the answer attaches the sockets of the others.
+        #[serde(default)]
+        held: Vec<String>,
     },
     /// Report status (no change).
     Status,
     /// Stop accepting (a newer relay took over); exit once the last session ends.
     Drain,
+    /// Listening sockets the node holds, attached in this order: the relay listens on these
+    /// instead of binding anew (so a port is never free while a relay restarts or hands over).
+    Give {
+        /// Their listener keys.
+        keys: Vec<String>,
+    },
 }
 
 /// The relay's answer.
@@ -58,6 +67,9 @@ pub struct Response {
     pub audit_dropped: u64,
     /// Why the request (partly) failed.
     pub error: Option<String>,
+    /// The listener keys of the sockets attached to this answer (in order).
+    #[serde(default)]
+    pub fds: Vec<String>,
 }
 
 /// Serve the control socket at `path` until the relay has drained and has no session left.
@@ -100,69 +112,159 @@ async fn handle(
     version: &str,
     generation: &std::sync::atomic::AtomicU64,
 ) -> std::io::Result<()> {
-    let (r, mut w) = stream.into_split();
-    let mut lines = BufReader::new(r).lines();
-    while let Some(line) = lines.next_line().await? {
-        let mut error = None;
-        match serde_json::from_str::<Request>(&line) {
-            Ok(Request::Push { policy }) => {
-                generation.store(policy.generation, std::sync::atomic::Ordering::Relaxed);
-                if let Err(e) = relay.apply(*policy) {
-                    error = Some(e);
+    let stream = stream.into_std()?;
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let version = version.to_string();
+    let gen_now = generation.load(std::sync::atomic::Ordering::Relaxed);
+    let (next_gen, result) =
+        tokio::task::spawn_blocking(move || -> std::io::Result<Option<u64>> {
+            let (line, fds) = crate::fdpass::recv(&stream)?;
+            let mut error = None;
+            let mut new_gen = None;
+            let mut held: Option<std::collections::BTreeSet<String>> = None;
+            match serde_json::from_slice::<Request>(&line) {
+                Ok(Request::Push { policy, held: h }) => {
+                    new_gen = Some(policy.generation);
+                    held = Some(h.into_iter().collect());
+                    if let Err(e) = relay.apply(*policy) {
+                        error = Some(e);
+                    }
                 }
+                Ok(Request::Status) => {}
+                Ok(Request::Drain) => relay.drain(),
+                Ok(Request::Give { keys }) => {
+                    if keys.len() == fds.len() {
+                        for (key, fd) in keys.into_iter().zip(fds) {
+                            relay.give(key, fd);
+                        }
+                    } else {
+                        error = Some("give: keys and descriptors differ in number".into());
+                    }
+                }
+                Err(e) => error = Some(format!("bad request: {e}")),
             }
-            Ok(Request::Status) => {}
-            Ok(Request::Drain) => relay.drain(),
-            Err(e) => error = Some(format!("bad request: {e}")),
-        }
-        let (audit, audit_dropped) = relay.take_audit();
-        let response = Response {
-            protocol: PROTOCOL,
-            version: version.to_string(),
-            pid: std::process::id(),
-            generation: generation.load(std::sync::atomic::Ordering::Relaxed),
-            sessions: relay.sessions(),
-            draining: relay.is_draining(),
-            listening: relay
-                .listening()
-                .into_iter()
-                .map(|(d, a, p)| format!("{}|{a}:{p}", d.unwrap_or_default()))
-                .chain(
-                    relay
-                        .listening_sockets()
-                        .into_iter()
-                        .map(|p| format!("unix|{}", p.display())),
-                )
-                .collect(),
-            unbound: relay.unbound_ports(),
-            stats: relay.stats(),
-            audit,
-            audit_dropped,
-            error,
-        };
-        let mut out = serde_json::to_vec(&response).map_err(std::io::Error::other)?;
-        out.push(b'\n');
-        w.write_all(&out).await?;
+            // The sockets of listeners the node does not hold yet (after a push).
+            let (keys, raw): (Vec<String>, Vec<std::os::fd::RawFd>) = match &held {
+                Some(held) => relay.listener_fds(held).into_iter().unzip(),
+                None => (Vec::new(), Vec::new()),
+            };
+            let (audit, audit_dropped) = relay.take_audit();
+            let response = Response {
+                protocol: PROTOCOL,
+                version,
+                pid: std::process::id(),
+                generation: new_gen.unwrap_or(gen_now),
+                sessions: relay.sessions(),
+                draining: relay.is_draining(),
+                listening: relay
+                    .listening()
+                    .into_iter()
+                    .map(|(d, a, p)| format!("{}|{a}:{p}", d.unwrap_or_default()))
+                    .chain(
+                        relay
+                            .listening_sockets()
+                            .into_iter()
+                            .map(|p| format!("unix|{}", p.display())),
+                    )
+                    .collect(),
+                unbound: relay.unbound_ports(),
+                stats: relay.stats(),
+                audit,
+                audit_dropped,
+                error,
+                fds: keys,
+            };
+            let out = serde_json::to_vec(&response).map_err(std::io::Error::other)?;
+            crate::fdpass::send(&stream, &out, &raw)?;
+            Ok(new_gen)
+        })
+        .await
+        .map(|r| (r.as_ref().ok().copied().flatten(), r))
+        .map_err(std::io::Error::other)?;
+    if let Some(g) = next_gen {
+        generation.store(g, std::sync::atomic::Ordering::Relaxed);
     }
-    Ok(())
+    result.map(|_| ())
+}
+
+/// Connect to the Unix socket at `path`, refusing a symlink as its last component: a privileged
+/// node never follows a link a (compromised) relay planted in its control directory. On Linux the
+/// socket file is opened `O_PATH | O_NOFOLLOW`, checked to be a socket, and connected to through
+/// its descriptor.
+fn connect_nofollow(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let c =
+            std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        // SAFETY: a plain open of a NUL-terminated path.
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened and is owned here.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let file = std::fs::File::from(fd);
+        if !file.metadata()?.file_type().is_socket() {
+            return Err(std::io::Error::other(format!(
+                "{} is not a socket (a symlink is never followed)",
+                path.display()
+            )));
+        }
+        std::os::unix::net::UnixStream::connect(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !std::fs::symlink_metadata(path)?.file_type().is_socket() {
+            return Err(std::io::Error::other(format!(
+                "{} is not a socket (a symlink is never followed)",
+                path.display()
+            )));
+        }
+        std::os::unix::net::UnixStream::connect(path)
+    }
 }
 
 /// Send `request` to the relay at `path` and read its answer.
 pub async fn request(path: &Path, request: &Request) -> std::io::Result<Response> {
-    let go = async {
-        let stream = UnixStream::connect(path).await?;
-        let (r, mut w) = stream.into_split();
-        let mut line = serde_json::to_vec(request).map_err(std::io::Error::other)?;
-        line.push(b'\n');
-        w.write_all(&line).await?;
-        let mut lines = BufReader::new(r).lines();
-        let answer = lines
-            .next_line()
-            .await?
-            .ok_or_else(|| std::io::Error::other("the relay closed the control socket"))?;
-        serde_json::from_str(&answer).map_err(std::io::Error::other)
-    };
-    tokio::time::timeout(Duration::from_secs(10), go)
-        .await
-        .map_err(|_| std::io::Error::other("the relay did not answer in time"))?
+    exchange(path, request, Vec::new()).await.map(|(r, _)| r)
+}
+
+/// Send `request` with `give` attached (see [`Request::Give`]) and read the answer with the
+/// sockets attached to it (named by [`Response::fds`]).
+pub async fn exchange(
+    path: &Path,
+    request: &Request,
+    give: Vec<std::os::fd::OwnedFd>,
+) -> std::io::Result<(Response, Vec<std::os::fd::OwnedFd>)> {
+    use std::os::fd::AsRawFd;
+    let path = path.to_path_buf();
+    let line = serde_json::to_vec(request).map_err(std::io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        let stream = connect_nofollow(&path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let raw: Vec<_> = give.iter().map(AsRawFd::as_raw_fd).collect();
+        crate::fdpass::send(&stream, &line, &raw)?;
+        drop(give);
+        let (answer, fds) = crate::fdpass::recv(&stream)?;
+        let response: Response = serde_json::from_slice(&answer).map_err(std::io::Error::other)?;
+        if response.fds.len() != fds.len() {
+            return Err(std::io::Error::other(
+                "the relay's answer names a different number of sockets",
+            ));
+        }
+        Ok((response, fds))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }

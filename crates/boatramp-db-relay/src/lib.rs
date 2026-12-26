@@ -16,6 +16,8 @@
 //! (`SO_REUSEPORT`) while the older one drains.
 
 pub mod control;
+#[cfg(unix)]
+pub mod fdpass;
 pub mod policy;
 pub mod privdrop;
 pub mod proto;

@@ -38,8 +38,11 @@ versions.
   Export/import one-shots join the shared server's own network for their run (only that network,
   the client image resolved to its ID, swept if a node died mid-run). The relay holds its whole
   port range from the start; a server port it cannot hold gets its consumers no DSN and raises the
-  `port_unavailable` alert. A node running as root starts the relay as `nobody` with only
-  `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`.
+  `port_unavailable` alert. A node running as root starts the relay as a dedicated uid (the
+  `boatramp-relay` account, else one allocated and recorded once; never `nobody`) with only
+  `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, owning only its control and socket directories. The
+  node holds the relay's listening sockets, so a relay crash, restart or upgrade never frees its
+  ports.
   `compute.db_relay` (default on), `compute.db_relay_max_sessions_per_tenant` (256),
   `compute.db_relay_socket` (an externally supervised relay); NixOS: `services.boatramp.dbRelay`
   runs it as the `boatramp-db-relay` unit and opens `dbRelayPorts` on the compute bridges.

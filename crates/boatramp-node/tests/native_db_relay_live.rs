@@ -377,6 +377,18 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
     // As the node does: the relay starts unprivileged (this gate runs as root).
     let supervisor = RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
         .with_socket_root(boatramp_core::compute::db_socket_root(&data_dir));
+    // A descriptor of the node process without close-on-exec (as a leaky library might leave
+    // one): the relay must not inherit it (step 0b checks its descriptors).
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let leaked = std::fs::File::create(data_dir.join("node-private")).expect("leak a descriptor");
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: clearing FD_CLOEXEC on a descriptor this test owns.
+        assert_eq!(
+            unsafe { libc::fcntl(leaked.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+    }
     let generation = std::sync::atomic::AtomicU64::new(0);
     let push = || async {
         let g = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -526,7 +538,11 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             &format!("INSERT INTO probe VALUES ('{PROJECT_B}')"),
         )?;
         eprintln!("== both tenants wrote through the relay ==");
-        // 0b. The relay runs as `nobody` with only CAP_NET_RAW + CAP_NET_BIND_SERVICE.
+        // 0b. The relay runs as its OWN uid (never root, never the shared `nobody`) with only
+        //     CAP_NET_RAW + CAP_NET_BIND_SERVICE, holds no descriptor of the node beyond its two
+        //     directories and its log, and owns only its control directory and the projects'
+        //     socket directories: the state directory (record, log, uid record) and the socket
+        //     root stay root's.
         let relay_pid = push().await.pid;
         let status = std::fs::read_to_string(format!("/proc/{relay_pid}/status"))
             .map_err(|e| format!("relay status: {e}"))?;
@@ -534,19 +550,160 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             status
                 .lines()
                 .find_map(|l| l.strip_prefix(name))
-                .map(|v| v.split_whitespace().collect::<Vec<_>>())
+                .map(|v| v.split_whitespace().map(str::to_string).collect::<Vec<_>>())
                 .unwrap_or_default()
         };
         let cap_eff = field("CapEff:")
             .first()
             .map(|v| u64::from_str_radix(v, 16).unwrap_or(u64::MAX));
-        if field("Uid:").iter().any(|u| *u != "65534")
+        let uids = field("Uid:");
+        let relay_uid: u32 = uids.first().and_then(|u| u.parse().ok()).unwrap_or(0);
+        if relay_uid == 0
+            || relay_uid == 65534
+            || uids.iter().any(|u| *u != relay_uid.to_string())
             || cap_eff != Some((1 << 10) | (1 << 13))
-            || field("NoNewPrivs:").first() != Some(&"1")
+            || field("NoNewPrivs:").first().map(String::as_str) != Some("1")
         {
-            return Err(format!("the relay is not dropped:\n{status}"));
+            return Err(format!(
+                "the relay is not dropped to a dedicated uid:\n{status}"
+            ));
         }
-        eprintln!("== the relay runs unprivileged ==");
+        for fd in std::fs::read_dir(format!("/proc/{relay_pid}/fd"))
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let n: i32 = fd.file_name().to_string_lossy().parse().unwrap_or(-1);
+            let target = std::fs::read_link(fd.path()).unwrap_or_default();
+            let t = target.to_string_lossy();
+            let ok = match n {
+                0 | 1 => t == "/dev/null",
+                2 => t.ends_with("/relay.log"),
+                3 => t.ends_with("/ctl"),
+                4 => t.ends_with("/compute/dbsock"),
+                _ => {
+                    t.starts_with("socket:")
+                        || t.starts_with("anon_inode:")
+                        || t.starts_with("pipe:")
+                }
+            };
+            if !ok {
+                return Err(format!(
+                    "the relay holds an unexpected descriptor {n} -> {t}"
+                ));
+            }
+        }
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = |p: &std::path::Path| {
+                std::fs::symlink_metadata(p)
+                    .map(|m| (m.uid(), m.mode() & 0o7777, m.file_type().is_symlink()))
+                    .map_err(|e| format!("{}: {e}", p.display()))
+            };
+            let rd = relay_dir.path();
+            let root = boatramp_core::compute::db_socket_root(&data_dir);
+            let expect = [
+                (rd.to_path_buf(), 0, Some(0o700)),
+                (rd.join("current"), 0, Some(0o600)),
+                (rd.join("relay.log"), 0, Some(0o600)),
+                (rd.join("ctl"), relay_uid, Some(0o700)),
+                (root.clone(), 0, Some(0o711)),
+                (root.join(PROJECT_D), relay_uid, Some(0o755)),
+            ];
+            for (path, uid, mode) in expect {
+                let (u, m, link) = meta(&path)?;
+                if u != uid || link || mode.is_some_and(|want| want != m) {
+                    return Err(format!(
+                        "{}: owner {u} mode {m:o} symlink {link}; want owner {uid} mode {mode:?}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        eprintln!("== the relay runs unprivileged, as uid {relay_uid}, owning only its own ==");
+        // 0c. The relay crashes. Its ports stay held (the node holds its listening sockets): no
+        //     other process can bind them meanwhile. A symlink the relay planted in its control
+        //     directory (to a socket of root's) is never followed by the root node rediscovering
+        //     relays. The next push starts a new relay on the very same sockets.
+        let before = push().await;
+        let held_addr = before
+            .listening
+            .iter()
+            .filter_map(|l| l.split_once('|').map(|(_, a)| a.to_string()))
+            .find(|a| !a.starts_with('/') && a.parse::<std::net::SocketAddr>().is_ok())
+            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+            .ok_or_else(|| format!("no tcp listener: {:?}", before.listening))?;
+        let bait_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let bait_path = bait_dir.path().join("root-only.sock");
+        let bait = std::os::unix::net::UnixListener::bind(&bait_path).map_err(|e| e.to_string())?;
+        bait.set_nonblocking(true).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&bait_path, relay_dir.path().join("ctl/relay-planted.sock"))
+            .map_err(|e| e.to_string())?;
+        let killed = std::process::Command::new("kill")
+            .args(["-9", &before.pid.to_string()])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !killed.success() {
+            return Err("kill the relay".into());
+        }
+        for _ in 0..50 {
+            if !std::path::Path::new(&format!("/proc/{}", before.pid)).exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if std::net::TcpListener::bind(held_addr).is_ok() {
+            return Err(format!("{held_addr} was free while the relay was down"));
+        }
+        // A client connecting in the gap is queued on the held socket — and the next relay
+        // accepts it (it listens on that very socket; this host is no guest, so it is refused —
+        // closed — rather than left hanging).
+        let mut queued = std::net::TcpStream::connect_timeout(&held_addr, Duration::from_secs(2))
+            .map_err(|e| format!("connect to {held_addr} in the gap: {e}"))?;
+        let mut after = None;
+        for _ in 0..10 {
+            let g = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let policy = builder.build(g).await.map_err(|e| e.to_string())?;
+            if let Ok(answer) = supervisor.push(&policy).await {
+                boatramp_node::db_relay::note_push(&policy, Some(&answer), &availability);
+                after = Some(answer);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let after = after.ok_or("no relay after the crash")?;
+        if after.pid == before.pid || !after.unbound.is_empty() || after.error.is_some() {
+            return Err(format!(
+                "the relay after the crash: pid {} unbound {:?} error {:?}",
+                after.pid, after.unbound, after.error
+            ));
+        }
+        {
+            use std::io::Read;
+            queued
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 64];
+            match queued.read(&mut buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err("a client queued in the gap was never accepted".into());
+                }
+                _ => {}
+            }
+        }
+        if bait.accept().is_ok() {
+            return Err("the root node followed a symlink planted in the control directory".into());
+        }
+        let _ = std::fs::remove_file(relay_dir.path().join("ctl/relay-planted.sock"));
+        if psql_in(&a, &a_mig, "SELECT 1").is_err() {
+            return Err("tenant A lost its database after the relay restart".into());
+        }
+        eprintln!("== the ports stayed held across a relay crash; no planted link followed ==");
         // 1b. The unix-socket tenant wrote over its socket; its socket directory is read-only in
         //     its container and absent from a tcp tenant's; the host reads D's row through D's
         //     socket (the relay counts a connection on it as D's).

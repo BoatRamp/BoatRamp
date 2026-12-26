@@ -17,9 +17,22 @@ tenant's network, and without trusting anything a tenant controls.
   `restartIfChanged = false`, `CAP_NET_RAW` + `CAP_NET_BIND_SERVICE` only, hardened sandbox).
   A node running as root starts its detached relay unprivileged (see `privdrop`): in the forked
   child, before `exec`, it opens the relay's two directories as descriptors, reduces the bounding
-  set, becomes `nobody`, and raises only those two capabilities into the ambient set
-  (`no_new_privs` set). The directories are handed to that uid beforehand and reached through the
-  descriptors, so the data directory above them keeps its permissions.
+  set, becomes its own dedicated uid (the `boatramp-relay` account if it exists, else one
+  allocated once from 59200–59999 with no account or group, recorded by the node; never root,
+  never the shared `nobody`), closes every other inherited descriptor (`close_range`, from fd 5),
+  and raises only those two capabilities into the ambient set (`no_new_privs` set). The relay
+  owns only what it writes: its control-socket directory (`db-relay/ctl`) and each project's
+  socket directory, given to it by the node through descriptors opened without following a
+  symlink. The node's state directory (`db-relay/`: the `current` record, the log, the uid record)
+  and the socket root stay root's; the log is opened by the node and passed as stderr. The node
+  reaches control sockets without following a symlink (`O_PATH | O_NOFOLLOW`, checked to be a
+  socket, connected through its descriptor), so nothing the relay plants is ever followed by root.
+- **The node holds the relay's listening sockets.** Each answer to a push attaches (`SCM_RIGHTS`)
+  the sockets of listeners the node does not hold yet; the node keeps them and gives them to every
+  relay it has not given them to (a restarted, respawned or newly external relay, recognised by
+  its pid) before pushing: that relay listens on them instead of binding. A relay crash, restart
+  or handover therefore never frees a port — clients queue on the held socket, and no other
+  process can bind it in the gap.
 - **The relay holds its whole port range** (`Policy.reserve_ports`) on every listener address
   from its first policy; a port with no server refuses. Each answer reports the servers' ports it
   does not hold (`unbound`); the node routes no consumer to those (no DSN is rendered, so the

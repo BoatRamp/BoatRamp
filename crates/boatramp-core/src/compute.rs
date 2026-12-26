@@ -3336,16 +3336,8 @@ pub fn ensure_db_socket_dir(
         std::fs::Permissions::from_mode(0o711),
     )?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
-    // The relay creates its sockets in the directory: it belongs to whoever owns the root (the
-    // relay's uid when the node dropped the relay's privileges).
-    {
-        use std::os::unix::fs::MetadataExt;
-        let root = std::fs::metadata(db_socket_root(data_dir))?;
-        let own = std::fs::metadata(&dir)?;
-        if (own.uid(), own.gid()) != (root.uid(), root.gid()) {
-            std::os::unix::fs::chown(&dir, Some(root.uid()), Some(root.gid()))?;
-        }
-    }
+    // Its owner is left alone: a privilege-dropped relay is given the directory by the node's
+    // relay supervisor (the root stays the node's).
     Ok(dir)
 }
 

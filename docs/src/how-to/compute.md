@@ -1286,9 +1286,15 @@ the relay reaches it directly on its network.
 
 **Running the relay.** Without further setup the node starts the relay as a detached child (its
 own process group, so stopping the node's process group leaves it running) and finds it again
-after a restart. A node running as root starts it unprivileged: uid `nobody` with only
-`CAP_NET_RAW` (interface-bound listeners) and `CAP_NET_BIND_SERVICE`; its control-socket
-directory and the projects' socket directories are handed to that uid. Under an init system you can run it as its own service instead and point the
+after a restart. A node running as root starts it unprivileged, as a uid of its own: the
+`boatramp-relay` system user if you create one (`useradd --system --no-create-home
+boatramp-relay`), else a uid boatramp allocates once from 59200–59999 (one no account or group
+uses) and records in `<data_dir>/compute/db-relay/relay-ids`. It keeps only `CAP_NET_RAW`
+(interface-bound listeners) and `CAP_NET_BIND_SERVICE`, and owns only its control-socket
+directory and the projects' socket directories; its log (`compute/db-relay/relay.log`) and the
+rest of the node's files stay root's. The node also holds the relay's listening sockets, so a
+relay that crashes or is replaced never frees its ports: connections wait for the next relay
+instead of being refused, and no other process can take a port in between. Under an init system you can run it as its own service instead and point the
 node at its control socket with `compute.db_relay_socket`: the node then only pushes the policy
 and never starts or replaces it. The NixOS module does this for you: `services.boatramp.dbRelay`
 (on by default) runs the `boatramp-db-relay` unit (`boatramp __db-relay --control

@@ -570,6 +570,7 @@ async fn the_control_socket_pushes_policies_and_reports() {
         &sock,
         &boatramp_db_relay::control::Request::Push {
             policy: Box::new(policy(port, upstream, Engine::Postgres, "acme")),
+            held: Vec::new(),
         },
     )
     .await
@@ -584,4 +585,133 @@ async fn the_control_socket_pushes_policies_and_reports() {
     assert_eq!(status.generation, 1);
     assert_eq!(status.stats[0].accepted, 1);
     assert!(status.audit.iter().any(|e| e.event == "accept"));
+}
+
+/// The node holds the relay's listening sockets (handed over on the control socket): when the
+/// relay exits, the port stays held — a client connecting in the gap is queued, not refused, and
+/// no other process can bind it — and the next relay listens on the very same socket.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_node_holds_the_ports_across_a_relay_restart() {
+    use boatramp_db_relay::control::{Request, exchange, request};
+    let upstream = pg_server().await;
+    let port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let start = |name: &str| {
+        let sock = dir.path().join(name);
+        let path = sock.clone();
+        let task = tokio::spawn(async move {
+            boatramp_db_relay::run(&path, "test", None).await.unwrap();
+        });
+        (sock, task)
+    };
+    let wait = |sock: std::path::PathBuf| async move {
+        for _ in 0..100 {
+            if sock.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the relay never came up");
+    };
+    let p = policy(port, upstream, Engine::Postgres, "acme");
+    let (a, a_task) = start("a.sock");
+    wait(a.clone()).await;
+    let push = Request::Push {
+        policy: Box::new(p.clone()),
+        held: Vec::new(),
+    };
+    let (answer, held) = exchange(&a, &push, Vec::new()).await.unwrap();
+    assert_eq!(
+        answer.fds.len(),
+        1,
+        "the relay hands its listening socket: {:?}",
+        answer.fds
+    );
+    assert_eq!(held.len(), 1);
+    // Already held: a second push hands nothing more.
+    let again = Request::Push {
+        policy: Box::new(p.clone()),
+        held: answer.fds.clone(),
+    };
+    assert!(exchange(&a, &again, Vec::new()).await.unwrap().1.is_empty());
+    // Relay A goes away entirely.
+    request(&a, &Request::Drain).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), a_task)
+        .await
+        .unwrap()
+        .unwrap();
+    // The port is still held (by the node): no one else can bind it, and a client connecting now
+    // is queued.
+    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+    let mut early = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("queued, not refused");
+    early
+        .write_all(&startup("acme_rt", "app_acme"))
+        .await
+        .unwrap();
+    // Relay B gets the held socket and serves on it — including the queued client.
+    let (b, _b_task) = start("b.sock");
+    wait(b.clone()).await;
+    exchange(
+        &b,
+        &Request::Give {
+            keys: answer.fds.clone(),
+        },
+        held,
+    )
+    .await
+    .unwrap();
+    let push_b = Request::Push {
+        policy: Box::new(p.clone()),
+        held: answer.fds.clone(),
+    };
+    let (b_answer, more) = exchange(&b, &push_b, Vec::new()).await.unwrap();
+    assert!(b_answer.error.is_none(), "{:?}", b_answer.error);
+    assert!(more.is_empty(), "the node already holds it");
+    early.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), early.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &buf, b"pong",
+        "the client queued in the gap is served by the next relay"
+    );
+    assert!(round_trip(port, &startup("acme_rt", "app_acme")).await);
+}
+
+/// The node never follows a symlink to reach a relay's control socket (a compromised relay owns
+/// its control directory and could plant one to another socket of root's).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_control_socket_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("relay.sock");
+    let path = sock.clone();
+    tokio::spawn(async move {
+        boatramp_db_relay::run(&path, "test", None).await.unwrap();
+    });
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = boatramp_db_relay::control::Request::Status;
+    assert!(
+        boatramp_db_relay::control::request(&sock, &status)
+            .await
+            .is_ok()
+    );
+    let link = dir.path().join("relay-planted.sock");
+    std::os::unix::fs::symlink(&sock, &link).unwrap();
+    assert!(
+        boatramp_db_relay::control::request(&link, &status)
+            .await
+            .is_err(),
+        "a symlink is never followed"
+    );
 }

@@ -176,6 +176,13 @@ struct State {
     cancels: BTreeMap<String, (Instant, u32)>,
     /// Listener tasks a drain stopped, until they have closed.
     closing: Vec<JoinHandle<()>>,
+    /// A descriptor of each listening socket (to hand the node, which holds the ports while this
+    /// relay restarts or hands over).
+    #[cfg(unix)]
+    fds: BTreeMap<ListenKey, std::os::fd::OwnedFd>,
+    /// Listening sockets the node handed over, by listener key, to listen on instead of binding.
+    #[cfg(unix)]
+    given: BTreeMap<String, std::os::fd::OwnedFd>,
 }
 
 /// The relay. Cheap to clone (shared state).
@@ -342,13 +349,39 @@ impl Relay {
             if let Some((_, stop)) = st.listeners.remove(&k) {
                 stop.notify_one();
             }
+            #[cfg(unix)]
+            st.fds.remove(&k);
         }
         for key in wanted {
             if st.listeners.contains_key(&key) {
                 continue;
             }
-            match bind(key.0.as_deref(), SocketAddr::new(key.1, key.2)) {
+            // A socket the node held for this listener (a previous relay's): listen on it, so the
+            // port was never free; otherwise bind anew.
+            #[cfg(unix)]
+            let handed = st
+                .given
+                .remove(&crate::policy::listen_key(key.0.as_deref(), key.1, key.2))
+                .and_then(|fd| {
+                    let std_listener = std::net::TcpListener::from(fd);
+                    std_listener.set_nonblocking(true).ok()?;
+                    TcpListener::from_std(std_listener).ok()
+                });
+            #[cfg(not(unix))]
+            let handed: Option<TcpListener> = None;
+            let bound = match handed {
+                Some(l) => Ok(l),
+                None => bind(key.0.as_deref(), SocketAddr::new(key.1, key.2)),
+            };
+            match bound {
                 Ok(listener) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::fd::AsFd;
+                        if let Ok(copy) = listener.as_fd().try_clone_to_owned() {
+                            st.fds.insert(key.clone(), copy);
+                        }
+                    }
                     let relay = self.clone();
                     let device = key.0.clone();
                     let port = key.2;
@@ -367,6 +400,10 @@ impl Relay {
                 )),
             }
         }
+        // Sockets handed over for listeners this policy does not want (or that were already
+        // listening) are let go.
+        #[cfg(unix)]
+        st.given.clear();
         if errors.is_empty() {
             Ok(())
         } else {
@@ -386,6 +423,36 @@ impl Relay {
             stop.notify_one();
             st.closing.push(handle);
         }
+        #[cfg(unix)]
+        st.fds.clear();
+    }
+
+    /// Take a listening socket the node held for listener `key` (see `control::Request::Give`).
+    #[cfg(unix)]
+    pub fn give(&self, key: String, fd: std::os::fd::OwnedFd) {
+        self.lock().given.insert(key, fd);
+    }
+
+    /// The listening sockets whose keys are not in `held` (at most `fdpass::MAX_FDS`), for the
+    /// node to hold.
+    #[cfg(unix)]
+    pub fn listener_fds(
+        &self,
+        held: &std::collections::BTreeSet<String>,
+    ) -> Vec<(String, std::os::fd::RawFd)> {
+        use std::os::fd::AsRawFd;
+        let st = self.lock();
+        st.fds
+            .iter()
+            .map(|(k, fd)| {
+                (
+                    crate::policy::listen_key(k.0.as_deref(), k.1, k.2),
+                    fd.as_raw_fd(),
+                )
+            })
+            .filter(|(k, _)| !held.contains(k))
+            .take(crate::fdpass::MAX_FDS)
+            .collect()
     }
 
     /// Wait until the listeners a drain stopped have closed (each first takes what already

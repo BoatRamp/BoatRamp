@@ -284,6 +284,9 @@ blob-perproject-gate-mutation = [
 reaper-liveness-gate-mutation = []
 
 [dev-dependencies]
+# The native relay gate leaks a descriptor without close-on-exec (as a library might) to check the
+# relay never inherits it.
+libc = "0.2"
 # The in-process fidelity test (`node::tests`) drives the assembled router with a
 # synthetic request over a temp `FsStorage` + `MemoryKv` (gated on `fs`).
 axum = "0.8"

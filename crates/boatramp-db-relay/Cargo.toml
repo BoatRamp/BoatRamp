@@ -28,8 +28,9 @@ serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# The relay's privilege drop (setres*id, capset, prctl) in the forked child.
+[target.'cfg(unix)'.dependencies]
+# The relay's privilege drop (setres*id, capset, prctl) in the forked child, and passing listening
+# sockets over the control socket (SCM_RIGHTS).
 libc = "0.2"
 
 [dev-dependencies]

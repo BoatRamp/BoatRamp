@@ -23,6 +23,7 @@ use boatramp_core::kv::KvStore;
 use boatramp_core::project::{DEFAULT_PROJECT, ProjectRef};
 use boatramp_db_relay::control::{self, Request, Response};
 use boatramp_db_relay::policy::{Engine, Guest, Listener, Policy, Server, Tenant};
+use boatramp_db_relay::privdrop;
 use boatramp_storage::ExternalSqlKind;
 use boatramp_storage::tenant_provision::{
     dynamic_role_name, rls_app_role_name, tenant_db_name, tenant_owner_role_name, tenant_role_name,
@@ -497,6 +498,43 @@ pub struct RelaySupervisor {
     external: Option<PathBuf>,
     /// The projects' socket root (`transport: unix`), handed to a privilege-dropped relay.
     socket_root: Option<PathBuf>,
+    /// The relay's listening sockets, held by the node too: while a relay crashes, restarts or
+    /// hands over, its ports stay bound (connections queue) and no other process can take them.
+    held: tokio::sync::Mutex<Held>,
+    /// The dropped relay's dedicated uid/gid (set once a relay was started unprivileged): each
+    /// project's socket directory is given to it before a policy naming it is pushed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    relay_ids: std::sync::Mutex<Option<(u32, u32)>>,
+}
+
+/// The listening sockets the node holds for the relay (see [`RelaySupervisor`]).
+#[derive(Default)]
+struct Held {
+    /// By listener key (`boatramp_db_relay::policy::listen_key`).
+    fds: BTreeMap<String, std::os::fd::OwnedFd>,
+    /// The relay (control socket, pid) last handed these sockets.
+    given_to: Option<(PathBuf, u32)>,
+}
+
+/// `keys` and `fds` in messages of at most `fdpass::MAX_FDS` descriptors.
+fn chunks(
+    keys: Vec<String>,
+    fds: Vec<std::os::fd::OwnedFd>,
+) -> Vec<(Vec<String>, Vec<std::os::fd::OwnedFd>)> {
+    let mut out = Vec::new();
+    let mut keys = keys.into_iter();
+    let mut fds = fds.into_iter();
+    loop {
+        let k: Vec<_> = keys
+            .by_ref()
+            .take(boatramp_db_relay::fdpass::MAX_FDS)
+            .collect();
+        if k.is_empty() {
+            return out;
+        }
+        let f: Vec<_> = fds.by_ref().take(k.len()).collect();
+        out.push((k, f));
+    }
 }
 
 impl RelaySupervisor {
@@ -511,6 +549,8 @@ impl RelaySupervisor {
             draining: tokio::sync::Mutex::new(Vec::new()),
             external: None,
             socket_root: None,
+            held: tokio::sync::Mutex::new(Held::default()),
+            relay_ids: std::sync::Mutex::new(None),
         }
     }
 
@@ -537,8 +577,40 @@ impl RelaySupervisor {
         self
     }
 
+    /// The node's record of the relay in use (in the node-owned state directory).
     fn current_file(&self) -> PathBuf {
         self.dir.join("current")
+    }
+
+    /// The uid/gid the relays this supervisor starts drop to (`None`: they are not dropped — the
+    /// node is not root, there is no socket root, or the relay is someone else's).
+    fn dropped_ids(&self) -> Result<Option<(u32, u32)>, String> {
+        if self.external.is_some() || self.socket_root.is_none() || !privdrop::is_root() {
+            return Ok(None);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(None)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut ids = self
+                .relay_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ids.is_none() {
+                *ids = Some(
+                    privdrop::relay_ids(&self.dir.join("relay-ids"))
+                        .map_err(|e| format!("the database relay's uid: {e}"))?,
+                );
+            }
+            Ok(*ids)
+        }
+    }
+
+    /// The relays' control sockets: the only directory a dropped relay owns here.
+    fn control_dir(&self) -> PathBuf {
+        self.dir.join("ctl")
     }
 
     async fn status(path: &Path) -> Option<Response> {
@@ -570,25 +642,35 @@ impl RelaySupervisor {
         {
             return Ok(path.clone());
         }
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("create {}: {e}", self.dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        // The state directory is the node's (0700) — reclaimed if an earlier release gave it to
+        // the relay — and so are the record and the log in it.
+        if let Some(parent) = self.dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        let previous = std::fs::read_to_string(self.current_file())
+        privdrop::own_dir(&self.dir, privdrop::node_ids(), 0o700)
+            .map_err(|e| format!("prepare {}: {e}", self.dir.display()))?;
+        let previous = privdrop::read_nofollow(&self.current_file())
             .ok()
             .map(|p| PathBuf::from(p.trim()));
         // Relays a previous node process handed over from may still be draining: keep pushing
-        // them the policy (revocations) until they exit.
-        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+        // them the policy (revocations) until they exit. Only sockets count — a symlink is never
+        // followed (and `control` connects without following one).
+        let mut found = Vec::new();
+        for dir in [self.control_dir(), self.dir.clone()] {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                found.extend(entries.flatten().map(|e| e.path()));
+            }
+        }
+        {
+            use std::os::unix::fs::FileTypeExt;
             let mut draining = self.draining.lock().await;
-            for path in entries.flatten().map(|e| e.path()) {
+            for path in found {
                 let is_relay = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("relay-") && n.ends_with(".sock"));
+                    .is_some_and(|n| n.starts_with("relay-") && n.ends_with(".sock"))
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket());
                 if is_relay
                     && Some(&path) != previous.as_ref()
                     && !draining.contains(&path)
@@ -618,7 +700,7 @@ impl RelaySupervisor {
                 None => {}
             }
         }
-        let socket = self.dir.join(format!(
+        let socket = self.control_dir().join(format!(
             "relay-{}-{}.sock",
             std::process::id(),
             std::time::SystemTime::now()
@@ -637,15 +719,12 @@ impl RelaySupervisor {
         if !ready {
             return Err("the database relay did not come up".into());
         }
-        // Hand over: the new relay binds the ports first, then the old one drains.
-        let answer = control::request(
-            &socket,
-            &Request::Push {
-                policy: Box::new(policy.clone()),
-            },
-        )
-        .await
-        .map_err(|e| format!("push to the new relay: {e}"))?;
+        // Hand over: the new relay holds the ports first (the node's sockets, else bound anew),
+        // then the old one drains.
+        let answer = self
+            .push_to(&socket, policy)
+            .await
+            .map_err(|e| format!("push to the new relay: {e}"))?;
         if let Some(e) = answer.error {
             tracing::warn!(%e, "db relay: the new relay could not bind every listener");
         }
@@ -659,36 +738,53 @@ impl RelaySupervisor {
             let _ = control::request(&path, &Request::Drain).await;
             self.draining.lock().await.push(path);
         }
-        std::fs::write(self.current_file(), socket.to_string_lossy().as_bytes())
-            .map_err(|e| format!("record the relay socket: {e}"))?;
+        privdrop::write_nofollow(
+            &self.current_file(),
+            socket.to_string_lossy().as_bytes(),
+            0o600,
+        )
+        .map_err(|e| format!("record the relay socket: {e}"))?;
         *current = Some(socket.clone());
         Ok(socket)
     }
 
     fn spawn(&self, socket: &Path) -> Result<(), String> {
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.dir.join("relay.log"))
+        // The log is the node's: opened here (never through a symlink) and passed as stderr.
+        let log = privdrop::append_nofollow(&self.dir.join("relay.log"), 0o600)
             .map_err(|e| format!("open the relay log: {e}"))?;
         let mut cmd = std::process::Command::new(&self.exe);
         cmd.arg(boatramp_db_relay::SUBCOMMAND)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(log);
-        // A node running as root starts the relay unprivileged: uid `nobody` with only
-        // CAP_NET_RAW (interface-bound listeners) and CAP_NET_BIND_SERVICE, reaching its own
-        // directories (handed over to that uid) through descriptors opened before the drop.
+        // A node running as root starts the relay unprivileged: its own dedicated uid with only
+        // CAP_NET_RAW (interface-bound listeners) and CAP_NET_BIND_SERVICE, owning only its
+        // control directory and the projects' socket directories, reached through descriptors
+        // opened before the drop.
         #[cfg(target_os = "linux")]
-        let dropped = match (&self.socket_root, boatramp_db_relay::privdrop::is_root()) {
+        let dropped = match (&self.socket_root, privdrop::is_root()) {
             (Some(root), true) => {
-                use boatramp_db_relay::privdrop;
                 use std::os::unix::process::CommandExt;
-                privdrop::hand_over(&self.dir, 0o700, false)
-                    .map_err(|e| format!("hand the relay its directory: {e}"))?;
-                privdrop::hand_over(root, 0o711, true)
-                    .map_err(|e| format!("hand the relay the socket root: {e}"))?;
-                let dir = std::ffi::CString::new(self.dir.as_os_str().as_encoded_bytes())
+                let ids = self.dropped_ids()?.ok_or("the database relay's uid")?;
+                privdrop::own_dir(&self.control_dir(), ids, 0o700)
+                    .map_err(|e| format!("give the relay its control directory: {e}"))?;
+                if let Some(parent) = root.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("create {}: {e}", parent.display()))?;
+                }
+                privdrop::own_dir(root, privdrop::node_ids(), 0o711)
+                    .map_err(|e| format!("prepare the socket root: {e}"))?;
+                if let Ok(entries) = std::fs::read_dir(root) {
+                    for name in entries
+                        .flatten()
+                        .filter_map(|e| e.file_name().into_string().ok())
+                    {
+                        if let Err(e) = privdrop::own_socket_dir(root, &name, ids) {
+                            tracing::warn!(%e, project = %name, "db relay: socket directory not given");
+                        }
+                    }
+                }
+                let dir = std::ffi::CString::new(self.control_dir().as_os_str().as_encoded_bytes())
                     .map_err(|e| e.to_string())?;
                 let root_c = std::ffi::CString::new(root.as_os_str().as_encoded_bytes())
                     .map_err(|e| e.to_string())?;
@@ -700,7 +796,7 @@ impl RelaySupervisor {
                 // SAFETY: `drop_in_child` makes only async-signal-safe syscalls, in the forked
                 // child before exec.
                 unsafe {
-                    cmd.pre_exec(move || privdrop::drop_in_child(&dir, &root_c));
+                    cmd.pre_exec(move || privdrop::drop_in_child(&dir, &root_c, ids.0, ids.1));
                 }
                 true
             }
@@ -709,6 +805,8 @@ impl RelaySupervisor {
         #[cfg(not(target_os = "linux"))]
         let dropped = false;
         if !dropped {
+            std::fs::create_dir_all(self.control_dir())
+                .map_err(|e| format!("create the relay control directory: {e}"))?;
             cmd.arg("--control").arg(socket);
         }
         // Its own session: a node restart (or its process group being signalled) leaves it, and
@@ -721,6 +819,62 @@ impl RelaySupervisor {
         cmd.spawn()
             .map(|_| ())
             .map_err(|e| format!("start the database relay ({}): {e}", self.exe.display()))
+    }
+
+    /// Push `policy` to the relay at `socket`, handing it the listening sockets the node holds
+    /// first if it has not had them (a relay started since), and holding the sockets of its new
+    /// listeners from its answer. Sockets of listeners the policy no longer has are let go.
+    async fn push_to(&self, socket: &Path, policy: &Policy) -> std::io::Result<Response> {
+        // A dropped relay creates each project's socket in that project's directory: give it
+        // the directories first (the root stays the node's).
+        let ids = self.dropped_ids().map_err(std::io::Error::other)?;
+        if let (Some(ids), Some(root)) = (ids, &self.socket_root) {
+            for dir in &policy.sockets {
+                if dir.dir.parent() == Some(root.as_path())
+                    && let Some(name) = dir.dir.file_name().and_then(|n| n.to_str())
+                    && let Err(e) = privdrop::own_socket_dir(root, name, ids)
+                {
+                    tracing::warn!(%e, project = %dir.project, "db relay: socket directory not given");
+                }
+            }
+        }
+        let mut held = self.held.lock().await;
+        let wanted = policy.listen_keys();
+        held.fds.retain(|k, _| wanted.contains(k));
+        let pid = control::request(socket, &Request::Status).await?.pid;
+        let target = Some((socket.to_path_buf(), pid));
+        if held.given_to != target && !held.fds.is_empty() {
+            let mut keys = Vec::new();
+            let mut fds = Vec::new();
+            for (key, fd) in &held.fds {
+                if let Ok(copy) = fd.try_clone() {
+                    keys.push(key.clone());
+                    fds.push(copy);
+                }
+            }
+            for (keys, fds) in chunks(keys, fds) {
+                let answer = control::exchange(socket, &Request::Give { keys }, fds).await?;
+                if let Some(e) = answer.0.error {
+                    tracing::warn!(%e, "db relay: the relay refused the held sockets");
+                }
+            }
+        }
+        held.given_to = target;
+        let (answer, fds) = control::exchange(
+            socket,
+            &Request::Push {
+                policy: Box::new(policy.clone()),
+                held: held.fds.keys().cloned().collect(),
+            },
+            Vec::new(),
+        )
+        .await?;
+        for (key, fd) in answer.fds.iter().cloned().zip(fds) {
+            if wanted.contains(&key) {
+                held.fds.insert(key, fd);
+            }
+        }
+        Ok(answer)
     }
 
     /// Push `policy` (starting or adopting the relay as needed); the relay's answer.
@@ -736,6 +890,7 @@ impl RelaySupervisor {
                     &path,
                     &Request::Push {
                         policy: Box::new(policy.clone()),
+                        held: Vec::new(),
                     },
                 )
                 .await
@@ -746,14 +901,7 @@ impl RelaySupervisor {
             }
             *draining = alive;
         }
-        match control::request(
-            &socket,
-            &Request::Push {
-                policy: Box::new(policy.clone()),
-            },
-        )
-        .await
-        {
+        match self.push_to(&socket, policy).await {
             Ok(answer) => Ok(answer),
             Err(e) => {
                 // Gone: start (or adopt) one again next time.

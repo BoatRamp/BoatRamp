@@ -129,7 +129,34 @@ pub struct Identity {
     pub replica: u32,
 }
 
+/// The name of a listener (an interface, an address, a port) as the node and the relay exchange
+/// it with its socket: `<device>|<addr>|<port>` (device empty when unbound).
+#[must_use]
+pub fn listen_key(device: Option<&str>, addr: IpAddr, port: u16) -> String {
+    format!("{}|{addr}|{port}", device.unwrap_or_default())
+}
+
 impl Policy {
+    /// Every listener this policy asks for (each listener address with every server port and
+    /// every reserved port), as [`listen_key`]s.
+    #[must_use]
+    pub fn listen_keys(&self) -> BTreeSet<String> {
+        let ports: BTreeSet<u16> = self
+            .servers
+            .keys()
+            .copied()
+            .chain(self.reserve_ports.iter().copied())
+            .collect();
+        self.listeners
+            .iter()
+            .flat_map(|l| {
+                ports
+                    .iter()
+                    .map(move |p| listen_key(l.device.as_deref(), l.addr, *p))
+            })
+            .collect()
+    }
+
     /// The guest behind `ip` arriving on `device` (a device-bound guest matches only its device).
     pub fn identify(&self, device: Option<&str>, ip: IpAddr) -> Option<Identity> {
         let ip = canonical(ip);
