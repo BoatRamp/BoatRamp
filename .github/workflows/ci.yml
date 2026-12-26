@@ -335,6 +335,22 @@ jobs:
           scripts/sdk-package-check.sh 2>&1 | tee sdk-package.log
           grep -qF 'SDK PACKAGE CHECK OK' sdk-package.log \
             || { echo "::error::sdk-package-check never reached its marker" >&2; exit 1; }
+      # The npm publish SPEC, on every push (release.yml's `npm-pack` dry run runs only on a `v*` tag):
+      # pack the real tarball, then dry-run `npm publish` with the exact spec form the release's
+      # publish uses — `./npm-dist/<tarball>`, relative to the working directory. A spec npm cannot
+      # resolve as a local tarball (v0.79.0's bare `npm-dist/<file>.tgz` was read as a GitHub
+      # `owner/repo` shorthand) fails HERE. No credential is held or needed (`--dry-run`; an
+      # already-published version only warns), and `--ignore-scripts` as at the real publish.
+      - name: npm publish spec dry run (release.yml's exact form)
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          mkdir -p "$work/npm-dist"
+          tarball="$(cd packages/sdk && npm pack --pack-destination "$work/npm-dist" --json \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)[0].filename))')"
+          test -f "$work/npm-dist/$tarball"
+          cd "$work"
+          npm publish "./npm-dist/$tarball" --dry-run --access public --ignore-scripts
 
   # TIER 1 compile guarantee. Clippy the SHIPPED config — `--all-features --all-targets`
   # on the musl target the release binary + OCI images ship — via the crane-cached nix

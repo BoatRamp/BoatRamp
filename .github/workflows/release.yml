@@ -892,8 +892,8 @@ jobs:
       # working directory) with a dry run, so a spec npm cannot resolve as a local tarball fails
       # HERE, before the credentialed publish job runs. This job runs only on a `v*` tag push (a
       # `workflow_dispatch` dry run never reaches it: `container` runs on a dispatch only with
-      # `multiarch_test`, which `registry-preflight` skips, and the version check reads the tag),
-      # so this catches a bad spec on the release run itself, one job ahead of the publish.
+      # `multiarch_test`, which `registry-preflight` skips, and the version check reads the tag);
+      # the same dry run runs on EVERY push in ci.yml's `sdk` job, so a bad spec fails there first.
       - name: Dry-run the publish spec
         env:
           TARBALL: ${{ steps.pack.outputs.tarball }}
