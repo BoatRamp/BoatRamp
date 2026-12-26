@@ -48,8 +48,9 @@ versions.
   secret, a moved database, or a DSN that now goes through the database relay reaches running
   replicas without a manual restart: the change must be seen on two consecutive reconcile passes,
   the new render must be complete and keep every variable the replica was launched with, and one
-  replica of a workload rolls at a time, only once the others are ready. Only a digest and the
-  variable names of the launch render are stored. A replica started before this release adopts
+  replica of a workload rolls at a time, only once the others are ready. Only a digest (keyed by
+  a cluster secret, sealed with the `[secrets]` envelope when one is configured, and never touched
+  by a storage migration) and the variable names of the launch render are stored. A replica started before this release adopts
   its current render; managed database servers are never relaunched this way. The reconcile
   report lists the relaunched replicas (`env_rotated`).
 

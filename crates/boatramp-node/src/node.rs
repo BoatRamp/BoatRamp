@@ -235,6 +235,10 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // and the admin secrets API (threaded into `ServerOptions` unconditionally, so it
     // works on a lean node too). `None` when no envelope is configured — the admin
     // endpoints then fail closed with a clear 501, never a panic.
+    // The compute env-digest key (the env-change relaunch's records) is sealed with it too.
+    if let Some(envelope) = secrets_envelope.clone() {
+        boatramp_core::compute::set_env_digest_envelope(envelope);
+    }
     let secret_store = secrets_envelope.clone().map(|envelope| {
         Arc::new(boatramp_core::secret_store::SecretStore::new(
             secrets_kv.clone(),

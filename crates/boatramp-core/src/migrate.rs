@@ -225,6 +225,9 @@ pub const GLOBAL_FAMILIES: &[&str] = &[
     "project-history/",
     "owner/",
     "schema/",
+    // Secrets keyed per cluster / per node (the env-digest key, the shims' token keys).
+    "cluster-secrets/",
+    "node-secrets/",
 ];
 
 // ---- the marker ------------------------------------------------------------------
@@ -2263,6 +2266,52 @@ mod tests {
             last, CURRENT_VERSION,
             "CURRENT_VERSION == the top migration"
         );
+    }
+
+    /// The secrets families are global: a fresh store holding only them needs no migration, and
+    /// a migration of a legacy store leaves them where they are. No secret key may sit in a family
+    /// a migration moves.
+    #[tokio::test]
+    async fn secrets_families_are_never_migrated() {
+        let keys = [
+            crate::compute::ENV_DIGEST_KEY.to_string(),
+            "node-secrets/1/shim-token-key".to_string(),
+        ];
+        for k in &keys {
+            assert!(
+                !MUTABLE_FAMILIES
+                    .iter()
+                    .chain(DOMAIN_FAMILIES)
+                    .chain(DEFAULT_SCOPE_FAMILIES)
+                    .chain(DEFAULT_SCOPE_BLOB_FAMILIES)
+                    .any(|f| k.starts_with(f)),
+                "{k} is in a migrated family"
+            );
+            assert!(
+                GLOBAL_FAMILIES.iter().any(|f| k.starts_with(f)),
+                "{k} not global"
+            );
+        }
+        let fresh = MemoryKv::new();
+        for k in &keys {
+            fresh.put(k, vec![7; 32]).await.unwrap();
+        }
+        assert_eq!(status(&fresh).await.unwrap(), Status::Ready);
+        let legacy = MemoryKv::new();
+        seed_legacy(&legacy).await;
+        for k in &keys {
+            legacy.put(k, vec![7; 32]).await.unwrap();
+        }
+        migrate(&legacy, MigrateOptions::one_shot(), None)
+            .await
+            .unwrap();
+        for k in &keys {
+            assert_eq!(
+                legacy.get(k).await.unwrap(),
+                Some(vec![7; 32]),
+                "{k} untouched"
+            );
+        }
     }
 
     #[tokio::test]

@@ -3433,9 +3433,9 @@ impl EnvRecord {
     }
 }
 
-/// The KV key holding the cluster's env-digest key (32 random bytes, created once). Not under a
-/// project prefix, so no project export ever carries it.
-pub const ENV_DIGEST_KEY: &str = "compute/env-digest-key";
+/// The KV key holding the cluster's env-digest key (32 random bytes, created once). In the
+/// `cluster-secrets/` family, which no project export carries and no store migration touches.
+pub const ENV_DIGEST_KEY: &str = "cluster-secrets/env-digest-key";
 
 /// HMAC-SHA256 (RFC 2104) for a key of at most one block (64 bytes).
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -3458,26 +3458,77 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
         .into()
 }
 
+/// The `[secrets]` envelope the env-digest key is sealed with (set once by the node at start
+/// when one is configured; see [`set_env_digest_envelope`]).
+static ENV_DIGEST_ENVELOPE: std::sync::OnceLock<std::sync::Arc<dyn crate::envelope::KeyEnvelope>> =
+    std::sync::OnceLock::new();
+
+/// Seal the env-digest key with `envelope` (the node's `[secrets]` envelope). Call before the
+/// reconcile starts; later calls are ignored.
+pub fn set_env_digest_envelope(envelope: std::sync::Arc<dyn crate::envelope::KeyEnvelope>) {
+    let _ = ENV_DIGEST_ENVELOPE.set(envelope);
+}
+
+/// The tag of a sealed env-digest key value (followed by the envelope's wrapped bytes).
+const SEALED_TAG: &[u8] = b"sealed1:";
+
 /// The cluster's env-digest key: read, or created (create-if-absent compare-and-swap, so two
-/// nodes racing agree on one key).
+/// nodes racing agree on one key). Stored sealed with the `[secrets]` envelope when one is set
+/// (an unsealed key from before is re-stored sealed); a sealed key that does not unseal yields
+/// `None` (no env records, no env rotation) rather than a guess.
 pub async fn env_digest_key(kv: &dyn crate::kv::KvStore) -> Option<[u8; 32]> {
-    let parse = |v: &[u8]| -> Option<[u8; 32]> { v.try_into().ok() };
-    if let Ok(Some(v)) = kv.get(ENV_DIGEST_KEY).await {
-        return parse(&v);
+    env_digest_key_with(kv, ENV_DIGEST_ENVELOPE.get().map(AsRef::as_ref)).await
+}
+
+/// [`env_digest_key`] with an explicit envelope.
+pub async fn env_digest_key_with(
+    kv: &dyn crate::kv::KvStore,
+    envelope: Option<&dyn crate::envelope::KeyEnvelope>,
+) -> Option<[u8; 32]> {
+    async fn decode(
+        envelope: Option<&dyn crate::envelope::KeyEnvelope>,
+        v: &[u8],
+    ) -> Option<[u8; 32]> {
+        match v.strip_prefix(SEALED_TAG) {
+            Some(wrapped) => {
+                let plain = envelope?.unwrap(wrapped).await.ok()?;
+                <[u8; 32]>::try_from(plain.as_slice()).ok()
+            }
+            None => <[u8; 32]>::try_from(v).ok(),
+        }
+    }
+    async fn encode(
+        envelope: Option<&dyn crate::envelope::KeyEnvelope>,
+        key: [u8; 32],
+    ) -> Option<Vec<u8>> {
+        match envelope {
+            Some(env) => {
+                let mut v = SEALED_TAG.to_vec();
+                v.extend_from_slice(&env.wrap(&key).await.ok()?);
+                Some(v)
+            }
+            None => Some(key.to_vec()),
+        }
+    }
+    if let Ok(Some(stored)) = kv.get(ENV_DIGEST_KEY).await {
+        let key = decode(envelope, &stored).await?;
+        if !stored.starts_with(SEALED_TAG)
+            && envelope.is_some()
+            && let Some(v) = encode(envelope, key).await
+        {
+            let _ = kv.compare_and_swap(ENV_DIGEST_KEY, Some(&stored), v).await;
+        }
+        return Some(key);
     }
     let mut fresh = [0u8; 32];
     getrandom::getrandom(&mut fresh).ok()?;
-    match kv
-        .compare_and_swap(ENV_DIGEST_KEY, None, fresh.to_vec())
-        .await
-    {
+    let value = encode(envelope, fresh).await?;
+    match kv.compare_and_swap(ENV_DIGEST_KEY, None, value).await {
         Ok(true) => Some(fresh),
-        _ => kv
-            .get(ENV_DIGEST_KEY)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| parse(&v)),
+        _ => match kv.get(ENV_DIGEST_KEY).await {
+            Ok(Some(v)) => decode(envelope, &v).await,
+            _ => None,
+        },
     }
 }
 
@@ -8777,12 +8828,49 @@ mod tests {
     #[tokio::test]
     async fn the_env_digest_key_is_created_once() {
         let kv = crate::kv::MemoryKv::new();
-        let a = env_digest_key(&kv).await.expect("created");
-        assert_eq!(env_digest_key(&kv).await, Some(a));
+        let a = env_digest_key_with(&kv, None).await.expect("created");
+        assert_eq!(env_digest_key_with(&kv, None).await, Some(a));
         assert!(
             !ENV_DIGEST_KEY.starts_with("project/"),
             "never exported with a project"
         );
+        assert!(
+            crate::migrate::GLOBAL_FAMILIES
+                .iter()
+                .any(|f| ENV_DIGEST_KEY.starts_with(f)),
+            "in a family no migration touches"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_env_digest_key_is_sealed_when_an_envelope_is_set() {
+        struct Xor;
+        #[async_trait]
+        impl crate::envelope::KeyEnvelope for Xor {
+            async fn wrap(&self, p: &[u8]) -> Result<Vec<u8>, crate::envelope::EnvelopeError> {
+                Ok(p.iter().map(|b| b ^ 0x5a).collect())
+            }
+            async fn unwrap(&self, w: &[u8]) -> Result<Vec<u8>, crate::envelope::EnvelopeError> {
+                Ok(w.iter().map(|b| b ^ 0x5a).collect())
+            }
+        }
+        use crate::kv::KvStore as _;
+        let kv = crate::kv::MemoryKv::new();
+        // A key stored unsealed (before an envelope was configured) is kept, and re-stored sealed.
+        let plain = env_digest_key_with(&kv, None).await.unwrap();
+        let k = env_digest_key_with(&kv, Some(&Xor)).await.unwrap();
+        assert_eq!(k, plain);
+        let stored = kv.get(ENV_DIGEST_KEY).await.unwrap().unwrap();
+        assert!(stored.starts_with(SEALED_TAG), "stored sealed");
+        assert!(!stored.windows(32).any(|w| w == k), "never in the clear");
+        assert_eq!(env_digest_key_with(&kv, Some(&Xor)).await, Some(k));
+        // A sealed key without the envelope: none, never a guess.
+        assert_eq!(env_digest_key_with(&kv, None).await, None);
+        // Fresh with an envelope: born sealed.
+        let kv2 = crate::kv::MemoryKv::new();
+        let k2 = env_digest_key_with(&kv2, Some(&Xor)).await.unwrap();
+        let stored2 = kv2.get(ENV_DIGEST_KEY).await.unwrap().unwrap();
+        assert!(stored2.starts_with(SEALED_TAG) && !stored2.windows(32).any(|w| w == k2));
     }
 
     #[test]
