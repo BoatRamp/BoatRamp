@@ -748,44 +748,45 @@ async fn in_force(nft: &str, script: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Whether every one of `ports` that exists on the host has its per-port anti-spoof table.
+/// Whether every one of `ports` that exists on the host has its per-port anti-spoof table with
+/// all of its rules (a table emptied by `nft flush table` counts as missing).
 #[cfg(any(feature = "build", feature = "backend"))]
 async fn anti_spoof_in_force(nft: &str, ports: Vec<String>) -> bool {
     let nft = nft.to_string();
     tokio::task::spawn_blocking(move || {
-        let present: Vec<&String> = ports
+        ports
             .iter()
             .filter(|p| std::path::Path::new("/sys/class/net").join(p).exists())
-            .collect();
-        if present.is_empty() {
-            return true;
-        }
-        let Some(tables) = std::process::Command::new(&nft)
-            .args(["list", "tables", "bridge"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        else {
-            return false;
-        };
-        anti_spoof_tables_cover(&tables, &present)
+            .all(|p| {
+                std::process::Command::new(&nft)
+                    .args(["list", "table", "bridge", &format!("brl2-{p}")])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .is_some_and(|o| antispoof_rules_complete(&String::from_utf8_lossy(&o.stdout)))
+            })
     })
     .await
     .unwrap_or(false)
 }
 
-/// Whether the `nft list tables bridge` output names `brl2-<port>` for every one of `ports`.
+/// The drop rules a port's anti-spoof table carries (see `net::antispoof_install_commands`).
 #[cfg(any(feature = "build", feature = "backend", test))]
-fn anti_spoof_tables_cover(tables: &str, ports: &[&String]) -> bool {
-    let names: std::collections::BTreeSet<&str> = tables
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("table bridge "))
-        .map(str::trim)
-        .collect();
-    ports
+fn antispoof_drop_rules() -> usize {
+    crate::net::antispoof_install_commands("tap-x", "brl2-tap-x", "10.0.0.2", "02:00:00:00:00:02")
         .iter()
-        .all(|p| names.contains(format!("brl2-{p}").as_str()))
+        .filter(|c| c.to_string().trim_end().ends_with(" drop"))
+        .count()
+}
+
+/// Whether an `nft list table bridge brl2-<port>` listing has every anti-spoof drop rule.
+#[cfg(any(feature = "build", feature = "backend", test))]
+fn antispoof_rules_complete(listing: &str) -> bool {
+    let drops = listing
+        .lines()
+        .filter(|l| l.trim_end().ends_with(" drop") || l.trim() == "drop")
+        .count();
+    drops >= antispoof_drop_rules()
 }
 
 /// Whether bridge-family connection tracking works here (the reply rules need it — the
@@ -879,15 +880,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_anti_spoof_table_is_seen() {
-        let tables =
-            "table bridge boatramp_iso\ntable bridge brl2-vth-a-web-0\ntable bridge brl2-tap-b1\n";
-        let a = "vth-a-web-0".to_string();
-        let b = "tap-b1".to_string();
-        let c = "vth-c-web-0".to_string();
-        assert!(anti_spoof_tables_cover(tables, &[&a, &b]));
-        assert!(!anti_spoof_tables_cover(tables, &[&a, &c]));
-        assert!(anti_spoof_tables_cover(tables, &[]));
+    fn an_emptied_anti_spoof_table_counts_as_missing() {
+        assert_eq!(
+            antispoof_drop_rules(),
+            5,
+            "the production ruleset's drop rules"
+        );
+        let full = "table bridge brl2-vth-a {\n\tchain antispoof {\n\t\ttype filter hook prerouting priority -300; policy accept;\n\t\tiifname \"vth-a\" ether saddr != 02:00:00:00:00:02 drop\n\t\tiifname \"vth-a\" arp saddr ip != 10.0.0.2 drop\n\t\tiifname \"vth-a\" arp saddr ether != 02:00:00:00:00:02 drop\n\t\tiifname \"vth-a\" ip saddr != 10.0.0.2 drop\n\t\tiifname \"vth-a\" ether type != { arp, ip } drop\n\t}\n}\n";
+        assert!(antispoof_rules_complete(full));
+        let flushed = "table bridge brl2-vth-a {\n\tchain antispoof {\n\t\ttype filter hook prerouting priority -300; policy accept;\n\t}\n}\n";
+        assert!(
+            !antispoof_rules_complete(flushed),
+            "a flushed table is not in force"
+        );
+        let partial: String = full
+            .lines()
+            .filter(|l| !l.contains("ip saddr"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !antispoof_rules_complete(&partial),
+            "a missing rule is not in force"
+        );
     }
 
     fn model() -> IsolationModel {
