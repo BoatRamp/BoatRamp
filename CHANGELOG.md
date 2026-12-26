@@ -7,6 +7,8 @@ versions.
 
 ## [Unreleased]
 
+## [0.80.0] — 2026-12-26
+
 The next minor release, 0.80.0. It brings the **database relay**: compute containers in every
 project now reach a `tenant: shared` managed database, through a host-side relay that checks each
 connection's container identity, project tenancy and login, so the shared server never joins a
