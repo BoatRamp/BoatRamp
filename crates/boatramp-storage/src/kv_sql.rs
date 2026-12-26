@@ -1499,7 +1499,6 @@ async fn sqlite_list_from(
     collect_keys(&conn, sql, params).await
 }
 
-#[cfg(feature = "sql")]
 /// One guard of a conditional batch, as a CAS step: `key` must hold `expected`, and becomes `value`
 /// — the value the batch writes to it (its last `Put` of it, removed from the rest), else its own
 /// expected value (a no-op swap that still decides — and, on the server, locks — the guard). An
@@ -1507,12 +1506,14 @@ async fn sqlite_list_from(
 /// holds the key's lock to commit) and deleted again in the same transaction, unless the batch
 /// deletes it itself.
 #[derive(Clone)]
+#[cfg(any(feature = "sql", feature = "sql-postgres", feature = "sql-mysql"))]
 struct GuardStep {
     key: String,
     expected: Option<Vec<u8>>,
     value: Vec<u8>,
 }
 
+#[cfg(any(feature = "sql", feature = "sql-postgres", feature = "sql-mysql"))]
 fn split_guards(
     guards: &[boatramp_core::kv::Guard],
     ops: Vec<WriteOp>,
@@ -1550,6 +1551,7 @@ fn split_guards(
     (steps, rest)
 }
 
+#[cfg(feature = "sql")]
 async fn sqlite_write_batch_if(
     conn: &AsyncMutex<Connection>,
     stmts: &KvStatements,
@@ -1644,6 +1646,7 @@ async fn sqlite_write_batch_if(
     }
 }
 
+#[cfg(feature = "sql")]
 async fn sqlite_write_batch(
     conn: &AsyncMutex<Connection>,
     stmts: &KvStatements,
