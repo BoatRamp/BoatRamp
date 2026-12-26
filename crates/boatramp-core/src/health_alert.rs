@@ -387,7 +387,16 @@ pub mod signal {
     /// [`PORT_UNAVAILABLE_SOURCE`](super::PORT_UNAVAILABLE_SOURCE)`<owner>` (see
     /// `compute::port_claims`).
     pub const PORT_UNAVAILABLE: &str = "port_unavailable";
+    /// The database relay cannot be started unprivileged: its dedicated uid is unavailable (the
+    /// uid recorded for it now belongs to an account or group, or none could be allocated). The
+    /// relay is not started, so no shared database is reachable through it. Reported through
+    /// [`held_records`](super::held_records) under
+    /// [`DB_RELAY_UID_SOURCE`](super::DB_RELAY_UID_SOURCE).
+    pub const DB_RELAY_UID: &str = "db_relay_uid";
 }
+
+/// The [`held_records`] source of a [`signal::DB_RELAY_UID`] report (its one key: why).
+pub const DB_RELAY_UID_SOURCE: &str = "db-relay-uid";
 
 /// The [`held_records`] source prefix of a [`signal::PORT_UNAVAILABLE`] report (`<prefix><owner>`,
 /// its keys: the unheld ports).

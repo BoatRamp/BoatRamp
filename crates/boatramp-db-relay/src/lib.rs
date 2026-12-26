@@ -38,12 +38,53 @@ pub async fn run(
     version: &str,
     socket_root: Option<&std::path::Path>,
 ) -> std::io::Result<()> {
-    let relay = match socket_root {
+    let mut options = RunOptions::default();
+    if let Some(root) = socket_root {
+        options = options.socket_root(root.to_path_buf());
+    }
+    run_with(control, version, &options).await
+}
+
+/// How the relay process runs (see [`run_with`]).
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct RunOptions {
+    /// A privilege-dropped relay's projects' socket root (see [`run`]).
+    pub socket_root: Option<std::path::PathBuf>,
+    /// The control socket is group-accessible (0660): a node in the relay's group may push to
+    /// it — the relay running as its own user under an init system (the NixOS unit).
+    pub group_access: bool,
+}
+
+impl RunOptions {
+    /// Set [`socket_root`](Self::socket_root).
+    #[must_use]
+    pub fn socket_root(mut self, root: std::path::PathBuf) -> Self {
+        self.socket_root = Some(root);
+        self
+    }
+
+    /// Set [`group_access`](Self::group_access).
+    #[must_use]
+    pub fn group_access(mut self, on: bool) -> Self {
+        self.group_access = on;
+        self
+    }
+}
+
+/// [`run`] with [`RunOptions`].
+pub async fn run_with(
+    control: &std::path::Path,
+    version: &str,
+    options: &RunOptions,
+) -> std::io::Result<()> {
+    let relay = match &options.socket_root {
         Some(root) => Relay::new().with_socket_root_via(
-            root.to_path_buf(),
+            root.clone(),
             privdrop::via_fd(privdrop::SOCKET_ROOT_FD, std::path::Path::new("")),
         ),
         None => Relay::new(),
     };
-    control::serve(relay, control, version).await
+    let mode = if options.group_access { 0o660 } else { 0o600 };
+    control::serve_with_mode(relay, control, version, mode).await
 }

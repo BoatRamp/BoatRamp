@@ -3324,18 +3324,37 @@ pub fn wants_db_sockets(spec: &ComputeSpec) -> bool {
 /// which sees it at [`DB_SOCKET_DIR`]). The root holding the projects' directories is `0711`: it
 /// cannot be listed, and the native backend's user-namespaced worker can still pass through it to
 /// bind its project's directory.
+///
+/// A root with the setgid bit (`2711`, group: the relay's — the NixOS module's layout, where the
+/// relay runs as its own user and the node is not root) is **shared with that group**: the bit is
+/// kept, a new project directory inherits the group, and it is `0775` so the relay can create its
+/// sockets in it. The root itself is never group-writable, so the relay cannot replace a project
+/// directory (a container's mount source) with anything else.
 pub fn ensure_db_socket_dir(
     data_dir: &std::path::Path,
     project: &str,
 ) -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = db_socket_root(data_dir).join(project);
+    let root = db_socket_root(data_dir);
+    let dir = root.join(project);
     std::fs::create_dir_all(&dir)?;
+    let root_meta = std::fs::metadata(&root)?;
+    let shared = root_meta.permissions().mode() & 0o2000 != 0;
+    if shared {
+        // In the root's (the relay's) group — a directory made before the root was shared, too.
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(&dir)?.gid() != root_meta.gid() {
+            std::os::unix::fs::chown(&dir, None, Some(root_meta.gid()))?;
+        }
+    }
     std::fs::set_permissions(
-        db_socket_root(data_dir),
-        std::fs::Permissions::from_mode(0o711),
+        &root,
+        std::fs::Permissions::from_mode(if shared { 0o2711 } else { 0o711 }),
     )?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(
+        &dir,
+        std::fs::Permissions::from_mode(if shared { 0o775 } else { 0o755 }),
+    )?;
     // Its owner is left alone: a privilege-dropped relay is given the directory by the node's
     // relay supervisor (the root stays the node's).
     Ok(dir)
@@ -3461,6 +3480,20 @@ pub fn set_env_digest_envelope(envelope: std::sync::Arc<dyn crate::envelope::Key
     let _ = ENV_DIGEST_ENVELOPE.set(envelope);
 }
 
+/// Where pre-release builds of the env-change relaunch kept the env-digest key (inside the legacy
+/// MUTABLE `compute/` migration family): never read; deleted at node start.
+pub const PRERELEASE_ENV_DIGEST_KEY: &str = "compute/env-digest-key";
+
+/// Delete a key a pre-release build left at [`PRERELEASE_ENV_DIGEST_KEY`] (best-effort; a no-op
+/// when absent).
+pub async fn remove_prerelease_env_digest_key(kv: &dyn crate::kv::KvStore) {
+    if let Ok(Some(_)) = kv.get(PRERELEASE_ENV_DIGEST_KEY).await
+        && let Err(e) = kv.delete(PRERELEASE_ENV_DIGEST_KEY).await
+    {
+        tracing::warn!(error = %e, "compute: cannot remove the pre-release env-digest key");
+    }
+}
+
 /// The tag of a sealed env-digest key value (followed by the envelope's wrapped bytes).
 const SEALED_TAG: &[u8] = b"sealed1:";
 
@@ -3484,7 +3517,10 @@ pub async fn env_digest_key_with(
         match v.strip_prefix(SEALED_TAG) {
             Some(wrapped) => {
                 let plain = envelope?.unwrap(wrapped).await.ok()?;
-                <[u8; 32]>::try_from(plain.as_slice()).ok()
+                let key = plain
+                    .strip_prefix(ENV_DIGEST_KEY.as_bytes())?
+                    .strip_prefix(&[0])?;
+                <[u8; 32]>::try_from(key).ok()
             }
             None => <[u8; 32]>::try_from(v).ok(),
         }
@@ -3495,8 +3531,14 @@ pub async fn env_digest_key_with(
     ) -> Option<Vec<u8>> {
         match envelope {
             Some(env) => {
+                // Path-bound (as the shim key's seal): the sealed plaintext is
+                // `<key path> NUL <key>`, checked on unseal, so another sealed record copied here
+                // (the envelope has no associated data) never unseals as this key.
+                let mut plain = ENV_DIGEST_KEY.as_bytes().to_vec();
+                plain.push(0);
+                plain.extend_from_slice(&key);
                 let mut v = SEALED_TAG.to_vec();
-                v.extend_from_slice(&env.wrap(&key).await.ok()?);
+                v.extend_from_slice(&env.wrap(&plain).await.ok()?);
                 Some(v)
             }
             None => Some(key.to_vec()),
@@ -8846,6 +8888,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_prerelease_env_digest_key_is_removed() {
+        use crate::kv::KvStore as _;
+        let kv = crate::kv::MemoryKv::new();
+        kv.put(PRERELEASE_ENV_DIGEST_KEY, vec![1; 32])
+            .await
+            .unwrap();
+        remove_prerelease_env_digest_key(&kv).await;
+        assert!(kv.get(PRERELEASE_ENV_DIGEST_KEY).await.unwrap().is_none());
+        remove_prerelease_env_digest_key(&kv).await;
+    }
+
+    #[tokio::test]
     async fn the_env_digest_key_is_sealed_when_an_envelope_is_set() {
         struct Xor;
         #[async_trait]
@@ -8874,6 +8928,42 @@ mod tests {
         let k2 = env_digest_key_with(&kv2, Some(&Xor)).await.unwrap();
         let stored2 = kv2.get(ENV_DIGEST_KEY).await.unwrap().unwrap();
         assert!(stored2.starts_with(SEALED_TAG) && !stored2.windows(32).any(|w| w == k2));
+        // Path-bound: another record sealed under the same envelope (here, a node's shim key)
+        // copied to this path does not unseal as the env-digest key.
+        let kv3 = crate::kv::MemoryKv::new();
+        let mut foreign = b"node-secrets/1/shim-token-key".to_vec();
+        foreign.push(0);
+        foreign.extend_from_slice(&[7u8; 32]);
+        let mut planted = SEALED_TAG.to_vec();
+        planted.extend_from_slice(
+            &crate::envelope::KeyEnvelope::wrap(&Xor, &foreign)
+                .await
+                .unwrap(),
+        );
+        kv3.put(ENV_DIGEST_KEY, planted).await.unwrap();
+        assert_eq!(env_digest_key_with(&kv3, Some(&Xor)).await, None);
+    }
+
+    // Linux semantics (a setgid directory's group and bit are inherited; macOS ignores the bit).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_setgid_socket_root_is_shared_with_its_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = db_socket_root(tmp.path());
+        std::fs::create_dir_all(&root).unwrap();
+        // Unshared: the node's alone.
+        let a = ensure_db_socket_dir(tmp.path(), "a").unwrap();
+        let mode =
+            |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!((mode(&root), mode(&a)), (0o711, 0o755));
+        // Shared (setgid root): the bit is kept, project directories are group-writable, the root
+        // is not.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o2711)).unwrap();
+        let b = ensure_db_socket_dir(tmp.path(), "b").unwrap();
+        assert_eq!(mode(&root), 0o2711, "the setgid bit is kept");
+        assert_eq!(mode(&b) & 0o777, 0o775);
+        assert_eq!(mode(&root) & 0o020, 0, "the root is never group-writable");
     }
 
     #[test]

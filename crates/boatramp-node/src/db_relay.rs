@@ -505,7 +505,14 @@ pub struct RelaySupervisor {
     /// project's socket directory is given to it before a policy naming it is pushed.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     relay_ids: std::sync::Mutex<Option<(u32, u32)>>,
+    /// How long a handed-over relay may drain before it is ended (its remaining sessions with it).
+    drain_deadline: Duration,
 }
+
+/// How long a relay handed over from (an older version) keeps carrying its open sessions before
+/// the node ends it: long-lived pooled connections would otherwise keep an old relay — and its
+/// code — running indefinitely. Clients reconnect through the new relay.
+pub const DRAIN_DEADLINE: Duration = Duration::from_secs(3600);
 
 /// The listening sockets the node holds for the relay (see [`RelaySupervisor`]).
 #[derive(Default)]
@@ -551,7 +558,15 @@ impl RelaySupervisor {
             socket_root: None,
             held: tokio::sync::Mutex::new(Held::default()),
             relay_ids: std::sync::Mutex::new(None),
+            drain_deadline: DRAIN_DEADLINE,
         }
+    }
+
+    /// End handed-over relays after `deadline` of draining instead of [`DRAIN_DEADLINE`].
+    #[must_use]
+    pub fn with_drain_deadline(mut self, deadline: Duration) -> Self {
+        self.drain_deadline = deadline;
+        self
     }
 
     /// The projects' socket root the relay serves `transport: unix` sockets under.
@@ -594,17 +609,42 @@ impl RelaySupervisor {
         }
         #[cfg(target_os = "linux")]
         {
-            let mut ids = self
+            let cached = *self
                 .relay_ids
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if ids.is_none() {
-                *ids = Some(
-                    privdrop::relay_ids(&self.dir.join("relay-ids"))
-                        .map_err(|e| format!("the database relay's uid: {e}"))?,
-                );
+            match cached {
+                Some(ids) => Ok(Some(ids)),
+                None => self.check_relay_ids().map(Some),
             }
-            Ok(*ids)
+        }
+    }
+
+    /// The relay's dedicated uid/gid, looked up (and re-checked against the accounts) now: at
+    /// every relay start. One no longer dedicated raises the critical `db_relay_uid` alert and
+    /// the relay is not started.
+    #[cfg(target_os = "linux")]
+    fn check_relay_ids(&self) -> Result<(u32, u32), String> {
+        let source = boatramp_core::health_alert::DB_RELAY_UID_SOURCE;
+        match privdrop::relay_ids(&self.dir.join("relay-ids")) {
+            Ok(ids) => {
+                boatramp_core::health_alert::held_records::report(source, []);
+                *self
+                    .relay_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ids);
+                Ok(ids)
+            }
+            Err(e) => {
+                let why = format!("the database relay's uid: {e}");
+                tracing::error!(%why, "db relay: not started");
+                boatramp_core::health_alert::held_records::report(source, [why.clone()]);
+                *self
+                    .relay_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                Err(why)
+            }
         }
     }
 
@@ -648,8 +688,14 @@ impl RelaySupervisor {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        privdrop::own_dir(&self.dir, privdrop::node_ids(), 0o700)
+        privdrop::reclaim_dir(&self.dir, privdrop::node_ids(), 0o700)
             .map_err(|e| format!("prepare {}: {e}", self.dir.display()))?;
+        // Leftovers an earlier build's relay could plant here (a symlink, a hard link) are
+        // removed, never followed: the node then writes its own files.
+        for name in ["current", "relay.log", "relay-ids"] {
+            privdrop::clear_foreign(&self.dir.join(name))
+                .map_err(|e| format!("clear {name}: {e}"))?;
+        }
         let previous = privdrop::read_nofollow(&self.current_file())
             .ok()
             .map(|p| PathBuf::from(p.trim()));
@@ -765,7 +811,7 @@ impl RelaySupervisor {
         let dropped = match (&self.socket_root, privdrop::is_root()) {
             (Some(root), true) => {
                 use std::os::unix::process::CommandExt;
-                let ids = self.dropped_ids()?.ok_or("the database relay's uid")?;
+                let ids = self.check_relay_ids()?;
                 privdrop::own_dir(&self.control_dir(), ids, 0o700)
                     .map_err(|e| format!("give the relay its control directory: {e}"))?;
                 if let Some(parent) = root.parent() {
@@ -816,9 +862,18 @@ impl RelaySupervisor {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        cmd.spawn()
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("start the database relay ({}): {e}", self.exe.display()))?;
+        // Reaped when it exits (a drained relay, one ended past its drain deadline, a crash), so
+        // no exited relay lingers as a zombie of the node.
+        std::thread::Builder::new()
+            .name("db-relay-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            })
             .map(|_| ())
-            .map_err(|e| format!("start the database relay ({}): {e}", self.exe.display()))
+            .map_err(|e| format!("watch the database relay: {e}"))
     }
 
     /// Push `policy` to the relay at `socket`, handing it the listening sockets the node holds
@@ -847,6 +902,11 @@ impl RelaySupervisor {
             let mut keys = Vec::new();
             let mut fds = Vec::new();
             for (key, fd) in &held.fds {
+                use std::os::fd::AsFd;
+                // Only a listening socket bound as its key says is ever handed on.
+                if !boatramp_db_relay::fdpass::listens_for(fd.as_fd(), key) {
+                    continue;
+                }
                 if let Ok(copy) = fd.try_clone() {
                     keys.push(key.clone());
                     fds.push(copy);
@@ -870,11 +930,41 @@ impl RelaySupervisor {
         )
         .await?;
         for (key, fd) in answer.fds.iter().cloned().zip(fds) {
-            if wanted.contains(&key) {
+            use std::os::fd::AsFd;
+            // Held only if it is the listening socket its key names (a relay is not trusted to
+            // hand the node anything else).
+            if wanted.contains(&key) && boatramp_db_relay::fdpass::listens_for(fd.as_fd(), &key) {
                 held.fds.insert(key, fd);
             }
         }
         Ok(answer)
+    }
+
+    /// End the draining relay at `socket` (pid `pid`) that overran its drain deadline: the process
+    /// is pinned first, then confirmed over its control socket to still be that draining relay,
+    /// then killed — never a process that reused the pid. Whether it was ended.
+    async fn end_drained(socket: &Path, pid: u32) -> bool {
+        let Ok(handle) = privdrop::ProcessHandle::open(pid) else {
+            return false;
+        };
+        match Self::status(socket).await {
+            Some(s) if s.pid == pid && s.draining => match handle.kill() {
+                Ok(()) => {
+                    tracing::warn!(
+                        pid,
+                        sessions = s.sessions,
+                        "db relay: a handed-over relay overran its drain deadline; ended it"
+                    );
+                    let _ = std::fs::remove_file(socket);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(pid, error = %e, "db relay: cannot end a drained relay");
+                    false
+                }
+            },
+            _ => false,
+        }
     }
 
     /// Push `policy` (starting or adopting the relay as needed); the relay's answer.
@@ -886,7 +976,7 @@ impl RelaySupervisor {
             let mut draining = self.draining.lock().await;
             let mut alive = Vec::new();
             for path in draining.drain(..) {
-                if control::request(
+                let Ok(answer) = control::request(
                     &path,
                     &Request::Push {
                         policy: Box::new(policy.clone()),
@@ -894,10 +984,17 @@ impl RelaySupervisor {
                     },
                 )
                 .await
-                .is_ok()
+                else {
+                    continue;
+                };
+                if answer
+                    .draining_secs
+                    .is_some_and(|s| s >= self.drain_deadline.as_secs())
+                    && Self::end_drained(&path, answer.pid).await
                 {
-                    alive.push(path);
+                    continue;
                 }
+                alive.push(path);
             }
             *draining = alive;
         }
@@ -1025,6 +1122,84 @@ pub fn spawn(
 mod tests {
     use super::*;
     use boatramp_core::kv::MemoryKv;
+
+    /// A relay that answers every push with `give` attached (keys and descriptors), as a
+    /// compromised relay could: the node holds only the listening sockets the keys name.
+    fn fake_relay(
+        path: &Path,
+        give: Vec<(String, std::os::fd::OwnedFd)>,
+    ) -> std::thread::JoinHandle<()> {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            use std::os::fd::AsRawFd;
+            for stream in listener.incoming().take(4) {
+                let Ok(stream) = stream else { return };
+                let Ok((line, _)) = boatramp_db_relay::fdpass::recv(&stream) else {
+                    continue;
+                };
+                let push = serde_json::from_slice::<Request>(&line)
+                    .is_ok_and(|r| matches!(r, Request::Push { .. }));
+                let (keys, fds): (Vec<String>, Vec<i32>) = if push {
+                    give.iter().map(|(k, f)| (k.clone(), f.as_raw_fd())).unzip()
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let answer = serde_json::json!({
+                    "protocol": control::PROTOCOL, "version": "fake", "pid": 4242,
+                    "generation": 0, "sessions": 0, "draining": false, "listening": [],
+                    "unbound": [], "stats": [], "audit": [], "audit_dropped": 0,
+                    "error": null, "fds": keys,
+                });
+                let _ = boatramp_db_relay::fdpass::send(
+                    &stream,
+                    &serde_json::to_vec(&answer).unwrap(),
+                    &fds,
+                );
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn the_node_holds_only_listening_sockets_the_relay_names() {
+        use std::os::fd::OwnedFd;
+        let good = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good_port = good.local_addr().unwrap().port();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bait = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(bait.local_addr().unwrap()).unwrap();
+        let stream_port = stream.local_addr().unwrap().port();
+        let key =
+            |p: u16| boatramp_db_relay::policy::listen_key(None, "127.0.0.1".parse().unwrap(), p);
+        let third = 1 + good_port
+            .max(other.local_addr().unwrap().port())
+            .max(stream_port);
+        let give: Vec<(String, OwnedFd)> = vec![
+            (key(good_port), OwnedFd::from(good)),
+            // A listening socket, but on another port than its key says.
+            (key(third), OwnedFd::from(other)),
+            // A connected stream under the key of its own local port.
+            (key(stream_port), OwnedFd::from(stream)),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("relay.sock");
+        let _fake = fake_relay(&sock, give);
+        let supervisor = RelaySupervisor::external(sock);
+        let policy = Policy {
+            listeners: vec![Listener {
+                device: None,
+                addr: "127.0.0.1".parse().unwrap(),
+            }],
+            reserve_ports: vec![good_port, third, stream_port],
+            ..Policy::default()
+        };
+        supervisor.push(&policy).await.expect("push");
+        let held: Vec<String> = supervisor.held.lock().await.fds.keys().cloned().collect();
+        assert_eq!(
+            held,
+            vec![key(good_port)],
+            "only the named listening socket is held"
+        );
+    }
 
     #[test]
     fn a_port_range_is_first_dash_last() {

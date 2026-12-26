@@ -10,13 +10,10 @@
 use std::net::Ipv4Addr;
 
 /// A stable, locally-administered unicast MAC derived from `ip`
-/// (`02:00:<the four IPv4 octets>`). Byte-for-byte the same scheme as
-/// `boatramp_core::ipam::IpPool::mac_for`, so the KVM and macOS backends agree on
-/// a guest's MAC and a restore/reschedule keeps it stable. The `02` prefix sets
-/// the locally-administered bit and clears the multicast bit.
+/// (`02:00:<the four IPv4 octets>`): the one scheme ([`boatramp_types::compute::guest_mac`]),
+/// so the KVM and macOS backends agree on a guest's MAC and a restore/reschedule keeps it stable.
 pub fn mac_for(ip: Ipv4Addr) -> String {
-    let o = ip.octets();
-    format!("02:00:{:02x}:{:02x}:{:02x}:{:02x}", o[0], o[1], o[2], o[3])
+    boatramp_types::compute::guest_mac(ip)
 }
 
 /// Parse an `aa:bb:cc:dd:ee:ff` MAC string into 6 bytes (for `VZMACAddress`).

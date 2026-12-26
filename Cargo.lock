@@ -1832,6 +1832,7 @@ dependencies = [
  "serial_test",
  "sha2 0.10.9",
  "sqlparser",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

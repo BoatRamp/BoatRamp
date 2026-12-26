@@ -363,6 +363,17 @@ pub(crate) fn held_records_firing(
                     ),
                 };
             }
+            // The database relay's dedicated uid is unavailable: the relay is not started.
+            if source == boatramp_core::health_alert::DB_RELAY_UID_SOURCE {
+                return FiringCondition {
+                    signal: signal::DB_RELAY_UID,
+                    subject: "db-relay".to_string(),
+                    severity: AlertSeverity::Critical,
+                    current_value: keys.len() as f64,
+                    threshold: 0.0,
+                    message: format!("the database relay is not started: {}", shown.join("; "),),
+                };
+            }
             // A compute workload whose binding env vars collide rides the same registry.
             if let Some(workload) =
                 source.strip_prefix(boatramp_core::health_alert::COMPUTE_ENV_COLLISION_SOURCE)

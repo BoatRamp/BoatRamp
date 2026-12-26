@@ -720,6 +720,8 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     #[cfg(feature = "handlers")]
     let shim_token_key =
         crate::shim_secret::load_or_create(&kv, secrets_envelope.as_ref(), node_id).await;
+    // The env-digest key's location in pre-release builds (inside a migrated family): removed.
+    boatramp_core::compute::remove_prerelease_env_digest_key(kv.as_ref()).await;
     #[cfg(feature = "handlers")]
     let sql_resolver = {
         let shim = boatramp_server::sql_shim::spawn_sql_shim(

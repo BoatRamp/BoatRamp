@@ -249,6 +249,15 @@ fn with_database(url: &str, db: &str) -> String {
     format!("{head}/{db}{query}")
 }
 
+/// Whether process `pid` is alive (not gone, not a zombie awaiting its parent).
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next())
+            .is_some_and(|state| state != 'Z' && state != 'X')
+    })
+}
+
 fn tcp(from: &str, ip: &str, port: u16) -> bool {
     let Ok(pid) = pid_of(from) else { return false };
     std::process::Command::new("nsenter")
@@ -374,6 +383,14 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         },
     };
     let relay_dir = tempfile::tempdir().expect("relay dir");
+    // Leftovers of an earlier layout (the relay owned this directory then): symlinks where the
+    // node writes its record and log. They are removed, never written through.
+    let bait_file = data_dir.join("bait-not-to-touch");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    std::fs::write(&bait_file, "untouched").expect("bait");
+    for name in ["current", "relay.log"] {
+        std::os::unix::fs::symlink(&bait_file, relay_dir.path().join(name)).expect("plant");
+    }
     // As the node does: the relay starts unprivileged (this gate runs as root).
     let supervisor = RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
         .with_socket_root(boatramp_core::compute::db_socket_root(&data_dir));
@@ -537,6 +554,16 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             &b_mig,
             &format!("INSERT INTO probe VALUES ('{PROJECT_B}')"),
         )?;
+        if std::fs::read_to_string(&bait_file).ok().as_deref() != Some("untouched") {
+            return Err("the node wrote through a leftover symlink".into());
+        }
+        for name in ["current", "relay.log"] {
+            let m = std::fs::symlink_metadata(relay_dir.path().join(name))
+                .map_err(|e| format!("{name}: {e}"))?;
+            if !m.file_type().is_file() {
+                return Err(format!("{name} is not the node's own file"));
+            }
+        }
         eprintln!("== both tenants wrote through the relay ==");
         // 0b. The relay runs as its OWN uid (never root, never the shared `nobody`) with only
         //     CAP_NET_RAW + CAP_NET_BIND_SERVICE, holds no descriptor of the node beyond its two
@@ -646,7 +673,7 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
             return Err("kill the relay".into());
         }
         for _ in 0..50 {
-            if !std::path::Path::new(&format!("/proc/{}", before.pid)).exists() {
+            if !alive(before.pid) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -910,6 +937,61 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
                 "replicas relaunched for a changed env: {rotated:?}"
             ));
         }
+        // 7. A handover (a node requiring a newer relay version) drains the old relay; past its
+        //    drain deadline (zero here) the node ends it, open session and all — pinned by pidfd
+        //    and confirmed over its control socket first. A keeps its reach through the new one.
+        let old = push().await;
+        let a_pid = pid_of(&a)?.to_string();
+        let mut a_long = std::process::Command::new("nsenter")
+            .args([
+                "-t",
+                &a_pid,
+                "-n",
+                "--",
+                "psql",
+                &a_rt,
+                "-qtAc",
+                "SELECT pg_sleep(600)",
+            ])
+            .env("PGHOSTADDR", GATEWAY.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if a_long.try_wait().ok().flatten().is_some() {
+            return Err("A's long session ended on its own".into());
+        }
+        let next = RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())
+            .with_socket_root(boatramp_core::compute::db_socket_root(&data_dir))
+            .with_version("drain-deadline-next")
+            .with_drain_deadline(Duration::ZERO);
+        let mut ended = false;
+        let mut new_pid = None;
+        for _ in 0..20 {
+            let g = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let policy = builder.build(g).await.map_err(|e| e.to_string())?;
+            if let Ok(answer) = next.push(&policy).await {
+                new_pid = Some(answer.pid);
+            }
+            // Gone entirely: ended and reaped by the node (no zombie left behind).
+            if !std::path::Path::new(&format!("/proc/{}", old.pid)).exists()
+                && a_long.try_wait().ok().flatten().is_some()
+            {
+                ended = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !ended || new_pid.is_none_or(|p| p == old.pid) {
+            return Err(format!(
+                "the drained relay {} was not ended past its deadline (new relay {new_pid:?})",
+                old.pid
+            ));
+        }
+        psql_in(&a, &a_rt, "SELECT 1")
+            .map_err(|e| format!("A lost reach after the handover: {e}"))?;
+        eprintln!("== a relay past its drain deadline is ended; the new one serves ==");
         Ok(())
     }
     .await;

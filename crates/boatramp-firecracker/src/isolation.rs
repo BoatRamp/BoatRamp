@@ -521,11 +521,16 @@ impl IsolationFabric {
             None => false,
         };
         if ok {
-            let ports: Vec<String> = {
+            let ports: Vec<(String, Option<Ipv4Addr>)> = {
                 let st = self.lock();
                 st.owners
                     .values()
-                    .flat_map(|o| o.members.members.keys().cloned())
+                    .flat_map(|o| {
+                        o.members
+                            .members
+                            .keys()
+                            .map(|p| (p.clone(), o.members.addresses.get(p).copied()))
+                    })
                     .collect()
             };
             ok = anti_spoof_in_force(&self.nft, ports).await;
@@ -749,44 +754,112 @@ async fn in_force(nft: &str, script: &str) -> bool {
 }
 
 /// Whether every one of `ports` that exists on the host has its per-port anti-spoof table with
-/// all of its rules (a table emptied by `nft flush table` counts as missing).
+/// exactly the production rules: the ones `net::antispoof_install_commands` installs for the port
+/// and its pinned address (the MAC is derived from it), nothing more and nothing less. A flushed,
+/// partial, altered or extended table counts as not in force. A port whose address is not known
+/// here is checked against the rules' shape (every address and MAC field present).
 #[cfg(any(feature = "build", feature = "backend"))]
-async fn anti_spoof_in_force(nft: &str, ports: Vec<String>) -> bool {
+async fn anti_spoof_in_force(nft: &str, ports: Vec<(String, Option<Ipv4Addr>)>) -> bool {
     let nft = nft.to_string();
     tokio::task::spawn_blocking(move || {
         ports
             .iter()
-            .filter(|p| std::path::Path::new("/sys/class/net").join(p).exists())
-            .all(|p| {
+            .filter(|(p, _)| std::path::Path::new("/sys/class/net").join(p).exists())
+            .all(|(p, ip)| {
                 std::process::Command::new(&nft)
                     .args(["list", "table", "bridge", &format!("brl2-{p}")])
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
-                    .is_some_and(|o| antispoof_rules_complete(&String::from_utf8_lossy(&o.stdout)))
+                    .is_some_and(|o| {
+                        antispoof_rules_match(&String::from_utf8_lossy(&o.stdout), p, *ip)
+                    })
             })
     })
     .await
     .unwrap_or(false)
 }
 
-/// The drop rules a port's anti-spoof table carries (see `net::antispoof_install_commands`).
+/// One nft rule in a comparable form: lowercase, single-spaced, the elements of every `{ … }`
+/// set sorted (`nft list` reorders them), and — `wildcard` — every IPv4 address and MAC replaced
+/// by a placeholder.
 #[cfg(any(feature = "build", feature = "backend", test))]
-fn antispoof_drop_rules() -> usize {
-    crate::net::antispoof_install_commands("tap-x", "brl2-tap-x", "10.0.0.2", "02:00:00:00:00:02")
-        .iter()
-        .filter(|c| c.to_string().trim_end().ends_with(" drop"))
-        .count()
+fn normalize_rule(rule: &str, wildcard: bool) -> String {
+    let lower = rule.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut rest = lower.as_str();
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('}') else {
+            break;
+        };
+        let mut items: Vec<&str> = rest[open + 1..open + close]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        items.sort_unstable();
+        out.push_str(&format!("{{ {} }}", items.join(", ")));
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    out.split_whitespace()
+        .map(|t| {
+            let is_mac = t.len() == 17 && t.split(':').count() == 6;
+            if wildcard && (is_mac || t.parse::<Ipv4Addr>().is_ok()) {
+                "<v>"
+            } else {
+                t
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// Whether an `nft list table bridge brl2-<port>` listing has every anti-spoof drop rule.
+/// The rules (as [`normalize_rule`]) of the production anti-spoof chain for `port` pinned to
+/// `ip` — taken from `net::antispoof_install_commands` itself, so the check cannot drift.
 #[cfg(any(feature = "build", feature = "backend", test))]
-fn antispoof_rules_complete(listing: &str) -> bool {
-    let drops = listing
-        .lines()
-        .filter(|l| l.trim_end().ends_with(" drop") || l.trim() == "drop")
-        .count();
-    drops >= antispoof_drop_rules()
+fn expected_antispoof_rules(port: &str, ip: Option<Ipv4Addr>) -> Vec<String> {
+    let addr = ip.unwrap_or(Ipv4Addr::new(10, 0, 0, 2));
+    let mut rules: Vec<String> = crate::net::antispoof_install_commands(
+        port,
+        &format!("brl2-{port}"),
+        &addr.to_string(),
+        &boatramp_types::compute::guest_mac(addr),
+    )
+    .iter()
+    .map(ToString::to_string)
+    .filter(|c| c.starts_with("nft add rule "))
+    .filter_map(|c| {
+        c.split_once(" antispoof ")
+            .map(|(_, r)| normalize_rule(r, ip.is_none()))
+    })
+    .collect();
+    rules.sort_unstable();
+    rules
+}
+
+/// Whether an `nft list table bridge brl2-<port>` listing is exactly the production anti-spoof
+/// chain for `port` (pinned to `ip`): a prerouting filter chain whose rules are the expected ones,
+/// as a set and in number.
+#[cfg(any(feature = "build", feature = "backend", test))]
+fn antispoof_rules_match(listing: &str, port: &str, ip: Option<Ipv4Addr>) -> bool {
+    let mut in_chain = false;
+    let mut hooked = false;
+    let mut rules = Vec::new();
+    for line in listing.lines().map(str::trim) {
+        if line.starts_with("chain antispoof") {
+            in_chain = true;
+        } else if in_chain && line == "}" {
+            in_chain = false;
+        } else if in_chain && line.starts_with("type ") {
+            hooked = line.starts_with("type filter hook prerouting ");
+        } else if in_chain && !line.is_empty() {
+            rules.push(normalize_rule(line, ip.is_none()));
+        }
+    }
+    rules.sort_unstable();
+    hooked && rules == expected_antispoof_rules(port, ip)
 }
 
 /// Whether bridge-family connection tracking works here (the reply rules need it — the
@@ -880,17 +953,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_emptied_anti_spoof_table_counts_as_missing() {
-        assert_eq!(
-            antispoof_drop_rules(),
-            5,
-            "the production ruleset's drop rules"
-        );
-        let full = "table bridge brl2-vth-a {\n\tchain antispoof {\n\t\ttype filter hook prerouting priority -300; policy accept;\n\t\tiifname \"vth-a\" ether saddr != 02:00:00:00:00:02 drop\n\t\tiifname \"vth-a\" arp saddr ip != 10.0.0.2 drop\n\t\tiifname \"vth-a\" arp saddr ether != 02:00:00:00:00:02 drop\n\t\tiifname \"vth-a\" ip saddr != 10.0.0.2 drop\n\t\tiifname \"vth-a\" ether type != { arp, ip } drop\n\t}\n}\n";
-        assert!(antispoof_rules_complete(full));
-        let flushed = "table bridge brl2-vth-a {\n\tchain antispoof {\n\t\ttype filter hook prerouting priority -300; policy accept;\n\t}\n}\n";
+    fn only_the_exact_production_anti_spoof_chain_is_in_force() {
+        // As `nft list table bridge brl2-vth-a` prints the installed chain (nftables 1.1).
+        let full = "table bridge brl2-vth-a {\n\tchain antispoof {\n\t\ttype filter hook prerouting priority dstnat; policy accept;\n\t\tiifname \"vth-a\" ether saddr != 02:00:0a:00:00:02 drop\n\t\tiifname \"vth-a\" arp saddr ip != 10.0.0.2 drop\n\t\tiifname \"vth-a\" arp saddr ether != 02:00:0a:00:00:02 drop\n\t\tiifname \"vth-a\" ip saddr != 10.0.0.2 drop\n\t\tiifname \"vth-a\" ether type != { ip, arp } drop\n\t}\n}\n";
+        let ip = Some(Ipv4Addr::new(10, 0, 0, 2));
+        assert!(antispoof_rules_match(full, "vth-a", ip));
         assert!(
-            !antispoof_rules_complete(flushed),
+            antispoof_rules_match(full, "vth-a", None),
+            "shape-only when the address is unknown"
+        );
+        let flushed = "table bridge brl2-vth-a {\n\tchain antispoof {\n\t\ttype filter hook prerouting priority dstnat; policy accept;\n\t}\n}\n";
+        assert!(
+            !antispoof_rules_match(flushed, "vth-a", ip),
             "a flushed table is not in force"
         );
         let partial: String = full
@@ -899,8 +973,39 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            !antispoof_rules_complete(&partial),
-            "a missing rule is not in force"
+            !antispoof_rules_match(&partial, "vth-a", ip),
+            "a missing rule"
+        );
+        // The same number of drops, but one pins another address (or another port's name).
+        let other_ip = full.replace("ip saddr != 10.0.0.2", "ip saddr != 10.0.0.9");
+        assert!(
+            !antispoof_rules_match(&other_ip, "vth-a", ip),
+            "an altered address"
+        );
+        let other_mac = full.replace(
+            "ether saddr != 02:00:0a:00:00:02",
+            "ether saddr != 02:00:0a:00:00:09",
+        );
+        assert!(
+            !antispoof_rules_match(&other_mac, "vth-a", ip),
+            "an altered MAC"
+        );
+        let neutered = full.replace("ip saddr != 10.0.0.2 drop", "ip saddr != 10.0.0.2 accept");
+        assert!(
+            !antispoof_rules_match(&neutered, "vth-a", ip),
+            "a rule that no longer drops"
+        );
+        assert!(!antispoof_rules_match(&neutered, "vth-a", None));
+        let extra = full.replace("\t}\n}", "\t\tiifname \"vth-a\" accept\n\t}\n}");
+        assert!(!antispoof_rules_match(&extra, "vth-a", ip), "an added rule");
+        assert!(
+            !antispoof_rules_match(full, "vth-b", ip),
+            "another port's chain"
+        );
+        let unhooked = full.replace("hook prerouting", "hook postrouting");
+        assert!(
+            !antispoof_rules_match(&unhooked, "vth-a", ip),
+            "another hook"
         );
     }
 

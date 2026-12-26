@@ -2043,6 +2043,16 @@ pub fn stable_b36_digest(s: &str, width: usize) -> String {
     String::from_utf8(buf).expect("ASCII digest")
 }
 
+/// A guest's stable, locally-administered unicast MAC, derived from its IPv4 address
+/// (`02:00:<the four octets>`; the `02` prefix sets the locally-administered bit and clears the
+/// multicast bit). The one scheme every backend pins (anti-spoof) and boots its guests with, and
+/// the one the anti-spoof verifier checks the installed rules against.
+#[must_use]
+pub fn guest_mac(ip: std::net::Ipv4Addr) -> String {
+    let o = ip.octets();
+    format!("02:00:{:02x}:{:02x}:{:02x}:{:02x}", o[0], o[1], o[2], o[3])
+}
+
 /// The FNV-based digest identifiers were bounded with before v0.79.0. Kept ONLY to find a
 /// resource a previous release created (a running container's cgroup or veth) so it is managed
 /// until it is relaunched under its new name; never used to name anything new.

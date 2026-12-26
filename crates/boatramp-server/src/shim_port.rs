@@ -43,8 +43,12 @@ pub(crate) struct Claimed {
     addr: SocketAddr,
     router: axum::Router,
     inner: Arc<dyn ComputeBindingResolver>,
-    listening: AtomicBool,
-    state: tokio::sync::Mutex<(Option<Instant>, String)>,
+    /// Set while the serve task runs; cleared when it exits (the port is then no longer held, so
+    /// nothing renders until it is claimed again).
+    listening: Arc<AtomicBool>,
+    /// Stops the serve task (tests: a listener that exits).
+    stop: Arc<tokio::sync::Notify>,
+    state: Arc<tokio::sync::Mutex<(Option<Instant>, String)>>,
 }
 
 impl Claimed {
@@ -56,14 +60,25 @@ impl Claimed {
         router: axum::Router,
         inner: Arc<dyn ComputeBindingResolver>,
     ) -> Arc<dyn ComputeBindingResolver> {
+        Self::claimed(owner, kind, addr, router, inner).await
+    }
+
+    async fn claimed(
+        owner: &'static str,
+        kind: BindingKind,
+        addr: SocketAddr,
+        router: axum::Router,
+        inner: Arc<dyn ComputeBindingResolver>,
+    ) -> Arc<Self> {
         let me = Arc::new(Self {
             owner,
             kind,
             addr,
             router,
             inner,
-            listening: AtomicBool::new(false),
-            state: tokio::sync::Mutex::new((None, String::new())),
+            listening: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(tokio::sync::Notify::new()),
+            state: Arc::new(tokio::sync::Mutex::new((None, String::new()))),
         });
         me.try_claim().await;
         me
@@ -93,13 +108,27 @@ impl Claimed {
                 let listener = listener.tap_io(crate::disable_nagle);
                 let router = self.router.clone();
                 let owner = self.owner;
+                let addr = self.addr;
+                let listening = self.listening.clone();
+                let state = self.state.clone();
+                let stop = self.stop.clone();
+                self.listening.store(true, Ordering::SeqCst);
                 tokio::spawn(async move {
-                    if let Err(err) = axum::serve(listener, router).await {
-                        tracing::error!(error = %err, "compute {owner} listener exited");
-                    }
+                    let served = axum::serve(listener, router)
+                        .with_graceful_shutdown(async move { stop.notified().await })
+                        .await;
+                    // The port is no longer held: render nothing (bound workloads wait, the
+                    // alert is raised) until a later call claims it again.
+                    let why = match served {
+                        Ok(()) => format!("the {owner} listener on {addr} stopped"),
+                        Err(err) => format!("the {owner} listener on {addr} exited: {err}"),
+                    };
+                    tracing::error!(%why, "compute {owner}: port no longer held");
+                    listening.store(false, Ordering::SeqCst);
+                    port_claims::set_unbound(owner, [addr.port()]);
+                    *state.lock().await = (Some(Instant::now()), why);
                 });
                 tracing::info!(addr = %self.addr, "compute {} listening", self.owner);
-                self.listening.store(true, Ordering::SeqCst);
                 true
             }
             Err(why) => {
@@ -213,5 +242,99 @@ impl ComputeBindingResolver for Claimed {
 
     fn token_key_fingerprint(&self) -> Option<String> {
         self.inner.token_key_fingerprint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A resolver that renders one variable per call.
+    struct One;
+    #[async_trait]
+    impl ComputeBindingResolver for One {
+        async fn resolve(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &[ComputeBinding],
+        ) -> Vec<(String, String)> {
+            vec![("X_URL".into(), "http://shim".into())]
+        }
+        async fn release(&self, _: &str, _: &str, _: u32, _: &[ComputeBinding]) {}
+        async fn reregister(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &[ComputeBinding],
+        ) -> Reregistration {
+            Reregistration::Restored
+        }
+        fn token_key_fingerprint(&self) -> Option<String> {
+            Some("fp".into())
+        }
+    }
+
+    /// The wrapper hands a running replica's re-registration and the token-key fingerprint to the
+    /// shim's own resolver (a no-op default would lose every replica's tokens at a node restart).
+    #[tokio::test]
+    async fn reregistration_reaches_the_shim_through_the_port_wrapper() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let claimed = Claimed::serve(
+            "test-shim-rereg",
+            BindingKind::Kv,
+            addr,
+            axum::Router::new(),
+            Arc::new(One),
+        )
+        .await;
+        let bindings = vec![ComputeBinding::new(BindingKind::Kv)];
+        assert_eq!(
+            claimed.reregister("p", "w", 0, &bindings).await,
+            Reregistration::Restored
+        );
+        assert_eq!(claimed.token_key_fingerprint().as_deref(), Some("fp"));
+    }
+
+    /// A shim whose listener exits no longer counts as holding its port: it renders nothing, its
+    /// bindings wait and the alert is raised, until it claims the port again.
+    #[tokio::test]
+    async fn a_listener_that_exits_stops_rendering_until_reclaimed() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let claimed = Claimed::claimed(
+            "test-shim",
+            BindingKind::Kv,
+            addr,
+            axum::Router::new(),
+            Arc::new(One),
+        )
+        .await;
+        let bindings = vec![ComputeBinding::new(BindingKind::Kv)];
+        assert!(
+            !claimed.resolve("p", "w", 0, &bindings).await.is_empty(),
+            "serving"
+        );
+        claimed.stop.notify_one();
+        let mut stopped = false;
+        for _ in 0..50 {
+            if !claimed.listening.load(Ordering::SeqCst) {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(stopped, "the exit is noticed");
+        // Another process takes the port in the meantime: nothing renders, the bindings wait.
+        let squatter = tokio::net::TcpListener::bind(addr).await.unwrap();
+        assert!(claimed.resolve("p", "w", 0, &bindings).await.is_empty());
+        assert!(claimed.unavailable("p", "w", &bindings).await.is_some());
+        assert!(port_claims::unbound("test-shim").contains(&addr.port()));
+        drop(squatter);
     }
 }

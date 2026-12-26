@@ -241,8 +241,7 @@ impl IpPool {
     /// (`02:00:<the four IPv4 octets>`). The `02` prefix sets the
     /// locally-administered bit and clears the multicast bit.
     pub fn mac_for(ip: Ipv4Addr) -> String {
-        let o = ip.octets();
-        format!("02:00:{:02x}:{:02x}:{:02x}:{:02x}", o[0], o[1], o[2], o[3])
+        boatramp_types::compute::guest_mac(ip)
     }
 }
 

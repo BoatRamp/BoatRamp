@@ -683,6 +683,50 @@ async fn the_node_holds_the_ports_across_a_relay_restart() {
     assert!(round_trip(port, &startup("acme_rt", "app_acme")).await);
 }
 
+/// A descriptor handed over that is not the listening socket its key names (here, a connected
+/// stream under the key of a relay port) is never listened on: the relay binds the port itself
+/// and serves on it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_handed_over_descriptor_that_is_no_listener_is_ignored() {
+    use boatramp_db_relay::control::{Request, exchange};
+    let upstream = pg_server().await;
+    let port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("relay.sock");
+    let path = sock.clone();
+    tokio::spawn(async move {
+        boatramp_db_relay::run(&path, "test", None).await.unwrap();
+    });
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let bait = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = std::net::TcpStream::connect(bait.local_addr().unwrap()).unwrap();
+    let key = boatramp_db_relay::policy::listen_key(None, "127.0.0.1".parse().unwrap(), port);
+    exchange(
+        &sock,
+        &Request::Give { keys: vec![key] },
+        vec![std::os::fd::OwnedFd::from(stream)],
+    )
+    .await
+    .unwrap();
+    let push = Request::Push {
+        policy: Box::new(policy(port, upstream, Engine::Postgres, "acme")),
+        held: Vec::new(),
+    };
+    let (answer, _) = exchange(&sock, &push, Vec::new()).await.unwrap();
+    assert!(answer.error.is_none(), "{:?}", answer.error);
+    assert!(
+        round_trip(port, &startup("acme_rt", "app_acme")).await,
+        "served on its own socket"
+    );
+    drop(bait);
+}
+
 /// The node never follows a symlink to reach a relay's control socket (a compromised relay owns
 /// its control directory and could plant one to another socket of root's).
 #[cfg(unix)]

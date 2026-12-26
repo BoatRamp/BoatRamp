@@ -56,6 +56,66 @@ pub fn recv(stream: &UnixStream) -> std::io::Result<(Vec<u8>, Vec<OwnedFd>)> {
     }
 }
 
+/// Whether `fd` is a listening TCP socket bound exactly as the listener `key` says
+/// (`policy::listen_key`: its address, port and — on Linux — interface). A descriptor that is
+/// anything else (a connected stream, another port's socket, a file) is never held or handed on.
+pub fn listens_for(fd: std::os::fd::BorrowedFd<'_>, key: &str) -> bool {
+    let mut parts = key.split('|');
+    let (Some(device), Some(addr), Some(port), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Ok(addr), Ok(port)) = (addr.parse::<std::net::IpAddr>(), port.parse::<u16>()) else {
+        return false;
+    };
+    let sock = socket2::SockRef::from(&fd);
+    if sock.r#type().ok() != Some(socket2::Type::STREAM) {
+        return false;
+    }
+    let bound = sock.local_addr().ok().and_then(|a| a.as_socket());
+    if bound != Some(std::net::SocketAddr::new(addr, port)) {
+        return false;
+    }
+    // Listening (Linux: SO_ACCEPTCONN; elsewhere, where that option is not reported: a stream
+    // socket with no peer).
+    #[cfg(target_os = "linux")]
+    let listening = accepts_connections(fd.as_raw_fd());
+    #[cfg(not(target_os = "linux"))]
+    let listening = sock.peer_addr().is_err();
+    if !listening {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bound_device = sock.device().ok().flatten().unwrap_or_default();
+        if bound_device != device.as_bytes() {
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = device;
+    true
+}
+
+/// `SO_ACCEPTCONN`: whether the socket is listening.
+#[cfg(target_os = "linux")]
+fn accepts_connections(fd: RawFd) -> bool {
+    let mut on: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `on`.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&raw mut on).cast(),
+            &mut len,
+        )
+    };
+    r == 0 && on != 0
+}
+
 fn cmsg_space() -> usize {
     // SAFETY: CMSG_SPACE is a pure size computation.
     unsafe { libc::CMSG_SPACE((MAX_FDS * std::mem::size_of::<RawFd>()) as u32) as usize }
@@ -154,6 +214,40 @@ fn recvmsg(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_named_listening_socket_passes() {
+        use std::os::fd::AsFd;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let key = format!("|127.0.0.1|{port}");
+        assert!(listens_for(l.as_fd(), &key));
+        assert!(!listens_for(
+            l.as_fd(),
+            &format!("|127.0.0.1|{}", port.wrapping_add(1))
+        ));
+        assert!(!listens_for(l.as_fd(), &format!("|127.0.0.2|{port}")));
+        assert!(!listens_for(l.as_fd(), "garbage"));
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (accepted, _) = l.accept().unwrap();
+        let peer_key = format!("|127.0.0.1|{}", stream.local_addr().unwrap().port());
+        assert!(
+            !listens_for(stream.as_fd(), &peer_key),
+            "a connected stream is no listener"
+        );
+        assert!(
+            !listens_for(accepted.as_fd(), &key),
+            "an accepted stream is no listener"
+        );
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(!listens_for(file.as_fd(), &key));
+        #[cfg(target_os = "linux")]
+        assert!(
+            !listens_for(l.as_fd(), &format!("eth9|127.0.0.1|{port}")),
+            "another device"
+        );
+        drop(accepted);
+    }
 
     #[test]
     fn a_message_carries_its_descriptors() {

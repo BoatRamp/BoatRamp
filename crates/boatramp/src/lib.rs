@@ -499,22 +499,28 @@ async fn async_main() -> Result<(), CliError> {
         let args: Vec<String> = std::env::args().skip(2).collect();
         let usage = || {
             CliError::DbRelay(format!(
-                "usage: boatramp {} --control <socket> [--socket-root <dir>]",
+                "usage: boatramp {} --control <socket> [--socket-root <dir>] [--group-access]",
                 boatramp_db_relay::SUBCOMMAND
             ))
         };
         let mut control = None;
-        let mut socket_root = None;
+        let mut options = boatramp_db_relay::RunOptions::default();
         let mut it = args.iter();
         while let Some(flag) = it.next() {
-            match (flag.as_str(), it.next()) {
-                ("--control", Some(path)) => control = Some(std::path::PathBuf::from(path)),
-                ("--socket-root", Some(path)) => socket_root = Some(std::path::PathBuf::from(path)),
+            match flag.as_str() {
+                "--group-access" => options = options.group_access(true),
+                "--control" => {
+                    control = Some(std::path::PathBuf::from(it.next().ok_or_else(usage)?));
+                }
+                "--socket-root" => {
+                    let root = it.next().ok_or_else(usage)?;
+                    options = options.socket_root(std::path::PathBuf::from(root));
+                }
                 _ => return Err(usage()),
             }
         }
         let control = control.ok_or_else(usage)?;
-        return boatramp_db_relay::run(&control, env!("CARGO_PKG_VERSION"), socket_root.as_deref())
+        return boatramp_db_relay::run_with(&control, env!("CARGO_PKG_VERSION"), &options)
             .await
             .map_err(|e| CliError::DbRelay(e.to_string()));
     }

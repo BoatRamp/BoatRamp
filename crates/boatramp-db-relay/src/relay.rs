@@ -176,6 +176,8 @@ struct State {
     cancels: BTreeMap<String, (Instant, u32)>,
     /// Listener tasks a drain stopped, until they have closed.
     closing: Vec<JoinHandle<()>>,
+    /// When the drain began.
+    drained_at: Option<Instant>,
     /// A descriptor of each listening socket (to hand the node, which holds the ports while this
     /// relay restarts or hands over).
     #[cfg(unix)]
@@ -415,6 +417,7 @@ impl Relay {
     pub fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
         let mut st = self.lock();
+        st.drained_at.get_or_insert_with(Instant::now);
         // The socket files stay: a newer relay has bound its own at the same paths.
         for (_, bound) in std::mem::take(&mut st.unix) {
             bound.stop.notify_one();
@@ -467,6 +470,11 @@ impl Relay {
     /// Whether the relay is draining.
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
+    }
+
+    /// How long this relay has been draining (`None`: it is not).
+    pub fn draining_for(&self) -> Option<Duration> {
+        self.lock().drained_at.map(|at| at.elapsed())
     }
 
     /// The number of open sessions.

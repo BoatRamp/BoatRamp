@@ -25,8 +25,12 @@ pub const CONTROL_DIR_FD: i32 = 3;
 pub const SOCKET_ROOT_FD: i32 = 4;
 /// The system user the relay runs as when it exists.
 pub const RELAY_USER: &str = "boatramp-relay";
-/// The range a relay uid is allocated from when there is no [`RELAY_USER`]: above the regular
-/// users' range `useradd` allocates from, below the ranges systemd reserves (60001 and up).
+/// The range a relay uid is allocated from when there is no [`RELAY_USER`]: below the ranges
+/// systemd reserves (60001 and up), near the top of the default `useradd` range (1000–60000),
+/// which allocates upwards from its bottom. Because an account created later could still be given
+/// a uid here, the recorded uid is checked again at every relay start ([`relay_ids`]) and refused
+/// once an account or group has it. Creating the [`RELAY_USER`] system account avoids the
+/// allocation altogether (the NixOS module does).
 pub const ALLOCATED_UIDS: std::ops::RangeInclusive<u32> = 59200..=59999;
 /// The shared `nobody` uid, which the relay never runs as.
 pub const NOBODY: u32 = 65534;
@@ -61,9 +65,27 @@ pub fn relay_ids(record: &Path) -> std::io::Result<(u32, u32)> {
     let ids = match account(RELAY_USER) {
         Some(ids) => ids,
         None => match read_nofollow(record) {
-            Ok(text) => parse_ids(&text).ok_or_else(|| {
-                std::io::Error::other(format!("{}: not a uid:gid record", record.display()))
-            })?,
+            Ok(text) => {
+                let ids = parse_ids(&text).ok_or_else(|| {
+                    std::io::Error::other(format!("{}: not a uid:gid record", record.display()))
+                })?;
+                // Allocated, not reserved: an account or group created since may own it now, and
+                // a relay running as it would share that account's files and processes.
+                if uid_taken(ids.0) || gid_taken(ids.1) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "the database relay's recorded uid:gid {}:{} ({}) now belongs to an \
+                             account or group; create the `{RELAY_USER}` system account (or remove \
+                             the record to allocate another uid)",
+                            ids.0,
+                            ids.1,
+                            record.display()
+                        ),
+                    ));
+                }
+                ids
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let uid = ALLOCATED_UIDS
                     .clone()
@@ -165,6 +187,103 @@ pub fn append_nofollow(path: &Path, mode: u32) -> std::io::Result<std::fs::File>
         .mode(mode)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
+}
+
+/// Remove whatever is at `path` unless it is a plain file of this process's user with one link: a
+/// symlink, a directory, a socket or a file someone else owns or hard-linked in (left by an
+/// earlier build that gave the directory to the relay) is unlinked — never followed, never
+/// written through — so the node recreates its own file there.
+pub fn clear_foreign(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let ours = meta.file_type().is_file() && meta.uid() == node_ids().0 && meta.nlink() == 1;
+    if ours {
+        return Ok(());
+    }
+    if meta.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Make `path` a directory of `owner` with `mode`: whatever non-directory is there (a symlink
+/// left behind) is removed first, then [`own_dir`].
+pub fn reclaim_dir(path: &Path, owner: (u32, u32), mode: u32) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.file_type().is_dir()
+    {
+        std::fs::remove_file(path)?;
+    }
+    own_dir(path, owner, mode)
+}
+
+/// A handle on a process that stays bound to it even if its pid is reused (Linux: a pidfd), for
+/// ending a relay that overran its drain deadline: open it, confirm (over the control socket)
+/// that it is still that relay, then [`kill`](Self::kill).
+#[derive(Debug)]
+pub struct ProcessHandle {
+    pid: u32,
+    #[cfg(target_os = "linux")]
+    fd: std::os::fd::OwnedFd,
+}
+
+impl ProcessHandle {
+    /// A handle on process `pid`.
+    pub fn open(pid: u32) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::FromRawFd;
+            // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `fd` was just returned by pidfd_open and is owned here.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+            Ok(Self { pid, fd })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self { pid })
+        }
+    }
+
+    /// The pid.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Send it SIGKILL (through the pidfd on Linux: never a process that reused the pid).
+    pub fn kill(&self) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        let r = {
+            use std::os::fd::AsRawFd;
+            // SAFETY: pidfd_send_signal with a valid pidfd, no siginfo, no flags.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    self.fd.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0u32,
+                )
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: kill(2) with a pid and a signal number.
+        let r = i64::from(unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) });
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
 }
 
 /// Open the directory `path` (refusing a symlink as its last component).
@@ -390,11 +509,56 @@ mod tests {
                 "recorded: the same next time"
             );
         }
+        // A recorded uid an account owns now (here `bin`/`daemon`-style uid 1, present in every
+        // base system's passwd) is refused at the next start, never reused.
+        let taken = tmp.path().join("taken");
+        std::fs::write(&taken, "1:1").unwrap();
+        if account(RELAY_USER).is_none() && uid_taken(1) {
+            let err = relay_ids(&taken).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+        }
         let shared = tmp.path().join("shared");
         std::fs::write(&shared, "65534:65534").unwrap();
         if account(RELAY_USER).is_none() {
             assert!(relay_ids(&shared).is_err(), "nobody is refused");
         }
+    }
+
+    #[test]
+    fn leftovers_are_cleared_and_the_node_s_own_files_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("elsewhere");
+        std::fs::write(&target, "keep").unwrap();
+        let link = tmp.path().join("current");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        clear_foreign(&link).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the symlink is gone"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "keep",
+            "its target untouched"
+        );
+        let hard = tmp.path().join("relay.log");
+        std::fs::hard_link(&target, &hard).unwrap();
+        clear_foreign(&hard).unwrap();
+        assert!(!hard.exists(), "a hard link in is removed");
+        let dir = tmp.path().join("relay-ids");
+        std::fs::create_dir(&dir).unwrap();
+        clear_foreign(&dir).unwrap();
+        assert!(!dir.exists());
+        let own = tmp.path().join("own");
+        std::fs::write(&own, "x").unwrap();
+        clear_foreign(&own).unwrap();
+        assert!(own.exists(), "the node's own file is kept");
+        clear_foreign(&tmp.path().join("absent")).unwrap();
+        // A symlinked state directory is replaced by a real one.
+        let state = tmp.path().join("db-relay");
+        std::os::unix::fs::symlink(&target, &state).unwrap();
+        reclaim_dir(&state, node_ids(), 0o700).unwrap();
+        assert!(std::fs::symlink_metadata(&state).unwrap().is_dir());
     }
 
     #[test]

@@ -53,6 +53,9 @@ pub struct Response {
     pub sessions: usize,
     /// Whether it is draining.
     pub draining: bool,
+    /// How long it has been draining (the node ends a relay past its drain deadline).
+    #[serde(default)]
+    pub draining_secs: Option<u64>,
     /// Listeners in force (`device|addr:port`).
     pub listening: Vec<String>,
     /// Servers' ports the relay does not listen on at every listener address (the node routes no
@@ -72,8 +75,20 @@ pub struct Response {
     pub fds: Vec<String>,
 }
 
-/// Serve the control socket at `path` until the relay has drained and has no session left.
+/// Serve the control socket at `path` (mode 0600: only the relay's own user) until the relay has
+/// drained and has no session left.
 pub async fn serve(relay: Relay, path: &Path, version: &str) -> std::io::Result<()> {
+    serve_with_mode(relay, path, version, 0o600).await
+}
+
+/// [`serve`], with the socket file at `mode` (0660: the relay's group may connect too — a node
+/// in that group, the relay running as its own user under an init system).
+pub async fn serve_with_mode(
+    relay: Relay,
+    path: &Path,
+    version: &str,
+    mode: u32,
+) -> std::io::Result<()> {
     if path.exists() {
         // A stale socket of a dead relay (the node picks a fresh path per relay instance).
         std::fs::remove_file(path)?;
@@ -82,7 +97,7 @@ pub async fn serve(relay: Relay, path: &Path, version: &str) -> std::io::Result<
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     }
     let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     loop {
@@ -135,8 +150,12 @@ async fn handle(
                 Ok(Request::Drain) => relay.drain(),
                 Ok(Request::Give { keys }) => {
                     if keys.len() == fds.len() {
+                        use std::os::fd::AsFd;
                         for (key, fd) in keys.into_iter().zip(fds) {
-                            relay.give(key, fd);
+                            // Only the listening socket the key names is listened on.
+                            if crate::fdpass::listens_for(fd.as_fd(), &key) {
+                                relay.give(key, fd);
+                            }
                         }
                     } else {
                         error = Some("give: keys and descriptors differ in number".into());
@@ -157,6 +176,7 @@ async fn handle(
                 generation: new_gen.unwrap_or(gen_now),
                 sessions: relay.sessions(),
                 draining: relay.is_draining(),
+                draining_secs: relay.draining_for().map(|d| d.as_secs()),
                 listening: relay
                     .listening()
                     .into_iter()
