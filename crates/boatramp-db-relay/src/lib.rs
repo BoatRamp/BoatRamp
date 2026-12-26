@@ -14,21 +14,34 @@
 //! project loses its tenancy, its open sessions are reset. The relay runs as its own process
 //! (`boatramp __db-relay`) so sessions outlive a node restart; a newer relay takes over the ports
 //! (`SO_REUSEPORT`) while the older one drains.
+//!
+//! **Unix only.** The relay, its control socket, descriptor passing and the privilege drop are
+//! built on Unix; elsewhere (Windows) only the portable types (the policy, the control protocol's
+//! messages, the reports) are available, and [`run`] fails closed with
+//! [`ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported).
 
 pub mod control;
 #[cfg(unix)]
 pub mod fdpass;
 pub mod policy;
+#[cfg(unix)]
 pub mod privdrop;
 pub mod proto;
+#[cfg(unix)]
 pub mod relay;
+pub mod report;
+
+/// Why the relay is unavailable on a platform it is not built for.
+pub const UNSUPPORTED: &str = "the database relay is not supported on this platform";
 
 pub use policy::{Engine, Guest, Listener, Policy, Server, SocketDir, Tenant, socket_path};
 
 /// The hidden `boatramp` subcommand that runs the relay process
 /// (`boatramp __db-relay --control <socket>`).
 pub const SUBCOMMAND: &str = "__db-relay";
-pub use relay::{AuditEvent, Relay, TenantStats};
+#[cfg(unix)]
+pub use relay::Relay;
+pub use report::{AuditEvent, TenantStats};
 
 /// The relay process: serve `control` (a Unix socket path) until drained and idle. `socket_root`
 /// is set for a privilege-dropped relay (see [`privdrop`]): the projects' socket root, reached
@@ -72,7 +85,22 @@ impl RunOptions {
     }
 }
 
+/// [`run`] with [`RunOptions`]. Fails closed off Unix.
+#[cfg(not(unix))]
+#[allow(clippy::unused_async)]
+pub async fn run_with(
+    _control: &std::path::Path,
+    _version: &str,
+    _options: &RunOptions,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        UNSUPPORTED,
+    ))
+}
+
 /// [`run`] with [`RunOptions`].
+#[cfg(unix)]
 pub async fn run_with(
     control: &std::path::Path,
     version: &str,

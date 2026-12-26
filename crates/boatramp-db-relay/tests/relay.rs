@@ -1,5 +1,6 @@
 //! The relay engine end to end on loopback: admission (identity, tenancy, lease, isolation,
 //! login identity, caps), the splice, revocation, and the counters.
+#![cfg(unix)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;

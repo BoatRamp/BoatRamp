@@ -333,7 +333,7 @@ bump-version version:
 # crate's internal deps are already on crates.io by the time it publishes.
 # Hand-maintained, but GATED: `node scripts/check-crate-order.mjs` (merge CI + release preflight)
 # fails on a missing / extra / misordered crate. Run it locally: `just check-crate-order`.
-crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-sdk-macros boatramp-sdk boatramp-sdk-build boatramp-connect-client boatramp-rpktls boatramp-acme boatramp-cwt boatramp-core boatramp-storage boatramp-overlay-proto boatramp-overlay boatramp-overlay-client boatramp-overlay-tunnel boatramp-cloudflare boatramp-firecracker boatramp-guestlog boatramp-container boatramp-docker boatramp-vz boatramp-k8s boatramp-mcp boatramp-cluster boatramp-handlers boatramp-signer boatramp-server boatramp-node boatramp"
+crate_order := "boatramp-http boatramp-types boatramp-connect-frame boatramp-sdk-macros boatramp-sdk boatramp-sdk-build boatramp-connect-client boatramp-rpktls boatramp-acme boatramp-cwt boatramp-core boatramp-storage boatramp-overlay-proto boatramp-overlay boatramp-overlay-client boatramp-overlay-tunnel boatramp-cloudflare boatramp-firecracker boatramp-guestlog boatramp-container boatramp-docker boatramp-vz boatramp-k8s boatramp-mcp boatramp-cluster boatramp-handlers boatramp-signer boatramp-server boatramp-db-relay boatramp-node boatramp"
 
 # Stage the canonical host WIT into the SDK packages (PLAN-first-party-ergonomic-sdk D2): the SDK's
 # `wit/` is gitignored and never committed, so the release path copies it FRESH (rm + cp, never

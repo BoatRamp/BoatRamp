@@ -3330,6 +3330,7 @@ pub fn wants_db_sockets(spec: &ComputeSpec) -> bool {
 /// kept, a new project directory inherits the group, and it is `0775` so the relay can create its
 /// sockets in it. The root itself is never group-writable, so the relay cannot replace a project
 /// directory (a container's mount source) with anything else.
+#[cfg(unix)]
 pub fn ensure_db_socket_dir(
     data_dir: &std::path::Path,
     project: &str,
@@ -3358,6 +3359,18 @@ pub fn ensure_db_socket_dir(
     // Its owner is left alone: a privilege-dropped relay is given the directory by the node's
     // relay supervisor (the root stays the node's).
     Ok(dir)
+}
+
+/// Off Unix there are no database Unix sockets (`transport: unix`): fails closed.
+#[cfg(not(unix))]
+pub fn ensure_db_socket_dir(
+    _data_dir: &std::path::Path,
+    _project: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "database Unix sockets are not supported on this platform",
+    ))
 }
 
 /// The ports boatramp must hold for compute guests to reach it safely (the binding shims' ports,

@@ -1,14 +1,19 @@
 //! The relay's control socket: the node pushes the policy, asks for status, or hands over.
 //! Newline-delimited JSON over a Unix socket only the node's user can open.
 
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::policy::Policy;
-use crate::relay::{AuditEvent, Relay, TenantStats};
+#[cfg(unix)]
+use crate::relay::Relay;
+use crate::report::{AuditEvent, TenantStats};
 
 /// The control protocol version; a node only adopts a relay speaking the same one.
 pub const PROTOCOL: u32 = 1;
@@ -77,12 +82,14 @@ pub struct Response {
 
 /// Serve the control socket at `path` (mode 0600: only the relay's own user) until the relay has
 /// drained and has no session left.
+#[cfg(unix)]
 pub async fn serve(relay: Relay, path: &Path, version: &str) -> std::io::Result<()> {
     serve_with_mode(relay, path, version, 0o600).await
 }
 
 /// [`serve`], with the socket file at `mode` (0660: the relay's group may connect too — a node
 /// in that group, the relay running as its own user under an init system).
+#[cfg(unix)]
 pub async fn serve_with_mode(
     relay: Relay,
     path: &Path,
@@ -121,6 +128,7 @@ pub async fn serve_with_mode(
     }
 }
 
+#[cfg(unix)]
 async fn handle(
     stream: UnixStream,
     relay: Relay,
@@ -212,6 +220,7 @@ async fn handle(
 /// node never follows a link a (compromised) relay planted in its control directory. On Linux the
 /// socket file is opened `O_PATH | O_NOFOLLOW`, checked to be a socket, and connected to through
 /// its descriptor.
+#[cfg(unix)]
 fn connect_nofollow(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
     #[cfg(target_os = "linux")]
     {
@@ -256,6 +265,7 @@ fn connect_nofollow(path: &Path) -> std::io::Result<std::os::unix::net::UnixStre
 
 /// The kernel's record of who serves the control socket at `path` (`SO_PEERCRED`: the pid and uid
 /// of the process that listens on it) — never what the relay says about itself. Linux only.
+#[cfg(unix)]
 pub fn peer_credentials(path: &Path) -> std::io::Result<(u32, u32)> {
     #[cfg(target_os = "linux")]
     {
@@ -294,12 +304,14 @@ pub fn peer_credentials(path: &Path) -> std::io::Result<(u32, u32)> {
 }
 
 /// Send `request` to the relay at `path` and read its answer.
+#[cfg(unix)]
 pub async fn request(path: &Path, request: &Request) -> std::io::Result<Response> {
     exchange(path, request, Vec::new()).await.map(|(r, _)| r)
 }
 
 /// Send `request` with `give` attached (see [`Request::Give`]) and read the answer with the
 /// sockets attached to it (named by [`Response::fds`]).
+#[cfg(unix)]
 pub async fn exchange(
     path: &Path,
     request: &Request,

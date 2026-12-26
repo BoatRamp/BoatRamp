@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::Notify;
@@ -23,47 +22,7 @@ const CANCELS_PER_SECOND: u32 = 20;
 /// The most audit events kept between two pushes (older ones are dropped and counted).
 const AUDIT_CAP: usize = 1024;
 
-/// Counters for one `(project, server)` pair.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TenantStats {
-    /// The project (`?` for an unidentified source).
-    pub project: String,
-    /// The server (`?` for a port with no server).
-    pub server: String,
-    /// Sessions admitted.
-    pub accepted: u64,
-    /// Refusals by reason.
-    pub refused: BTreeMap<String, u64>,
-    /// Sessions reset because the tenancy went away.
-    pub revoked: u64,
-    /// Bytes client → server.
-    pub bytes_up: u64,
-    /// Bytes server → client.
-    pub bytes_down: u64,
-    /// Sessions open now.
-    pub active: u64,
-    /// MySQL sessions whose login the relay could not read (the client switched to TLS).
-    pub uninspected: u64,
-}
-
-/// One audit record (an admission, a refusal, a revocation).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditEvent {
-    /// Seconds since the Unix epoch.
-    pub at: u64,
-    /// `accept`, `refuse` or `revoke`.
-    pub event: String,
-    /// The refusal reason, when refused.
-    pub reason: Option<String>,
-    /// The client's address.
-    pub source: String,
-    /// The identified project, when identified.
-    pub project: Option<String>,
-    /// The identified workload, when identified.
-    pub workload: Option<String>,
-    /// The server, when the port names one.
-    pub server: Option<String>,
-}
+pub use crate::report::{AuditEvent, TenantStats};
 
 /// Why a connection was refused (the metric label).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
