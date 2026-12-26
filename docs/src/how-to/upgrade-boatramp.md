@@ -119,6 +119,9 @@ its workload is ready. This happens with or without `[secrets]`. To get it over 
 relaunch them yourself (`boatramp compute restart <workload> <replica>` for each replica). With
 `[secrets]` configured, later restarts keep running replicas' tokens and relaunch nothing.
 
+In a cluster mid-upgrade, a 0.78 node that rewrites a replica's state drops its key fingerprint,
+so a 0.79 node may relaunch that replica once more. That is bounded and harmless.
+
 ### Clusters: the wire protocol flips after the last node is upgraded
 
 0.79 adds a cluster **wire protocol** (see

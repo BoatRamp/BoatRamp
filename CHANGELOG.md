@@ -29,6 +29,9 @@ the new binary's `boatramp config check --config <path>` against every node's co
   `[secrets]`. To get it over with sooner, relaunch them yourself (`boatramp compute restart
   <workload> <replica>`). Configure `[secrets]` so later restarts keep running replicas' tokens
   without a relaunch.
+  During a rolling upgrade, a pre-0.79 node that rewrites a replica's state drops its key
+  fingerprint, so a 0.79 node may relaunch that replica once more. It is bounded (once per
+  rewrite) and harmless.
 - **Clusters: the wire protocol flips to `1` once every node runs 0.79, and a 0.78 node can then
   no longer join or be rolled back to without a drain.** A rolling upgrade is safe: the cluster
   stays on protocol `0` (conditional writes take the older, non-atomic path, logged once per node)

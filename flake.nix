@@ -3985,6 +3985,15 @@
                 # once and its NEW token authenticate. Checked from the host against the shim's
                 # loopback listener (the registry is what a restart empties).
                 def kv_container():
+                    # Docker may briefly list an outgoing and an incoming container together:
+                    # wait (bounded) until exactly one matches.
+                    machine.wait_until_succeeds(
+                        "test \"$(docker ps -q --no-trunc --filter ancestor=alpine:3.20 "
+                        "| while read id; do "
+                        "docker inspect -f '{{join .Config.Entrypoint \" \"}} {{join .Config.Cmd \" \"}}' "
+                        "\"$id\"; done | grep -c 'sleep 86401')\" = 1",
+                        timeout=300,
+                    )
                     ids = machine.succeed(
                         "docker ps -q --filter ancestor=alpine:3.20 --no-trunc "
                         "| while read id; do "
