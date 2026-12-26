@@ -8971,8 +8971,22 @@ mod tests {
             |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!((mode(&root), mode(&a)), (0o711, 0o755));
         // Shared (setgid root): the bit is kept, project directories are group-writable, the root
-        // is not.
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o2711)).unwrap();
+        // is not. The root's group is this process's own primary group (one it surely belongs
+        // to, as the relay's group is the node's under the NixOS module); where even that is not
+        // permitted — a build sandbox whose directory group is unmapped in its user namespace —
+        // the shared half cannot be set up, and says so.
+        // SAFETY: getegid has no preconditions.
+        let own_gid = unsafe { libc::getegid() };
+        let setup = std::os::unix::fs::chown(&root, None, Some(own_gid)).and_then(|()| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o2711))
+        });
+        if let Err(e) = setup {
+            eprintln!(
+                "skipped the shared half: cannot give {} to gid {own_gid} with setgid here: {e}",
+                root.display()
+            );
+            return;
+        }
         let b = ensure_db_socket_dir(tmp.path(), "b").unwrap();
         assert_eq!(mode(&root), 0o2711, "the setgid bit is kept");
         assert_eq!(mode(&b) & 0o777, 0o775);

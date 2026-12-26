@@ -2878,9 +2878,12 @@
             export-import-live = vmtest.mkBoatrampVmTest {
               name = "boatramp-export-import-live";
               kind = "gate";
-              # The serial suite took ~30 min on a loaded pool before the VM vanished (and far less
-              # on a quiet host): give the whole test 2 h so steal stretches it, never fails it.
-              globalTimeout = 7200;
+              # The serial suite takes ~64 min on a typical pool runner and ~95 min under heavy
+              # steal (2.5x the steal ticks: a 2026-12-26 run was killed at the old 90-min suite cap
+              # with 42 of 43 tests done, while the nightly passed the same commit). Give the whole
+              # test 4 h so steal stretches it, never fails it (the job allows 5 h, the build
+              # takes ~45 min).
+              globalTimeout = 14400;
               # Two vCPUs: on one, the guest's own load (dockerd, two DB servers, a stream of
               # ephemeral client containers, the test binary) serialized behind the host's steal
               # — starting one client container took 27 s in a failed pool run.
@@ -2997,13 +3000,13 @@
                     f"BOATRAMP_TEST_MYSQL_URL=mysql://root:mysql@{my_ip}:3306/mysql"
                 )
                 out = machine.succeed(
-                    # The serial (`--test-threads=1`, shared pg+mysql) live suite has grown to ~32
-                    # heavy provision/dump/restore gates — ~1267s on bare-metal lighthouse, and slower
-                    # nested in this QEMU VM (virtiofs + docker-in-VM pg/mysql). The old 1200s cap
-                    # timed out mid-suite; 3000s gives generous headroom plus room for future gates.
-                    # (Follow-up: split this suite across VM-gate legs if it keeps growing.)
+                    # The serial (`--test-threads=1`, shared pg+mysql) live suite runs 43 heavy
+                    # provision/dump/restore gates — ~64 min on a typical pool runner, ~95 min under
+                    # heavy steal (the 5400 s cap killed one such run one test short). 3 h is
+                    # generous headroom under contention; failures are the tests' own, never the
+                    # clock's. (Follow-up: split this suite across VM-gate legs if it keeps growing.)
                     f"{env} project_export_roundtrip --nocapture --test-threads=1 2>&1",
-                    timeout=5400,
+                    timeout=10800,
                 )
                 print(out)
 

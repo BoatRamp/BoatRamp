@@ -70,6 +70,10 @@ boatramp gateway upstream add api \
 ```
 
 `--max-retries` tries another backend on a connect failure (body-less requests only).
+Independently of it, a body-less `GET`/`HEAD`/`PUT`/`DELETE`/`OPTIONS` whose fresh connection
+fails before any response (refused, or closed or reset by the backend before it answered) is
+retried once on the same backend after 100 ms, so a backend's momentary hiccup (an app that just
+came up, or one briefly starved of CPU) is not a `502`. A request with a body is never replayed.
 
 ### Route to the nearest region
 

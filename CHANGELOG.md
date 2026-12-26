@@ -87,6 +87,14 @@ notes below if you run the NixOS module or package boatramp.
 
 ### Fixed
 
+- **A backend dropping a fresh connection before answering is not a `502` for a replayable
+  request.** The gateway retried only a stale pooled connection; a fresh one that the upstream
+  refused, closed or reset before any response failed the request at once. A body-less idempotent
+  request now gets one retry on a fresh connection after 100 ms. This held up compute readiness
+  under CPU contention, where a just-ready replica occasionally dropped one connection and a
+  request that had been held until the replica was ready was then answered `502`. Requests with a
+  body are never replayed.
+
 - **The TypeScript SDK reaches npm.** The v0.79.0 release published everything except
   `@boatramp/sdk`: its publish step named the tarball `npm-dist/<file>.tgz`, which npm reads as a
   GitHub `owner/repo` shorthand (it ran `git ls-remote` and failed). The step now passes
