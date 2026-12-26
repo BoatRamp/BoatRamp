@@ -43,9 +43,9 @@
 //! rejected); a bare `--bind blob` token is namespace-wide but still confined to its one
 //! prefix, and every object key is screened ([`validate_object_key`]) so a
 //! path-traversal key can never escape the container prefix. The token is
-//! boatramp-minted (HMAC over the per-node secret), instance-scoped, and rotatable
-//! (a fresh per-node secret on restart re-derives it); the operator's storage
-//! credentials never enter the guest.
+//! boatramp-minted (HMAC over the per-node secret — persisted sealed, so a running replica's
+//! token survives a node restart), instance-scoped, and revoked when its replica stops; the
+//! operator's storage credentials never enter the guest.
 //!
 //! ## Network posture (listener bind)
 //!
@@ -312,6 +312,14 @@ impl BlobShimResolver {
         }
     }
 
+    /// The token key is the node's persisted one, so a running replica's token can be
+    /// re-registered after a node restart ([`ComputeBindingResolver::reregister`]).
+    #[must_use]
+    pub fn with_persisted_token_key(mut self) -> Self {
+        self.tokens.set_persistent();
+        self
+    }
+
     /// Mix each project's INCARNATION (read from `kv`) into the tokens this resolver mints, so a
     /// project deleted and created again never re-issues the earlier project's token (see
     /// [`crate::shim_token`]).
@@ -479,6 +487,42 @@ impl ComputeBindingResolver for BlobShimResolver {
             // Register the HMAC capability LAST: `register` consumes `scope`, which the STS path above
             // borrows. Order is immaterial to correctness (both populate maps before `out` returns).
             self.shim.register(&token, scope, shim_binding).await;
+        }
+        out
+    }
+
+    async fn reregister(
+        &self,
+        project: &str,
+        workload: &str,
+        replica: u32,
+        bindings: &[ComputeBinding],
+    ) -> boatramp_core::compute::Reregistration {
+        use boatramp_core::compute::Reregistration;
+        let mut out = Reregistration::NotMine;
+        for binding in bindings {
+            if binding.kind != BindingKind::Blob {
+                continue;
+            }
+            match self
+                .tokens
+                .reregister(project, workload, replica, binding)
+                .await
+            {
+                crate::shim_token::Reregister::Current => {
+                    out = out.combine(Reregistration::Current);
+                }
+                crate::shim_token::Reregister::Lost => {
+                    out = out.combine(Reregistration::NeedsRelaunch);
+                }
+                crate::shim_token::Reregister::Mint(token, shim_binding) => {
+                    let Some(scope) = self.scope(project, workload, binding) else {
+                        continue;
+                    };
+                    self.shim.register(&token, scope, shim_binding).await;
+                    out = out.combine(Reregistration::Restored);
+                }
+            }
         }
         out
     }
@@ -694,6 +738,7 @@ pub async fn spawn_blob_shim(
     max_object_bytes: Option<u64>,
     mint_slot: BlobMintSlot,
     incarnations: Option<Arc<dyn boatramp_core::kv::KvStore>>,
+    token_key: Option<[u8; 32]>,
 ) -> Option<Arc<dyn ComputeBindingResolver>> {
     let blob = blob?;
     let base_url = shim_url?;
@@ -701,11 +746,10 @@ pub async fn spawn_blob_shim(
         tracing::warn!(%base_url, "compute.blob_shim_url has no resolvable host:port; blob bindings disabled");
         return None;
     };
-    let mut secret = [0u8; 32];
-    if getrandom::getrandom(&mut secret).is_err() {
+    let Some(secret) = crate::shim_token::secret_or_random(token_key) else {
         tracing::error!("getrandom failed; blob bindings disabled");
         return None;
-    }
+    };
     let shim =
         BlobShim::new().with_max_object_bytes(max_object_bytes.unwrap_or(DEFAULT_MAX_OBJECT_BYTES));
     let router = shim.router();
@@ -731,6 +775,9 @@ pub async fn spawn_blob_shim(
     let mut resolver = BlobShimResolver::new(blob, shim, base_url, secret);
     if let Some(kv) = incarnations {
         resolver = resolver.with_incarnations(kv);
+    }
+    if token_key.is_some() {
+        resolver = resolver.with_persisted_token_key();
     }
     // Attach the direct-S3 STS minter (PLAN-compute-managed-resources Phase 3), when wired. Without
     // the `blob-upload` feature `mint_slot` is `()` and there is no minter to attach.
@@ -1533,6 +1580,37 @@ mod tests {
 
     fn blob_binding(name: &str) -> ComputeBinding {
         ComputeBinding::new(BindingKind::Blob).with_name(name)
+    }
+
+    /// After a node restart (an empty shim, the same PERSISTED key) `reregister` makes a running
+    /// replica's own token authenticate again; with a per-process key it reports a relaunch.
+    #[tokio::test]
+    async fn reregister_restores_a_running_replicas_token_after_a_restart() {
+        use boatramp_core::compute::Reregistration;
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let bindings = vec![blob_binding("assets")];
+        let env = resolver(&BlobShim::new(), storage.clone())
+            .resolve("default", "api", 0, &bindings)
+            .await;
+        let token = env
+            .iter()
+            .find(|(k, _)| k == "BOATRAMP_BLOB_URL_AUTH_TOKEN")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        let after = BlobShim::new();
+        let restarted = resolver(&after, storage.clone()).with_persisted_token_key();
+        assert!(after.authenticate(Some(&token)).await.is_none());
+        assert_eq!(
+            restarted.reregister("default", "api", 0, &bindings).await,
+            Reregistration::Restored
+        );
+        assert!(after.authenticate(Some(&token)).await.is_some());
+        assert_eq!(
+            resolver(&BlobShim::new(), storage)
+                .reregister("default", "api", 0, &bindings)
+                .await,
+            Reregistration::NeedsRelaunch
+        );
     }
 
     #[tokio::test]

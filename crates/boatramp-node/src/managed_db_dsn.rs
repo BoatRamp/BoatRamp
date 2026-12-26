@@ -136,6 +136,23 @@ impl ManagedDbDsnResolver {
     /// delegates it to the wrapped shim). `Err` is a resolution failure (surfaced, never
     /// guessed) — the binding is then skipped (its env is not injected) so the workload
     /// fails loudly rather than receiving a half-built DSN.
+    /// Whether a `sql` binding is the wrapped shim's (not a managed co-located Postgres/MySQL),
+    /// decided from the declaration alone — never provisioning. Unreadable ⇒ `false` (nothing is
+    /// handed on for it).
+    async fn is_shim_owned(&self, project: &str, binding: &ComputeBinding) -> bool {
+        match resolve_binding(&self.databases, &self.deploy, project, &binding.name).await {
+            Ok(None) => true,
+            Ok(Some(cfg)) => NodeTenantSqlResolver::new(
+                self.deploy.clone(),
+                self.kv.clone(),
+                self.envelope.clone(),
+                &cfg,
+            )
+            .is_none(),
+            Err(_) => false,
+        }
+    }
+
     async fn resolve_managed(
         &self,
         project: &str,
@@ -318,8 +335,9 @@ impl ComputeBindingResolver for ManagedDbDsnResolver {
         replica: u32,
         bindings: &[ComputeBinding],
     ) -> Vec<(String, String)> {
-        // No operator env available (the reconcile's token-repopulation path): re-register the
-        // shim's libsql tokens + return the managed defaults. No rendering (no env to render).
+        // No operator env available: the shim's libsql tokens + the managed defaults, without
+        // rendering. (A running replica's tokens are re-registered through `reregister`, which
+        // never provisions.)
         self.contribution(project, workload, replica, bindings, &BTreeMap::new())
             .await
             .defaults
@@ -376,6 +394,31 @@ impl ComputeBindingResolver for ManagedDbDsnResolver {
         if let Some(shim) = &self.shim {
             shim.release(project, workload, replica, bindings).await;
         }
+    }
+    async fn reregister(
+        &self,
+        project: &str,
+        workload: &str,
+        replica: u32,
+        bindings: &[ComputeBinding],
+    ) -> boatramp_core::compute::Reregistration {
+        // The managed path holds no per-replica registration (its credential is sealed and
+        // static), so only the shim's own bindings are handed on — classified WITHOUT provisioning
+        // anything (a running replica never triggers a provision from here).
+        let Some(shim) = &self.shim else {
+            return boatramp_core::compute::Reregistration::NotMine;
+        };
+        let mut shim_bindings = Vec::new();
+        for binding in bindings {
+            if binding.kind == BindingKind::Sql && self.is_shim_owned(project, binding).await {
+                shim_bindings.push(binding.clone());
+            }
+        }
+        if shim_bindings.is_empty() {
+            return boatramp_core::compute::Reregistration::NotMine;
+        }
+        shim.reregister(project, workload, replica, &shim_bindings)
+            .await
     }
 }
 
@@ -466,6 +509,7 @@ mod tests {
     #[derive(Default)]
     struct FakeShim {
         seen: Mutex<Vec<String>>,
+        reregistered: Mutex<Vec<String>>,
     }
     #[async_trait]
     impl ComputeBindingResolver for FakeShim {
@@ -485,6 +529,19 @@ mod tests {
             out
         }
         async fn release(&self, _: &str, _: &str, _: u32, _: &[ComputeBinding]) {}
+        async fn reregister(
+            &self,
+            _project: &str,
+            _workload: &str,
+            _replica: u32,
+            bindings: &[ComputeBinding],
+        ) -> boatramp_core::compute::Reregistration {
+            self.reregistered
+                .lock()
+                .unwrap()
+                .extend(bindings.iter().map(|b| b.name.clone()));
+            boatramp_core::compute::Reregistration::Restored
+        }
     }
 
     fn pg_binding_cfg() -> ExternalDatabaseConfig {
@@ -502,15 +559,58 @@ mod tests {
     /// Build a resolver with one managed Postgres `databases` entry named "app", wrapping a
     /// `FakeShim`.
     fn resolver() -> (Arc<FakeShim>, ManagedDbDsnResolver) {
+        let (shim, resolver, _kv) = resolver_with_kv();
+        (shim, resolver)
+    }
+
+    fn resolver_with_kv() -> (Arc<FakeShim>, ManagedDbDsnResolver, Arc<dyn KvStore>) {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         crate::managed_sql::create_test_projects_blocking(&kv, crate::managed_sql::TEST_PROJECTS);
         let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
         let envelope: Arc<dyn KeyEnvelope> = Arc::new(RevEnvelope);
         let shim = Arc::new(FakeShim::default());
         let databases = BTreeMap::from([("app".to_string(), pg_binding_cfg())]);
-        let resolver =
-            ManagedDbDsnResolver::wrap(Some(shim.clone()), databases, deploy, kv, envelope, None);
-        (shim, resolver)
+        let resolver = ManagedDbDsnResolver::wrap(
+            Some(shim.clone()),
+            databases,
+            deploy,
+            kv.clone(),
+            envelope,
+            None,
+        );
+        (shim, resolver, kv)
+    }
+
+    /// Re-registering a running replica hands ONLY the shim's own (libsql / undeclared) `sql`
+    /// bindings to the shim, and never provisions the managed one (nothing is written).
+    #[tokio::test]
+    async fn reregister_hands_only_shim_bindings_on_and_never_provisions() {
+        let (shim, resolver, kv) = resolver_with_kv();
+        let before = kv.list_prefix("").await.unwrap();
+        let out = resolver
+            .reregister(
+                "acme",
+                "simertec",
+                0,
+                &[sql_binding("app"), sql_binding("logs")],
+            )
+            .await;
+        assert_eq!(out, boatramp_core::compute::Reregistration::Restored);
+        assert_eq!(shim.reregistered.lock().unwrap().as_slice(), ["logs"]);
+        assert_eq!(
+            kv.list_prefix("").await.unwrap(),
+            before,
+            "re-registration provisions nothing"
+        );
+        // Only managed bindings: nothing of the shim's.
+        let (shim, managed_only) = super::tests::resolver();
+        assert_eq!(
+            managed_only
+                .reregister("acme", "simertec", 0, &[sql_binding("app")])
+                .await,
+            boatramp_core::compute::Reregistration::NotMine
+        );
+        assert!(shim.reregistered.lock().unwrap().is_empty());
     }
 
     fn sql_binding(name: &str) -> ComputeBinding {

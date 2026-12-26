@@ -2,8 +2,9 @@
 //! derivation shared by all four.
 //!
 //! A token is `HMAC-SHA256(per-node secret, incarnation ∥ project ∥ workload ∥ binding name ∥
-//! replica ∥ kind)`: deterministic, so re-resolving a running replica (the reconcile's token
-//! repopulation) re-registers exactly the token already in its environment, and unguessable. The
+//! replica ∥ kind)`: deterministic, so re-registering a running replica after a node restart
+//! (`ComputeBindingResolver::reregister`, with the node's PERSISTED secret — see
+//! [`secret_or_random`]) registers exactly the token already in its environment, and unguessable. The
 //! project's INCARNATION is part of it: a project deleted and created again under the same name
 //! derives DIFFERENT tokens for its same-named workloads, so a token the earlier project's workload
 //! held can never authenticate against the new project's data. The token minted for a replica is
@@ -64,9 +65,34 @@ impl ShimBinding {
     }
 }
 
+/// The token key: `persisted` (the node's sealed key, so a running replica's token still
+/// authenticates after a node restart), else a fresh per-process random one. `None` only when the
+/// system RNG fails.
+pub(crate) fn secret_or_random(persisted: Option<[u8; 32]>) -> Option<[u8; 32]> {
+    if persisted.is_some() {
+        return persisted;
+    }
+    let mut secret = [0u8; 32];
+    getrandom::getrandom(&mut secret).ok()?;
+    Some(secret)
+}
+
+/// What [`ShimTokens::reregister`] found for one binding of a running replica.
+pub(crate) enum Reregister {
+    /// Already registered in this process.
+    Current,
+    /// Re-minted under the persisted key — register it (it is the token the replica holds).
+    Mint(String, ShimBinding),
+    /// The key is per-process (not persisted), so the replica's token cannot be re-derived.
+    Lost,
+}
+
 /// Mints and remembers the shim bearer tokens (see the module docs).
 pub(crate) struct ShimTokens {
     secret: [u8; 32],
+    /// Whether `secret` is the node's persisted key (it survives a restart), so a running
+    /// replica's token can be re-derived after one.
+    persistent: bool,
     /// Where a project's incarnation is read (`None` in a store-less unit-test resolver: no
     /// incarnation is mixed in).
     incarnations: Option<Arc<dyn KvStore>>,
@@ -79,9 +105,39 @@ impl ShimTokens {
     pub(crate) fn new(secret: [u8; 32]) -> Self {
         Self {
             secret,
+            persistent: false,
             incarnations: None,
             issued: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// `secret` is the node's persisted key (see [`secret_or_random`]).
+    pub(crate) fn set_persistent(&mut self) {
+        self.persistent = true;
+    }
+
+    /// For a running replica's binding: whether its token is already registered in this process,
+    /// or can be re-minted (the key is persisted), or is lost.
+    pub(crate) async fn reregister(
+        &self,
+        project: &str,
+        workload: &str,
+        replica: u32,
+        binding: &ComputeBinding,
+    ) -> Reregister {
+        let issued = self
+            .issued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&Self::slot(project, workload, replica, binding));
+        if issued {
+            return Reregister::Current;
+        }
+        if !self.persistent {
+            return Reregister::Lost;
+        }
+        let (token, binding) = self.mint(project, workload, replica, binding).await;
+        Reregister::Mint(token, binding)
     }
 
     /// Mix each project's incarnation (read from `kv`) into its tokens.

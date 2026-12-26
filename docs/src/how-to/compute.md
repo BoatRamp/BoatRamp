@@ -834,6 +834,14 @@ below.
 > (`hkv/{project}/{workload}/…`), so a `kv`-bound worker shares a site's key/value store only
 > when it is **named after that site**.
 
+**Binding tokens survive a node restart with a `[secrets]` envelope.** A replica keeps running
+when its node restarts (its container belongs to the runtime), and the node re-registers the
+token the replica already holds, so it keeps reaching its bindings. That needs the node's token
+key, which is stored sealed with the `[secrets]` envelope. Without one, the key changes at every
+restart, and the node relaunches each shim-bound replica once after a restart, one replica per
+reconcile pass and only while the rest of the workload is ready, logging why. Configure
+`[secrets]` to avoid those relaunches.
+
 **Each binding needs its own env names.** A binding injects its endpoint as its kind's default
 variable (the table above) and its token as that name plus `_AUTH_TOKEN`; a trailing
 `=<ENV_VAR>` on `--bind` (`url_env` in a spec) names another. Only one value per name can reach

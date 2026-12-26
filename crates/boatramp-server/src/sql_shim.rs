@@ -139,6 +139,14 @@ impl SqlShimResolver {
         }
     }
 
+    /// The token key is the node's persisted one, so a running replica's token can be
+    /// re-registered after a node restart ([`ComputeBindingResolver::reregister`]).
+    #[must_use]
+    pub fn with_persisted_token_key(mut self) -> Self {
+        self.tokens.set_persistent();
+        self
+    }
+
     /// Mix each project's INCARNATION (read from `kv`) into the tokens this resolver mints, so a
     /// project deleted and created again never re-issues the earlier project's token (see
     /// [`crate::shim_token`]).
@@ -186,6 +194,47 @@ impl ComputeBindingResolver for SqlShimResolver {
         env
     }
 
+    async fn reregister(
+        &self,
+        project: &str,
+        workload: &str,
+        replica: u32,
+        bindings: &[ComputeBinding],
+    ) -> boatramp_core::compute::Reregistration {
+        use boatramp_core::compute::Reregistration;
+        let mut out = Reregistration::NotMine;
+        for binding in bindings {
+            if binding.kind != BindingKind::Sql {
+                continue;
+            }
+            match self
+                .tokens
+                .reregister(project, workload, replica, binding)
+                .await
+            {
+                crate::shim_token::Reregister::Current => {
+                    out = out.combine(Reregistration::Current);
+                }
+                crate::shim_token::Reregister::Lost => {
+                    out = out.combine(Reregistration::NeedsRelaunch);
+                }
+                crate::shim_token::Reregister::Mint(token, shim_binding) => {
+                    let scope = match self
+                        .provider
+                        .database(project, workload, &binding.name)
+                        .await
+                    {
+                        Ok(backend) => backend,
+                        Err(_) => continue,
+                    };
+                    self.shim.register(&token, scope, shim_binding).await;
+                    out = out.combine(Reregistration::Restored);
+                }
+            }
+        }
+        out
+    }
+
     async fn release(
         &self,
         project: &str,
@@ -220,6 +269,7 @@ pub async fn spawn_sql_shim(
     sql: Option<Arc<dyn SqlBackends>>,
     shim_url: Option<String>,
     incarnations: Option<Arc<dyn boatramp_core::kv::KvStore>>,
+    token_key: Option<[u8; 32]>,
 ) -> Option<Arc<dyn ComputeBindingResolver>> {
     let sql = sql?;
     let base_url = shim_url?;
@@ -227,11 +277,10 @@ pub async fn spawn_sql_shim(
         tracing::warn!(%base_url, "compute.sql_shim_url has no resolvable host:port; sql bindings disabled");
         return None;
     };
-    let mut secret = [0u8; 32];
-    if getrandom::getrandom(&mut secret).is_err() {
+    let Some(secret) = crate::shim_token::secret_or_random(token_key) else {
         tracing::error!("getrandom failed; sql bindings disabled");
         return None;
-    }
+    };
     let shim = SqlShim::new();
     let router = shim.router();
     match tokio::net::TcpListener::bind(bind).await {
@@ -256,6 +305,9 @@ pub async fn spawn_sql_shim(
     let mut resolver = SqlShimResolver::new(sql, shim, base_url, secret);
     if let Some(kv) = incarnations {
         resolver = resolver.with_incarnations(kv);
+    }
+    if token_key.is_some() {
+        resolver = resolver.with_persisted_token_key();
     }
     Some(Arc::new(resolver))
 }
@@ -653,6 +705,50 @@ mod tests {
         assert_eq!(
             json["results"][0]["response"]["result"]["affected_row_count"],
             7
+        );
+    }
+
+    /// After a node restart (an empty shim, the same PERSISTED key) `reregister` makes a running
+    /// replica's own token authorize again; with a per-process key it reports a relaunch.
+    #[tokio::test]
+    async fn reregister_restores_a_running_replicas_token_after_a_restart() {
+        use boatramp_core::compute::Reregistration;
+        let make = |shim: &SqlShim| {
+            SqlShimResolver::new(
+                Arc::new(FakeProvider),
+                shim.clone(),
+                "http://10.0.0.1:9999".to_string(),
+                [7u8; 32],
+            )
+        };
+        let bindings = vec![ComputeBinding::new(BindingKind::Sql)];
+        let env = make(&SqlShim::new())
+            .resolve("acme", "api", 0, &bindings)
+            .await;
+        let token = env
+            .iter()
+            .find(|(k, _)| k == "BOATRAMP_SQL_URL_AUTH_TOKEN")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        let body = serde_json::json!({ "requests": [{ "type": "close" }] });
+        let after = SqlShim::new();
+        assert_eq!(
+            post(&after, Some(&token), body.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            make(&after)
+                .with_persisted_token_key()
+                .reregister("acme", "api", 0, &bindings)
+                .await,
+            Reregistration::Restored
+        );
+        assert_eq!(post(&after, Some(&token), body).await.0, StatusCode::OK);
+        assert_eq!(
+            make(&SqlShim::new())
+                .reregister("acme", "api", 0, &bindings)
+                .await,
+            Reregistration::NeedsRelaunch
         );
     }
 

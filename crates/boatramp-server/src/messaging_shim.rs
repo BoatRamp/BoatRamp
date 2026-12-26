@@ -34,9 +34,9 @@
 //! bound to one topic (cross-topic rejected); a bare `--bind messaging` token may name any
 //! topic WITHIN the project bus, and every topic is screened ([`validate_object_key`]) so a
 //! path-traversal topic can never escape the `{project}/bus/` prefix. The token is
-//! boatramp-minted (HMAC over the per-node secret), instance-scoped, and rotatable (a fresh
-//! per-node secret on restart re-derives it); the operator's substrate credentials never
-//! enter the guest.
+//! boatramp-minted (HMAC over the per-node secret — persisted sealed, so a running replica's
+//! token survives a node restart), instance-scoped, and revoked when its replica stops; the
+//! operator's substrate credentials never enter the guest.
 //!
 //! ## Producer context (the one DOCUMENTED divergence from the guest producer)
 //!
@@ -239,6 +239,14 @@ impl MessagingShimResolver {
         }
     }
 
+    /// The token key is the node's persisted one, so a running replica's token can be
+    /// re-registered after a node restart ([`ComputeBindingResolver::reregister`]).
+    #[must_use]
+    pub fn with_persisted_token_key(mut self) -> Self {
+        self.tokens.set_persistent();
+        self
+    }
+
     /// Mix each project's INCARNATION (read from `kv`) into the tokens this resolver mints, so a
     /// project deleted and created again never re-issues the earlier project's token (see
     /// [`crate::shim_token`]).
@@ -322,8 +330,8 @@ impl ComputeBindingResolver for MessagingShimResolver {
         // `{{messaging.token}}` alongside the back-compat `BOATRAMP_MESSAGING_URL`(+`_AUTH_TOKEN`)
         // defaults. The token is the SAME registry-backed HMAC bearer `resolve` mints (scoped to
         // the project bus, + the one topic when `--bind messaging:<topic>` names one), registered
-        // here — so it is already revoked-on-stop via `release` (deregister) and rotated on a node
-        // restart; it never outlives its replica.
+        // here — so it is already revoked-on-stop via `release` (deregister); a node restart keeps
+        // it only for its running replica (`reregister`); it never outlives its replica.
         let mut out = SurfaceContribution::default();
         let msg_bindings: Vec<&ComputeBinding> = bindings
             .iter()
@@ -355,6 +363,42 @@ impl ComputeBindingResolver for MessagingShimResolver {
                 );
                 out.vars
                     .insert(format!("messaging.{}.token", binding.name), token.clone());
+            }
+        }
+        out
+    }
+
+    async fn reregister(
+        &self,
+        project: &str,
+        workload: &str,
+        replica: u32,
+        bindings: &[ComputeBinding],
+    ) -> boatramp_core::compute::Reregistration {
+        use boatramp_core::compute::Reregistration;
+        let mut out = Reregistration::NotMine;
+        for binding in bindings {
+            if binding.kind != BindingKind::Messaging {
+                continue;
+            }
+            match self
+                .tokens
+                .reregister(project, workload, replica, binding)
+                .await
+            {
+                crate::shim_token::Reregister::Current => {
+                    out = out.combine(Reregistration::Current);
+                }
+                crate::shim_token::Reregister::Lost => {
+                    out = out.combine(Reregistration::NeedsRelaunch);
+                }
+                crate::shim_token::Reregister::Mint(token, shim_binding) => {
+                    let Some(scope) = self.scope(project, binding) else {
+                        continue;
+                    };
+                    self.shim.register(&token, scope, shim_binding).await;
+                    out = out.combine(Reregistration::Restored);
+                }
             }
         }
         out
@@ -393,6 +437,7 @@ pub async fn spawn_messaging_shim(
     messaging: Option<Arc<dyn Messaging>>,
     shim_url: Option<String>,
     incarnations: Option<Arc<dyn boatramp_core::kv::KvStore>>,
+    token_key: Option<[u8; 32]>,
 ) -> Option<Arc<dyn ComputeBindingResolver>> {
     let messaging = messaging?;
     let base_url = shim_url?;
@@ -400,11 +445,10 @@ pub async fn spawn_messaging_shim(
         tracing::warn!(%base_url, "compute.messaging_shim_url has no resolvable host:port; messaging bindings disabled");
         return None;
     };
-    let mut secret = [0u8; 32];
-    if getrandom::getrandom(&mut secret).is_err() {
+    let Some(secret) = crate::shim_token::secret_or_random(token_key) else {
         tracing::error!("getrandom failed; messaging bindings disabled");
         return None;
-    }
+    };
     let shim = MessagingShim::new();
     let router = shim.router();
     match tokio::net::TcpListener::bind(bind).await {
@@ -429,6 +473,9 @@ pub async fn spawn_messaging_shim(
     let mut resolver = MessagingShimResolver::new(messaging, shim, base_url, secret);
     if let Some(kv) = incarnations {
         resolver = resolver.with_incarnations(kv);
+    }
+    if token_key.is_some() {
+        resolver = resolver.with_persisted_token_key();
     }
     Some(Arc::new(resolver))
 }
@@ -1246,6 +1293,36 @@ mod tests {
     /// MUST FAIL — `allow_cross_topic` (a token scoped to one topic reaches a different topic),
     /// `allow_traversal` (a `../` topic escapes the bus prefix), `admit_unmatched` (an
     /// unauthenticated/mismatched token is admitted).
+    /// After a node restart (an empty shim, the same PERSISTED key) `reregister` makes a running
+    /// replica's own token authenticate again; with a per-process key it reports a relaunch.
+    #[tokio::test]
+    async fn reregister_restores_a_running_replicas_token_after_a_restart() {
+        use boatramp_core::compute::Reregistration;
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> = Arc::new(LogMessaging::new(storage, kv));
+        let bindings = vec![messaging_binding("deliver")];
+        let token = token_of(
+            &resolver(&MessagingShim::new(), messaging.clone())
+                .resolve("default", "api", 0, &bindings)
+                .await,
+        );
+        let after = MessagingShim::new();
+        let restarted = resolver(&after, messaging.clone()).with_persisted_token_key();
+        assert!(after.authenticate(Some(&token)).await.is_none());
+        assert_eq!(
+            restarted.reregister("default", "api", 0, &bindings).await,
+            Reregistration::Restored
+        );
+        assert!(after.authenticate(Some(&token)).await.is_some());
+        assert_eq!(
+            resolver(&MessagingShim::new(), messaging)
+                .reregister("default", "api", 0, &bindings)
+                .await,
+            Reregistration::NeedsRelaunch
+        );
+    }
+
     #[tokio::test]
     async fn compute_messaging_shim_scoped_gate() {
         let shim = MessagingShim::new();

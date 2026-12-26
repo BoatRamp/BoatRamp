@@ -229,8 +229,8 @@ impl ComputeBindingResolver for RenderStageResolver {
         replica: u32,
         bindings: &[ComputeBinding],
     ) -> Vec<(String, String)> {
-        // No operator env (the reconcile's per-tick token-repopulation path): just re-register the
-        // shim tokens via the chain. No launch-only credential is minted here.
+        // No operator env: resolve the chain's endpoints + tokens. (A running replica's tokens are
+        // re-registered through `reregister`, never here.) No launch-only credential is minted.
         self.inner
             .resolve(project, workload, replica, bindings)
             .await
@@ -282,6 +282,18 @@ impl ComputeBindingResolver for RenderStageResolver {
         self.inner
             .release(project, workload, replica, bindings)
             .await;
+    }
+    async fn reregister(
+        &self,
+        project: &str,
+        workload: &str,
+        replica: u32,
+        bindings: &[ComputeBinding],
+    ) -> boatramp_core::compute::Reregistration {
+        // Passthrough: re-registration never renders (or mints a launch-only credential).
+        self.inner
+            .reregister(project, workload, replica, bindings)
+            .await
     }
 }
 

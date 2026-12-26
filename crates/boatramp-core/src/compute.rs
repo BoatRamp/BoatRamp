@@ -4889,6 +4889,49 @@ pub trait ComputeBindingResolver: Send + Sync {
         replica: u32,
         bindings: &[ComputeBinding],
     );
+
+    /// Make the credentials a RUNNING replica already holds authenticate again in this node
+    /// process — the replica outlived a node restart (a container belongs to its runtime, not to
+    /// boatramp), and its shims' registries start empty. A shim re-registers the token it would
+    /// mint (discarding the env); it never provisions or mints anything new for the replica. The
+    /// reconcile calls it for every running replica it observes, before relying on its health; a
+    /// replica this process launched (or already re-registered) is
+    /// [`Current`](Reregistration::Current) at once. The default does nothing.
+    async fn reregister(
+        &self,
+        _project: &str,
+        _workload: &str,
+        _replica: u32,
+        _bindings: &[ComputeBinding],
+    ) -> Reregistration {
+        Reregistration::NotMine
+    }
+}
+
+/// What [`ComputeBindingResolver::reregister`] did for a running replica. Ordered by how much it
+/// matters, so a composite resolver reports the most significant of its parts
+/// ([`combine`](Self::combine)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Reregistration {
+    /// None of the replica's bindings are this resolver's.
+    NotMine,
+    /// Its credentials were already registered in this process.
+    Current,
+    /// Its credentials are registered again (the node's token key survived the restart).
+    Restored,
+    /// Its credentials cannot authenticate in this process (the node's token key did not survive
+    /// the restart — no `[secrets]` envelope to persist it): the replica must be relaunched to get
+    /// fresh ones.
+    NeedsRelaunch,
+}
+
+impl Reregistration {
+    /// The more significant of two outcomes.
+    #[must_use]
+    pub fn combine(self, other: Self) -> Self {
+        self.max(other)
+    }
 }
 
 /// Combine several [`ComputeBindingResolver`]s into one. `resolve` concatenates each inner
@@ -4985,6 +5028,24 @@ impl ComputeBindingResolver for ChainedBindingResolver {
         for resolver in &self.resolvers {
             resolver.release(project, workload, replica, bindings).await;
         }
+    }
+
+    async fn reregister(
+        &self,
+        project: &str,
+        workload: &str,
+        replica: u32,
+        bindings: &[ComputeBinding],
+    ) -> Reregistration {
+        let mut out = Reregistration::NotMine;
+        for resolver in &self.resolvers {
+            out = out.combine(
+                resolver
+                    .reregister(project, workload, replica, bindings)
+                    .await,
+            );
+        }
+        out
     }
 }
 
@@ -6063,6 +6124,8 @@ pub async fn reconcile_once(
     // The owning project threads through every replica-state read/write below. Each workload's
     // active spec + replica states were already fetched ONCE into `tick_inputs` above (shared
     // with the pre-pass AND the preemption pass) — reuse them here rather than re-reading the store.
+    // At most one replica per pass is relaunched for lost binding tokens (see below).
+    let token_relaunch_budget = &mut 1u32;
     for wi in tick_inputs {
         let WorkloadTickInputs {
             project_name,
@@ -6085,6 +6148,35 @@ pub async fn reconcile_once(
         // `needs_redeploy` auto-heal — e.g. a docker container on the wrong primary
         // network): the planner recreates them like a spec-changed replica.
         let mut force_recreate: BTreeSet<u32> = BTreeSet::new();
+        // Re-register every running replica's binding credentials in this node process BEFORE
+        // its health is relied on: a replica outlives a node restart (its container belongs to the
+        // runtime), but the shims' registries start empty. Never provisions or mints anything new
+        // (`ComputeBindingResolver::reregister`); a replica this process launched or already
+        // re-registered is a cheap no-op. Ordinals whose tokens cannot be re-derived (a
+        // per-process token key) are relaunched below, one at a time.
+        let mut tokens_lost: Vec<u32> = Vec::new();
+        if let Some(resolver) = resolver
+            && !spec.bindings.is_empty()
+        {
+            for state in &observed {
+                // A launch-failure marker is `Running` (a durable diagnostic phase) but has no
+                // live guest to bind — skip it; a successful relaunch resolves its bindings.
+                if state.phase == ReplicaPhase::Running
+                    && !matches!(state.readiness, Readiness::LaunchFailed { .. })
+                    && resolver
+                        .reregister(
+                            &project_name,
+                            &workload.name,
+                            state.handle.replica,
+                            &spec.bindings,
+                        )
+                        .await
+                        == Reregistration::NeedsRelaunch
+                {
+                    tokens_lost.push(state.handle.replica);
+                }
+            }
+        }
         for state in &mut observed {
             if state.phase == ReplicaPhase::Zero {
                 // Record the parked replica so the A2 GC keeps its IP reserved.
@@ -6238,27 +6330,33 @@ pub async fn reconcile_once(
             }
         }
 
-        // Keep the shim registry populated for every running replica (idempotent),
-        // so a workload's bindings keep working across a server restart while the
-        // guest is still up.
-        if let Some(resolver) = resolver
-            && !spec.bindings.is_empty()
+        // A replica whose shim tokens did not survive a node restart (no `[secrets]` envelope to
+        // persist the token key) is relaunched to get fresh ones — ONE replica per pass on this
+        // node, and only while every other replica of its workload is up and ready, so a
+        // workload never loses more than one replica to it at a time.
+        if let Some(&replica) = tokens_lost.first()
+            && *token_relaunch_budget > 0
         {
-            for state in &observed {
-                // A launch-failure marker is `Running` (a durable diagnostic phase) but has
-                // no live guest to bind — skip it; a successful relaunch resolves bindings.
-                if state.phase == ReplicaPhase::Running
-                    && !matches!(state.readiness, Readiness::LaunchFailed { .. })
-                {
-                    resolver
-                        .resolve(
-                            &project_name,
-                            &workload.name,
-                            state.handle.replica,
-                            &spec.bindings,
-                        )
-                        .await;
-                }
+            let others_ready = observed.iter().all(|s| {
+                s.handle.replica == replica
+                    || s.phase != ReplicaPhase::Running
+                    || (s.healthy
+                        && !matches!(
+                            s.readiness,
+                            Readiness::Starting | Readiness::LaunchFailed { .. }
+                        ))
+            });
+            if others_ready {
+                *token_relaunch_budget -= 1;
+                force_recreate.insert(replica);
+                tracing::warn!(
+                    project = %project_name,
+                    workload = %workload.name,
+                    replica,
+                    "compute: relaunching a replica whose binding tokens did not survive the node \
+                     restart (no [secrets] envelope persists the shim token key; configure one to \
+                     keep running replicas' tokens across restarts)",
+                );
             }
         }
 
@@ -10439,6 +10537,206 @@ mod tests {
         async fn health(&self, _handle: &InstanceHandle) -> Result<Health, BackendError> {
             Ok(Health::Unhealthy)
         }
+    }
+
+    /// A fake binding shim with the real shims' restart semantics: tokens it minted in THIS process
+    /// are `issued`; `registered` is what authenticates. `persistent` = the token key survived the
+    /// restart (so a running replica's token can be re-derived).
+    struct RestartShim {
+        persistent: bool,
+        issued: std::sync::Mutex<BTreeSet<u32>>,
+        registered: std::sync::Mutex<BTreeSet<u32>>,
+    }
+
+    impl RestartShim {
+        fn new(persistent: bool) -> Arc<Self> {
+            Arc::new(Self {
+                persistent,
+                issued: std::sync::Mutex::new(BTreeSet::new()),
+                registered: std::sync::Mutex::new(BTreeSet::new()),
+            })
+        }
+        fn authenticates(&self, replica: u32) -> bool {
+            self.registered.lock().unwrap().contains(&replica)
+        }
+    }
+
+    #[async_trait]
+    impl ComputeBindingResolver for RestartShim {
+        async fn resolve(
+            &self,
+            _project: &str,
+            _workload: &str,
+            replica: u32,
+            _bindings: &[ComputeBinding],
+        ) -> Vec<(String, String)> {
+            self.issued.lock().unwrap().insert(replica);
+            self.registered.lock().unwrap().insert(replica);
+            vec![(
+                "BOATRAMP_KV_URL_AUTH_TOKEN".into(),
+                format!("tok-{replica}"),
+            )]
+        }
+        async fn release(&self, _: &str, _: &str, replica: u32, _: &[ComputeBinding]) {
+            self.issued.lock().unwrap().remove(&replica);
+            self.registered.lock().unwrap().remove(&replica);
+        }
+        async fn reregister(
+            &self,
+            _project: &str,
+            _workload: &str,
+            replica: u32,
+            _bindings: &[ComputeBinding],
+        ) -> Reregistration {
+            if self.issued.lock().unwrap().contains(&replica) {
+                return Reregistration::Current;
+            }
+            if !self.persistent {
+                return Reregistration::NeedsRelaunch;
+            }
+            self.issued.lock().unwrap().insert(replica);
+            self.registered.lock().unwrap().insert(replica);
+            Reregistration::Restored
+        }
+    }
+
+    /// A [`FakeBackend`] that counts launches.
+    struct CountingLaunches(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl ComputeBackend for CountingLaunches {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        fn capabilities(&self) -> Capabilities {
+            FakeBackend.capabilities()
+        }
+        async fn materialize(
+            &self,
+            project: &str,
+            workload: &str,
+            spec: &ComputeSpec,
+            auth: Option<&RegistryAuth>,
+        ) -> Result<Artifact, BackendError> {
+            FakeBackend.materialize(project, workload, spec, auth).await
+        }
+        async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            FakeBackend.launch(req).await
+        }
+        async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
+            FakeBackend.stop(handle).await
+        }
+        async fn health(&self, handle: &InstanceHandle) -> Result<Health, BackendError> {
+            FakeBackend.health(handle).await
+        }
+    }
+
+    /// A kv-bound workload of `replicas` replicas on a fresh store, and its counting backend.
+    async fn bound_workload(
+        replicas: u32,
+    ) -> (DeployStore, BackendRegistry, Arc<CountingLaunches>) {
+        let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
+        let bound = ComputeSpec::builder(RootSource::Rootfs("r".repeat(64)), 1, 128, 80)
+            .kernel("k".repeat(64))
+            .bindings(vec![ComputeBinding::new(BindingKind::Kv)])
+            .build();
+        let hash = deploy.put_compute_spec(&bound).await.unwrap();
+        deploy
+            .set_compute_workload(
+                crate::project::ProjectRef::DEFAULT,
+                &ComputeWorkload {
+                    version: 1,
+                    name: "w".into(),
+                    active: hash,
+                    replicas,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let backend = Arc::new(CountingLaunches(std::sync::atomic::AtomicUsize::new(0)));
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), backend.clone());
+        (deploy, backends, backend)
+    }
+
+    async fn bound_pass(
+        deploy: &DeployStore,
+        backends: &BackendRegistry,
+        resolver: &dyn ComputeBindingResolver,
+    ) -> ReconcileReport {
+        reconcile_once(
+            deploy,
+            backends,
+            &[fake_node()],
+            &BackendPolicy::default(),
+            &FixedActivity(WorkloadActivity::Active),
+            Some(resolver),
+            None,
+            None,
+            None,
+            BinPackTuning::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// GATE — a running replica that outlived a node restart gets its binding token registered
+    /// again by the reconcile (the node's token key was persisted), WITHOUT being relaunched.
+    #[tokio::test]
+    async fn a_restart_reregisters_running_replicas_without_relaunching_them() {
+        let (deploy, backends, launches) = bound_workload(2).await;
+        let before = RestartShim::new(true);
+        let r = bound_pass(&deploy, &backends, before.as_ref()).await;
+        assert_eq!(r.launched, 2, "{:?}", r.errors);
+        // The node process restarts: the replicas keep running; the shim starts empty.
+        let after = RestartShim::new(true);
+        assert!(
+            !after.authenticates(0) && !after.authenticates(1),
+            "401 until re-registered"
+        );
+        let r = bound_pass(&deploy, &backends, after.as_ref()).await;
+        assert_eq!(r.launched, 0, "nothing relaunched: {:?}", r.errors);
+        assert_eq!(launches.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            after.authenticates(0) && after.authenticates(1),
+            "every running replica's token authenticates again"
+        );
+    }
+
+    /// GATE — with no persisted token key (no `[secrets]` envelope), each replica holding a lost
+    /// token is relaunched EXACTLY once after the restart, one per pass and only while its
+    /// siblings are up — never two at a time, never again afterwards.
+    #[tokio::test]
+    async fn without_a_persisted_key_each_bound_replica_is_relaunched_exactly_once() {
+        let (deploy, backends, launches) = bound_workload(2).await;
+        let before = RestartShim::new(false);
+        assert_eq!(
+            bound_pass(&deploy, &backends, before.as_ref())
+                .await
+                .launched,
+            2
+        );
+        let after = RestartShim::new(false);
+        let mut relaunched_per_pass = Vec::new();
+        for _ in 0..8 {
+            let r = bound_pass(&deploy, &backends, after.as_ref()).await;
+            relaunched_per_pass.push(r.launched);
+        }
+        assert!(
+            relaunched_per_pass.iter().all(|n| *n <= 1),
+            "at most one relaunch per pass: {relaunched_per_pass:?}"
+        );
+        assert_eq!(
+            launches.0.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "each of the two replicas relaunched exactly once: {relaunched_per_pass:?}"
+        );
+        assert!(after.authenticates(0) && after.authenticates(1));
     }
 
     /// Item 2: a launch that `Err`s must persist a DURABLE `LaunchFailed` replica carrying the

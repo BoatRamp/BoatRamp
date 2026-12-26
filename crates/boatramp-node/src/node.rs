@@ -638,12 +638,21 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // managed co-located Postgres/MySQL gets a real `postgres://`/`mysql://` DSN injected
     // (operator-templatable), while per-site libsql / external bindings keep falling through
     // to the shim. No envelope ⇒ no managed-credential path ⇒ just the shim, as before.
+    //
+    // Every shim derives its replicas' bearer tokens from ONE per-node key, persisted sealed (with
+    // a `[secrets]` envelope) so a replica that outlives a node restart keeps authenticating: the
+    // reconcile re-registers its token (`ComputeBindingResolver::reregister`). Without an envelope
+    // the key is per-process and such replicas are relaunched once instead.
+    #[cfg(feature = "handlers")]
+    let shim_token_key =
+        crate::shim_secret::load_or_create(&kv, secrets_envelope.as_ref(), node_id).await;
     #[cfg(feature = "handlers")]
     let sql_resolver = {
         let shim = boatramp_server::sql_shim::spawn_sql_shim(
             handlers.sql_backends(),
             config.compute.as_ref().and_then(|c| c.sql_shim_url.clone()),
             Some(kv.clone()),
+            shim_token_key,
         )
         .await;
         #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
@@ -702,6 +711,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                 .and_then(|c| c.blob_shim_max_object_bytes),
             mint_slot,
             Some(kv.clone()),
+            shim_token_key,
         )
         .await
     };
@@ -721,6 +731,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
             .as_ref()
             .and_then(|c| c.messaging_shim_url.clone()),
         Some(kv.clone()),
+        shim_token_key,
     )
     .await;
     #[cfg(not(feature = "handlers"))]
@@ -740,6 +751,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
             .compute
             .as_ref()
             .and_then(|c| c.kv_shim_max_value_bytes),
+        shim_token_key,
     )
     .await;
     #[cfg(not(feature = "handlers"))]

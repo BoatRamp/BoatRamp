@@ -35,8 +35,9 @@
 //! composed as one literal string can never "escape" its site/bucket prefix regardless of what
 //! characters `key` contains, so there is no analogous traversal screen here — the control-plane
 //! store (SlateDB / SQL / in-memory) never interprets `/` in a key as a path separator. The token is
-//! boatramp-minted (HMAC over the per-node secret), instance-scoped, and rotatable (a fresh per-node
-//! secret on restart re-derives it); no long-lived credential ever enters the guest.
+//! boatramp-minted (HMAC over the per-node secret — persisted sealed, so a running replica's token
+//! survives a node restart), instance-scoped, and revoked when its replica stops; no long-lived
+//! credential ever enters the guest.
 //!
 //! ## Network posture (listener bind)
 //!
@@ -230,6 +231,14 @@ impl KvShimResolver {
         }
     }
 
+    /// The token key is the node's persisted one, so a running replica's token can be
+    /// re-registered after a node restart ([`ComputeBindingResolver::reregister`]).
+    #[must_use]
+    pub fn with_persisted_token_key(mut self) -> Self {
+        self.tokens.set_persistent();
+        self
+    }
+
     /// Mix each project's INCARNATION (read from `kv`) into the tokens this resolver mints, so a
     /// project deleted and created again never re-issues the earlier project's token (see
     /// [`crate::shim_token`]).
@@ -307,8 +316,8 @@ impl ComputeBindingResolver for KvShimResolver {
         // PLAN-compute-managed-resources Phase 3: contribute the `{{kv.url}}` / `{{kv.token}}`
         // template namespace alongside the back-compat `BOATRAMP_KV_URL`(+`_AUTH_TOKEN`) defaults.
         // The token is the SAME registry-backed HMAC bearer `resolve` mints, registered here — so
-        // it is already revoked-on-stop by `release` (deregister) + rotated on a node restart (the
-        // registry starts empty + the per-node secret is fresh): it is NOT a stateless, replica-
+        // it is already revoked-on-stop by `release` (deregister); a node restart keeps it only for
+        // the running replica it was minted for (`reregister`): it is NOT a stateless, replica-
         // outliving credential. Exposing it as a var simply lets the operator place it in whatever
         // env var an off-the-shelf client reads.
         let mut out = SurfaceContribution::default();
@@ -338,6 +347,42 @@ impl ComputeBindingResolver for KvShimResolver {
                     .insert(format!("kv.{}.url", binding.name), self.base_url.clone());
                 out.vars
                     .insert(format!("kv.{}.token", binding.name), token.clone());
+            }
+        }
+        out
+    }
+
+    async fn reregister(
+        &self,
+        project: &str,
+        workload: &str,
+        replica: u32,
+        bindings: &[ComputeBinding],
+    ) -> boatramp_core::compute::Reregistration {
+        use boatramp_core::compute::Reregistration;
+        let mut out = Reregistration::NotMine;
+        for binding in bindings {
+            if binding.kind != BindingKind::Kv {
+                continue;
+            }
+            match self
+                .tokens
+                .reregister(project, workload, replica, binding)
+                .await
+            {
+                crate::shim_token::Reregister::Current => {
+                    out = out.combine(Reregistration::Current);
+                }
+                crate::shim_token::Reregister::Lost => {
+                    out = out.combine(Reregistration::NeedsRelaunch);
+                }
+                crate::shim_token::Reregister::Mint(token, shim_binding) => {
+                    let Some(scope) = self.scope(project, workload, binding) else {
+                        continue;
+                    };
+                    self.shim.register(&token, scope, shim_binding).await;
+                    out = out.combine(Reregistration::Restored);
+                }
             }
         }
         out
@@ -376,6 +421,7 @@ pub async fn spawn_kv_shim(
     kv: Option<Arc<dyn KvStore>>,
     shim_url: Option<String>,
     max_value_bytes: Option<u64>,
+    token_key: Option<[u8; 32]>,
 ) -> Option<Arc<dyn ComputeBindingResolver>> {
     let kv = kv?;
     let base_url = shim_url?;
@@ -383,11 +429,10 @@ pub async fn spawn_kv_shim(
         tracing::warn!(%base_url, "compute.kv_shim_url has no resolvable host:port; kv bindings disabled");
         return None;
     };
-    let mut secret = [0u8; 32];
-    if getrandom::getrandom(&mut secret).is_err() {
+    let Some(secret) = crate::shim_token::secret_or_random(token_key) else {
         tracing::error!("getrandom failed; kv bindings disabled");
         return None;
-    }
+    };
     let shim =
         KvShim::new().with_max_value_bytes(max_value_bytes.unwrap_or(DEFAULT_MAX_VALUE_BYTES));
     let router = shim.router();
@@ -411,9 +456,12 @@ pub async fn spawn_kv_shim(
         }
     }
     // The store is the control plane's: each project's incarnation is mixed into its tokens.
-    Some(Arc::new(
-        KvShimResolver::new(kv.clone(), shim, base_url, secret).with_incarnations(kv),
-    ))
+    let mut resolver =
+        KvShimResolver::new(kv.clone(), shim, base_url, secret).with_incarnations(kv);
+    if token_key.is_some() {
+        resolver = resolver.with_persisted_token_key();
+    }
+    Some(Arc::new(resolver))
 }
 
 // ---- the enforced authorization + key-composition decision -------------------
@@ -945,7 +993,7 @@ mod tests {
         drop(probe);
         let base_url = format!("http://{addr}");
         let store: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
-        let resolver = spawn_kv_shim(Some(store), Some(base_url.clone()), None)
+        let resolver = spawn_kv_shim(Some(store), Some(base_url.clone()), None, None)
             .await
             .expect("kv-shim binds the loopback socket");
         let bindings = vec![kv_binding("cache")];
@@ -986,6 +1034,74 @@ mod tests {
             "a replica-leased token MUST be revoked after release (stop)"
         );
         println!("PHASE3 KV TOKEN REVOKED-ON-STOP OK");
+    }
+
+    /// A running replica outlives a node restart, but the shim's registry starts empty. With the
+    /// node's PERSISTED token key, `reregister` re-registers exactly the token the replica holds,
+    /// so it authenticates again (and a second call is `Current`); with a per-process key the token
+    /// is lost and the replica needs a relaunch (nothing is registered for it).
+    #[tokio::test]
+    async fn reregister_restores_a_running_replicas_token_after_a_restart() {
+        use boatramp_core::compute::Reregistration;
+        let store: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        crate::test_support::create_projects(&store, &["acme"]).await;
+        let key = [7u8; 32];
+        let resolver = |shim: KvShim, persisted: bool| {
+            let r = KvShimResolver::new(store.clone(), shim, "http://shim".into(), key)
+                .with_incarnations(store.clone());
+            if persisted {
+                r.with_persisted_token_key()
+            } else {
+                r
+            }
+        };
+        let bindings = [kv_binding("cache")];
+        let before = KvShim::new();
+        let env = resolver(before.clone(), true)
+            .resolve("acme", "api", 0, &bindings)
+            .await;
+        let token = env
+            .iter()
+            .find(|(k, _)| k == "BOATRAMP_KV_URL_AUTH_TOKEN")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert!(before.authenticate(Some(&token)).await.is_some());
+
+        // The node restarts: a new process, a new (empty) shim, the same persisted key.
+        let after = KvShim::new();
+        let restarted = resolver(after.clone(), true);
+        assert!(
+            after.authenticate(Some(&token)).await.is_none(),
+            "empty after a restart"
+        );
+        assert_eq!(
+            restarted.reregister("acme", "api", 0, &bindings).await,
+            Reregistration::Restored
+        );
+        assert!(
+            after.authenticate(Some(&token)).await.is_some(),
+            "the replica's own token authenticates again"
+        );
+        assert_eq!(
+            restarted.reregister("acme", "api", 0, &bindings).await,
+            Reregistration::Current
+        );
+
+        // A per-process key cannot re-derive it: the replica needs a relaunch.
+        let lost = KvShim::new();
+        assert_eq!(
+            resolver(lost.clone(), false)
+                .reregister("acme", "api", 0, &bindings)
+                .await,
+            Reregistration::NeedsRelaunch
+        );
+        assert!(lost.authenticate(Some(&token)).await.is_none());
+        // Bindings of another kind are not the kv shim's.
+        let other = ComputeBinding::new(BindingKind::Blob).with_name("x");
+        assert_eq!(
+            restarted.reregister("acme", "api", 0, &[other]).await,
+            Reregistration::NotMine
+        );
     }
 
     /// MEDIUM-1 (round 5): a shim token is admitted only while its project still has the

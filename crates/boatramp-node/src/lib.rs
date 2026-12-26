@@ -106,6 +106,9 @@ pub mod managed_db_declare;
 // a managed co-located pg/mysql database, delegating libsql/external bindings to the sql-shim.
 #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
 pub mod managed_db_dsn;
+// The node's compute-shim token key, persisted sealed so a running replica's shim tokens survive a
+// node restart.
+pub mod shim_secret;
 // The serve-time bridge that wires a project-DECLARED (apply-managed) database as a runtime
 // `sql` binding (cap-req #28 B): a `DeclaredDbResolver` the composite consults for a name it
 // has no static binding for, so a handler's `sql.open("")` reaches the declared managed

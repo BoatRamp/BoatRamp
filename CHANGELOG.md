@@ -21,6 +21,14 @@ the new binary's `boatramp config check --config <path>` against every node's co
 
 ### Upgrade notes
 
+- **Compute workloads with `kv`, `sql`, `blob` or `messaging` bindings: relaunch them once after
+  the 0.78 → 0.79 restart, or let the node do it.** A 0.78 node derived its replicas' shim tokens
+  from a key that changed at every restart, so a replica launched by 0.78 holds a token no 0.79
+  node can reproduce. With a `[secrets]` envelope, 0.79 persists the key from now on, but the
+  0.78-era tokens are still lost: relaunch shim-bound replicas (`boatramp compute restart
+  <workload> <replica>`), or
+  let the reconcile relaunch them one replica at a time. Configure `[secrets]` so later restarts
+  keep running replicas' tokens.
 - **Clusters: the wire protocol flips to `1` once every node runs 0.79, and a 0.78 node can then
   no longer join or be rolled back to without a drain.** A rolling upgrade is safe: the cluster
   stays on protocol `0` (conditional writes take the older, non-atomic path, logged once per node)
@@ -562,6 +570,24 @@ the new binary's `boatramp config check --config <path>` against every node's co
   exist yet is fine: the publish claims it).
 
 ### Fixed
+
+- **Running compute replicas no longer lose their shim access when the node restarts.** A replica
+  survives a node restart (its container belongs to dockerd, or to its own cgroup and session for
+  the native backend), but every binding shim derived tokens from a key generated per process and
+  registered them only at launch. After a restart, every running replica got `401` from the `kv`,
+  `blob`, `messaging` and `sql` shims until it was relaunched. Now:
+  - Each node persists its shim token key, sealed with the `[secrets]` envelope, under
+    `node-secrets/<node>/shim-token-key` (a global key no migration or project export touches;
+    created once, race-safe). A stored key that does not unseal is logged and left as it is, and
+    the shims fall back to a per-process key.
+  - The reconcile re-registers the token of every running replica it observes, before relying on
+    its health (`ComputeBindingResolver::reregister`). It never provisions or mints anything new;
+    for a managed database binding only the sql shim's own bindings are re-registered.
+  - Without a `[secrets]` envelope the key cannot persist, so after a restart each shim-bound
+    replica is relaunched once to get fresh tokens: one replica per reconcile pass, and only while
+    the rest of its workload is up and ready. Each relaunch is logged with the reason.
+  - `ComputeBindingResolver` gains `reregister` (default: no-op) and `compute::Reregistration`.
+    The `spawn_{kv,sql,blob,messaging}_shim` functions take a trailing `token_key`.
 
 - **An idle node no longer burns a core in the scheduler.** Seen live on v0.78.1: an idle node held
   about one core (106 to 120% CPU) for days. Removing the one orphaned topic it was warning about
