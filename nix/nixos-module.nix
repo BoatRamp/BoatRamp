@@ -65,10 +65,18 @@ let
   # the server's files, keys or credentials. The server reaches its control socket (0660) and
   # shares the projects' socket directories through this group (see the relay's DESIGN.md).
   dbRelayUser = "boatramp-relay";
-  dbRelayOn = cfg.dbRelay && (cfg.compute || shimEnv != [ ]);
+  # ONE condition for the relay unit, the server's relay env and the firewall opening. A host whose
+  # guests can reach a relay here: native compute (`container` / `vmm-embedded`), a LOCAL Docker
+  # daemon (the docker backend's guests; a rootless daemon's bridges are not this host's, so the
+  # node serves them no relay), or compute shims configured (a compute node either way). The node's
+  # own gate additionally needs a `[secrets]` envelope (an idle relay without one pushes nothing).
+  dbRelayHost = cfg.compute || config.virtualisation.docker.enable || shimEnv != [ ];
+  dbRelayOn = cfg.dbRelay && dbRelayHost;
   dbRelayRange = lib.splitString "-" cfg.dbRelayPorts;
+  # Off here ⇒ the server is told so: it never starts a relay of its own (it would run as the
+  # server's unprivileged user, outside the unit's sandbox and without the firewall opening).
   dbRelayEnv =
-    if cfg.dbRelay then
+    if dbRelayOn then
       [
         "BOATRAMP_COMPUTE_DB_RELAY=true"
         "BOATRAMP_COMPUTE_DB_RELAY_PORTS=${cfg.dbRelayPorts}"
@@ -76,7 +84,7 @@ let
       ]
     else
       [ "BOATRAMP_COMPUTE_DB_RELAY=false" ];
-  serviceEnv = shimEnv ++ lib.optionals (cfg.compute || shimEnv != [ ]) dbRelayEnv;
+  serviceEnv = shimEnv ++ dbRelayEnv;
 in
 {
   options.services.boatramp = {
@@ -210,7 +218,9 @@ in
         keeps open database sessions alive across a restart of `boatramp`, and it is not
         restarted on a configuration switch (it serves sessions with the binary it started
         with; restart it in a maintenance window to upgrade it). The relay ports are admitted
-        on the boatramp compute bridges only.
+        on the boatramp compute bridges only. It runs on a compute host: `compute` set, a local
+        Docker daemon (`virtualisation.docker.enable`, the docker backend), or compute shim URLs
+        configured; elsewhere the server is told the relay is off and never starts one itself.
       '';
     };
 
@@ -301,7 +311,7 @@ in
       # bridges. The off-node boundary is UNCHANGED either way — the rule is still
       # interface-scoped to the boatramp bridges and port-scoped to the shim ports, so an
       # off-node peer on the LAN/public interface is still default-DROPped.
-      (lib.mkIf (cfg.computeTrustBridges || shimPorts != [ ] || (cfg.dbRelay && cfg.compute)) (
+      (lib.mkIf (cfg.computeTrustBridges || shimPorts != [ ] || dbRelayOn) (
         let
           useNft = config.networking.nftables.enable;
           trust = cfg.computeTrustBridges;
@@ -309,8 +319,8 @@ in
           # `meta l4proto tcp` — NOT a bare `tcp`, which is not a valid nft match (it
           # needs a header field) and fails `checkRuleset` at nixos-rebuild.
           # The relay's port range (when it runs) rides the same bridge-scoped rule.
-          relayNft = lib.optional cfg.dbRelay cfg.dbRelayPorts;
-          relayIpt = lib.optional cfg.dbRelay (lib.concatStringsSep ":" dbRelayRange);
+          relayNft = lib.optional dbRelayOn cfg.dbRelayPorts;
+          relayIpt = lib.optional dbRelayOn (lib.concatStringsSep ":" dbRelayRange);
           nftMatch =
             if trust then
               "meta l4proto tcp"

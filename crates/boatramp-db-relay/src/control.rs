@@ -19,6 +19,7 @@ use crate::report::{AuditEvent, TenantStats};
 pub const PROTOCOL: u32 = 1;
 
 /// A request from the node.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Request {
@@ -44,6 +45,7 @@ pub enum Request {
 }
 
 /// The relay's answer.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Response {
     /// [`PROTOCOL`].

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// The database engine behind a relay port (decides how the first bytes are inspected).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
@@ -19,6 +20,7 @@ pub enum Engine {
 
 /// The login identities a tenant may present on its server: the Postgres startup `database` /
 /// `user`, the MySQL handshake `user`. An empty set allows any value (no check).
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tenant {
     /// Allowed database names.
@@ -30,6 +32,7 @@ pub struct Tenant {
 }
 
 /// One shared server, reached on one relay port.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Server {
     /// The server workload (for metrics and the audit log).
@@ -44,6 +47,7 @@ pub struct Server {
 
 /// Where the relay accepts guests: an address (with every server's relay port), optionally bound
 /// to one interface so a connection is accepted only when it arrived on that interface.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Listener {
     /// The interface the listener is bound to (`SO_BINDTODEVICE`), when set.
@@ -55,6 +59,7 @@ pub struct Listener {
 /// A per-project socket directory: the relay serves every server the project may reach as a
 /// Unix socket in it (`.s.PGSQL.<port>` / `.s.MYSQL.<port>`), and a connection on one of them
 /// is that project's (the directory is mounted only into the project's own containers).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SocketDir {
     /// The host directory.
@@ -73,6 +78,7 @@ pub fn socket_path(dir: &Path, engine: Engine, port: u16) -> PathBuf {
 }
 
 /// A guest the relay recognises by source address (and the interface it arrived on).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Guest {
     /// Its address.
@@ -88,6 +94,7 @@ pub struct Guest {
 }
 
 /// The whole picture, replaced atomically on every push.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     /// Monotonic per node process (diagnostics only).
@@ -119,6 +126,7 @@ pub struct Policy {
 }
 
 /// Who a connection is, as the relay identified it.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Identity {
     /// The project.
@@ -127,6 +135,71 @@ pub struct Identity {
     pub workload: String,
     /// The replica.
     pub replica: u32,
+}
+
+impl Tenant {
+    /// A tenant allowed to log in as `users` to `databases` (an empty set allows any value).
+    #[must_use]
+    pub fn new(databases: BTreeSet<String>, users: BTreeSet<String>) -> Self {
+        Self { databases, users }
+    }
+}
+
+impl Server {
+    /// A shared server `name` of `engine`, dialled at `upstream`, reachable by `tenants`.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        engine: Engine,
+        upstream: Vec<SocketAddr>,
+        tenants: BTreeMap<String, Tenant>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            engine,
+            upstream,
+            tenants,
+        }
+    }
+}
+
+impl Listener {
+    /// A listener on `addr`, bound to interface `device` when set.
+    #[must_use]
+    pub fn new(device: Option<String>, addr: IpAddr) -> Self {
+        Self { device, addr }
+    }
+}
+
+impl SocketDir {
+    /// Project `project`'s socket directory `dir`.
+    #[must_use]
+    pub fn new(dir: PathBuf, project: impl Into<String>) -> Self {
+        Self {
+            dir,
+            project: project.into(),
+        }
+    }
+}
+
+impl Guest {
+    /// Guest `project`/`workload`/`replica` at `ip`, arriving on `device` (`None`: any).
+    #[must_use]
+    pub fn new(
+        ip: IpAddr,
+        device: Option<String>,
+        project: impl Into<String>,
+        workload: impl Into<String>,
+        replica: u32,
+    ) -> Self {
+        Self {
+            ip,
+            device,
+            project: project.into(),
+            workload: workload.into(),
+            replica,
+        }
+    }
 }
 
 /// The name of a listener (an interface, an address, a port) as the node and the relay exchange

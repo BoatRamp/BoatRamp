@@ -82,6 +82,13 @@ pub(super) async fn create_project(
         )
             .into_response();
     }
+    // A project named like an internal-DNS label of its own (`shared`: the database relay's
+    // `<server>.shared.<domain>`) would have its workloads' internal names taken over.
+    if boatramp_core::project::RESERVED_DNS_LABELS.contains(&name)
+        && let Some(why) = boatramp_core::project::reserved_project_name(name)
+    {
+        return (StatusCode::CONFLICT, format!("{why}\n")).into_response();
+    }
     match deploy.get_project(name).await {
         Ok(Some(_)) => {
             return (
@@ -1053,6 +1060,46 @@ mod tests {
     /// own `default/<site>` scope. The reservation lives ONLY here (project-create) — NOT in
     /// `validate_resource_name`, which MUST keep accepting `default` as a site/database/project
     /// name string (DEFAULT_DB_NAME + role-target/project-scope routing rely on it).
+    #[tokio::test]
+    async fn create_project_reserves_the_relay_dns_label() {
+        let deploy = deploy();
+        let resp = create_project(
+            State(deploy.clone()),
+            Json(CreateProjectRequest {
+                name: "shared".to_string(),
+                display: String::new(),
+                description: String::new(),
+                region: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("reserved"),
+            "{:?}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            deploy.get_project("shared").await.unwrap().is_none(),
+            "never created"
+        );
+        // A name merely containing it is fine.
+        let ok = create_project(
+            State(deploy.clone()),
+            Json(CreateProjectRequest {
+                name: "shared-tools".to_string(),
+                display: String::new(),
+                description: String::new(),
+                region: None,
+            }),
+        )
+        .await;
+        assert!(ok.status().is_success(), "{}", ok.status());
+    }
+
     #[tokio::test]
     async fn create_project_reserves_default() {
         let deploy = deploy();

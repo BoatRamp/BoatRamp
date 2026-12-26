@@ -4694,6 +4694,13 @@ pub(super) async fn project_import(
     if let Some(resp) = reject_invalid_name("project", &q.project) {
         return resp;
     }
+    // A reserved internal-DNS label (`shared`) is never an import target either (see
+    // `RESERVED_DNS_LABELS`; `default` and the scope prefixes have their own import semantics).
+    if boatramp_core::project::RESERVED_DNS_LABELS.contains(&q.project.as_str())
+        && let Some(why) = boatramp_core::project::reserved_project_name(&q.project)
+    {
+        return (StatusCode::CONFLICT, format!("{why}\n")).into_response();
+    }
     // Defense-in-depth: re-derive that this request is gated Project·Admin on THIS target project
     // (the import TARGET, bound to `?project=`), so a table regression can't downgrade it below
     // Project·Admin or to a wrong/target-less scope. The token check already ran in `require_auth`.
@@ -9880,6 +9887,29 @@ mod tests {
     /// FIX 1 gate: the DEFAULT dry-run (`apply=false`, `verify=false`) returns the cheap PLAN and
     /// NEVER opens the source stream or imports — the plan is a projection of the SAME diff the
     /// apply path runs (`clone_blobs_present`), not a cheaper shortcut that skips a scope check.
+    /// `shared` (the database relay's DNS label) is never an import target: refused before the
+    /// bundle is read, and nothing is imported.
+    #[tokio::test]
+    async fn project_import_refuses_the_relay_dns_label() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let imported = Arc::new(AtomicBool::new(false));
+        let cap: Arc<dyn boatramp_core::project_export::ProjectExport> = Arc::new(FakeCloneCap {
+            present: std::collections::BTreeSet::new(),
+            imported: imported.clone(),
+        });
+        let uri: axum::http::Uri = "/api/project-import?project=shared&apply=true"
+            .parse()
+            .unwrap();
+        let q = Query::<ProjectImportQuery>::try_from_uri(&uri).unwrap();
+        let resp = project_import(Extension(Some(cap)), q, HeaderMap::new(), Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("reserved"));
+        assert!(!imported.load(Ordering::SeqCst), "nothing imported");
+    }
+
     #[tokio::test]
     async fn clone_dry_run_returns_plan_without_opening_stream_or_importing() {
         use std::sync::atomic::{AtomicBool, Ordering};

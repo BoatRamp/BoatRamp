@@ -45,6 +45,7 @@ pub const PORT_PREFIX: &str = "db-relay-port/";
 /// The relay's settings (`[compute]`: `db_relay`, `db_relay_ports`,
 /// `db_relay_max_sessions_per_tenant`).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RelaySettings {
     /// The range relay ports are allocated from (one per shared server, kept for good).
     pub ports: std::ops::RangeInclusive<u16>,
@@ -57,6 +58,39 @@ pub struct RelaySettings {
     /// The host directory holding each project's socket directory (`<root>/<project>`) for
     /// `transport: unix` bindings; `None` serves no sockets.
     pub socket_root: Option<std::path::PathBuf>,
+}
+
+impl RelaySettings {
+    /// Settings allocating relay ports from `ports`, naming servers under `domain`, with a policy
+    /// lease of `lease`: no per-tenant session cap and no socket directories (see the `with_*`).
+    #[must_use]
+    pub fn new(
+        ports: std::ops::RangeInclusive<u16>,
+        domain: impl Into<String>,
+        lease: Duration,
+    ) -> Self {
+        Self {
+            ports,
+            domain: domain.into(),
+            max_sessions_per_tenant: 0,
+            lease,
+            socket_root: None,
+        }
+    }
+
+    /// At most `max` concurrent sessions per project and server (`0` ⇒ unlimited).
+    #[must_use]
+    pub fn with_max_sessions_per_tenant(mut self, max: u32) -> Self {
+        self.max_sessions_per_tenant = max;
+        self
+    }
+
+    /// Serve `transport: unix` sockets under `root` (`<root>/<project>`).
+    #[must_use]
+    pub fn with_socket_root(mut self, root: std::path::PathBuf) -> Self {
+        self.socket_root = Some(root);
+        self
+    }
 }
 
 /// The host directory holding the projects' database socket directories.
@@ -295,6 +329,7 @@ fn drop_ambiguous(mut guests: Vec<Guest>) -> Vec<Guest> {
 }
 
 /// Build the relay policy from control-plane state.
+#[non_exhaustive]
 pub struct PolicyBuilder {
     /// The control-plane store.
     pub deploy: DeployStore,
@@ -311,6 +346,28 @@ pub struct PolicyBuilder {
 }
 
 impl PolicyBuilder {
+    /// A builder over the control plane (`deploy`, its `kv`, the `envelope` that unseals
+    /// ownership markers), the node's `[handlers.sql]` `databases`, its compute `backends`, and
+    /// the relay `settings`.
+    #[must_use]
+    pub fn new(
+        deploy: DeployStore,
+        kv: Arc<dyn KvStore>,
+        envelope: Arc<dyn KeyEnvelope>,
+        databases: BTreeMap<String, ExternalDatabaseConfig>,
+        backends: BackendRegistry,
+        settings: RelaySettings,
+    ) -> Self {
+        Self {
+            deploy,
+            kv,
+            envelope,
+            databases,
+            backends,
+            settings,
+        }
+    }
+
     /// The policy for generation `generation`. A tenancy read failure is an `Err`: the caller
     /// pushes nothing, so the relay keeps its last policy until the lease expires, then refuses.
     pub async fn build(&self, generation: u64) -> Result<Policy, String> {
@@ -323,20 +380,14 @@ impl PolicyBuilder {
             };
             isolation_in_force &= endpoints.isolation_in_force;
             for (device, addr) in endpoints.listeners.iter().cloned() {
-                listeners.insert(Listener { device, addr });
+                listeners.insert(Listener::new(device, addr));
             }
             for g in backend.relay_guests().await {
                 // A native guest is recognised only on the backend's own listener device.
                 let device = g
                     .device
                     .or_else(|| endpoints.listeners.iter().find_map(|(d, _)| d.clone()));
-                guests.push(Guest {
-                    ip: g.ip,
-                    device,
-                    project: g.project,
-                    workload: g.workload,
-                    replica: g.replica,
-                });
+                guests.push(Guest::new(g.ip, device, g.project, g.workload, g.replica));
             }
         }
         // An address claimed by more than one replica (a stale record next to a new one) names no
@@ -411,12 +462,7 @@ impl PolicyBuilder {
             }
             servers.insert(
                 port,
-                Server {
-                    name: shared.workload.clone(),
-                    engine,
-                    upstream,
-                    tenants,
-                },
+                Server::new(shared.workload.clone(), engine, upstream, tenants),
             );
         }
         // Every tenant project gets its socket directory (its sockets exist only for the servers
@@ -427,26 +473,25 @@ impl PolicyBuilder {
                 .flat_map(|s: &Server| s.tenants.keys())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
-                .map(|project| boatramp_db_relay::SocketDir {
-                    dir: project_socket_dir(root, project),
-                    project: project.clone(),
+                .map(|project| {
+                    boatramp_db_relay::SocketDir::new(project_socket_dir(root, project), project)
                 })
                 .collect(),
             None => Vec::new(),
         };
-        Ok(Policy {
-            generation,
-            lease_secs: self.settings.lease.as_secs().max(1),
-            isolation_in_force,
-            // The isolation flag is confirmed every tick; it holds for three ticks.
-            isolation_lease_secs: (TICK.as_secs() * 3).max(1),
-            reserve_ports: self.settings.ports.clone().collect(),
-            listeners: listeners.into_iter().collect(),
-            servers,
-            guests,
-            sockets,
-            max_sessions_per_tenant: self.settings.max_sessions_per_tenant,
-        })
+        let mut policy = Policy::default();
+        policy.generation = generation;
+        policy.lease_secs = self.settings.lease.as_secs().max(1);
+        policy.isolation_in_force = isolation_in_force;
+        // The isolation flag is confirmed every tick; it holds for three ticks.
+        policy.isolation_lease_secs = (TICK.as_secs() * 3).max(1);
+        policy.reserve_ports = self.settings.ports.clone().collect();
+        policy.listeners = listeners.into_iter().collect();
+        policy.servers = servers;
+        policy.guests = guests;
+        policy.sockets = sockets;
+        policy.max_sessions_per_tenant = self.settings.max_sessions_per_tenant;
+        Ok(policy)
     }
 
     /// The shared servers a `default`-project workload is bound to.
@@ -571,6 +616,23 @@ pub fn note_push(
     unbound
 }
 
+/// The metrics row of one tenant's counters in a relay report.
+fn metrics_row(
+    s: &boatramp_db_relay::TenantStats,
+) -> boatramp_core::compute::db_relay_metrics::Row {
+    let mut row = boatramp_core::compute::db_relay_metrics::Row::default();
+    row.project.clone_from(&s.project);
+    row.server.clone_from(&s.server);
+    row.accepted = s.accepted;
+    row.refused.clone_from(&s.refused);
+    row.revoked = s.revoked;
+    row.bytes_up = s.bytes_up;
+    row.bytes_down = s.bytes_down;
+    row.active = s.active;
+    row.uninspected = s.uninspected;
+    row
+}
+
 /// Run the relay loop until the process exits: every `tick`, while this node leads, build the
 /// policy and push it; record the relay's counters and forward its audit events.
 pub fn spawn(
@@ -626,21 +688,7 @@ pub fn spawn(
                         );
                     }
                     boatramp_core::compute::db_relay_metrics::record(
-                        answer
-                            .stats
-                            .iter()
-                            .map(|s| boatramp_core::compute::db_relay_metrics::Row {
-                                project: s.project.clone(),
-                                server: s.server.clone(),
-                                accepted: s.accepted,
-                                refused: s.refused.clone(),
-                                revoked: s.revoked,
-                                bytes_up: s.bytes_up,
-                                bytes_down: s.bytes_down,
-                                active: s.active,
-                                uninspected: s.uninspected,
-                            })
-                            .collect(),
+                        answer.stats.iter().map(metrics_row).collect(),
                     );
                 }
                 Err(e) => tracing::error!(%e, "db relay: push failed"),
@@ -761,12 +809,14 @@ mod tests {
 
     #[test]
     fn an_address_claimed_twice_names_no_one() {
-        let g = |ip: &str, dev: &str, project: &str, replica: u32| Guest {
-            ip: ip.parse().unwrap(),
-            device: Some(dev.to_string()),
-            project: project.to_string(),
-            workload: "web".to_string(),
-            replica,
+        let g = |ip: &str, dev: &str, project: &str, replica: u32| {
+            Guest::new(
+                ip.parse().unwrap(),
+                Some(dev.to_string()),
+                project,
+                "web",
+                replica,
+            )
         };
         let kept = drop_ambiguous(vec![
             g("10.0.0.5", "br", "acme", 0),

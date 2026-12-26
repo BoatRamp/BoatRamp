@@ -108,6 +108,15 @@ on:
   push:
     branches: ['**', '!stable']
 
+# Least privilege for the workflow token: every job only READS the repository. Checked per job
+# (2026-12): nothing pushes to the repo, comments, writes checks/statuses or packages, or mints
+# OIDC tokens; caches (rust-cache) and artifacts (upload-artifact) use the Actions runtime token,
+# which these permissions do not govern; the xilo/cachix pushes use their own credentials on the
+# runner; `azure/setup-helm` only reads public release metadata. A job that ever needs more gets
+# it at the job level.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true

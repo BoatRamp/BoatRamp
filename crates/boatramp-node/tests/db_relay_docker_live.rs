@@ -303,25 +303,17 @@ async fn a_shared_database_is_reached_only_through_the_relay() {
         envelope.clone(),
         None,
     )
-    .with_db_relay(Some(RelayDsn {
-        domain: DOMAIN.into(),
-        ports: PORTS,
-        availability: availability.clone(),
-    }));
-    let builder = PolicyBuilder {
-        deploy: deploy.clone(),
-        kv: kv.clone(),
-        envelope: envelope.clone(),
-        databases: databases.clone(),
-        backends: backends.clone(),
-        settings: RelaySettings {
-            ports: PORTS,
-            domain: DOMAIN.into(),
-            max_sessions_per_tenant: 64,
-            lease: Duration::from_secs(20),
-            socket_root: Some(boatramp_core::compute::db_socket_root(data_dir.path())),
-        },
-    };
+    .with_db_relay(Some(RelayDsn::new(DOMAIN, PORTS, availability.clone())));
+    let builder = PolicyBuilder::new(
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        databases.clone(),
+        backends.clone(),
+        RelaySettings::new(PORTS, DOMAIN, Duration::from_secs(20))
+            .with_max_sessions_per_tenant(64)
+            .with_socket_root(boatramp_core::compute::db_socket_root(data_dir.path())),
+    );
     let relay_dir = tempfile::tempdir().expect("relay dir");
     let supervisor = std::sync::Mutex::new(Arc::new(
         RelaySupervisor::new(relay_dir.path().to_path_buf(), bin.clone())

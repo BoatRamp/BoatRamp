@@ -25,6 +25,7 @@ const AUDIT_CAP: usize = 1024;
 pub use crate::report::{AuditEvent, TenantStats};
 
 /// Why a connection was refused (the metric label).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// No policy push within the lease.

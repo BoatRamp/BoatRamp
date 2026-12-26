@@ -963,7 +963,7 @@ With no `computeShimUrls`/`computeShimPorts`/`computeTrustBridges`, the firewall
 port (no bindings to admit) — regardless of `compute`. The
 [database relay](#the-database-relay-shared-managed-databases)'s port range (`dbRelayPorts`,
 default `15432-15531`) rides the same bridge-scoped rule whenever `dbRelay` is on (the default)
-and the node has `compute = true` or shim URLs. The shims stay unreachable
+and the node is a compute host (`compute = true`, a local Docker daemon, or shim URLs). The shims stay unreachable
 off-node: they are bound on a host-internal address (the bridge gateway / loopback, not a
 public interface), and the firewall admits their port only on traffic arriving on the
 boatramp bridges — so a LAN or internet peer is blocked at both layers.
@@ -1328,10 +1328,10 @@ switch, so sessions survive it), gives the server's unit that group so it can re
 group-accessible socket, shares the projects' socket root with the relay through the group (the
 root is setgid `2711`, group `boatramp-relay`; project directories `0775`), shows the relay no
 other part of the data directory, sets `compute.db_relay_socket`, and opens `dbRelayPorts` on the
-compute bridges. It does so on a node with `compute = true` or with shim URLs
-(`computeShimUrls`); a docker-only node with neither gets no relay unit and no firewall opening
-for the range, so set one of them there (or `dbRelay = false` if it serves no shared database to
-other projects). Elsewhere, do the same under your init (systemd, runit, s6, …): run the relay as
+compute bridges. It does so on any compute host: `compute = true`, a local Docker daemon
+(`virtualisation.docker.enable`, a docker-only node included) or shim URLs (`computeShimUrls`);
+on any other node it tells the server the relay is off, so the server never starts one of its
+own. Elsewhere, do the same under your init (systemd, runit, s6, …): run the relay as
 its own user with `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` and `--group-access`, put the node's
 user in the relay's group, make `<data_dir>/compute/dbsock` setgid to that group (`2711`), and
 allow the relay port range from the compute bridges in your host firewall.

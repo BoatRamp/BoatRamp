@@ -108,6 +108,7 @@ pub struct ManagedDbDsnResolver {
 
 /// Where a shared server's consumers reach it through the database relay.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RelayDsn {
     /// The internal DNS domain (`<alias>.shared.<domain>`).
     pub domain: String,
@@ -116,6 +117,23 @@ pub struct RelayDsn {
     /// Which ports the relay listens on (a consumer of a server whose port it does not hold gets
     /// no DSN).
     pub availability: crate::db_relay::RelayAvailability,
+}
+
+impl RelayDsn {
+    /// Consumers reach servers at `<alias>.shared.<domain>` on a port from `ports`, while
+    /// `availability` lists it as held.
+    #[must_use]
+    pub fn new(
+        domain: impl Into<String>,
+        ports: std::ops::RangeInclusive<u16>,
+        availability: crate::db_relay::RelayAvailability,
+    ) -> Self {
+        Self {
+            domain: domain.into(),
+            ports,
+            availability,
+        }
+    }
 }
 
 /// A managed-DB `sql` binding resolved to its runtime + migration connection parts.

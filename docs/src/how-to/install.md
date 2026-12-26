@@ -126,7 +126,8 @@ docker backend (`compute = false`) or the native backends (`compute = true`). Se
 covers the one-time upgrade step (cycle docker compute workloads so their networks recreate with the
 scoped bridge name).
 
-On a node with `compute = true` or shim URLs, the module also runs the host-side
+On a compute host (`compute = true`, a local Docker daemon via `virtualisation.docker.enable`, or
+shim URLs), the module also runs the host-side
 [database relay](./compute.md#the-database-relay-shared-managed-databases) as its own
 `boatramp-db-relay` unit, as a dedicated `boatramp-relay` system user and group that the module
 creates (the server's unit joins the group), and opens the relay's port range on the compute

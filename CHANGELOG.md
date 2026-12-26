@@ -27,7 +27,9 @@ before you roll.
   `tenant` still cannot be changed on an existing declaration: to move onto a shared server,
   declare a new `tenant: shared` database, copy the data, and repoint the binding.
 - **Allow the relay's port range from the compute bridges** in the host firewall. The NixOS module
-  opens it on a node with `compute = true` or shim URLs. A DSN you template yourself must use
+  opens it on every compute host: `compute = true`, a local Docker daemon
+  (`virtualisation.docker.enable`, a docker-only node included) or shim URLs; on any other node it
+  tells the server the relay is off. A DSN you template yourself must use
   `{{sql.port}}` (the relay port, not `5432` / `3306`), and a Postgres client with
   `sslmode=require` cannot connect (the relay answers the TLS request "no", as the plaintext
   managed server does); keep `prefer` or use `disable`.
@@ -45,6 +47,11 @@ before you roll.
   sessions survive it: restart `boatramp-db-relay` in a maintenance window to move it to a new
   binary. Nothing to do unless you override `User=` for the units. New options: `dbRelay` (default
   `true`) and `dbRelayPorts` (default `"15432-15531"`).
+- **`shared` is now a reserved project name** (refused at project create and import): the relay
+  names shared databases `<server>.shared.<domain>`, which would take over the internal names
+  `<workload>.shared.<domain>` of a project called `shared`. A node that finds such a project logs
+  an error at start; move it to another name (`boatramp project clone`, or export + import) and
+  delete it.
 - **Existing consumers of a shared database keep the DSN they were launched with.** A shared
   server started by 0.79 is not restarted for the upgrade; at its next restart it moves to its own
   network, which an old-DSN consumer cannot reach. Restart its consumers once
@@ -92,7 +99,10 @@ before you roll.
   `..Default::default()`), and `config::ConfigError` gains `InvalidDbRelayPorts` (match it in an
   exhaustive `match`). New: `config::parse_db_relay_ports`, `config::DEFAULT_DB_RELAY_PORTS`,
   `managed_db_dsn::RelayDsn` with `ManagedDbDsnResolver::with_db_relay`, and the `db_relay` module
-  (the policy builder and relay supervisor).
+  (the policy builder and relay supervisor). `RelayDsn`, `db_relay::PolicyBuilder` and
+  `db_relay::RelaySettings` are `#[non_exhaustive]`: build them with `RelayDsn::new`,
+  `PolicyBuilder::new` and `RelaySettings::new` (+ `with_max_sessions_per_tenant`,
+  `with_socket_root`).
 
 - **`boatramp-server`:** `spawn_{sql,kv,blob,messaging}_shim` keep their signatures, but no longer
   return `None` when the shim's port cannot be bound: they return a resolver that renders nothing
@@ -100,15 +110,23 @@ before you roll.
 
 - **`boatramp-types`** (additive): `compute::ComputeBinding` gains `transport:
   Option<SqlTransport>` (the struct is `#[non_exhaustive]`; `with_transport`, `uses_unix_socket`).
-  New: `SqlTransport`, `DB_SOCKET_DIR`, `guest_mac`, `SHARED_DB_LABEL`,
-  `DEFAULT_INTERNAL_DNS_DOMAIN`, the `db_relay_metrics` module.
+  New: `SqlTransport` (`#[non_exhaustive]`), `DB_SOCKET_DIR`, `guest_mac`, `SHARED_DB_LABEL`,
+  `DEFAULT_INTERNAL_DNS_DOMAIN`, the `db_relay_metrics` module (its `Row` is `#[non_exhaustive]`:
+  build it from `Row::default()`), `project::RESERVED_DNS_LABELS` and
+  `project::reserved_project_name`.
 
 - **`boatramp-docker`** (additive): `SERVER_NETWORK_PREFIX`, `server_network_name`,
   `DockerBackend::with_internal_dns_domain` / `with_dns_servers`.
   **`boatramp-firecracker`** (additive): `isolation::IsolationFabric::in_force` / `verify`.
 
 - **New crate `boatramp-db-relay`:** the relay engine (`run`, `run_with`, `RunOptions`, the
-  `policy`, `control`, `proto`, `relay`, `report`, `fdpass` and `privdrop` modules).
+  `policy`, `control`, `proto`, `relay`, `report`, `fdpass` and `privdrop` modules). Every public
+  struct and enum that may grow is `#[non_exhaustive]` from this first release: the policy types
+  (`Policy`, `Server`, `Tenant`, `Listener`, `SocketDir`, `Guest`, `Identity`, `Engine`) build
+  through constructors (`Server::new`, `Tenant::new`, `Listener::new`, `SocketDir::new`,
+  `Guest::new`) or `Default` plus field assignment (`Policy`), and the protocol and report types
+  (`control::Request` / `Response`, `report::TenantStats` / `AuditEvent`, `proto::Opening` /
+  `ProtoError`, `relay::Refusal`) are matched with a wildcard arm.
 
 ### Breaking changes (operators)
 

@@ -149,8 +149,14 @@ and `CAP_NET_BIND_SERVICE`.
   (`SupplementaryGroups`). `<dataDir>/compute/dbsock` becomes the server's, setgid to
   `boatramp-relay` (`2711`), and the server moves each project's socket directory into that group
   (`0775`) as it next prepares it. Nothing to do unless you override `User=` for these units. The
-  module sets this up on a node with `compute = true` or shim URLs; on a docker-only node with
-  neither, see [the compute guide](./compute.md#the-database-relay-shared-managed-databases).
+  module sets this up on every compute host: `compute = true`, a local Docker daemon
+  (`virtualisation.docker.enable`, a docker-only node included) or shim URLs; on any other node it
+  tells the server the relay is off.
+- **`shared` is a reserved project name from 0.80.** The relay names shared databases
+  `<server>.shared.<domain>`, which would take over the internal names `<workload>.shared.<domain>`
+  of a project called `shared`, so creating or importing one is refused. If you have one, the node
+  logs an error at start: move it to another name (`boatramp project clone`, or export + import
+  into a new project) and delete it.
 - **Packages and other init systems:** create the account when installing:
   `useradd --system --no-create-home --shell /usr/sbin/nologin --user-group boatramp-relay`.
   Without it, the node allocates a uid for the relay once (59200–59999), records it in

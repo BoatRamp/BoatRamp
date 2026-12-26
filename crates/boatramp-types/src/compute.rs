@@ -719,6 +719,7 @@ pub const DB_SOCKET_DIR: &str = "/run/boatramp/db";
 /// How a workload reaches a shared managed database through the relay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SqlTransport {
     /// TCP to the relay port on the bridge gateway.
     Tcp,
@@ -2137,8 +2138,9 @@ pub mod db_relay_metrics {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
-    /// One `(project, server)` row.
+    /// One `(project, server)` row (built with `Row::default()` and its fields).
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    #[non_exhaustive]
     pub struct Row {
         /// The project (`?` for an unidentified source).
         pub project: String,

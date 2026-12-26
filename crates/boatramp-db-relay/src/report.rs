@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 /// Counters for one `(project, server)` pair.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantStats {
     /// The project (`?` for an unidentified source).
@@ -29,6 +30,7 @@ pub struct TenantStats {
 }
 
 /// One audit record (an admission, a refusal, a revocation).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     /// Seconds since the Unix epoch.

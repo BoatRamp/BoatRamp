@@ -648,11 +648,11 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                 .any(|b| compute_backends.contains_key(*b))
         })
         .and_then(|c| {
-            Some(crate::managed_db_dsn::RelayDsn {
-                domain: c.dns_domain.clone(),
-                ports: crate::config::parse_db_relay_ports(&c.db_relay_ports)?,
-                availability: crate::db_relay::RelayAvailability::default(),
-            })
+            Some(crate::managed_db_dsn::RelayDsn::new(
+                c.dns_domain.clone(),
+                crate::config::parse_db_relay_ports(&c.db_relay_ports)?,
+                crate::db_relay::RelayAvailability::default(),
+            ))
         });
     #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
     let db_relay: Option<tokio::task::JoinHandle<()>> = match (
@@ -676,13 +676,13 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
                     .map(|sql| sql.databases.clone())
                     .unwrap_or_default(),
                 backends: compute_backends.clone(),
-                settings: crate::db_relay::RelaySettings {
-                    ports: relay.ports.clone(),
-                    domain: relay.domain.clone(),
-                    max_sessions_per_tenant: c.db_relay_max_sessions_per_tenant,
-                    lease: crate::db_relay::LEASE,
-                    socket_root: Some(crate::db_relay::socket_root(data_dir)),
-                },
+                settings: crate::db_relay::RelaySettings::new(
+                    relay.ports.clone(),
+                    relay.domain.clone(),
+                    crate::db_relay::LEASE,
+                )
+                .with_max_sessions_per_tenant(c.db_relay_max_sessions_per_tenant)
+                .with_socket_root(crate::db_relay::socket_root(data_dir)),
             };
             let supervisor = match &c.db_relay_socket {
                 Some(socket) => {
@@ -722,6 +722,19 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
         crate::shim_secret::load_or_create(&kv, secrets_envelope.as_ref(), node_id).await;
     // The env-digest key's location in pre-release builds (inside a migrated family): removed.
     boatramp_core::compute::remove_prerelease_env_digest_key(kv.as_ref()).await;
+    // A project created before `shared` was reserved (the database relay's DNS label): its
+    // workloads' internal names `<workload>.shared.<domain>` are answered as shared databases.
+    for name in boatramp_core::project::RESERVED_DNS_LABELS {
+        if let Ok(Some(_)) = deploy.get_project(name).await {
+            tracing::error!(
+                project = %name,
+                "a project named `{name}` exists, but `{name}` is now reserved: its workloads' \
+                 internal names `<workload>.{name}.<domain>` resolve to shared managed databases \
+                 instead. Move it to another name (`boatramp project clone` / export + import), \
+                 then delete it"
+            );
+        }
+    }
     #[cfg(feature = "handlers")]
     let sql_resolver = {
         let shim = boatramp_server::sql_shim::spawn_sql_shim(

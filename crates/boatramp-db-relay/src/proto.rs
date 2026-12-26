@@ -15,6 +15,7 @@ const PG_CANCEL_REQUEST: u32 = 80_877_102;
 const PG_PROTOCOL_3: u32 = 196_608;
 
 /// What a client's opening asked for.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opening {
     /// A Postgres startup packet: its parameters (`user`, `database`, …).
@@ -28,6 +29,7 @@ pub enum Opening {
 }
 
 /// Why an opening was refused.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProtoError {
     /// Not a message this relay understands.

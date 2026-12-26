@@ -363,25 +363,21 @@ async fn native_guests_reach_a_shared_database_only_through_the_relay() {
         envelope.clone(),
         None,
     )
-    .with_db_relay(Some(RelayDsn {
-        domain: "boatramp.internal".into(),
-        ports: PORTS,
-        availability: availability.clone(),
-    }));
-    let builder = PolicyBuilder {
-        deploy: deploy.clone(),
-        kv: kv.clone(),
-        envelope: envelope.clone(),
-        databases: databases.clone(),
-        backends: backends.clone(),
-        settings: RelaySettings {
-            ports: PORTS,
-            domain: "boatramp.internal".into(),
-            max_sessions_per_tenant: 64,
-            lease: Duration::from_secs(20),
-            socket_root: Some(boatramp_core::compute::db_socket_root(&data_dir)),
-        },
-    };
+    .with_db_relay(Some(RelayDsn::new(
+        "boatramp.internal",
+        PORTS,
+        availability.clone(),
+    )));
+    let builder = PolicyBuilder::new(
+        deploy.clone(),
+        kv.clone(),
+        envelope.clone(),
+        databases.clone(),
+        backends.clone(),
+        RelaySettings::new(PORTS, "boatramp.internal", Duration::from_secs(20))
+            .with_max_sessions_per_tenant(64)
+            .with_socket_root(boatramp_core::compute::db_socket_root(&data_dir)),
+    );
     let relay_dir = tempfile::tempdir().expect("relay dir");
     // Leftovers of an earlier layout (the relay owned this directory then): symlinks where the
     // node writes its record and log. They are removed, never written through.

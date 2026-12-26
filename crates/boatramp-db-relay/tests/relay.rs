@@ -84,42 +84,35 @@ fn free_port() -> u16 {
 }
 
 fn tenant(user: &str, db: &str) -> Tenant {
-    Tenant {
-        users: BTreeSet::from([user.to_string()]),
-        databases: BTreeSet::from([db.to_string()]),
-    }
+    Tenant::new(
+        BTreeSet::from([db.to_string()]),
+        BTreeSet::from([user.to_string()]),
+    )
 }
 
 fn policy(port: u16, upstream: SocketAddr, engine: Engine, guest_project: &str) -> Policy {
-    Policy {
-        generation: 1,
-        lease_secs: 30,
-        isolation_in_force: true,
-        listeners: vec![Listener {
-            device: None,
-            addr: "127.0.0.1".parse().unwrap(),
-        }],
-        servers: BTreeMap::from([(
-            port,
-            Server {
-                name: "pg".into(),
-                engine,
-                upstream: vec![upstream],
-                tenants: BTreeMap::from([("acme".to_string(), tenant("acme_rt", "app_acme"))]),
-            },
-        )]),
-        guests: vec![Guest {
-            ip: "127.0.0.1".parse().unwrap(),
-            device: None,
-            project: guest_project.into(),
-            workload: "web".into(),
-            replica: 0,
-        }],
-        sockets: Vec::new(),
-        isolation_lease_secs: 0,
-        reserve_ports: Vec::new(),
-        max_sessions_per_tenant: 0,
-    }
+    let mut p = Policy::default();
+    p.generation = 1;
+    p.lease_secs = 30;
+    p.isolation_in_force = true;
+    p.listeners = vec![Listener::new(None, "127.0.0.1".parse().unwrap())];
+    p.servers = BTreeMap::from([(
+        port,
+        Server::new(
+            "pg",
+            engine,
+            vec![upstream],
+            BTreeMap::from([("acme".to_string(), tenant("acme_rt", "app_acme"))]),
+        ),
+    )]);
+    p.guests = vec![Guest::new(
+        "127.0.0.1".parse().unwrap(),
+        None,
+        guest_project,
+        "web",
+        0,
+    )];
+    p
 }
 
 fn startup(user: &str, db: &str) -> Vec<u8> {
@@ -189,14 +182,8 @@ async fn a_project_socket_is_that_project_s_and_follows_its_tenancy() {
     let mut p = policy(port, upstream, Engine::Postgres, "acme");
     p.guests.clear();
     p.sockets = vec![
-        SocketDir {
-            dir: root.path().join("acme"),
-            project: "acme".into(),
-        },
-        SocketDir {
-            dir: root.path().join("beta"),
-            project: "beta".into(),
-        },
+        SocketDir::new(root.path().join("acme"), "acme"),
+        SocketDir::new(root.path().join("beta"), "beta"),
     ];
     let relay = Relay::new();
     relay.apply(p.clone()).unwrap();

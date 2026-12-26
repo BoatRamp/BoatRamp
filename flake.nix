@@ -2239,6 +2239,7 @@
                     trustBridges ? false,
                     nftables ? false,
                     dbRelay ? false,
+                    docker ? false,
                   }:
                   (inputs.nixpkgs.lib.nixosSystem {
                     system = "x86_64-linux";
@@ -2247,6 +2248,7 @@
                       {
                         nixpkgs.hostPlatform = "x86_64-linux";
                         networking.nftables.enable = nftables;
+                        virtualisation.docker.enable = docker;
                         services.boatramp = {
                           enable = true;
                           inherit compute;
@@ -2328,6 +2330,22 @@
                 # Compute OFF, nothing set.
                 offIpt = fwOf { compute = false; };
                 offEnv = envOf { compute = false; };
+                # Docker-only (a local daemon, no native compute, no shim URLs): the relay runs.
+                dockerRelayArgs = {
+                  compute = false;
+                  docker = true;
+                  dbRelay = true;
+                };
+                dockerRelayCfg = cfgOf dockerRelayArgs;
+                dockerRelayIpt = fwOf dockerRelayArgs;
+                dockerRelayEnv = envOf dockerRelayArgs;
+                # No compute at all, relay option on: no unit, and the server is told it is off.
+                noHostRelayArgs = {
+                  compute = false;
+                  dbRelay = true;
+                };
+                noHostRelayCfg = cfgOf noHostRelayArgs;
+                noHostRelayEnv = envOf noHostRelayArgs;
 
                 has = hay: needle: lib.hasInfix needle hay;
                 a = lib.asserts.assertMsg;
@@ -2371,7 +2389,15 @@
                   (a (!has emptyIpt.extraCommands "boatramp") "empty: no shim config ⇒ no iptables compute rule")
                   (a (!has emptyNft.extraInputRules "boatramp") "empty: no shim config ⇒ no nft compute rule")
                   (a (!has offIpt.extraCommands "boatramp") "no-compute: firewall must not touch the compute bridges")
-                  (a (offEnv == [ ]) "no-compute, nothing set: no shim env ⇒ no serviceConfig.Environment")
+                  (a (
+                    offEnv == [ "BOATRAMP_COMPUTE_DB_RELAY=false" ]
+                  ) "no-compute, nothing set: no shim env, and the server is told the relay is off")
+                  # --- A docker-only node gets the relay: unit, env and firewall from ONE condition ---
+                  (a (dockerRelayCfg.systemd.services ? boatramp-db-relay) "docker-only: the relay unit runs")
+                  (a (lib.elem "BOATRAMP_COMPUTE_DB_RELAY_SOCKET=/run/boatramp-db-relay/control.sock" dockerRelayEnv) "docker-only: the server pushes to the relay unit")
+                  (a (has dockerRelayIpt.extraCommands "-i boatramp-+ -p tcp -m multiport --dports 15432:15531") "docker-only: the relay range is opened on the docker bridges")
+                  (a (!(noHostRelayCfg.systemd.services ? boatramp-db-relay)) "no compute host: no relay unit")
+                  (a (lib.elem "BOATRAMP_COMPUTE_DB_RELAY=false" noHostRelayEnv) "no compute host: the server never self-runs a relay")
                   # --- The database relay: its range on the bridges, its unit, its socket ---
                   (a (has relayIpt.extraCommands "-i boatramp-+ -p tcp -m multiport --dports 15432:15531") "relay(ipt): the relay range on the boatramp bridges")
                   (a (has relayNft.extraInputRules ''iifname "br-boatramp" tcp dport { 15432-15531 } accept'') "relay(nft): the relay range on br-boatramp")

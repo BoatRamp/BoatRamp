@@ -48,6 +48,35 @@ pub const BUS_SCOPE_PREFIX: &str = "bus";
 /// whenever a new fixed base is introduced (currently exactly `fn` + `bus`).
 pub const RESERVED_SCOPE_PREFIXES: &[&str] = &[FUNCTION_SCOPE_PREFIX, BUS_SCOPE_PREFIX];
 
+/// Project names reserved because they are an internal-DNS label of their own: a compute
+/// workload's internal name is `<workload>.<project>.<domain>`, so a project named like one of
+/// these would have its workloads' names taken over. Currently exactly
+/// [`SHARED_DB_LABEL`](crate::compute::SHARED_DB_LABEL) (`<alias>.shared.<domain>`, the database
+/// relay's names for shared managed-database servers). Refused at project create and import.
+pub const RESERVED_DNS_LABELS: &[&str] = &[crate::compute::SHARED_DB_LABEL];
+
+/// Why `name` cannot be a new project's name (beyond the slug rule): `None` when it can.
+/// The single gate both the create and the import surfaces call.
+#[must_use]
+pub fn reserved_project_name(name: &str) -> Option<String> {
+    if name == DEFAULT_PROJECT {
+        return Some(format!("project {name:?} is reserved"));
+    }
+    if RESERVED_SCOPE_PREFIXES.contains(&name) {
+        return Some(format!(
+            "project {name:?} is reserved (it is a reserved data-plane scope prefix `{name}/`)"
+        ));
+    }
+    if RESERVED_DNS_LABELS.contains(&name) {
+        return Some(format!(
+            "project {name:?} is reserved (`<server>.{name}.<domain>` names shared managed \
+             databases, so its workloads' internal names `<workload>.{name}.<domain>` would be \
+             taken over)"
+        ));
+    }
+    None
+}
+
 /// The reserved real name of the **default SQL database binding** — the binding a
 /// guest opens as `sql.open("")` and an operator/CLI addresses as `--db default`.
 ///

@@ -781,14 +781,9 @@ mod tests {
         let sock = dir.path().join("relay.sock");
         let _fake = fake_relay(&sock, give);
         let supervisor = RelaySupervisor::external(sock);
-        let policy = Policy {
-            listeners: vec![Listener {
-                device: None,
-                addr: "127.0.0.1".parse().unwrap(),
-            }],
-            reserve_ports: vec![good_port, third, stream_port],
-            ..Policy::default()
-        };
+        let mut policy = Policy::default();
+        policy.listeners = vec![Listener::new(None, "127.0.0.1".parse().unwrap())];
+        policy.reserve_ports = vec![good_port, third, stream_port];
         supervisor.push(&policy).await.expect("push");
         let held: Vec<String> = supervisor.held.lock().await.fds.keys().cloned().collect();
         assert_eq!(

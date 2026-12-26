@@ -8,7 +8,9 @@ tenant's network, and without trusting anything a tenant controls.
 - **One relay process per node** (`boatramp __db-relay`), separate from the server process so a
   node restart keeps every session. The node pushes the whole `Policy` over a `0600` control
   socket every tick (2 s) with a 20 s lease; a stale policy admits nothing. A newer relay version
-  takes over the TCP ports (`SO_REUSEPORT`) while the older one drains; draining relays keep
+  takes over the TCP ports while the older one drains — on the very sockets the node holds (see
+  below), or, when the node holds none (it restarted), by binding beside the old one
+  (`SO_REUSEPORT`); draining relays keep
   receiving policies, so a revocation still reaches the sessions they carry.
 - **Who runs it.** By default the node starts it as a detached child (its own process group) and
   adopts it after a restart when protocol and version match; otherwise it starts a new one and
@@ -75,6 +77,16 @@ tenant's network, and without trusting anything a tenant controls.
   follower never pushes a divergent view.
 - **One stable port per shared server** from `compute.db_relay_ports`, persisted (compare-and-
   swap) and never reassigned: running consumers carry it in their environment.
+- **The guest-facing name is `<alias>.shared.<domain>`** (`compute::shared_db_host`), answered
+  with the relay's address (the native internal DNS answers it with the bridge gateway; docker
+  maps it to `host-gateway`, also for IPv6 lookups to a discard-only address, so it never reaches
+  DNS). A workload name has no dot, so it never collides with a consumer's own `<workload>`; and
+  `shared` is a **reserved project name** (refused at project create and import;
+  `project::RESERVED_DNS_LABELS`), so no project's `<workload>.<project>.<domain>` can be taken
+  over by it. A project named `shared` from before the reservation is reported at node start (move
+  it to another name). Reserving the label was preferred over a label that cannot be a project name
+  (one with `_` or another non-hostname character): such names are refused or mangled by hostname
+  validators in clients and drivers, and `shared` keeps the DSN readable.
 - **The server runs on its own network** (docker: `boatramp-srv-<alias>`, publishing no host port,
   reached at its own address; native: a `default` guest the per-project isolation tables wall
   off). No tenant container is ever attached to it. A server an older release left on the default
@@ -138,9 +150,11 @@ pushes with a dropped-event count.
     never from the spec, and a project name cannot contain a path separator.
   - Permissions: the root holding the projects' directories is `0711` (it cannot be listed;
     `0700` is not possible because the native backend's user-namespaced worker must pass through
-    it); each project directory `0755`; sockets `0666`. A container can connect but cannot create,
-    remove or replace anything there: the mount is read-only even for a host-root container. The
-    NixOS module's data directory above it is `0750`.
+    it); each project directory `0755` (owned by the dropped relay's uid; under the NixOS module
+    the root is setgid `2711` to the relay's group and project directories are `0775` in it, see
+    *The NixOS unit*); sockets `0666`. A container can connect but cannot create, remove or
+    replace anything there: the mount is read-only even for a host-root container. The NixOS
+    module's data directory above it is `0750`.
   - No shared volume can alias it (volumes live under `compute/volumes/`). The relay never follows
     a symlink when it replaces a stale socket (`symlink_metadata`, sockets only) and only removes
     a file whose device and inode are the ones it bound.
@@ -189,11 +203,16 @@ What makes the direct join safe:
 ## Env records and shim tokens
 
 The env-change relaunch keeps, per replica, an HMAC-SHA256 of its rendered env under a cluster key
-(`compute/env-digest-key`, created once), never the values, so the record is no offline oracle for
-a weak secret. The records are node-runtime state (`compute_env`, never exported or imported; a
+(`cluster-secrets/env-digest-key`: created once by compare-and-swap, sealed path-bound with the
+`[secrets]` envelope when one is configured, in a global family no storage migration, export or
+import touches; a key at the pre-release location `compute/env-digest-key` is deleted at node
+start), never the values, so the record is no offline oracle for a weak secret. The records are node-runtime state (`compute_env`, never exported or imported; a
 test checks that every `project/<p>/<family>` the code writes has an import class). The binding
-shims' token key is persisted per node, sealed with the `[secrets]` envelope, so a node restart
-neither invalidates running replicas' tokens nor changes their rendered env.
+shims' token key is persisted per node (`node-secrets/<node>/shim-token-key`, sealed path-bound
+with the `[secrets]` envelope), so a node restart neither invalidates running replicas' tokens nor
+changes their rendered env; without an envelope a replica whose tokens were lost is relaunched
+once. The env-change check never renders such a replica (rendering would register a fresh token
+for it and mask the loss); it is left to that relaunch.
 
 ## Consumers, upgrades and env changes
 
