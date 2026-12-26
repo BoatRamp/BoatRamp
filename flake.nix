@@ -3819,7 +3819,40 @@
                   pkgs.skopeo
                   # The inter-network guard gate installs and flushes nftables tables.
                   pkgs.nftables
+                  # The shim-token restart step: the real node binary, the CLI, and sqlite3 to
+                  # remove the node's sealed key record while the node is stopped.
+                  self'.packages.default
+                  pkgs.curl
+                  pkgs.sqlite
                 ];
+                # The shim-token restart step's node: the real `boatramp serve` (docker backend, a
+                # kv shim, a `[secrets]` envelope, the SQLite control-plane KV), started and
+                # restarted by the step itself — no `wantedBy`, so it never runs during the other
+                # steps. Its replicas are docker containers, which outlive the node process.
+                environment.etc."brnode.cfg".text = ''
+                  (
+                    serve: (
+                      addr: "127.0.0.1:8090",
+                      data_dir: "/var/lib/brnode/data",
+                      kv: (sql: (kind: "sqlite", path: "/var/lib/brnode/kv.db")),
+                    ),
+                    security: (profile: "single-tenant"),
+                    secrets: (envelope: "local"),
+                    compute: (kv_shim_url: "http://127.0.0.1:18094"),
+                  )
+                '';
+                systemd.services.brnode = {
+                  description = "boatramp node for the shim-token restart gate step";
+                  path = [
+                    pkgs.docker
+                    pkgs.nftables
+                    pkgs.iproute2
+                  ];
+                  serviceConfig = {
+                    ExecStart = "${self'.packages.default}/bin/boatramp serve --config /etc/brnode.cfg --kv sql";
+                    Restart = "no";
+                  };
+                };
                 # The guard gate's stand-in binding shim on the host (a container must reach it).
                 networking.firewall.allowedTCPPorts = [ 18093 ];
                 systemd.services.seed-registry = {
@@ -3942,6 +3975,112 @@
                     "COMPUTE PORT READINESS LIVE OK:",
                 ]:
                     assert marker in out, f"compute readiness: missing marker: {marker}"
+
+                # 7b) Shim tokens survive a node restart (v0.79.0). The REAL node: deploy a kv-bound
+                # workload, use the shim with the token in the container's environment, restart
+                # the node process (the container keeps running) and assert the SAME token
+                # authenticates again with the SAME container — not relaunched. Then remove the
+                # node's sealed key record (a key change: a lost record, a restored store) and
+                # restart: the replica holds a token no key reproduces, so it must be relaunched
+                # once and its NEW token authenticate. Checked from the host against the shim's
+                # loopback listener (the registry is what a restart empties).
+                def kv_container():
+                    ids = machine.succeed(
+                        "docker ps -q --filter ancestor=alpine:3.20 --no-trunc "
+                        "| while read id; do "
+                        "docker inspect -f '{{.Id}} {{join .Config.Entrypoint \" \"}} {{join .Config.Cmd \" \"}}' "
+                        "\"$id\"; done "
+                        "| awk '/sleep 86401/ {print $1}'"
+                    ).split()
+                    assert len(ids) == 1, f"exactly one kv-bound container expected: {ids}"
+                    return ids[0]
+
+                def kv_token(cid):
+                    env = machine.succeed(
+                        f"docker inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}' {cid}"
+                    )
+                    for line in env.splitlines():
+                        if line.startswith("BOATRAMP_KV_URL_AUTH_TOKEN="):
+                            return line.split("=", 1)[1]
+                    raise AssertionError(f"no kv token in the container env: {env}")
+
+                def shim_status(token, method="GET", data=None):
+                    body = f"--data-binary {data} " if data else ""
+                    return machine.succeed(
+                        f"curl -s -o /dev/null -w '%{{http_code}}' -X {method} {body}"
+                        f"-H 'Authorization: Bearer {token}' http://127.0.0.1:18094/restart-gate"
+                    ).strip()
+
+                machine.succeed("systemctl start brnode")
+                machine.wait_for_open_port(8090, timeout=600)
+                machine.succeed(
+                    "cd /tmp && BOATRAMP_SERVER=http://127.0.0.1:8090 boatramp compute set kvgate "
+                    "--image alpine:3.20 --port 0 --entrypoint sleep --entrypoint 86401 "
+                    "--bind kv --require-backend docker --pull-policy if-not-present",
+                    timeout=300,
+                )
+                machine.wait_until_succeeds(
+                    "docker ps --filter ancestor=alpine:3.20 --format '{{.Command}}' | grep -q 86401",
+                    timeout=600,
+                )
+                cid = kv_container()
+                token = kv_token(cid)
+                machine.wait_until_succeeds(
+                    f"test \"$(curl -s -o /dev/null -w '%{{http_code}}' -X PUT --data-binary v1 "
+                    f"-H 'Authorization: Bearer {token}' http://127.0.0.1:18094/restart-gate)\" = 200",
+                    timeout=300,
+                )
+
+                # (a) Restart with the key kept: same container, same token, authenticates again.
+                machine.succeed("systemctl restart brnode")
+                machine.wait_for_open_port(8090, timeout=600)
+                machine.wait_until_succeeds(
+                    f"test \"$(curl -s -o /dev/null -w '%{{http_code}}' "
+                    f"-H 'Authorization: Bearer {token}' http://127.0.0.1:18094/restart-gate)\" = 200",
+                    timeout=300,
+                )
+                assert kv_container() == cid, "the replica was relaunched across a key-kept restart"
+                assert kv_token(cid) == token
+
+                # (b) A key change: the sealed key record is removed while the node is stopped;
+                # the node creates a new key, and the replica (whose token the old key minted) is
+                # relaunched once with a fresh token that authenticates.
+                machine.succeed("systemctl stop brnode")
+                removed = machine.succeed(
+                    "sqlite3 /var/lib/brnode/kv.db "
+                    "\"DELETE FROM kv WHERE CAST(key AS TEXT) LIKE 'node-secrets/%/shim-token-key'; "
+                    "SELECT changes();\""
+                ).strip()
+                assert removed == "1", f"the sealed shim key record was not found: {removed!r}"
+                machine.succeed("systemctl start brnode")
+                machine.wait_for_open_port(8090, timeout=600)
+                machine.wait_until_succeeds(
+                    f"docker ps -q --no-trunc --filter ancestor=alpine:3.20 | grep -v {cid} "
+                    "| xargs -r docker inspect -f '{{.Config.Entrypoint}} {{.Config.Cmd}}' | grep -q 86401",
+                    timeout=600,
+                )
+                new_cid = kv_container()
+                assert new_cid != cid, "the replica was not relaunched after the key changed"
+                new_token = kv_token(new_cid)
+                assert new_token != token
+                machine.wait_until_succeeds(
+                    f"test \"$(curl -s -o /dev/null -w '%{{http_code}}' "
+                    f"-H 'Authorization: Bearer {new_token}' http://127.0.0.1:18094/restart-gate)\" = 200",
+                    timeout=300,
+                )
+                assert shim_status(token) == "401", "the old token must not authenticate"
+                print("DOCKER SHIM TOKEN SURVIVES NODE RESTART OK: same container + token after a "
+                      "key-kept restart; relaunched with a fresh token after a key change")
+
+                # Leave nothing behind for the last step: the node, its container, its network,
+                # and the guard table its reconcile installed.
+                machine.succeed("systemctl stop brnode")
+                machine.succeed(f"docker rm -f {new_cid}")
+                machine.succeed(
+                    "docker network ls -q --filter label=boatramp.project=default "
+                    "| xargs -r docker network rm || true"
+                )
+                machine.succeed("nft delete table inet boatramp_dkr_guard 2>/dev/null || true")
 
                 # 8) LAST (it flushes the host's whole nftables ruleset, Docker's own rules
                 # included): boatramp's inter-network guard keeps two projects apart after the

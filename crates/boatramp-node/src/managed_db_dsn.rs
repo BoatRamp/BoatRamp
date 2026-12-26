@@ -395,6 +395,12 @@ impl ComputeBindingResolver for ManagedDbDsnResolver {
             shim.release(project, workload, replica, bindings).await;
         }
     }
+    fn token_key_fingerprint(&self) -> Option<String> {
+        self.shim
+            .as_ref()
+            .and_then(|shim| shim.token_key_fingerprint())
+    }
+
     async fn reregister(
         &self,
         project: &str,

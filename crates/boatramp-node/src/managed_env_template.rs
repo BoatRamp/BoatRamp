@@ -283,6 +283,10 @@ impl ComputeBindingResolver for RenderStageResolver {
             .release(project, workload, replica, bindings)
             .await;
     }
+    fn token_key_fingerprint(&self) -> Option<String> {
+        self.inner.token_key_fingerprint()
+    }
+
     async fn reregister(
         &self,
         project: &str,

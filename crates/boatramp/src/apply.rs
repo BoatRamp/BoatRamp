@@ -345,10 +345,13 @@ fn site_config_keys(
 ) -> Vec<Option<std::collections::BTreeSet<String>>> {
     let doc: Option<serde_json::Value> = match fmt {
         crate::config::ConfigFormat::Json => serde_json::from_str(text).ok(),
-        crate::config::ConfigFormat::Ron => crate::config::ron_options()
-            .from_str::<ron::Value>(text)
-            .ok()
-            .and_then(|v| v.into_rust::<serde_json::Value>().ok()),
+        // The same options + RON decode scope as the typed parse, so the keys seen are the
+        // keys the typed manifest decode reads.
+        crate::config::ConfigFormat::Ron => {
+            boatramp_core::tenancy::ron_from_str::<ron::Value>(&crate::config::ron_options(), text)
+                .ok()
+                .and_then(|v| v.into_rust::<serde_json::Value>().ok())
+        }
     };
     let Some(sites) = doc
         .as_ref()

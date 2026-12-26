@@ -307,6 +307,7 @@ async fn rls_session_guard_holds_live_mysql() {
         data_dir: None,
         snapshot: None,
         active_spec: None,
+        binding_key_fp: None,
     };
     deploy
         .set_replica_state(ProjectRef::DEFAULT, &observed)

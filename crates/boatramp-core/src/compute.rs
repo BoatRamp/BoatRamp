@@ -3172,6 +3172,13 @@ pub struct ObservedInstance {
     /// inspect. `#[serde(default)]` keeps older records deserializing — schema stays v1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<DataDirOwnership>,
+    /// The fingerprint of the node's binding-shim token key this replica's tokens were minted
+    /// under ([`ComputeBindingResolver::token_key_fingerprint`]), recorded at launch. After a node
+    /// restart a replica re-registered under a key with a DIFFERENT fingerprint — or with none (a
+    /// replica launched before 0.79, or with a per-process key) — holds tokens the node cannot
+    /// reproduce, so it is relaunched once instead. `None` for a replica with no shim binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_key_fp: Option<String>,
     /// The snapshot to restore from — `Some` iff `phase == Zero`.
     #[serde(default)]
     pub snapshot: Option<Snapshot>,
@@ -4906,6 +4913,14 @@ pub trait ComputeBindingResolver: Send + Sync {
     ) -> Reregistration {
         Reregistration::NotMine
     }
+
+    /// A fingerprint of the token key this resolver's shims mint under, when that key is the
+    /// node's PERSISTED one (`None` for a per-process key, or a resolver with no tokens). Recorded
+    /// with each replica at launch ([`ObservedInstance::binding_key_fp`]), so a re-registration
+    /// can tell whether the tokens it restores are the ones the replica actually holds.
+    fn token_key_fingerprint(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What [`ComputeBindingResolver::reregister`] did for a running replica. Ordered by how much it
@@ -5028,6 +5043,13 @@ impl ComputeBindingResolver for ChainedBindingResolver {
         for resolver in &self.resolvers {
             resolver.release(project, workload, replica, bindings).await;
         }
+    }
+
+    fn token_key_fingerprint(&self) -> Option<String> {
+        // Every shim of a node mints under the same key.
+        self.resolvers
+            .iter()
+            .find_map(|r| r.token_key_fingerprint())
     }
 
     async fn reregister(
@@ -6158,21 +6180,37 @@ pub async fn reconcile_once(
         if let Some(resolver) = resolver
             && !spec.bindings.is_empty()
         {
+            let key_fp = resolver.token_key_fingerprint();
             for state in &observed {
                 // A launch-failure marker is `Running` (a durable diagnostic phase) but has no
                 // live guest to bind — skip it; a successful relaunch resolves its bindings.
-                if state.phase == ReplicaPhase::Running
-                    && !matches!(state.readiness, Readiness::LaunchFailed { .. })
-                    && resolver
-                        .reregister(
-                            &project_name,
-                            &workload.name,
-                            state.handle.replica,
-                            &spec.bindings,
-                        )
-                        .await
-                        == Reregistration::NeedsRelaunch
+                if state.phase != ReplicaPhase::Running
+                    || matches!(state.readiness, Readiness::LaunchFailed { .. })
                 {
+                    continue;
+                }
+                let lost = match resolver
+                    .reregister(
+                        &project_name,
+                        &workload.name,
+                        state.handle.replica,
+                        &spec.bindings,
+                    )
+                    .await
+                {
+                    Reregistration::NeedsRelaunch => true,
+                    // Registered under the persisted key — but only the key the replica's tokens
+                    // were minted under reproduces them. A different fingerprint (the key record
+                    // was lost or replaced) or none (launched before 0.79, or under a per-process
+                    // key) means the replica holds tokens no key here reproduces. (Checked on
+                    // `Current` too: a lost replica's re-derived token stays registered, so later
+                    // passes answer `Current` for it until it is relaunched.)
+                    Reregistration::Restored | Reregistration::Current => {
+                        key_fp.is_some() && state.binding_key_fp != key_fp
+                    }
+                    _ => false,
+                };
+                if lost {
                     tokens_lost.push(state.handle.replica);
                 }
             }
@@ -6334,11 +6372,20 @@ pub async fn reconcile_once(
         // persist the token key) is relaunched to get fresh ones — ONE replica per pass on this
         // node, and only while every other replica of its workload is up and ready, so a
         // workload never loses more than one replica to it at a time.
-        if let Some(&replica) = tokens_lost.first()
+        // The replicas whose tokens are lost are not counted: they may well all be unhealthy
+        // BECAUSE of it (their readiness needs their bindings), and waiting on them would wait
+        // forever. An unhealthy lost replica goes first.
+        let lost_first = tokens_lost.iter().copied().min_by_key(|r| {
+            observed
+                .iter()
+                .find(|s| s.handle.replica == *r)
+                .is_some_and(|s| s.healthy)
+        });
+        if let Some(replica) = lost_first
             && *token_relaunch_budget > 0
         {
             let others_ready = observed.iter().all(|s| {
-                s.handle.replica == replica
+                tokens_lost.contains(&s.handle.replica)
                     || s.phase != ReplicaPhase::Running
                     || (s.healthy
                         && !matches!(
@@ -6798,17 +6845,27 @@ pub async fn reconcile_once(
                     )
                     .await
                     {
-                        Ok(state) => match deploy.set_replica_state(project, &state).await {
-                            Ok(()) => {
-                                report.launched += 1;
-                                if let Some(watch) =
-                                    awaiting_readiness_for(&project_name, &state, &spec)
-                                {
-                                    report.awaiting_readiness.push(watch);
+                        Ok(mut state) => {
+                            // The key its binding tokens were just minted under (see
+                            // `ObservedInstance::binding_key_fp`).
+                            if !spec.bindings.is_empty() {
+                                state.binding_key_fp = resolver
+                                    .and_then(ComputeBindingResolver::token_key_fingerprint);
+                            }
+                            match deploy.set_replica_state(project, &state).await {
+                                Ok(()) => {
+                                    report.launched += 1;
+                                    if let Some(watch) =
+                                        awaiting_readiness_for(&project_name, &state, &spec)
+                                    {
+                                        report.awaiting_readiness.push(watch);
+                                    }
+                                }
+                                Err(e) => {
+                                    report.errors.push(format!("{wl}/{replica}: persist: {e}"));
                                 }
                             }
-                            Err(e) => report.errors.push(format!("{wl}/{replica}: persist: {e}")),
-                        },
+                        }
                         Err(e) => {
                             // The backend `launch` ERRORED — no instance started (no node
                             // accepted the placement, a backend fault). Make it visible instead
@@ -7116,6 +7173,13 @@ pub async fn reconcile_once(
                                 // active spec (restore converges to desired state), so it is
                                 // not immediately flagged stale and recreated.
                                 active_spec: Some(workload.active.clone()),
+                                // The restored replica holds the tokens it was launched with
+                                // (they are in its snapshotted environment): carry the parked
+                                // record's key fingerprint.
+                                binding_key_fp: observed
+                                    .iter()
+                                    .find(|o| o.handle.replica == snapshot.replica)
+                                    .and_then(|o| o.binding_key_fp.clone()),
                             };
                             match deploy.set_replica_state(project, &state).await {
                                 Ok(()) => {
@@ -7457,6 +7521,7 @@ async fn persist_launch_failed(
         data_dir: None,
         snapshot: None,
         active_spec: Some(active_spec.to_string()),
+        binding_key_fp: None,
     };
     if let Err(pe) = deploy.set_replica_state(project, &failed).await {
         report.errors.push(format!(
@@ -7673,6 +7738,7 @@ async fn launch_with_artifact(
         // Stamp the spec pointer this replica was launched from, so the next time the
         // workload's `active` differs the reconcile RECREATES it (the redeploy path).
         active_spec: Some(active_spec.to_string()),
+        binding_key_fp: None,
     })
 }
 
@@ -8662,6 +8728,7 @@ mod tests {
             // Baseline helper: unset (treated as "matches" — the spec-change tests set
             // this explicitly to exercise the recreate path).
             active_spec: None,
+            binding_key_fp: None,
         }
     }
 
@@ -10544,14 +10611,20 @@ mod tests {
     /// restart (so a running replica's token can be re-derived).
     struct RestartShim {
         persistent: bool,
+        /// The persisted key's fingerprint (`None` for a per-process key).
+        key: Option<&'static str>,
         issued: std::sync::Mutex<BTreeSet<u32>>,
         registered: std::sync::Mutex<BTreeSet<u32>>,
     }
 
     impl RestartShim {
         fn new(persistent: bool) -> Arc<Self> {
+            Self::with_key(persistent.then_some("k1"))
+        }
+        fn with_key(key: Option<&'static str>) -> Arc<Self> {
             Arc::new(Self {
-                persistent,
+                persistent: key.is_some(),
+                key,
                 issued: std::sync::Mutex::new(BTreeSet::new()),
                 registered: std::sync::Mutex::new(BTreeSet::new()),
             })
@@ -10598,10 +10671,25 @@ mod tests {
             self.registered.lock().unwrap().insert(replica);
             Reregistration::Restored
         }
+        fn token_key_fingerprint(&self) -> Option<String> {
+            self.key.map(str::to_string)
+        }
     }
 
-    /// A [`FakeBackend`] that counts launches.
-    struct CountingLaunches(std::sync::atomic::AtomicUsize);
+    /// A [`FakeBackend`] that counts launches. An instance launched before
+    /// [`unhealthy_below`](Self::unhealthy_below) reports unhealthy (its readiness needs bindings
+    /// that stopped authenticating), one launched after it healthy.
+    struct CountingLaunches(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    );
+
+    impl CountingLaunches {
+        fn unhealthy_below(&self, generation: usize) {
+            self.1
+                .store(generation, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 
     #[async_trait]
     impl ComputeBackend for CountingLaunches {
@@ -10621,15 +10709,101 @@ mod tests {
             FakeBackend.materialize(project, workload, spec, auth).await
         }
         async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            FakeBackend.launch(req).await
+            let generation = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut instance = FakeBackend.launch(req).await?;
+            instance.handle.backend_ref = format!("gen{generation}");
+            Ok(instance)
         }
         async fn stop(&self, handle: &InstanceHandle) -> Result<(), BackendError> {
             FakeBackend.stop(handle).await
         }
         async fn health(&self, handle: &InstanceHandle) -> Result<Health, BackendError> {
+            let generation: usize = handle
+                .backend_ref
+                .strip_prefix("gen")
+                .and_then(|g| g.parse().ok())
+                .unwrap_or(usize::MAX);
+            if generation < self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Health::Unhealthy);
+            }
             FakeBackend.health(handle).await
         }
+    }
+
+    /// GATE (review M-A) — the persisted key was REPLACED (the record lost, a store restored, the
+    /// node id changed) or the replicas were launched before the key was persisted (a 0.78
+    /// replica, or a per-process key): re-deriving tokens under the current key does not
+    /// reproduce the ones the replicas hold, so each is relaunched once — never "Restored" with a
+    /// silent 401.
+    #[tokio::test]
+    async fn replicas_whose_tokens_another_key_minted_are_relaunched() {
+        for (label, before) in [
+            (
+                "launched under another persisted key",
+                RestartShim::with_key(Some("k1")),
+            ),
+            (
+                "launched with no persisted key (0.78)",
+                RestartShim::with_key(None),
+            ),
+        ] {
+            let (deploy, backends, launches) = bound_workload(2).await;
+            assert_eq!(
+                bound_pass(&deploy, &backends, before.as_ref())
+                    .await
+                    .launched,
+                2
+            );
+            let after = RestartShim::with_key(Some("k2"));
+            for _ in 0..8 {
+                let r = bound_pass(&deploy, &backends, after.as_ref()).await;
+                assert!(r.launched <= 1, "{label}: one relaunch per pass");
+            }
+            assert_eq!(
+                launches.0.load(std::sync::atomic::Ordering::SeqCst),
+                4,
+                "{label}: each replica relaunched exactly once"
+            );
+            // The relaunched replicas carry the current key's fingerprint.
+            for state in deploy
+                .list_replica_states(crate::project::ProjectRef::DEFAULT, "w")
+                .await
+                .unwrap()
+            {
+                assert_eq!(state.binding_key_fp.as_deref(), Some("k2"), "{label}");
+            }
+        }
+    }
+
+    /// GATE (review M-B) — without a persisted key, two replicas that are BOTH unhealthy after
+    /// the restart (their readiness needs the bindings that stopped authenticating) are both
+    /// relaunched over successive passes: a lost replica never waits on another lost one.
+    #[tokio::test]
+    async fn two_lost_unhealthy_replicas_are_both_relaunched() {
+        let (deploy, backends, launches) = bound_workload(2).await;
+        let before = RestartShim::new(false);
+        assert_eq!(
+            bound_pass(&deploy, &backends, before.as_ref())
+                .await
+                .launched,
+            2
+        );
+        // Everything launched so far is now unhealthy.
+        backends_unhealthy(&launches, 2);
+        let after = RestartShim::new(false);
+        for _ in 0..8 {
+            bound_pass(&deploy, &backends, after.as_ref()).await;
+        }
+        assert_eq!(
+            launches.0.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "both unhealthy lost replicas were relaunched"
+        );
+        assert!(after.authenticates(0) && after.authenticates(1));
+    }
+
+    fn backends_unhealthy(backend: &CountingLaunches, below: usize) {
+        backend.unhealthy_below(below);
     }
 
     /// A kv-bound workload of `replicas` replicas on a fresh store, and its counting backend.
@@ -10656,7 +10830,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let backend = Arc::new(CountingLaunches(std::sync::atomic::AtomicUsize::new(0)));
+        let backend = Arc::new(CountingLaunches(
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
         let mut backends: BackendRegistry = BTreeMap::new();
         backends.insert("fake".into(), backend.clone());
         (deploy, backends, backend)
@@ -13103,6 +13280,7 @@ mod tests {
                 exported: false,
             }),
             active_spec: None,
+            binding_key_fp: None,
         };
         deploy
             .set_replica_state(crate::project::ProjectRef::DEFAULT, &parked)
@@ -14246,6 +14424,7 @@ mod priority_tests {
             data_dir: None,
             snapshot: None,
             active_spec: Some("h".into()),
+            binding_key_fp: None,
         }
     }
 

@@ -6179,6 +6179,7 @@ mod tests {
             snapshot: matches!(phase, ReplicaPhase::Zero)
                 .then(|| Snapshot::new(project.into(), workload.into(), 0, "snap-0".into())),
             active_spec: None,
+            binding_key_fp: None,
         }
     }
 

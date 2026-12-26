@@ -344,6 +344,7 @@ async fn provision_repair_reconciles_pre_v0425_shared_postgres_tenant() {
                 data_dir: None,
                 snapshot: None,
                 active_spec: None,
+                binding_key_fp: None,
             },
         )
         .await

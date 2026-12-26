@@ -310,6 +310,7 @@ async fn tenant_isolation_shared_postgres_denies_cross_tenant() {
         data_dir: None,
         snapshot: None,
         active_spec: None,
+        binding_key_fp: None,
     };
     deploy
         .set_replica_state(ProjectRef::DEFAULT, &observed)

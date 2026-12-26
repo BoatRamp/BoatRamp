@@ -13535,6 +13535,7 @@ mod tests {
                     data_dir: None,
                     snapshot: None::<Snapshot>,
                     active_spec: None,
+                    binding_key_fp: None,
                 },
             )
             .await

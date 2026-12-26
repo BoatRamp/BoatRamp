@@ -289,6 +289,7 @@ async fn rls_session_adopted_on_an_already_provisioned_db_reconciles_the_app_rol
         data_dir: None,
         snapshot: None,
         active_spec: None,
+        binding_key_fp: None,
     };
     deploy
         .set_replica_state(ProjectRef::DEFAULT, &observed)

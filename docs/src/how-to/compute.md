@@ -840,7 +840,10 @@ token the replica already holds, so it keeps reaching its bindings. That needs t
 key, which is stored sealed with the `[secrets]` envelope. Without one, the key changes at every
 restart, and the node relaunches each shim-bound replica once after a restart, one replica per
 reconcile pass and only while the rest of the workload is ready, logging why. Configure
-`[secrets]` to avoid those relaunches.
+`[secrets]` to avoid those relaunches. The same one-time relaunch happens for a replica whose
+tokens came from a different key: one launched before 0.79, or one launched before the node's key
+record was lost or replaced. A binding's scope is fixed when the replica launches; a changed
+binding reaches a running replica only when it is relaunched (changing the spec relaunches it).
 
 **Each binding needs its own env names.** A binding injects its endpoint as its kind's default
 variable (the table above) and its token as that name plus `_AUTH_TOKEN`; a trailing

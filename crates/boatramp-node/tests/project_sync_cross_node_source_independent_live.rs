@@ -331,6 +331,7 @@ async fn wire_managed(
                 data_dir: None,
                 snapshot: None,
                 active_spec: None,
+                binding_key_fp: None,
             },
         )
         .await

@@ -83,6 +83,7 @@ fn healthy_running(project: &str, workload: &str, ip: &str) -> ObservedInstance 
         data_dir: None,
         snapshot: None,
         active_spec: None,
+        binding_key_fp: None,
     }
 }
 

@@ -194,6 +194,10 @@ impl ComputeBindingResolver for SqlShimResolver {
         env
     }
 
+    fn token_key_fingerprint(&self) -> Option<String> {
+        self.tokens.fingerprint()
+    }
+
     async fn reregister(
         &self,
         project: &str,

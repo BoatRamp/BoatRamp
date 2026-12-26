@@ -109,14 +109,15 @@ crossing.
 
 ## Upgrading 0.78.x → 0.79.x
 
-### Compute bindings: relaunch shim-bound workloads after the upgrade restart
+### Compute bindings: shim-bound replicas are relaunched once after the upgrade restart
 
 A replica with `kv`, `sql`, `blob` or `messaging` bindings holds a token its node derived from a
-key. On 0.78 that key changed at every node restart. 0.79 persists it (with a `[secrets]`
-envelope), so from now on running replicas keep working across restarts. The tokens 0.78 handed
-out can't be reproduced, though, so after the upgrade restart either relaunch those workloads
-(`boatramp compute restart <workload> <replica>` for each replica), or let the node relaunch them, one replica at a time,
-over the next reconcile passes.
+key. On 0.78 that key changed at every node restart, so the tokens 0.78 handed out can't be
+reproduced. After the upgrade restart the node sees that each such replica carries no key
+fingerprint and relaunches it once: one replica per reconcile pass, and only while the rest of
+its workload is ready. This happens with or without `[secrets]`. To get it over with sooner,
+relaunch them yourself (`boatramp compute restart <workload> <replica>` for each replica). With
+`[secrets]` configured, later restarts keep running replicas' tokens and relaunch nothing.
 
 ### Clusters: the wire protocol flips after the last node is upgraded
 

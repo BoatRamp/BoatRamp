@@ -21,14 +21,14 @@ the new binary's `boatramp config check --config <path>` against every node's co
 
 ### Upgrade notes
 
-- **Compute workloads with `kv`, `sql`, `blob` or `messaging` bindings: relaunch them once after
-  the 0.78 → 0.79 restart, or let the node do it.** A 0.78 node derived its replicas' shim tokens
-  from a key that changed at every restart, so a replica launched by 0.78 holds a token no 0.79
-  node can reproduce. With a `[secrets]` envelope, 0.79 persists the key from now on, but the
-  0.78-era tokens are still lost: relaunch shim-bound replicas (`boatramp compute restart
-  <workload> <replica>`), or
-  let the reconcile relaunch them one replica at a time. Configure `[secrets]` so later restarts
-  keep running replicas' tokens.
+- **Compute workloads with `kv`, `sql`, `blob` or `messaging` bindings are relaunched once after
+  the 0.78 → 0.79 restart.** A 0.78 node derived its replicas' shim tokens from a key that changed
+  at every restart, so a replica launched by 0.78 holds a token no 0.79 node can reproduce. The
+  node detects that (the replica carries no key fingerprint) and relaunches each such replica
+  once, one per reconcile pass and only while the rest of its workload is ready, with or without
+  `[secrets]`. To get it over with sooner, relaunch them yourself (`boatramp compute restart
+  <workload> <replica>`). Configure `[secrets]` so later restarts keep running replicas' tokens
+  without a relaunch.
 - **Clusters: the wire protocol flips to `1` once every node runs 0.79, and a 0.78 node can then
   no longer join or be rolled back to without a drain.** A rolling upgrade is safe: the cluster
   stays on protocol `0` (conditional writes take the older, non-atomic path, logged once per node)
@@ -73,6 +73,10 @@ the new binary's `boatramp config check --config <path>` against every node's co
   `wasi:io@0.2.10`; already-deployed guests keep working unchanged.
 
 ### Breaking changes (public library crates and the guest WIT)
+
+- **`boatramp-core`:** `compute::ObservedInstance` gains `binding_key_fp: Option<String>` (the
+  fingerprint of the binding-shim token key a replica's tokens were minted under; a struct literal
+  needs `binding_key_fp: None`). Serialized records without it still decode.
 
 - **`boatramp-firecracker`:** `isolation::IsolationFabric::admit` takes a trailing
   `addr: Option<Ipv4Addr>`, the guest's address, which joins its project's hairpin set at admission
@@ -580,14 +584,23 @@ the new binary's `boatramp config check --config <path>` against every node's co
     `node-secrets/<node>/shim-token-key` (a global key no migration or project export touches;
     created once, race-safe). A stored key that does not unseal is logged and left as it is, and
     the shims fall back to a per-process key.
+  - The sealed record is bound to its key path, so a record copied to another node's path does not
+    unseal there.
   - The reconcile re-registers the token of every running replica it observes, before relying on
     its health (`ComputeBindingResolver::reregister`). It never provisions or mints anything new;
     for a managed database binding only the sql shim's own bindings are re-registered.
-  - Without a `[secrets]` envelope the key cannot persist, so after a restart each shim-bound
-    replica is relaunched once to get fresh tokens: one replica per reconcile pass, and only while
-    the rest of its workload is up and ready. Each relaunch is logged with the reason.
-  - `ComputeBindingResolver` gains `reregister` (default: no-op) and `compute::Reregistration`.
-    The `spawn_{kv,sql,blob,messaging}_shim` functions take a trailing `token_key`.
+  - Each replica records, at launch, a fingerprint of the key its tokens came from. A replica whose
+    fingerprint differs from the current key's (the key record was lost or replaced), or that has
+    none (launched before 0.79, or under a per-process key), holds tokens no key here reproduces.
+    Such a replica, and every shim-bound replica when there is no `[secrets]` envelope, is
+    relaunched once to get fresh tokens: one replica per reconcile pass, unhealthy ones first, and
+    only while the replicas that are not waiting for a relaunch are up and ready. Each relaunch is
+    logged with the reason.
+  - A binding's scope is fixed when the replica launches; a changed binding takes effect when the
+    replica is relaunched (a spec change relaunches it).
+  - `ComputeBindingResolver` gains `reregister` and `token_key_fingerprint` (both defaulted), and
+    there is a new `compute::Reregistration`. The `spawn_{kv,sql,blob,messaging}_shim` functions
+    take a trailing `token_key`.
 
 - **An idle node no longer burns a core in the scheduler.** Seen live on v0.78.1: an idle node held
   about one core (106 to 120% CPU) for days. Removing the one orphaned topic it was warning about

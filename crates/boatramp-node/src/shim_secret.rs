@@ -29,12 +29,24 @@ pub async fn load_or_create(
 ) -> Option<[u8; 32]> {
     let envelope = envelope?;
     let key = key(node_id);
-    let unseal = |sealed: Vec<u8>| async move {
-        envelope
-            .unwrap(&sealed)
-            .await
-            .ok()
-            .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+    // The sealed plaintext is `<key path> NUL <key>`: the envelope has no associated data, so
+    // the path rides inside the seal and is checked on unseal — a sealed key copied to another
+    // node's path (or any other record) does not unseal as this node's key.
+    let bound = |path: &str, k: &[u8]| {
+        let mut out = Vec::with_capacity(path.len() + 1 + k.len());
+        out.extend_from_slice(path.as_bytes());
+        out.push(0);
+        out.extend_from_slice(k);
+        out
+    };
+    let path = key.clone();
+    let unseal = |sealed: Vec<u8>| {
+        let path = path.clone();
+        async move {
+            let plain = envelope.unwrap(&sealed).await.ok()?;
+            let rest = plain.strip_prefix(path.as_bytes())?.strip_prefix(&[0])?;
+            <[u8; 32]>::try_from(rest).ok()
+        }
     };
     match kv.get(&key).await {
         Ok(Some(sealed)) => {
@@ -54,7 +66,7 @@ pub async fn load_or_create(
     }
     let mut fresh = [0u8; 32];
     getrandom::getrandom(&mut fresh).ok()?;
-    let sealed = match envelope.wrap(&fresh).await {
+    let sealed = match envelope.wrap(&bound(&key, &fresh)).await {
         Ok(sealed) => sealed,
         Err(e) => {
             tracing::warn!(error = %e, "compute shims: cannot seal a token key; using a per-process key");
@@ -107,6 +119,19 @@ mod tests {
         assert_ne!(stored.as_slice(), a.as_slice());
         // No envelope: no persisted key.
         assert_eq!(load_or_create(&kv, None, 1).await, None);
+    }
+
+    /// The seal is bound to the key's path: node 1's record copied under node 2's path does not
+    /// unseal there (node 2 falls back to a per-process key; the copy is left alone).
+    #[tokio::test]
+    async fn a_sealed_key_is_bound_to_its_path() {
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let env: Arc<dyn KeyEnvelope> = Arc::new(Xor);
+        load_or_create(&kv, Some(&env), 1).await.expect("created");
+        let sealed = kv.get(&key(1)).await.unwrap().unwrap();
+        kv.put(&key(2), sealed.clone()).await.unwrap();
+        assert_eq!(load_or_create(&kv, Some(&env), 2).await, None);
+        assert_eq!(kv.get(&key(2)).await.unwrap(), Some(sealed));
     }
 
     /// A stored key that does not unseal (another envelope, a corrupt record) is never replaced:

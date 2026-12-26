@@ -479,6 +479,7 @@ async fn provision_and_launch_tenant(
         data_dir: None,
         snapshot: None,
         active_spec: None,
+        binding_key_fp: None,
     };
     deploy
         .set_replica_state(ProjectRef::new(tenant), &observed)

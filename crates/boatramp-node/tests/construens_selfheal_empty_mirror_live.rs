@@ -186,6 +186,7 @@ async fn construens_selfheal_preserves_live_until_swap_live() {
                 data_dir: None,
                 snapshot: None,
                 active_spec: None,
+                binding_key_fp: None,
             },
         )
         .await

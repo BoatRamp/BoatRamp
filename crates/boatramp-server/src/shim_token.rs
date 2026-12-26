@@ -116,6 +116,19 @@ impl ShimTokens {
         self.persistent = true;
     }
 
+    /// A fingerprint of the persisted key (`None` for a per-process key): the first 8 bytes of
+    /// `HMAC-SHA256(key, "boatramp shim key fingerprint")`, hex — identifies the key without
+    /// revealing anything usable about it.
+    pub(crate) fn fingerprint(&self) -> Option<String> {
+        if !self.persistent {
+            return None;
+        }
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.secret).expect("hmac accepts any key len");
+        mac.update(b"boatramp shim key fingerprint");
+        Some(hex::encode(&mac.finalize().into_bytes()[..8]))
+    }
+
     /// For a running replica's binding: whether its token is already registered in this process,
     /// or can be re-minted (the key is persisted), or is lost.
     pub(crate) async fn reregister(

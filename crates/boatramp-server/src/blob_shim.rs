@@ -491,6 +491,10 @@ impl ComputeBindingResolver for BlobShimResolver {
         out
     }
 
+    fn token_key_fingerprint(&self) -> Option<String> {
+        self.tokens.fingerprint()
+    }
+
     async fn reregister(
         &self,
         project: &str,
