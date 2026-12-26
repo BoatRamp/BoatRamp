@@ -126,6 +126,24 @@ docker backend (`compute = false`) or the native backends (`compute = true`). Se
 covers the one-time upgrade step (cycle docker compute workloads so their networks recreate with the
 scoped bridge name).
 
+On a node with `compute = true` or shim URLs, the module also runs the host-side
+[database relay](./compute.md#the-database-relay-shared-managed-databases) as its own
+`boatramp-db-relay` unit, as a dedicated `boatramp-relay` system user and group that the module
+creates (the server's unit joins the group), and opens the relay's port range on the compute
+bridges:
+
+```nix
+services.boatramp.dbRelay = true;               # default; false turns the relay off
+services.boatramp.dbRelayPorts = "15432-15531"; # default; one port per shared managed database
+```
+
+The relay unit is not restarted on a configuration switch, so open database sessions survive
+it; restart `boatramp-db-relay` in a maintenance window to move it to a new binary.
+
+**Other packages and init systems:** create the relay's account when installing boatramp
+(`useradd --system --no-create-home --shell /usr/sbin/nologin --user-group boatramp-relay`). A node
+running as root then starts the relay as that user.
+
 ## Prebuilt archive
 
 Download the release archive for your platform from the

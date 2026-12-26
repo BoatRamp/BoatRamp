@@ -129,6 +129,59 @@ default, `compute.db_relay`). What to check:
   network, which an old-DSN consumer cannot reach.
 - **Postgres `sslmode=require`.** A client that insists on TLS fails through the relay (as it does
   against the plaintext managed server directly); use the default `prefer`, or `disable`.
+- **Hand-composed DSNs.** A DSN you template yourself must use `{{sql.port}}`: through the relay
+  the port is the server's relay port, not `5432` / `3306`.
+- **Which nodes run it.** The relay runs where guests can reach it on this host: the native
+  `container` backend, embedded microVMs (`vmm-embedded`), or a local docker daemon. A remote
+  docker daemon, rootless docker or Docker Desktop gets no relay, so its containers do not reach a
+  shared server outside `default`. `transport: unix` works on container backends with a local
+  daemon only.
+- **`compute.db_relay_ports` is validated at load.** A value that is not `"<first>-<last>"` with
+  `0 < first <= last` stops `serve` from starting; run `boatramp config check` first if you set it.
+
+### The relay's own user
+
+A node running as root starts the relay as a dedicated, unprivileged uid with only `CAP_NET_RAW`
+and `CAP_NET_BIND_SERVICE`.
+
+- **NixOS:** the module creates a `boatramp-relay` system user and group, runs the
+  `boatramp-db-relay` unit as that user, and gives the server's unit the group
+  (`SupplementaryGroups`). `<dataDir>/compute/dbsock` becomes the server's, setgid to
+  `boatramp-relay` (`2711`), and the server moves each project's socket directory into that group
+  (`0775`) as it next prepares it. Nothing to do unless you override `User=` for these units. The
+  module sets this up on a node with `compute = true` or shim URLs; on a docker-only node with
+  neither, see [the compute guide](./compute.md#the-database-relay-shared-managed-databases).
+- **Packages and other init systems:** create the account when installing:
+  `useradd --system --no-create-home --shell /usr/sbin/nologin --user-group boatramp-relay`.
+  Without it, the node allocates a uid for the relay once (59200–59999), records it in
+  `<data_dir>/compute/db-relay/relay-ids`, and checks it at every relay start. If an account has
+  since been given that uid, the relay is not started and the critical `db_relay_uid` alert fires.
+
+### Running replicas are relaunched when their rendered env changes
+
+From 0.80, when what a running replica's bindings render changes (a rotated credential or secret,
+a database that moved, a DSN that now goes through the relay), the reconcile relaunches that
+replica so it picks up the new values. It acts only on a change seen on two consecutive passes and
+only when the new render is complete. It relaunches one replica of a workload at a time, once the
+others are ready, so a single-replica workload restarts as on a redeploy. Expect such restarts
+after a credential rotation. Replicas started by 0.79 adopt their current render and are not
+relaunched for the upgrade itself; managed database servers are never relaunched this way.
+
+### A binding port boatramp cannot hold fails closed
+
+If another process holds a binding shim's port (or a shared database's relay port), boatramp no
+longer hands that endpoint to workloads: a workload bound to it is not launched, `compute status`
+shows why, and the critical `port_unavailable` alert names the owner and the port. A shim retries
+its port every couple of seconds and starts serving once it frees. Before 0.80 a shim that could not bind its
+port was switched off, and its consumers launched without that binding's env. Check
+`compute status` after the upgrade restart if a shim shared its port with something else.
+
+### The TypeScript SDK is on npm from 0.80.0
+
+The v0.79.0 release did not publish `@boatramp/sdk` to npm (its publish step failed). It is
+published from 0.80.0, version-locked to boatramp. A JS project scaffolded by
+`boatramp function init --lang js` on 0.79 names `@boatramp/sdk` `0.79.0`, which is not on npm:
+pin `0.80.0` (or use a checkout, `--sdk-path`). The Rust SDK has been on crates.io since 0.79.0.
 
 ## Upgrading 0.78.x → 0.79.x
 

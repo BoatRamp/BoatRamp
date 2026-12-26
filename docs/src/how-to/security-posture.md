@@ -74,6 +74,14 @@ its guests' capability-mint ceiling, never its reach into another project. The f
 **compose**: you can require an explicit tenancy declaration *and* permit specific components to be
 `all` *and* allow guest capability minting (clamped by `max_guest_capability_ttl_secs`), all at once.
 
+Compute containers reach a `tenant: shared` managed database only through the node's
+[database relay](./compute.md#the-database-relay-shared-managed-databases), under every profile:
+its checks (the container's identity, its project's tenancy, its own login) are not posture
+knobs, and it fails closed (refuses everything) when its policy is stale or, on the native backend,
+when the per-project isolation tables are not in force. A port boatramp must hold for compute
+guests (a binding shim's, a relay port) that another process holds is never handed to a workload,
+under every profile either (the `port_unavailable` alert).
+
 These four knobs (and the other posture bools) are also `BOATRAMP_SECURITY_*` env-settable — e.g.
 `BOATRAMP_SECURITY_ALLOW_CROSS_TENANT_DB=true` — so a 12-factor deploy needn't ship a `boatramp.cfg`
 just to tune them. (Per-project overrides are config-file only.)

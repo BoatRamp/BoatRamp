@@ -27,6 +27,21 @@ Exported at `/api/metrics`.
 | `boatramp_isolation_bridge_conntrack_missing` | gauge | — | `1` when bridge connection tracking (`nf_conntrack_bridge`) is unavailable, so export/import grants are off; else `0`. |
 | `boatramp_docker_network_guard_active` | gauge | `state` | `1` for the docker inter-network guard's current state: `active`, `required-failing` (multi-tenant launches are refused), `single-tenant-warn`, `remote-acknowledged`. Present once a docker backend has reported. |
 
+When this node runs the [database relay](../how-to/compute.md#the-database-relay-shared-managed-databases),
+the exporter also renders its per-`(project, server)` counters, as the relay last reported them
+(nothing before its first report). `project` is `?` for a connection whose source the relay could
+not identify.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `boatramp_db_relay_accepted_total` | counter | `project`, `server` | Sessions the relay admitted. |
+| `boatramp_db_relay_refused_total` | counter | `project`, `server`, `reason` | Connections the relay refused. `reason`: `stale-policy`, `isolation-not-in-force`, `unknown-source`, `no-server`, `not-a-tenant`, `session-cap`, `foreign-login`, `cancel-rate`, `protocol` (an unreadable or malformed startup), `upstream-unreachable`. Alert on `foreign-login` and `unknown-source`. |
+| `boatramp_db_relay_revoked_total` | counter | `project`, `server` | Open sessions reset because the project lost its tenancy. |
+| `boatramp_db_relay_sessions` | gauge | `project`, `server` | Open relay sessions. |
+| `boatramp_db_relay_bytes_up_total` | counter | `project`, `server` | Bytes relayed client → server. |
+| `boatramp_db_relay_bytes_down_total` | counter | `project`, `server` | Bytes relayed server → client. |
+| `boatramp_db_relay_uninspected_total` | counter | `project`, `server` | MySQL sessions over TLS, whose login the relay could not read (source and tenancy were still checked). |
+
 With the `handlers` feature the exporter also renders per-`(site, trigger,
 route)` handler-invocation counters and per-consumer queue-depth and dead-letter
 gauges, and the orphaned-topic gauges:

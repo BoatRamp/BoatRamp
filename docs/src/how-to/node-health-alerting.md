@@ -61,6 +61,20 @@ three-node fleet pages once, not three times. A single node is always its own le
    `managed_sql.grace_secs`. This is the "the database is down" page.
 3. **Orphaned compute replicas** — a replica with **no desired workload** and **no live
    container**, stranded past `orphan.grace_secs`. These are what the reaper (below) cleans.
+4. **Conditions the node reports as they happen** (no threshold to tune; each fires while the
+   condition holds and resolves once it clears):
+   - `port_unavailable` (critical) — a port boatramp must hold for compute guests is not held:
+     a binding shim's port, or a shared database's [relay](./compute.md#the-database-relay-shared-managed-databases)
+     port. Another process holds it, or the relay is not running. The subject names the owner
+     (`database relay`, `sql-shim`, `kv-shim`, `blob-shim`, `messaging-shim`) and the message the ports; workloads whose bindings would
+     name them are not launched until it is held.
+   - `db_relay_uid` (critical) — the database relay is not started because its dedicated uid is
+     unavailable (the uid boatramp recorded for it now belongs to an account or group, or none
+     could be allocated). Create the `boatramp-relay` system account (see the compute guide).
+   - `compute_env_collision` (warning) — a compute workload's binding env vars collide, so only
+     the first value reaches the workload.
+   - `undecodable_records` (warning) — stored records this node cannot decode are held (kept, not
+     acted on).
 
 Each alert/resolve carries `{signal, severity, current_value, threshold, node, timestamp}`
 plus an `event` (`alert`/`resolve`) and a `subject` (e.g. `default/pg/0`).

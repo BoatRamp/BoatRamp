@@ -7,83 +7,222 @@ versions.
 
 ## [Unreleased]
 
-The next minor release, 0.80.0. It brings the database relay: compute containers in every project
-reach a `tenant: shared` managed database through a host-side relay that checks each
-connection's identity, tenancy and login. A binding endpoint boatramp does not hold now fails
-closed, and a running replica whose binding-rendered env changes is relaunched. Read the upgrade
-notes below if you run the NixOS module or package boatramp.
+The next minor release, 0.80.0. It brings the **database relay**: compute containers in every
+project now reach a `tenant: shared` managed database, through a host-side relay that checks each
+connection's container identity, project tenancy and login, so the shared server never joins a
+tenant's network. A running replica whose binding-rendered env changes is now relaunched, a binding
+port boatramp does not hold now fails closed, and the TypeScript SDK (`@boatramp/sdk`) debuts on
+npm. No store migration is needed. Read the upgrade notes, **Breaking changes (operators)**, and
+the [0.79.x → 0.80.x upgrade notes](docs/src/how-to/upgrade-boatramp.md#upgrading-079x--080x)
+before you roll.
 
 ### Upgrade notes
 
-- **NixOS: the database relay runs as its own `boatramp-relay` user and group.** The module
-  creates both, gives the server's unit the group (`SupplementaryGroups`) and makes
-  `<dataDir>/compute/dbsock` the server's, setgid to `boatramp-relay` (`2711`); project socket
-  directories are moved into that group (`0775`) as the server next prepares them. The relay sees
-  no other part of the data directory. Nothing to do unless you override `User=` for the units.
-- **Packages and other init systems:** create the relay's account when installing
-  (`useradd --system --no-create-home --shell /usr/sbin/nologin --user-group boatramp-relay`).
-  Without it, a node running as root allocates a uid for the relay once (59200–59999) and checks
-  it at every relay start; the `db_relay_uid` alert fires if an account has since taken it.
+- **A `tenant: shared` managed database is now reachable from compute containers in every
+  project.** Their DSN names `<server>.shared.<internal domain>` and the server's relay port (from
+  `compute.db_relay_ports`, default `15432-15531`), not the server itself. The relay is on by
+  default (`compute.db_relay`) wherever guests can reach it on this host: the native `container`
+  backend, embedded microVMs, or a local docker daemon (not a remote daemon, rootless docker or
+  Docker Desktop). A compute-bound database outside `default` no longer has to be `tenant: single`.
+  `tenant` still cannot be changed on an existing declaration: to move onto a shared server,
+  declare a new `tenant: shared` database, copy the data, and repoint the binding.
+- **Allow the relay's port range from the compute bridges** in the host firewall. The NixOS module
+  opens it on a node with `compute = true` or shim URLs. A DSN you template yourself must use
+  `{{sql.port}}` (the relay port, not `5432` / `3306`), and a Postgres client with
+  `sslmode=require` cannot connect (the relay answers the TLS request "no", as the plaintext
+  managed server does); keep `prefer` or use `disable`.
+- **The relay runs as its own uid.** A node running as root starts it as the `boatramp-relay`
+  account, so create it when installing (packages and other init systems):
+  `useradd --system --no-create-home --shell /usr/sbin/nologin --user-group boatramp-relay`.
+  Without it the node allocates a uid once (59200–59999), records it, and checks it at every relay
+  start; the critical `db_relay_uid` alert fires (and the relay is not started) if an account has
+  since taken it.
+- **NixOS: the module creates a `boatramp-relay` user and group and runs the relay as its own
+  `boatramp-db-relay` unit.** It gives the server's unit that group (`SupplementaryGroups`), makes
+  `<dataDir>/compute/dbsock` the server's, setgid to `boatramp-relay` (`2711`), and moves project
+  socket directories into that group (`0775`) as the server next prepares them. The relay sees no
+  other part of the data directory. The unit is not restarted on a configuration switch, so open
+  sessions survive it: restart `boatramp-db-relay` in a maintenance window to move it to a new
+  binary. Nothing to do unless you override `User=` for the units. New options: `dbRelay` (default
+  `true`) and `dbRelayPorts` (default `"15432-15531"`).
+- **Existing consumers of a shared database keep the DSN they were launched with.** A shared
+  server started by 0.79 is not restarted for the upgrade; at its next restart it moves to its own
+  network, which an old-DSN consumer cannot reach. Restart its consumers once
+  (`boatramp compute restart <workload> <replica>`, one replica at a time) before then. Replicas
+  started by 0.79 carry no launch-env record, so the new env-change relaunch does not do this for
+  you.
+- **From 0.80, a replica whose rendered env changes is relaunched.** Expect a rolling restart of a
+  workload's replicas (one at a time, once the others are ready) after a credential or secret
+  rotation, or a database move. Managed database servers are never relaunched this way.
+- **A binding shim whose port another process holds now blocks its workloads** (they wait, with the
+  reason in `compute status`, and the critical `port_unavailable` alert names the port) instead of
+  launching them without that binding's env. The shim takes the port and starts serving as soon as
+  it frees.
+- **`@boatramp/sdk` is on npm from 0.80.0.** 0.79.0 was never published there (see **Fixed**): a
+  JS project that `boatramp function init --lang js` scaffolded on 0.79 pins `0.79.0`; pin `0.80.0`.
+- **Library users:** `compute::ReconcileReport`, `sandbox::VolumeMount` and
+  `config::ComputeConfig` gain fields, `config::ConfigError` gains a variant, and
+  `dns_server::serve` takes a trailing argument. See **Breaking changes (public library crates)**.
 
 ### Breaking changes (public library crates)
 
-- **`boatramp-container`:** `sandbox::VolumeMount` gains `read_only`.
+- **`boatramp-core`:**
+  - `compute::ReconcileReport` gains `env_rotated: Vec<String>` (the replicas relaunched because
+    their binding-rendered env changed; a struct literal needs it).
+  - `compute::ComputeBindingResolver` gains two defaulted methods: `unavailable(project, workload,
+    bindings)` (default `None`: always available; a resolver reports bindings it cannot serve, and
+    the reconcile launches no replica whose bindings are unavailable) and `shared_servers`.
+    `ChainedBindingResolver` forwards both.
+  - `compute::ComputeBackend` gains three defaulted methods: `relay_guests`, `relay_endpoints` and
+    `replica_network`.
+  - `deploy::DeployStore::delete_replica_state` also removes the replica's launched-env record.
+  - Additive: `compute::IsolationView` gains `shared_servers`. New: `compute::EnvRecord` (with
+    `EnvRecord::of`), `replica_env_key`, `ENV_DIGEST_KEY`, `env_digest_key`, `env_digest_key_with`,
+    `set_env_digest_envelope`, `RelayGuest`, `RelayEndpoints`, `shared_db_host`,
+    `db_socket_root`, `wants_db_sockets`, `ensure_db_socket_dir`, the `port_claims` module,
+    `DeployStore::replica_env_record` / `set_replica_env_record`, and
+    `health_alert::signal::PORT_UNAVAILABLE` / `DB_RELAY_UID` (with their `*_SOURCE` constants).
+    `migrate::GLOBAL_FAMILIES` gains `cluster-secrets/` and `node-secrets/`.
 
-- **`boatramp-core`:** `compute::ComputeBindingResolver` gains `unavailable` (default: always
-  available); `compute::EnvRecord::of` takes the cluster's env-digest key; new
-  `compute::port_claims`, `compute::env_digest_key`, `health_alert::signal::PORT_UNAVAILABLE`.
+- **`boatramp-container`:** `sandbox::VolumeMount` gains `read_only` (a struct literal needs it),
+  and `dns_server::serve` takes a trailing `db_relay: bool`. New: `dns::Resolver::with_db_relay`.
 
-- **`boatramp-core`:** `compute::ReconcileReport` gains `env_rotated` (replicas relaunched because
-  their binding-rendered env changed). New: `compute::EnvRecord`, `compute::replica_env_key`,
-  `DeployStore::replica_env_record` / `set_replica_env_record`; `delete_replica_state` also removes
-  the replica's env record.
+- **`boatramp-node`:** `config::ComputeConfig` gains `db_relay`, `db_relay_ports`,
+  `db_relay_max_sessions_per_tenant` and `db_relay_socket` (a struct literal needs them, or
+  `..Default::default()`), and `config::ConfigError` gains `InvalidDbRelayPorts` (match it in an
+  exhaustive `match`). New: `config::parse_db_relay_ports`, `config::DEFAULT_DB_RELAY_PORTS`,
+  `managed_db_dsn::RelayDsn` with `ManagedDbDsnResolver::with_db_relay`, and the `db_relay` module
+  (the policy builder and relay supervisor).
+
+- **`boatramp-server`:** `spawn_{sql,kv,blob,messaging}_shim` keep their signatures, but no longer
+  return `None` when the shim's port cannot be bound: they return a resolver that renders nothing
+  and reports its bindings unavailable until the port frees.
+
+- **`boatramp-types`** (additive): `compute::ComputeBinding` gains `transport:
+  Option<SqlTransport>` (the struct is `#[non_exhaustive]`; `with_transport`, `uses_unix_socket`).
+  New: `SqlTransport`, `DB_SOCKET_DIR`, `guest_mac`, `SHARED_DB_LABEL`,
+  `DEFAULT_INTERNAL_DNS_DOMAIN`, the `db_relay_metrics` module.
+
+- **`boatramp-docker`** (additive): `SERVER_NETWORK_PREFIX`, `server_network_name`,
+  `DockerBackend::with_internal_dns_domain` / `with_dns_servers`.
+  **`boatramp-firecracker`** (additive): `isolation::IsolationFabric::in_force` / `verify`.
+
+- **New crate `boatramp-db-relay`:** the relay engine (`run`, `run_with`, `RunOptions`, the
+  `policy`, `control`, `proto`, `relay`, `report`, `fdpass` and `privdrop` modules).
+
+### Breaking changes (operators)
+
+- **Shared managed-database servers move to their own network and publish no host port.** On a
+  local docker daemon a `tenant: shared` server runs on `boatramp-srv-<alias>` (native: walled off
+  by the per-project isolation tables), reached only through the relay. One an older release
+  started stays on the `default` project's network until its next restart (the node warns); its
+  existing consumers must be restarted onto the relay DSN before then (**Upgrade notes**).
+- **The relay is on by default and listens on `compute.db_relay_ports` (default `15432-15531`) on
+  every compute bridge.** Pick another range if the host uses those ports, and allow it from the
+  bridges. A node running as root starts the relay as a detached child under a dedicated uid
+  (create the `boatramp-relay` account); `compute.db_relay = false` turns it off (shared servers
+  are then reachable from `default`-project containers only).
+- **`compute.db_relay_ports` is validated at load:** anything but `"<first>-<last>"` with
+  `0 < first <= last` stops `serve` from starting.
+- **A binding endpoint boatramp does not hold fails closed.** A shim whose port another process
+  holds, or a shared server whose relay port the relay does not hold, renders no URL, DSN or token,
+  and workloads bound to it are not launched until it does (critical `port_unavailable` alert).
+  Before, such a shim was switched off and its workloads launched without its env.
+- **Running replicas are relaunched when their binding-rendered env changes** (a rotated
+  credential or secret, a moved database, a DSN now through the relay), one replica of a workload
+  at a time. A single-replica workload restarts, as on a redeploy.
+- **Postgres clients through the relay cannot use `sslmode=require`**, and a hand-composed DSN must
+  template `{{sql.port}}`.
+- **NixOS:** a new `boatramp-relay` system user and group, a new `boatramp-db-relay` unit (not
+  restarted on a switch), `<dataDir>/compute/dbsock` (`2711`, group `boatramp-relay`), and the
+  server's unit gains `SupplementaryGroups = [ "boatramp-relay" ]`; the relay range is added to the
+  bridge-scoped compute firewall rule.
 
 ### Added
 
 - **The database relay: compute containers in every project reach a `tenant: shared` managed
   database.** The shared server runs on its own network; a container reaches it only through a
   host-side relay (`boatramp __db-relay`) at `<server>.shared.<internal domain>` on a stable port
-  from `compute.db_relay_ports` (default `15432-15531`). Each connection is checked: the source
-  address identifies the container (docker labels on the arriving bridge; the native backend's
-  address allocation plus anti-spoof), its project must be a tenant, and the Postgres
-  `user`/`database` (MySQL `user`) must be its own. A removed tenancy loses its open sessions
-  within a tick; refusals are counted (`boatramp_db_relay_refused_total{reason}`) and audited.
-  Fails closed when the relay is down, its policy lease has run out, the native isolation tables
-  are flushed, or the docker daemon is remote. Node restarts and upgrades keep open sessions (the
-  relay is a separate process; a new version takes over the ports while the old one drains).
-  A binding with `transport: unix` reaches it over its project's Unix socket instead (mounted
-  read-only at `/run/boatramp/db`; container backends with a local daemon; `{{sql.socket}}`).
-  Export/import one-shots join the shared server's own network for their run (only that network,
-  the client image resolved to its ID, swept if a node died mid-run). The relay holds its whole
-  port range from the start; a server port it cannot hold gets its consumers no DSN and raises the
-  `port_unavailable` alert. A node running as root starts the relay as a dedicated uid (the
-  `boatramp-relay` account, else one allocated and recorded once; never `nobody`) with only
-  `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, owning only its control and socket directories. The
-  node holds the relay's listening sockets, so a relay crash, restart or upgrade never frees its
-  ports; a relay handed over from drains for at most an hour, then the node ends it.
-  `compute.db_relay` (default on), `compute.db_relay_max_sessions_per_tenant` (256),
-  `compute.db_relay_socket` (an externally supervised relay); NixOS: `services.boatramp.dbRelay`
-  runs it as the `boatramp-db-relay` unit, as its own `boatramp-relay` user (group-accessible
-  control socket: `__db-relay --group-access`), and opens `dbRelayPorts` on the compute bridges.
-
+  from `compute.db_relay_ports` (default `15432-15531`), which the node's internal DNS (docker: an
+  `ExtraHosts` entry plus an unroutable IPv6 one) resolves to the container's own bridge gateway,
+  so the name never leaves the host. Each connection is checked, in order: a fresh policy (pushed
+  every 2 s, 20 s lease), a trustworthy source (docker: a container boatramp launched, on its own
+  project's network, arriving on that network's bridge; native: the address the node allocated,
+  with the anti-spoof tables in force), a server behind the port, the project a tenant of it, a
+  per-project session cap, and the login (Postgres `user` and `database`, MySQL `user`) the
+  tenant's own — read before any byte reaches the server. Postgres cancel requests are limited to
+  20 per project per second. Authentication (SCRAM) stays between client and server. A removed
+  tenancy loses its open sessions within a tick. Refusals are counted and audited (tracing target
+  `boatramp::db_relay::audit`). Node restarts and upgrades keep open sessions (the relay is a
+  separate process; a new version takes over the ports while the old one drains for at most an
+  hour). Settings: `compute.db_relay` (default on), `compute.db_relay_ports`,
+  `compute.db_relay_max_sessions_per_tenant` (default 256), `compute.db_relay_socket` (an
+  externally supervised relay), each with its `BOATRAMP_COMPUTE_DB_RELAY*` env var.
+- **`transport: unix` on a `sql` binding** reaches a shared database over the project's own Unix
+  socket instead of the network: its socket directory is mounted read-only at `/run/boatramp/db`
+  into that project's containers only; the DSNs point at it and `{{sql.socket}}` is the socket
+  path. Container backends with a local daemon only (a microVM or a remote docker daemon refuses
+  the launch).
+- **Running the relay under an init system.** `compute.db_relay_socket` points the node at an
+  externally supervised relay (`boatramp __db-relay --control <socket> [--group-access]`), which it
+  then only pushes the policy to. The NixOS module does this: `services.boatramp.dbRelay` (default
+  `true`) runs the `boatramp-db-relay` unit as its own `boatramp-relay` user with only
+  `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` and a hardened sandbox, and `dbRelayPorts` opens the
+  range on the compute bridges.
 - **A running replica whose binding-rendered env changes is relaunched.** A rotated credential or
-  secret, a moved database, or a DSN that now goes through the database relay reaches running
-  replicas without a manual restart: the change must be seen on two consecutive reconcile passes,
-  the new render must be complete and keep every variable the replica was launched with, and one
-  replica of a workload rolls at a time, only once the others are ready. Only a digest (keyed by
-  a cluster secret, sealed with the `[secrets]` envelope when one is configured, and never touched
-  by a storage migration) and the variable names of the launch render are stored. A replica started before this release adopts
-  its current render; managed database servers are never relaunched this way. The reconcile
-  report lists the relaunched replicas (`env_rotated`).
+  secret, a moved database, or a DSN that now goes through the relay reaches running replicas
+  without a manual restart: the change must be seen on two consecutive reconcile passes, the new
+  render must be complete and keep every variable the replica was launched with, and one replica of
+  a workload rolls at a time, only once the others are ready. Only an HMAC digest (under a cluster
+  key at `cluster-secrets/env-digest-key`, sealed with the `[secrets]` envelope when one is
+  configured, and never touched by a store migration or carried by an export) and the variable
+  names of the launch render are stored. A replica started before this release adopts its current
+  render; managed database servers are never relaunched this way. The reconcile report lists the
+  relaunched replicas (`env_rotated`).
+- **Metrics and alerts.** `boatramp_db_relay_accepted_total`, `_refused_total{reason}`,
+  `_revoked_total`, `_sessions`, `_bytes_up_total`, `_bytes_down_total` and `_uninspected_total`,
+  per `(project, server)`. Node-health signals `port_unavailable` (critical: a shim or relay port
+  boatramp does not hold) and `db_relay_uid` (critical: the relay's dedicated uid is taken).
 
-- **A binding endpoint boatramp does not hold fails closed.** A binding shim whose port another
-  process holds (or a shared database whose relay port the relay does not hold) renders no URL,
-  DSN or token: a workload bound to it is not launched — it waits, with the reason in
-  `compute status` — and the `port_unavailable` alert names the owner and the port. A shim retries
-  its port every couple of seconds and starts serving once it frees. Only the bindings a shim
-  actually serves wait on it (a managed database's DSN consumers do not wait on the sql-shim).
-  One mechanism for the shims and the relay (`compute::port_claims`,
-  `ComputeBindingResolver::unavailable`).
+### Changed
+
+- **Export/import one-shots of a shared server join that server's own network** for their run, and
+  only it (no default-bridge attachment; the network the replica actually runs on, never a name
+  built from tenant input). The client container is created from the image ID resolved right after
+  the pull, and the docker backend sweeps any one-shot a node left behind (died between create and
+  start). The native backend keeps its one-shot target grant.
+- **A binding shim that cannot bind its port retries it** every couple of seconds and starts serving
+  once it frees, instead of staying off until the node restarts. A shim reports unavailable only
+  its own kind's bindings, and a managed database's DSN consumers never wait on the sql-shim.
+
+### Security
+
+- **Cross-project reach to a shared database without joining networks.** No tenant container is
+  attached to a shared server's network; the relay authorises each connection by the guest's
+  source identity (never a label alone, never a one-shot), its project's verified tenancy, and its
+  own login, and fails closed when it is down, its policy lease has run out, the native isolation
+  tables are not in force (re-checked live, trusted for three ticks only), or the docker daemon's
+  bridges are not visible on this host.
+- **A port boatramp must hold for guests is never handed out while another process holds it.** The
+  relay holds its whole range from its start (a port with no server refuses), so a local process
+  cannot squat a relay port to collect logins; the node also holds the relay's listening sockets,
+  so a relay crash, restart or handover never frees a port. The binding shims follow the same rule,
+  so a squatter never receives a workload's bearer token.
+- **The relay runs with least privilege.** A root node starts it as a dedicated uid (never root,
+  never the shared `nobody`) with only `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, `no_new_privs` and
+  every other inherited descriptor closed; it owns only its control directory and the projects'
+  socket directories, reached by the node without following a symlink. The node kills a relay only
+  through a pidfd it pinned itself, re-checked against the kernel's peer credentials, never by a pid
+  the relay reports. The NixOS unit runs it as `boatramp-relay`, sees no other part of the data
+  directory, and may not create namespaces.
+- **An emptied anti-spoof table no longer counts as in force.** The native isolation check only
+  tested that each `brl2-<port>` table existed, so a table emptied with `nft flush table` passed;
+  it now requires every drop rule the installer writes, and a flushed or incomplete table is
+  re-applied.
+- **Every `mysql` client boatramp feeds input runs with `--local-infile=0` as well as
+  `--binary-mode`** (import restore and admin clients too, not only the shadow), and the driver
+  refuses to feed input to one without both, also when wrapped in `sh -c` or named `mariadb`: a
+  crafted bundle cannot read a file off the client container.
 
 ### Fixed
 
@@ -96,7 +235,6 @@ notes below if you run the NixOS module or package boatramp.
   under CPU contention, where a just-ready replica occasionally dropped one connection and a
   request that had been held until the replica was ready was then answered `502`. Requests with a
   body are never replayed.
-
 - **The TypeScript SDK reaches npm.** The v0.79.0 release published everything except
   `@boatramp/sdk`: its publish step named the tarball `npm-dist/<file>.tgz`, which npm reads as a
   GitHub `owner/repo` shorthand (it ran `git ls-remote` and failed). The step now passes

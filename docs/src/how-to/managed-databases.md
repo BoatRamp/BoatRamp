@@ -301,10 +301,21 @@ only when the binding names a `migration_url_env`. The operator can instead temp
 exact env vars the workload wants from `{{sql.host}}` / `{{sql.user}}` / `{{sql.password}}` /
 … (+ sealed secrets).
 
-From a compute container, a `tenant: shared` database is reachable only in the `default`
-project in this release (its server is a `default`-project guest, and projects' networks are
-kept apart); in any other project declare a compute-bound database `tenant: single`. Handlers
-in every project reach their own tenant database either way. See
+From a compute container in **any** project, a `tenant: shared` database is reached through the
+node's [database relay](./compute.md#the-database-relay-shared-managed-databases) (on by default):
+its server runs on its own network, which no tenant container joins, and the DSN names
+`<server>.shared.<internal domain>` and the server's relay port. The relay checks each connection's
+container identity, its project's tenancy and its login, so a container can reach only its own
+tenant database. Template the port (`{{sql.port}}`) if you compose your own DSN, and leave
+`sslmode` at `prefer` (the servers serve plaintext on their private network). With the relay off
+(`compute.db_relay = false`), only containers in the `default` project reach a shared server.
+Handlers in every project reach their own tenant database either way.
+
+`tenant` cannot be changed on an existing declaration (above). To move a `tenant: single`
+database onto a shared server, declare a new database with `tenant: shared` under another name,
+copy the data across (for example `pg_dump` from the old DSN piped into `pg_restore` against the
+new one, from a one-off container bound to both), point the binding at the new name, then remove the old
+declaration and tear the old database down. See
 [Use a managed Postgres/MySQL from a compute workload](./compute.md#use-a-managed-postgresmysql-from-a-compute-workload-a-real-dsn).
 
 ## See also

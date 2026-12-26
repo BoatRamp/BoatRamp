@@ -49,6 +49,9 @@ re-keying (a migration — see [Upgrade a store to project scoping](../how-to/up
 | `managed-sql-owned/<proj>/<key>` | the **ownership marker** of the credential beside it: an HMAC (under a dedicated key derived from `managed-sql-mac/master`) over its key, the incarnation that minted it, the hash of the sealed credential and the provisioning-complete bit. A credential without a verifying marker is never used |
 | `managed-sql-mac/master` | the sealed master secret the ownership-marker MAC key is derived from (created once, put-if-absent; never re-minted while markers exist — a lost master is re-created only by the operator's re-mark, `boatramp db leftovers reap managed-sql-mac/master`) |
 | `managed-sql-orphan/<proj>/<incarnation>/<id>` | a **leftover record**: a soft-deleted database, a failed teardown, or the live credentials and markers of a stale incarnation moved aside when it was resolved (`detached`), bound to the incarnation that left it, holding the credentials (still sealed). A project cannot be created under a name that has one (`boatramp db leftovers`) |
+| `cluster-secrets/env-digest-key` | the cluster key the env-change relaunch keys its per-replica env digests with (created once; sealed with the `[secrets]` envelope when one is configured). `cluster-secrets/` is a global family no store migration touches and no project export carries |
+| `node-secrets/<node-id>/shim-token-key` | this node's compute binding-shim token key (sealed with the `[secrets]` envelope), so running replicas' shim tokens survive a node restart. Global, never migrated or exported |
+| `db-relay-port/<server>` | the database relay port a `tenant: shared` server was given from `compute.db_relay_ports` (compare-and-swap, never reassigned: running consumers carry it in their DSN) |
 | `tenant-tombstone/<proj>/<db>` | a soft-delete record written by 0.77 or earlier; migrated into `managed-sql-orphan/` |
 | `ack-undecodable/<record key>` | an operator acknowledgement of an undecodable record (prune / reaper / force-delete stop holding it) |
 | `owner/<kind>/<name>` | reverse index: a resource `(kind, name)` → its owning project (single-membership guard) |
@@ -96,6 +99,7 @@ re-keying (a migration — see [Upgrade a store to project scoping](../how-to/up
 | `project/<proj>/blobnotify/<function>/…` | blob-change watch state |
 | `project/<proj>/compute/<name>` | a compute workload spec pointer |
 | `project/<proj>/compute_state/<workload>/<replica>` | a replica's lifecycle/snapshot state |
+| `project/<proj>/compute_env/<workload>/<replica>` | a replica's launched-env record: an HMAC digest of its binding-rendered env and the variable names (never the values), read by the env-change relaunch. Node-runtime state: never exported or imported |
 | `project/<proj>/workflows/<name>` | a declarative workflow definition |
 | `project/<proj>/workflows/<name>/runs/<id>` | a workflow run |
 | `project/<proj>/secret/<name>` | a sealed internal secret value (`boatramp:<name>`; sealed at rest by the `[secrets]` key envelope, 0.3.10) |

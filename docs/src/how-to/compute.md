@@ -373,7 +373,9 @@ The `docker` backend gets the same separation from its per-project networks (see
 [Reach a sibling workload by name](#reach-a-sibling-workload-by-name-internal-dns)).
 
 A [`tenant: shared` managed database](#reachability--tenancy) server is a guest of the
-`default` project like any other, so containers in other projects do not reach it.
+`default` project that these tables wall off from every other project; containers in any
+project reach it only through the
+[database relay](#the-database-relay-shared-managed-databases).
 
 > **The microVM (`firecracker`/VMM) backend hard-requires `nft` under every posture.** Beyond
 > the per-port anti-spoof filter above, the microVM backend also builds its guest **egress
@@ -957,8 +959,11 @@ services.boatramp = {
 };
 ```
 
-With no `computeShimUrls`/`computeShimPorts`/`computeTrustBridges`, the firewall opens
-nothing (no bindings to admit) — regardless of `compute`. The shims stay unreachable
+With no `computeShimUrls`/`computeShimPorts`/`computeTrustBridges`, the firewall opens no shim
+port (no bindings to admit) — regardless of `compute`. The
+[database relay](#the-database-relay-shared-managed-databases)'s port range (`dbRelayPorts`,
+default `15432-15531`) rides the same bridge-scoped rule whenever `dbRelay` is on (the default)
+and the node has `compute = true` or shim URLs. The shims stay unreachable
 off-node: they are bound on a host-internal address (the bridge gateway / loopback, not a
 public interface), and the firewall admits their port only on traffic arriving on the
 boatramp bridges — so a LAN or internet peer is blocked at both layers.
@@ -1070,8 +1075,9 @@ placeholder is rendered **server-side** at launch and replaces the template:
 
 | Variable | Value |
 | --- | --- |
-| `{{sql.host}}` | the managed DB's internal-DNS name |
-| `{{sql.port}}` | the engine port (`5432` / `3306`) |
+| `{{sql.host}}` | the managed DB's internal-DNS name; for a `tenant: shared` DB reached through the [database relay](#the-database-relay-shared-managed-databases), `<server>.shared.<dns_domain>` (with `transport: unix`, the socket directory `/run/boatramp/db`) |
+| `{{sql.port}}` | the engine port (`5432` / `3306`); through the relay, the server's relay port |
+| `{{sql.socket}}` | with `transport: unix` only: the socket path (`/run/boatramp/db/.s.PGSQL.<port>` / `.s.MYSQL.<port>`) |
 | `{{sql.user}}` `{{sql.password}}` `{{sql.database}}` | the runtime role, its password, the database |
 | `{{sql.dsn}}` | the ready-made runtime DSN |
 | `{{sql.migration_user}}` `{{sql.migration_password}}` `{{sql.migration_dsn}}` | the migration/DDL identity |
@@ -1081,15 +1087,20 @@ placeholder is rendered **server-side** at launch and replaces the template:
 ```ron
 env: {
   // one DSN with your own query params
-  "SIMERTEC_DATABASE_URL": "postgres://{{sql.user}}:{{sql.password}}@{{sql.host}}:{{sql.port}}/{{sql.database}}?sslmode=require",
+  "SIMERTEC_DATABASE_URL": "postgres://{{sql.user}}:{{sql.password}}@{{sql.host}}:{{sql.port}}/{{sql.database}}?connect_timeout=10",
   // …or discrete libpq-style vars
   "PGHOST": "{{sql.host}}", "PGPORT": "{{sql.port}}", "PGUSER": "{{sql.user}}",
   "PGPASSWORD": "{{sql.password}}", "PGDATABASE": "{{sql.database}}",
   // …or a mix of DB parts, a static param, and a referenced sealed secret
-  "APP_DSN": "postgres://{{sql.user}}:{{sql.password}}@{{sql.host}}/{{sql.database}}?application_name=simertec",
+  "APP_DSN": "postgres://{{sql.user}}:{{sql.password}}@{{sql.host}}:{{sql.port}}/{{sql.database}}?application_name=simertec",
   "STRIPE_KEY": "{{secret.stripe_key}}",
 }
 ```
+
+Always template the port (`{{sql.port}}`) rather than relying on the engine default: a
+`tenant: shared` database is reached through the database relay on its own port, not `5432` /
+`3306`. Managed servers serve plaintext on their private network, so leave `sslmode` at its
+default (`prefer`) or set `disable`; `sslmode=require` cannot connect.
 
 The DB password and any referenced secret are unsealed **server-side** at launch and
 injected only into this workload's env; rendered secret values are never logged. A
@@ -1186,7 +1197,9 @@ tier 3) — a tenant can never disable redaction of its own, or any other tenant
   not a numeric IP, so the DSN survives a DB relaunch and re-resolves to the live
   healthy replica at connect time. It needs `compute.internal_dns` (on by default on
   the Linux container backend). **Port** is the engine's standard bridge port
-  (`5432` / `3306`).
+  (`5432` / `3306`). A `tenant: shared` DB reached through the database relay is the
+  exception: its host is `<server>.shared.<internal domain>` and its port the server's relay
+  port (below).
 - The DB is resolved for the workload's **own project** (from the workload key), so a
   workload can never compose another tenant's DSN — it is the same per-tenant database
   + credential a handler for that project's `sql.open("app")` would get.
@@ -1236,8 +1249,8 @@ take one first and collect the logins sent to it. If it still cannot hold a serv
 taken before the relay started), that server's consumers get **no DSN** and are not launched until
 the relay holds it, and the node raises the `port_unavailable` alert naming the ports. To keep
 unprivileged local processes off the range entirely, use a range below 1024 that the host serves
-nothing on (the relay needs `CAP_NET_BIND_SERVICE`; the NixOS unit and the node's own detached
-relay have it). `require_auth: true` (above) adds a client-side check for drivers that support it;
+nothing on (the relay needs `CAP_NET_BIND_SERVICE`; the NixOS unit and the detached relay of a
+node running as root have it). `require_auth: true` (above) adds a client-side check for drivers that support it;
 it stays opt-in, because the relay's fail-closed port holding protects every driver and the
 parameter breaks several common ones.
 
@@ -1315,14 +1328,19 @@ switch, so sessions survive it), gives the server's unit that group so it can re
 group-accessible socket, shares the projects' socket root with the relay through the group (the
 root is setgid `2711`, group `boatramp-relay`; project directories `0775`), shows the relay no
 other part of the data directory, sets `compute.db_relay_socket`, and opens `dbRelayPorts` on the
-compute bridges. Elsewhere, do the same under your init (systemd, runit, s6, …): run the relay as
+compute bridges. It does so on a node with `compute = true` or with shim URLs
+(`computeShimUrls`); a docker-only node with neither gets no relay unit and no firewall opening
+for the range, so set one of them there (or `dbRelay = false` if it serves no shared database to
+other projects). Elsewhere, do the same under your init (systemd, runit, s6, …): run the relay as
 its own user with `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE` and `--group-access`, put the node's
 user in the relay's group, make `<data_dir>/compute/dbsock` setgid to that group (`2711`), and
 allow the relay port range from the compute bridges in your host firewall.
 
 **Upgrading.** A shared server started by an earlier release stays where it is (on the default
 project's network) and is not restarted for the upgrade; the node logs a warning, and the relay
-reaches it there too. It moves to its own network at its next restart.
+reaches it there too. It moves to its own network at its next restart. Consumers an earlier
+release launched keep the DSN they were launched with; restart them once onto the relay DSN before
+the server restarts (see the [0.79 → 0.80 upgrade notes](./upgrade-boatramp.md#upgrading-079x--080x)).
 
 ### Dynamic per-replica credential
 
@@ -1332,9 +1350,9 @@ role** minted at launch and dropped at stop. It logs in as itself but operates A
 stable per-tenant owner role, so the app can run its own schema changes with the runtime
 DSN and every object it creates is owned by that owner (dropping the replica's role never
 orphans anything). The workload contract is unchanged — it still just reads a DSN from its
-env — but the password is short-lived and scoped to that one replica. (In this release a container
-outside `default` cannot reach a `shared` server at all — see above — so for containers this
-applies once the planned relay ships.)
+env — but the password is short-lived and scoped to that one replica. A container reaches the
+`shared` server through the [database relay](#the-database-relay-shared-managed-databases), which
+admits the per-replica role as one of its project's own logins.
 
 Under the default `serve_as: non-owner`, the runtime DSN is the tenant's static
 **non-owner** role: it reads and writes data (row-level security binds it) but cannot
