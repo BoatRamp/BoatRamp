@@ -287,30 +287,6 @@ pub async fn spawn_sql_shim(
     };
     let shim = SqlShim::new();
     let router = shim.router();
-    match crate::shim_port::claim("sql-shim", bind).await {
-        Ok(listener) => {
-            // TCP_NODELAY: the hrana-over-HTTP shim serves small JSON responses to
-            // the guest's `sql` binding over keep-alive; Nagle would add a ~40 ms
-            // delayed-ACK stall to each query. See `disable_nagle`.
-            use axum::serve::ListenerExt;
-            let listener = listener.tap_io(crate::disable_nagle);
-            tokio::spawn(async move {
-                if let Err(err) = axum::serve(listener, router).await {
-                    tracing::error!(error = %err, "compute sql-shim listener exited");
-                }
-            });
-            tracing::info!(%bind, %base_url, "compute sql-shim listening");
-        }
-        Err(why) => {
-            // Fail closed: a workload bound to sql is not launched while the port is not held
-            // (whoever holds it would receive the workload's token).
-            tracing::error!(%bind, %why, "compute sql-shim: port not held; sql-bound workloads wait");
-            return Some(Arc::new(crate::shim_port::Unavailable::new(
-                boatramp_core::compute::BindingKind::Sql,
-                why,
-            )));
-        }
-    }
     let mut resolver = SqlShimResolver::new(sql, shim, base_url, secret);
     if let Some(kv) = incarnations {
         resolver = resolver.with_incarnations(kv);
@@ -318,7 +294,16 @@ pub async fn spawn_sql_shim(
     if token_key.is_some() {
         resolver = resolver.with_persisted_token_key();
     }
-    Some(Arc::new(resolver))
+    Some(
+        crate::shim_port::Claimed::serve(
+            "sql-shim",
+            boatramp_core::compute::BindingKind::Sql,
+            bind,
+            router,
+            Arc::new(resolver),
+        )
+        .await,
+    )
 }
 
 /// Extract the `Authorization: Bearer <token>` value.

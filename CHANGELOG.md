@@ -57,8 +57,11 @@ versions.
 - **A binding endpoint boatramp does not hold fails closed.** A binding shim whose port another
   process holds (or a shared database whose relay port the relay does not hold) renders no URL,
   DSN or token: a workload bound to it is not launched — it waits, with the reason in
-  `compute status` — and the `port_unavailable` alert names the owner and the port. One mechanism
-  for the shims and the relay (`compute::port_claims`, `ComputeBindingResolver::unavailable`).
+  `compute status` — and the `port_unavailable` alert names the owner and the port. A shim retries
+  its port every couple of seconds and starts serving once it frees. Only the bindings a shim
+  actually serves wait on it (a managed database's DSN consumers do not wait on the sql-shim).
+  One mechanism for the shims and the relay (`compute::port_claims`,
+  `ComputeBindingResolver::unavailable`).
 
 ## [0.79.0] — 2026-12-25
 

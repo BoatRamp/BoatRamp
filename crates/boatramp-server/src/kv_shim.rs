@@ -440,37 +440,22 @@ pub async fn spawn_kv_shim(
     let shim =
         KvShim::new().with_max_value_bytes(max_value_bytes.unwrap_or(DEFAULT_MAX_VALUE_BYTES));
     let router = shim.router();
-    match crate::shim_port::claim("kv-shim", bind).await {
-        Ok(listener) => {
-            // TCP_NODELAY: the shim serves small control responses (GET/PUT/DELETE) to the guest's
-            // `kv` binding over keep-alive; Nagle would add a ~40 ms delayed-ACK stall to each.
-            // Mirrors the sql/blob-shims. See `disable_nagle`.
-            use axum::serve::ListenerExt;
-            let listener = listener.tap_io(crate::disable_nagle);
-            tokio::spawn(async move {
-                if let Err(err) = axum::serve(listener, router).await {
-                    tracing::error!(error = %err, "compute kv-shim listener exited");
-                }
-            });
-            tracing::info!(%bind, %base_url, "compute kv-shim listening");
-        }
-        Err(why) => {
-            // Fail closed: a workload bound to kv is not launched while the port is not held
-            // (whoever holds it would receive the workload's token).
-            tracing::error!(%bind, %why, "compute kv-shim: port not held; kv-bound workloads wait");
-            return Some(Arc::new(crate::shim_port::Unavailable::new(
-                boatramp_core::compute::BindingKind::Kv,
-                why,
-            )));
-        }
-    }
     // The store is the control plane's: each project's incarnation is mixed into its tokens.
     let mut resolver =
         KvShimResolver::new(kv.clone(), shim, base_url, secret).with_incarnations(kv);
     if token_key.is_some() {
         resolver = resolver.with_persisted_token_key();
     }
-    Some(Arc::new(resolver))
+    Some(
+        crate::shim_port::Claimed::serve(
+            "kv-shim",
+            boatramp_core::compute::BindingKind::Kv,
+            bind,
+            router,
+            Arc::new(resolver),
+        )
+        .await,
+    )
 }
 
 // ---- the enforced authorization + key-composition decision -------------------
@@ -1029,19 +1014,33 @@ mod tests {
                 .contains_key("port-unavailable/kv-shim"),
             "the alert source is raised"
         );
+        // The port frees: the SAME resolver claims it on a later tick and serves.
         drop(squatter);
-        let resolver = spawn_kv_shim(Some(store), Some(format!("http://{addr}")), None, None)
-            .await
-            .unwrap();
-        assert!(
-            resolver
+        let mut freed = false;
+        for _ in 0..30 {
+            if resolver
                 .unavailable("acme", "web", &bindings)
                 .await
                 .is_none()
-        );
+            {
+                freed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(freed, "re-claimed once the port is free");
         assert!(
             port_claims::unbound("kv-shim").is_empty(),
             "held again: the alert clears"
+        );
+        let env = resolver.resolve("acme", "web", 0, &bindings).await;
+        assert!(
+            env.iter().any(|(k, _)| k.ends_with("_AUTH_TOKEN")),
+            "serves now: {env:?}"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_ok(),
+            "listening"
         );
     }
 

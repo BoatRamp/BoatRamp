@@ -478,10 +478,21 @@ impl ComputeBindingResolver for ManagedDbDsnResolver {
                 }
             }
         }
-        match &self.shim {
-            Some(shim) => shim.unavailable(project, workload, bindings).await,
-            None => None,
+        // The sql-shim serves only the `sql` bindings the managed path does not own (per-site
+        // libsql, external): only those wait on its port.
+        let Some(shim) = &self.shim else {
+            return None;
+        };
+        let mut shim_owned = Vec::new();
+        for binding in bindings {
+            if binding.kind == BindingKind::Sql && self.is_shim_owned(project, binding).await {
+                shim_owned.push(binding.clone());
+            }
         }
+        if shim_owned.is_empty() {
+            return None;
+        }
+        shim.unavailable(project, workload, &shim_owned).await
     }
 
     async fn shared_servers(
@@ -681,6 +692,10 @@ mod tests {
             }
             out
         }
+        /// A shim whose port is not held: every sql binding it is asked about waits.
+        async fn unavailable(&self, _: &str, _: &str, b: &[ComputeBinding]) -> Option<String> {
+            (!b.is_empty()).then(|| "sql-shim port not held".to_string())
+        }
         async fn release(&self, _: &str, _: &str, _: u32, _: &[ComputeBinding]) {}
         async fn reregister(
             &self,
@@ -695,6 +710,37 @@ mod tests {
                 .extend(bindings.iter().map(|b| b.name.clone()));
             boatramp_core::compute::Reregistration::Restored
         }
+    }
+
+    /// The sql-shim's unavailability holds back only the bindings it serves: a managed database
+    /// consumer (its DSN comes from the managed path) is not blocked by it.
+    #[tokio::test]
+    async fn an_unheld_sql_shim_port_blocks_only_shim_served_bindings() {
+        let (_shim, resolver) = resolver();
+        assert_eq!(
+            resolver
+                .unavailable("acme", "web", &[sql_binding("app")])
+                .await,
+            None,
+            "a managed binding does not wait on the sql-shim"
+        );
+        assert!(
+            resolver
+                .unavailable("acme", "web", &[sql_binding("site-libsql")])
+                .await
+                .is_some(),
+            "a shim-served binding does"
+        );
+        assert!(
+            resolver
+                .unavailable(
+                    "acme",
+                    "web",
+                    &[sql_binding("app"), sql_binding("site-libsql")]
+                )
+                .await
+                .is_some()
+        );
     }
 
     fn pg_binding_cfg() -> ExternalDatabaseConfig {

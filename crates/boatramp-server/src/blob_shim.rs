@@ -757,30 +757,6 @@ pub async fn spawn_blob_shim(
     let shim =
         BlobShim::new().with_max_object_bytes(max_object_bytes.unwrap_or(DEFAULT_MAX_OBJECT_BYTES));
     let router = shim.router();
-    match crate::shim_port::claim("blob-shim", bind).await {
-        Ok(listener) => {
-            // TCP_NODELAY: the shim serves small control responses (PUT/HEAD/DELETE) to the
-            // guest's `blob` binding over keep-alive; Nagle would add a ~40 ms delayed-ACK
-            // stall to each. Mirrors the sql-shim. See `disable_nagle`.
-            use axum::serve::ListenerExt;
-            let listener = listener.tap_io(crate::disable_nagle);
-            tokio::spawn(async move {
-                if let Err(err) = axum::serve(listener, router).await {
-                    tracing::error!(error = %err, "compute blob-shim listener exited");
-                }
-            });
-            tracing::info!(%bind, %base_url, "compute blob-shim listening");
-        }
-        Err(why) => {
-            // Fail closed: a workload bound to blob is not launched while the port is not held
-            // (whoever holds it would receive the workload's token).
-            tracing::error!(%bind, %why, "compute blob-shim: port not held; blob-bound workloads wait");
-            return Some(Arc::new(crate::shim_port::Unavailable::new(
-                boatramp_core::compute::BindingKind::Blob,
-                why,
-            )));
-        }
-    }
     let mut resolver = BlobShimResolver::new(blob, shim, base_url, secret);
     if let Some(kv) = incarnations {
         resolver = resolver.with_incarnations(kv);
@@ -800,7 +776,16 @@ pub async fn spawn_blob_shim(
     };
     #[cfg(not(feature = "blob-upload"))]
     let _ = mint_slot;
-    Some(Arc::new(resolver))
+    Some(
+        crate::shim_port::Claimed::serve(
+            "blob-shim",
+            boatramp_core::compute::BindingKind::Blob,
+            bind,
+            router,
+            Arc::new(resolver),
+        )
+        .await,
+    )
 }
 
 // ---- the enforced authorization + key-composition decision -------------------
