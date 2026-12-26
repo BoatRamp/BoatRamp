@@ -4650,6 +4650,20 @@ fn deploy_error_response(err: DeployError) -> Response {
 /// store-key boundary, returning `Some(422)` to short-circuit the handler. The
 /// name arrives here already percent-decoded by axum's `Path` extractor, so a
 /// smuggled `%2F` is caught as a literal `/`. `None` = the name is fine.
+/// The ONE gate every route that can bring a project into being by name goes through — project
+/// create, import, clone, and a `project sync` write onto a target — on top of
+/// [`reject_invalid_name`]: a name reserved as an internal-DNS label of its own
+/// ([`RESERVED_DNS_LABELS`](boatramp_core::project::RESERVED_DNS_LABELS): `shared`) is refused
+/// (`409`). Routes that only read, manage or delete an existing project do not call it, so a
+/// `shared` project created before the reservation can still be exported, cloned away and deleted.
+fn reject_reserved_target(name: &str) -> Option<Response> {
+    if !boatramp_core::project::RESERVED_DNS_LABELS.contains(&name) {
+        return None;
+    }
+    let why = boatramp_core::project::reserved_project_name(name)?;
+    Some((StatusCode::CONFLICT, format!("{why}\n")).into_response())
+}
+
 fn reject_invalid_name(kind: &'static str, value: &str) -> Option<Response> {
     boatramp_core::project::validate_resource_name(kind, value)
         .err()

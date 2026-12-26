@@ -2553,6 +2553,22 @@ impl DeployStore {
         self.child_segments(keys::PROJECT_ROOT).await
     }
 
+    /// The projects named like a reserved internal-DNS label
+    /// ([`RESERVED_DNS_LABELS`](crate::project::RESERVED_DNS_LABELS): `shared`) that exist in this
+    /// store — as a project entity, or only as records under its name (created before the
+    /// reservation, or by an old import). Their workloads' internal names would be taken over by
+    /// the database relay's.
+    pub async fn reserved_label_projects(&self) -> Result<Vec<String>, DeployError> {
+        let keyed = self.discover_projects().await?;
+        let mut out = Vec::new();
+        for name in crate::project::RESERVED_DNS_LABELS {
+            if keyed.iter().any(|k| k == name) || self.get_project(name).await?.is_some() {
+                out.push((*name).to_string());
+            }
+        }
+        Ok(out)
+    }
+
     /// The distinct non-empty first path segments of the keys under `prefix` (which ends in `/`),
     /// in order — found by seeking past each one with [`KvStore::list_from`], so it costs a few
     /// seeks per segment on an ordered backend, not a scan of every key under `prefix`.
@@ -8041,6 +8057,27 @@ mod tests {
     use super::*;
     use crate::ObjectMeta;
     use crate::config::DeployConfig;
+
+    /// A project under a reserved internal-DNS label is found whether it exists as an entity or
+    /// only as records under its name (keys), and nothing is reported for an ordinary store.
+    #[tokio::test]
+    async fn a_project_under_a_reserved_label_is_found_by_entity_or_keys() {
+        let kv = Arc::new(crate::kv::MemoryKv::new());
+        let deploy = DeployStore::new(Arc::new(NullStorage), kv.clone());
+        assert!(deploy.reserved_label_projects().await.unwrap().is_empty());
+        kv.put("project/acme/site/web", b"x".to_vec())
+            .await
+            .unwrap();
+        assert!(deploy.reserved_label_projects().await.unwrap().is_empty());
+        // Records only (no project entity): still found.
+        kv.put("project/shared/compute/web", b"x".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            deploy.reserved_label_projects().await.unwrap(),
+            vec!["shared"]
+        );
+    }
 
     /// A KV that runs a queued hook (another node's write) just before this node's next conditional
     /// batch — i.e. after this node read the site's state and computed its write, before it commits.

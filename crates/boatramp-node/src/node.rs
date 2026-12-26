@@ -637,6 +637,24 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
         crate::compute::spawn_internal_dns(config.compute.as_ref(), &compute_backends, &deploy);
     // The host-side database relay: active when enabled and this node runs a backend whose guests
     // can reach a relay on this host (native containers, embedded microVMs, a local docker).
+    // The relay is off by the environment (the NixOS module sets `BOATRAMP_COMPUTE_DB_RELAY=false`
+    // on a node it does not consider a compute host) while this node does run relay-capable
+    // backends: say so once, naming the module's rule, since the config file may say otherwise.
+    #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+    if relay_env_disables(std::env::var("BOATRAMP_COMPUTE_DB_RELAY").ok().as_deref())
+        && ["container", "vmm-embedded", "docker"]
+            .iter()
+            .any(|b| compute_backends.contains_key(*b))
+    {
+        tracing::warn!(
+            "the database relay is off (BOATRAMP_COMPUTE_DB_RELAY=false overrides the config \
+             file) although this node runs compute backends: no `tenant: shared` database is \
+             reachable from non-default projects here. Under the NixOS module this means the \
+             host is not a compute host to it: set `services.boatramp.compute = true`, enable \
+             `virtualisation.docker` for the docker backend, or configure `computeShimUrls` \
+             (and keep `services.boatramp.dbRelay = true`)"
+        );
+    }
     #[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
     let relay_dsn: Option<crate::managed_db_dsn::RelayDsn> = config
         .compute
@@ -724,17 +742,21 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     boatramp_core::compute::remove_prerelease_env_digest_key(kv.as_ref()).await;
     // A project created before `shared` was reserved (the database relay's DNS label): its
     // workloads' internal names `<workload>.shared.<domain>` are answered as shared databases.
-    for name in boatramp_core::project::RESERVED_DNS_LABELS {
-        if let Ok(Some(_)) = deploy.get_project(name).await {
-            tracing::error!(
-                project = %name,
-                "a project named `{name}` exists, but `{name}` is now reserved: its workloads' \
-                 internal names `<workload>.{name}.<domain>` resolve to shared managed databases \
-                 instead. Move it to another name (`boatramp project clone` / export + import), \
-                 then delete it"
-            );
-        }
+    // Raised as a node-health alert (`reserved_project_name`), and logged.
+    let reserved = deploy.reserved_label_projects().await.unwrap_or_default();
+    for name in &reserved {
+        tracing::error!(
+            project = %name,
+            "a project named `{name}` exists, but `{name}` is now reserved: its workloads' \
+             internal names `<workload>.{name}.<domain>` resolve to shared managed databases \
+             instead. Move it to another name (`boatramp project clone` / export + import), \
+             then delete it"
+        );
     }
+    boatramp_core::health_alert::held_records::report(
+        boatramp_core::health_alert::RESERVED_PROJECT_SOURCE,
+        reserved,
+    );
     #[cfg(feature = "handlers")]
     let sql_resolver = {
         let shim = boatramp_server::sql_shim::spawn_sql_shim(
@@ -1857,5 +1879,31 @@ mod tests {
             .await
             .expect("route /healthz");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+/// Whether the `BOATRAMP_COMPUTE_DB_RELAY` environment value turns the relay off (figment's
+/// boolean spellings).
+#[cfg(any(feature = "sql-postgres", feature = "sql-mysql"))]
+fn relay_env_disables(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        )
+    })
+}
+
+#[cfg(all(test, any(feature = "sql-postgres", feature = "sql-mysql")))]
+mod relay_env_tests {
+    #[test]
+    fn the_relay_env_override_is_recognised() {
+        for off in ["false", "FALSE", " 0 ", "no", "off"] {
+            assert!(super::relay_env_disables(Some(off)), "{off}");
+        }
+        for on in ["true", "1", "yes", ""] {
+            assert!(!super::relay_env_disables(Some(on)), "{on}");
+        }
+        assert!(!super::relay_env_disables(None));
     }
 }

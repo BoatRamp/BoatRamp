@@ -393,7 +393,16 @@ pub mod signal {
     /// [`held_records`](super::held_records) under
     /// [`DB_RELAY_UID_SOURCE`](super::DB_RELAY_UID_SOURCE).
     pub const DB_RELAY_UID: &str = "db_relay_uid";
+    /// A project exists under a name now reserved as an internal-DNS label (`shared`): its
+    /// workloads' internal names `<workload>.shared.<domain>` are answered as shared managed
+    /// databases. Move it to another name. Reported through [`held_records`](super::held_records)
+    /// under [`RESERVED_PROJECT_SOURCE`](super::RESERVED_PROJECT_SOURCE).
+    pub const RESERVED_PROJECT_NAME: &str = "reserved_project_name";
 }
+
+/// The [`held_records`] source of a [`signal::RESERVED_PROJECT_NAME`] report (its keys: the
+/// projects).
+pub const RESERVED_PROJECT_SOURCE: &str = "reserved-project-name";
 
 /// The [`held_records`] source of a [`signal::DB_RELAY_UID`] report (its one key: why).
 pub const DB_RELAY_UID_SOURCE: &str = "db-relay-uid";

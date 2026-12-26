@@ -49,11 +49,14 @@ before you roll.
   sessions survive it: restart `boatramp-db-relay` in a maintenance window to move it to a new
   binary. Nothing to do unless you override `User=` for the units. New options: `dbRelay` (default
   `true`) and `dbRelayPorts` (default `"15432-15531"`).
-- **`shared` is now a reserved project name** (refused at project create and import): the relay
-  names shared databases `<server>.shared.<domain>`, which would take over the internal names
-  `<workload>.shared.<domain>` of a project called `shared`. A node that finds such a project logs
-  an error at start; move it to another name (`boatramp project clone`, or export + import) and
-  delete it.
+- **`shared` is now a reserved project name** (refused at project create, import, clone and as a
+  `project sync` target): the relay names shared databases `<server>.shared.<domain>`, which would
+  take over the internal names `<workload>.shared.<domain>` of a project called `shared`. A node
+  that finds such a project (as a project or only as records under that name) raises the
+  `reserved_project_name` health alert at start; move it to another name (`boatramp project
+  clone`, or export + import) and delete it. A node running compute backends whose relay is off
+  only because `BOATRAMP_COMPUTE_DB_RELAY=false` (the NixOS module's choice on a host it does not
+  consider a compute host) logs a warning naming the module's rule.
 - **Existing consumers of a shared database keep the DSN they were launched with.** A shared
   server started by 0.79 is not restarted for the upgrade; at its next restart it moves to its own
   network, which an old-DSN consumer cannot reach. Restart its consumers once
@@ -90,7 +93,8 @@ before you roll.
     `set_env_digest_envelope`, `RelayGuest`, `RelayEndpoints`, `shared_db_host`,
     `db_socket_root`, `wants_db_sockets`, `ensure_db_socket_dir`, the `port_claims` module,
     `DeployStore::replica_env_record` / `set_replica_env_record`, and
-    `health_alert::signal::PORT_UNAVAILABLE` / `DB_RELAY_UID` (with their `*_SOURCE` constants).
+    `health_alert::signal::PORT_UNAVAILABLE` / `DB_RELAY_UID` / `RESERVED_PROJECT_NAME` (with
+    their `*_SOURCE` constants), `DeployStore::reserved_label_projects`.
     `migrate::GLOBAL_FAMILIES` gains `cluster-secrets/` and `node-secrets/`.
 
 - **`boatramp-container`:** `sandbox::VolumeMount` gains `read_only` (a struct literal needs it),

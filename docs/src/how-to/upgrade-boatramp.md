@@ -154,8 +154,8 @@ and `CAP_NET_BIND_SERVICE`.
   tells the server the relay is off.
 - **`shared` is a reserved project name from 0.80.** The relay names shared databases
   `<server>.shared.<domain>`, which would take over the internal names `<workload>.shared.<domain>`
-  of a project called `shared`, so creating or importing one is refused. If you have one, the node
-  logs an error at start: move it to another name (`boatramp project clone`, or export + import
+  of a project called `shared`, so creating, importing, cloning or syncing into one is refused.
+  If you have one, the node raises the `reserved_project_name` health alert at start: move it to another name (`boatramp project clone`, or export + import
   into a new project) and delete it.
 - **Packages and other init systems:** create the account when installing:
   `useradd --system --no-create-home --shell /usr/sbin/nologin --user-group boatramp-relay`.

@@ -81,10 +81,11 @@ tenant's network, and without trusting anything a tenant controls.
   with the relay's address (the native internal DNS answers it with the bridge gateway; docker
   maps it to `host-gateway`, also for IPv6 lookups to a discard-only address, so it never reaches
   DNS). A workload name has no dot, so it never collides with a consumer's own `<workload>`; and
-  `shared` is a **reserved project name** (refused at project create and import;
+  `shared` is a **reserved project name** (refused by the one gate every route that brings a
+  project into being goes through — create, import, clone, a `project sync` write;
   `project::RESERVED_DNS_LABELS`), so no project's `<workload>.<project>.<domain>` can be taken
-  over by it. A project named `shared` from before the reservation is reported at node start (move
-  it to another name). Reserving the label was preferred over a label that cannot be a project name
+  over by it. A project named `shared` from before the reservation (an entity, or records only) is
+  raised at node start as the `reserved_project_name` health alert (move it to another name). Reserving the label was preferred over a label that cannot be a project name
   (one with `_` or another non-hostname character): such names are refused or mangled by hostname
   validators in clients and drivers, and `shared` keeps the DSN readable.
 - **The server runs on its own network** (docker: `boatramp-srv-<alias>`, publishing no host port,

@@ -363,6 +363,23 @@ pub(crate) fn held_records_firing(
                     ),
                 };
             }
+            // A project under a reserved internal-DNS label (created before the reservation).
+            if source == boatramp_core::health_alert::RESERVED_PROJECT_SOURCE {
+                return FiringCondition {
+                    signal: signal::RESERVED_PROJECT_NAME,
+                    subject: shown.join(","),
+                    severity: AlertSeverity::Warning,
+                    current_value: keys.len() as f64,
+                    threshold: 0.0,
+                    message: format!(
+                        "project(s) {}{more} use a reserved name: their workloads' internal names \
+                         `<workload>.<project>.<domain>` resolve to shared managed databases \
+                         instead; move each to another name (`boatramp project clone`, or export + \
+                         import) and delete it",
+                        shown.join(", "),
+                    ),
+                };
+            }
             // The database relay's dedicated uid is unavailable: the relay is not started.
             if source == boatramp_core::health_alert::DB_RELAY_UID_SOURCE {
                 return FiringCondition {
@@ -883,6 +900,17 @@ mod tests {
         assert_eq!(f[0].subject, "acme/uploads");
         assert!(f[0].message.contains("BOATRAMP_BLOB_URL_AUTH_TOKEN"));
         assert!(f[0].message.contains("url_env"));
+        // A project under a reserved name rides it too, as a warning naming the project.
+        let mut reserved: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        reserved.insert(
+            boatramp_core::health_alert::RESERVED_PROJECT_SOURCE.to_string(),
+            BTreeSet::from(["shared".to_string()]),
+        );
+        let f = held_records_firing(&reserved);
+        assert_eq!(f[0].signal, signal::RESERVED_PROJECT_NAME);
+        assert_eq!(f[0].severity, AlertSeverity::Warning);
+        assert_eq!(f[0].subject, "shared");
+        assert!(f[0].message.contains("shared"));
     }
 
     /// One workload record this build cannot decode keeps the desired set intact (it used to

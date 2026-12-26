@@ -71,6 +71,10 @@ three-node fleet pages once, not three times. A single node is always its own le
    - `db_relay_uid` (critical) — the database relay is not started because its dedicated uid is
      unavailable (the uid boatramp recorded for it now belongs to an account or group, or none
      could be allocated). Create the `boatramp-relay` system account (see the compute guide).
+   - `reserved_project_name` (warning, checked at node start) — a project exists under a name now
+     reserved as an internal-DNS label (`shared`, the database relay's `<server>.shared.<domain>`):
+     its workloads' internal names resolve to shared databases instead. The subject names the
+     project; move it to another name (`boatramp project clone`, or export + import) and delete it.
    - `compute_env_collision` (warning) — a compute workload's binding env vars collide, so only
      the first value reaches the workload.
    - `undecodable_records` (warning) — stored records this node cannot decode are held (kept, not

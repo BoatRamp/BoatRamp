@@ -84,10 +84,8 @@ pub(super) async fn create_project(
     }
     // A project named like an internal-DNS label of its own (`shared`: the database relay's
     // `<server>.shared.<domain>`) would have its workloads' internal names taken over.
-    if boatramp_core::project::RESERVED_DNS_LABELS.contains(&name)
-        && let Some(why) = boatramp_core::project::reserved_project_name(name)
-    {
-        return (StatusCode::CONFLICT, format!("{why}\n")).into_response();
+    if let Some(resp) = super::reject_reserved_target(name) {
+        return resp;
     }
     match deploy.get_project(name).await {
         Ok(Some(_)) => {

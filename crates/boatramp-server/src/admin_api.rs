@@ -4694,12 +4694,9 @@ pub(super) async fn project_import(
     if let Some(resp) = reject_invalid_name("project", &q.project) {
         return resp;
     }
-    // A reserved internal-DNS label (`shared`) is never an import target either (see
-    // `RESERVED_DNS_LABELS`; `default` and the scope prefixes have their own import semantics).
-    if boatramp_core::project::RESERVED_DNS_LABELS.contains(&q.project.as_str())
-        && let Some(why) = boatramp_core::project::reserved_project_name(&q.project)
-    {
-        return (StatusCode::CONFLICT, format!("{why}\n")).into_response();
+    // A reserved internal-DNS label (`shared`) is never an import target.
+    if let Some(resp) = reject_reserved_target(&q.project) {
+        return resp;
     }
     // Defense-in-depth: re-derive that this request is gated Project·Admin on THIS target project
     // (the import TARGET, bound to `?project=`), so a table regression can't downgrade it below
@@ -5094,6 +5091,10 @@ pub(super) async fn clone_from(
     };
     let target = project.0;
     if let Some(resp) = reject_invalid_name("project", &target) {
+        return resp;
+    }
+    // A reserved internal-DNS label (`shared`) is never a clone target.
+    if let Some(resp) = reject_reserved_target(&target) {
         return resp;
     }
     let source_project = req.source_project.clone().unwrap_or_else(|| target.clone());
@@ -7112,6 +7113,10 @@ pub(super) async fn kv_stratum_write(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    // A `project sync` write never lands on a reserved internal-DNS label (`shared`).
+    if let Some(resp) = reject_reserved_target(&target) {
+        return resp;
+    }
     // The source project only re-keys the leading segment; validate it so a `..`/`/` can't reshape
     // a key before the (authoritative) target-scope check runs.
     if !body.source_project.is_empty()
@@ -9887,6 +9892,37 @@ mod tests {
     /// FIX 1 gate: the DEFAULT dry-run (`apply=false`, `verify=false`) returns the cheap PLAN and
     /// NEVER opens the source stream or imports — the plan is a projection of the SAME diff the
     /// apply path runs (`clone_blobs_present`), not a cheaper shortcut that skips a scope check.
+    /// `shared` is never a CLONE target either (the same gate as create and import): refused
+    /// before any source is contacted, and nothing is imported.
+    #[tokio::test]
+    async fn project_clone_refuses_the_relay_dns_label() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let imported = Arc::new(AtomicBool::new(false));
+        let cap: Arc<dyn boatramp_core::project_export::ProjectExport> = Arc::new(FakeCloneCap {
+            present: std::collections::BTreeSet::new(),
+            imported: imported.clone(),
+        });
+        let req: CloneFromRequest = serde_json::from_value(serde_json::json!({
+            "source_url": "https://src.example.com",
+            "source_project": "acme",
+            "apply": true,
+        }))
+        .unwrap();
+        let resp = clone_from(
+            Extension(Some(cap)),
+            Extension(ProjectContext("shared".to_string())),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("reserved"));
+        assert!(!imported.load(Ordering::SeqCst), "nothing imported");
+    }
+
     /// `shared` (the database relay's DNS label) is never an import target: refused before the
     /// bundle is read, and nothing is imported.
     #[tokio::test]
