@@ -888,6 +888,20 @@ jobs:
             *) echo "::error::unexpected registry guard decision '$decision'"; exit 1 ;;
           esac
 
+      # Exercise the publish command's exact spec form (`./npm-dist/<tarball>`, relative to the
+      # working directory) with a dry run, so a spec npm cannot resolve as a local tarball fails
+      # HERE, on every release and dispatch dry run, not at the credentialed publish.
+      - name: Dry-run the publish spec
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          mkdir -p "$work/npm-dist"
+          cp "$RUNNER_TEMP/npm-dist/$TARBALL" "$work/npm-dist/"
+          cd "$work"
+          npm publish "./npm-dist/$TARBALL" --dry-run --access public --ignore-scripts
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npm-sdk-tarball
@@ -948,7 +962,10 @@ jobs:
           # closed on any mismatch, or on a missing digest).
           [ -n "$EXPECTED_SHA" ] || { echo "::error::npm-pack exposed no tarball sha256"; exit 1; }
           echo "$EXPECTED_SHA  npm-dist/$TARBALL" | sha256sum -c -
-          npm publish "npm-dist/$TARBALL" --provenance --access public --ignore-scripts
+          # `./` is load-bearing: npm reads a bare `dir/file.tgz` as a GitHub `owner/repo`
+          # shorthand and tries to `git ls-remote` it (the v0.79.0 publish failed exactly so).
+          # npm-pack's dry run below exercises this same spec form before any real publish.
+          npm publish "./npm-dist/$TARBALL" --provenance --access public --ignore-scripts
 
   # ── Publish the docs (docs.boatramp.dev), as a RELEASE STEP ─────────────────
   # The live docs used to be pushed by hand (`just deploy-docs` with a token from a

@@ -85,6 +85,16 @@ notes below if you run the NixOS module or package boatramp.
   One mechanism for the shims and the relay (`compute::port_claims`,
   `ComputeBindingResolver::unavailable`).
 
+### Fixed
+
+- **The TypeScript SDK reaches npm.** The v0.79.0 release published everything except
+  `@boatramp/sdk`: its publish step named the tarball `npm-dist/<file>.tgz`, which npm reads as a
+  GitHub `owner/repo` shorthand (it ran `git ls-remote` and failed). The step now passes
+  `./npm-dist/<file>.tgz`, and the pack job dry-runs that exact spec on every release, so a spec
+  npm cannot resolve as a local tarball fails before the credentialed publish. `@boatramp/sdk`
+  debuts on npm at 0.80.0 (0.79.0 was never published there; the Rust SDK is on crates.io from
+  0.79.0).
+
 ## [0.79.0] — 2026-12-25
 
 A minor release. It debuts the first-party handler SDKs (`boatramp-sdk` for Rust,
