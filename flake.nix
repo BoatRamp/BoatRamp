@@ -2380,7 +2380,12 @@
                   (a (
                     relayUnit.restartIfChanged == false
                   ) "relay: a configuration switch leaves the relay (and its sessions) running")
-                  (a (lib.elem "/var/lib/boatramp/compute/dbsock" relayUnit.serviceConfig.ReadWritePaths) "relay: it may create the projects' database sockets")
+                  (a (lib.elem "/var/lib/boatramp/compute/dbsock" relayUnit.serviceConfig.BindPaths) "relay: it may create the projects' database sockets")
+                  (a (lib.elem "/var/lib/boatramp:ro" relayUnit.serviceConfig.TemporaryFileSystem) "relay: it sees no other part of the data directory")
+                  (a (
+                    relayUnit.serviceConfig.User == "boatramp-relay"
+                  ) "relay: it runs as its own user, not the server's")
+                  (a (has relayUnit.serviceConfig.ExecStart "--group-access") "relay: its control socket is group-accessible")
                   (a (lib.elem "CAP_NET_BIND_SERVICE" relayUnit.serviceConfig.AmbientCapabilities) "relay: it may hold a privileged relay range")
                 ];
               in
@@ -2560,11 +2565,110 @@
             nixos-service = vmtest.mkBoatrampVmTest {
               name = "boatramp-service";
               kind = "gate";
-              # The hardened unit must reach `active` and bind its port under the
-              # full ProtectSystem/Restrict* sandbox — that's the whole point.
+              # A binding shim URL turns the database relay unit on (`dbRelay` is on by default);
+              # a local Postgres stands in for a shared managed server behind it.
+              services =
+                { pkgs, lib, ... }:
+                {
+                  services.boatramp.computeShimUrls.kv = "http://127.0.0.1:8084";
+                  services.postgresql = {
+                    enable = true;
+                    ensureDatabases = [ "app_acme" ];
+                    ensureUsers = [
+                      {
+                        name = "acme_rt";
+                        ensureClauses.login = true;
+                      }
+                    ];
+                    authentication = lib.mkForce ''
+                      local all all trust
+                      host  all all 127.0.0.1/32 trust
+                    '';
+                  };
+                  environment.systemPackages = [
+                    pkgs.python3
+                    pkgs.postgresql
+                    pkgs.util-linux
+                  ];
+                  # Pushes a policy (one tenant, `acme`, reaching that Postgres on relay port
+                  # 15440 from 127.0.0.1) over the relay's control socket, as whoever runs it.
+                  environment.etc."boatramp-relay-push.py".text = ''
+                    import json, socket, sys
+                    policy = {
+                        "generation": 1, "lease_secs": 600, "isolation_in_force": True,
+                        "isolation_lease_secs": 0, "reserve_ports": [],
+                        "listeners": [{"device": None, "addr": "127.0.0.1"}],
+                        "servers": {"15440": {"name": "pg", "engine": "postgres",
+                            "upstream": ["127.0.0.1:5432"],
+                            "tenants": {"acme": {"databases": ["app_acme"], "users": ["acme_rt"]}}}},
+                        "guests": [{"ip": "127.0.0.1", "device": None, "project": "acme",
+                            "workload": "web", "replica": 0}],
+                        "sockets": [], "max_sessions_per_tenant": 0,
+                    }
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.connect("/run/boatramp-db-relay/control.sock")
+                    s.sendall(json.dumps({"push": {"policy": policy, "held": []}}).encode() + b"\n")
+                    answer = b""
+                    while not answer.endswith(b"\n"):
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            break
+                        answer += chunk
+                    reply = json.loads(answer)
+                    print(json.dumps({"pid": reply["pid"], "error": reply["error"], "unbound": reply["unbound"]}))
+                    sys.exit(1 if reply["error"] else 0)
+                  '';
+                };
+              # The hardened unit must reach `active` and bind its port under the full
+              # ProtectSystem/Restrict* sandbox — that's the whole point. The database relay runs
+              # as its own `boatramp-relay` user (not the server's), its control socket reachable
+              # by the server's user through the relay's group only, and it serves a tenant.
               testScript = ''
+                machine.wait_for_unit("boatramp-db-relay.service")
                 machine.wait_for_unit("boatramp.service")
                 machine.wait_for_open_port(8080)
+                machine.wait_for_unit("postgresql.service")
+
+                def uid_of(unit):
+                    pid = machine.succeed(f"systemctl show -p MainPID --value {unit}").strip()
+                    return int(machine.succeed(f"stat -c %u /proc/{pid}").strip()), pid
+
+                relay_uid, relay_pid = uid_of("boatramp-db-relay.service")
+                node_uid, _ = uid_of("boatramp.service")
+                want = int(machine.succeed("id -u boatramp-relay").strip())
+                assert relay_uid == want, f"the relay runs as boatramp-relay ({want}), not {relay_uid}"
+                assert relay_uid not in (0, 65534, node_uid), f"relay uid {relay_uid}, node uid {node_uid}"
+
+                # The control socket: the relay's, its group's (0660), in a 0750 directory.
+                mode = machine.succeed("stat -c '%a %U %G' /run/boatramp-db-relay/control.sock").strip()
+                assert mode == "660 boatramp-relay boatramp-relay", mode
+                rd = machine.succeed("stat -c '%a %U %G' /run/boatramp-db-relay").strip()
+                assert rd == "750 boatramp-relay boatramp-relay", rd
+                # The server's unit carries the relay's group.
+                assert "boatramp-relay" in machine.succeed("systemctl show -p SupplementaryGroups --value boatramp.service")
+
+                # The relay sees no part of the data directory but the projects' socket root.
+                seen = machine.succeed(f"nsenter -t {relay_pid} -m ls -A /var/lib/boatramp").split()
+                assert seen == ["compute"], seen
+                seen = machine.succeed(f"nsenter -t {relay_pid} -m ls -A /var/lib/boatramp/compute").split()
+                assert seen == ["dbsock"], seen
+                root = machine.succeed("stat -c '%a %U %G' /var/lib/boatramp/compute/dbsock").strip()
+                assert root == "2711 boatramp boatramp-relay", root
+
+                # Without the relay's group, the server's user cannot reach the control socket; a
+                # stranger cannot either.
+                machine.fail("setpriv --reuid=boatramp --regid=boatramp --clear-groups python3 /etc/boatramp-relay-push.py")
+                machine.fail("setpriv --reuid=nobody --regid=nogroup --clear-groups python3 /etc/boatramp-relay-push.py")
+                # With it (as the server's unit has it), it pushes a policy, and the relay serves the
+                # tenant: acme's login reaches its database through the relay port.
+                machine.succeed("systemctl stop boatramp.service")
+                out = machine.succeed("setpriv --reuid=boatramp --regid=boatramp --groups=boatramp-relay python3 /etc/boatramp-relay-push.py")
+                print(out)
+                machine.wait_for_open_port(15440)
+                got = machine.succeed("psql 'host=127.0.0.1 port=15440 user=acme_rt dbname=app_acme sslmode=disable' -tAc 'SELECT current_user'").strip()
+                assert got == "acme_rt", got
+                # A login that is not acme's own is refused at the relay.
+                machine.fail("psql 'host=127.0.0.1 port=15440 user=postgres dbname=postgres sslmode=disable' -tAc 'SELECT 1'")
               '';
             };
 

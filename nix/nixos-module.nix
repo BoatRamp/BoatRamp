@@ -61,6 +61,11 @@ let
   # The host-side database relay: its own unit (so its sessions outlive a restart of the server),
   # reached by the server over this control socket.
   dbRelaySocket = "/run/boatramp-db-relay/control.sock";
+  # The relay runs as its own system user, never the server's: a compromised relay holds none of
+  # the server's files, keys or credentials. The server reaches its control socket (0660) and
+  # shares the projects' socket directories through this group (see the relay's DESIGN.md).
+  dbRelayUser = "boatramp-relay";
+  dbRelayOn = cfg.dbRelay && (cfg.compute || shimEnv != [ ]);
   dbRelayRange = lib.splitString "-" cfg.dbRelayPorts;
   dbRelayEnv =
     if cfg.dbRelay then
@@ -235,15 +240,27 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    users.users = lib.mkIf (cfg.user == "boatramp") {
-      boatramp = {
-        isSystemUser = true;
-        inherit (cfg) group;
-        home = cfg.dataDir;
-        description = "boatramp server";
-      };
-    };
-    users.groups = lib.mkIf (cfg.group == "boatramp") { boatramp = { }; };
+    users.users = lib.mkMerge [
+      (lib.mkIf (cfg.user == "boatramp") {
+        boatramp = {
+          isSystemUser = true;
+          inherit (cfg) group;
+          home = cfg.dataDir;
+          description = "boatramp server";
+        };
+      })
+      (lib.mkIf dbRelayOn {
+        ${dbRelayUser} = {
+          isSystemUser = true;
+          group = dbRelayUser;
+          description = "boatramp database relay";
+        };
+      })
+    ];
+    users.groups = lib.mkMerge [
+      (lib.mkIf (cfg.group == "boatramp") { boatramp = { }; })
+      (lib.mkIf dbRelayOn { ${dbRelayUser} = { }; })
+    ];
 
     networking.firewall = lib.mkMerge [
       (lib.mkIf cfg.openFirewall {
@@ -342,11 +359,16 @@ in
     systemd.tmpfiles.rules = [
       "d '${cfg.dataDir}' 0750 ${cfg.user} ${cfg.group} - -"
     ]
-    ++ lib.optionals (cfg.dbRelay && (cfg.compute || shimEnv != [ ])) [
+    ++ lib.optionals dbRelayOn [
       # The projects' database socket directories (`transport: unix` bindings): the relay
       # creates its sockets here; each project's directory is mounted into its containers.
+      # The root is the server's, setgid to the relay's group and never group-writable: each
+      # project directory the server creates is in the relay's group and 0775 (the relay creates
+      # its sockets in it), while only the server can create, rename or replace the project
+      # directories themselves. The relay sees no other part of the data directory (its unit
+      # mounts only this root over an empty one).
       "d '${cfg.dataDir}/compute' 0750 ${cfg.user} ${cfg.group} - -"
-      "d '${cfg.dataDir}/compute/dbsock' 0711 ${cfg.user} ${cfg.group} - -"
+      "d '${cfg.dataDir}/compute/dbsock' 2711 ${cfg.user} ${dbRelayUser} - -"
     ];
 
     systemd.services.boatramp = {
@@ -456,18 +478,20 @@ in
       // lib.optionalAttrs (serviceEnv != [ ]) {
         Environment = serviceEnv;
       }
-      // lib.optionalAttrs (cfg.dbRelay && (cfg.compute || shimEnv != [ ])) {
-        # The relay's control socket (connecting to it needs write access to its directory).
+      // lib.optionalAttrs dbRelayOn {
+        # The relay's control socket: the server is in the relay's group, which may traverse
+        # its runtime directory (0750) and connect to the socket (0660).
         ReadWritePaths = [
           cfg.dataDir
           "/run/boatramp-db-relay"
         ];
+        SupplementaryGroups = [ dbRelayUser ];
       };
     };
 
     # The database relay, as its own unit: a restart of the server (or of its sandbox) never
     # drops the database sessions the relay carries; a configuration switch leaves it running.
-    systemd.services.boatramp-db-relay = lib.mkIf (cfg.dbRelay && (cfg.compute || shimEnv != [ ])) {
+    systemd.services.boatramp-db-relay = lib.mkIf dbRelayOn {
       description = "boatramp database relay (compute guests to shared managed databases)";
       wantedBy = [ "multi-user.target" ];
       before = [ "boatramp.service" ];
@@ -475,16 +499,20 @@ in
       restartIfChanged = false;
       serviceConfig = {
         Type = "exec";
-        ExecStart = "${lib.getExe cfg.package} __db-relay --control ${dbRelaySocket}";
+        ExecStart = "${lib.getExe cfg.package} __db-relay --control ${dbRelaySocket} --group-access";
         Restart = "always";
         RestartSec = "1s";
-        User = cfg.user;
-        Group = cfg.group;
+        User = dbRelayUser;
+        Group = dbRelayUser;
         RuntimeDirectory = "boatramp-db-relay";
-        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryMode = "0750";
         RuntimeDirectoryPreserve = true;
         # The projects' socket directories (`transport: unix`).
-        ReadWritePaths = [ "${cfg.dataDir}/compute/dbsock" ];
+        # Only the projects' socket root of the data directory: an empty read-only tmpfs over the
+        # data directory, with the root bound back into it (the data directory itself is the
+        # server's, 0750, and stays out of reach).
+        TemporaryFileSystem = [ "${cfg.dataDir}:ro" ];
+        BindPaths = [ "${cfg.dataDir}/compute/dbsock" ];
         # Interface-bound listeners (one per compute bridge), and a relay range below 1024 when
         # `dbRelayPorts` is set to one (no unprivileged local process can hold those ports).
         AmbientCapabilities = [

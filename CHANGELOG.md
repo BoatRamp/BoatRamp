@@ -7,6 +7,24 @@ versions.
 
 ## [Unreleased]
 
+The next minor release, 0.80.0. It brings the database relay: compute containers in every project
+reach a `tenant: shared` managed database through a host-side relay that checks each
+connection's identity, tenancy and login. A binding endpoint boatramp does not hold now fails
+closed, and a running replica whose binding-rendered env changes is relaunched. Read the upgrade
+notes below if you run the NixOS module or package boatramp.
+
+### Upgrade notes
+
+- **NixOS: the database relay runs as its own `boatramp-relay` user and group.** The module
+  creates both, gives the server's unit the group (`SupplementaryGroups`) and makes
+  `<dataDir>/compute/dbsock` the server's, setgid to `boatramp-relay` (`2711`); project socket
+  directories are moved into that group (`0775`) as the server next prepares them. The relay sees
+  no other part of the data directory. Nothing to do unless you override `User=` for the units.
+- **Packages and other init systems:** create the relay's account when installing
+  (`useradd --system --no-create-home --shell /usr/sbin/nologin --user-group boatramp-relay`).
+  Without it, a node running as root allocates a uid for the relay once (59200–59999) and checks
+  it at every relay start; the `db_relay_uid` alert fires if an account has since taken it.
+
 ### Breaking changes (public library crates)
 
 - **`boatramp-container`:** `sandbox::VolumeMount` gains `read_only`.
@@ -42,10 +60,11 @@ versions.
   `boatramp-relay` account, else one allocated and recorded once; never `nobody`) with only
   `CAP_NET_RAW` and `CAP_NET_BIND_SERVICE`, owning only its control and socket directories. The
   node holds the relay's listening sockets, so a relay crash, restart or upgrade never frees its
-  ports.
+  ports; a relay handed over from drains for at most an hour, then the node ends it.
   `compute.db_relay` (default on), `compute.db_relay_max_sessions_per_tenant` (256),
   `compute.db_relay_socket` (an externally supervised relay); NixOS: `services.boatramp.dbRelay`
-  runs it as the `boatramp-db-relay` unit and opens `dbRelayPorts` on the compute bridges.
+  runs it as the `boatramp-db-relay` unit, as its own `boatramp-relay` user (group-accessible
+  control socket: `__db-relay --group-access`), and opens `dbRelayPorts` on the compute bridges.
 
 - **A running replica whose binding-rendered env changes is relaunched.** A rotated credential or
   secret, a moved database, or a DSN that now goes through the database relay reaches running

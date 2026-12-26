@@ -14,12 +14,18 @@ tenant's network, and without trusting anything a tenant controls.
   adopts it after a restart when protocol and version match; otherwise it starts a new one and
   drains the old. Under an init system the relay is its own service and the node only pushes to
   its socket (`compute.db_relay_socket`); the NixOS module does this (`boatramp-db-relay`,
-  `restartIfChanged = false`, `CAP_NET_RAW` + `CAP_NET_BIND_SERVICE` only, hardened sandbox).
+  `restartIfChanged = false`, `CAP_NET_RAW` + `CAP_NET_BIND_SERVICE` only, hardened sandbox) —
+  see *The NixOS unit* below.
   A node running as root starts its detached relay unprivileged (see `privdrop`): in the forked
   child, before `exec`, it opens the relay's two directories as descriptors, reduces the bounding
   set, becomes its own dedicated uid (the `boatramp-relay` account if it exists, else one
   allocated once from 59200–59999 with no account or group, recorded by the node; never root,
-  never the shared `nobody`), closes every other inherited descriptor (`close_range`, from fd 5),
+  never the shared `nobody`). That range lies inside the default `useradd` range (1000–60000; it
+  allocates from the bottom, so a collision needs ~58 000 accounts first), so the recorded uid is
+  re-checked against the accounts and groups at **every** relay start: once one owns it, the relay
+  is not started and the critical `db_relay_uid` alert names the uid and the fix (create the
+  `boatramp-relay` system account — the packaging step: `useradd --system --no-create-home
+  --shell /usr/sbin/nologin --user-group boatramp-relay`). It then closes every other inherited descriptor (`close_range`, from fd 5),
   and raises only those two capabilities into the ambient set (`no_new_privs` set). The relay
   owns only what it writes: its control-socket directory (`db-relay/ctl`) and each project's
   socket directory, given to it by the node through descriptors opened without following a
@@ -27,12 +33,23 @@ tenant's network, and without trusting anything a tenant controls.
   and the socket root stay root's; the log is opened by the node and passed as stderr. The node
   reaches control sockets without following a symlink (`O_PATH | O_NOFOLLOW`, checked to be a
   socket, connected through its descriptor), so nothing the relay plants is ever followed by root.
+  Leftovers of an earlier layout in the state directory (a symlink, a directory, a hard link or a
+  foreign-owned file at `current`, `relay.log` or `relay-ids`; a symlink in place of the directory
+  itself) are unlinked — never followed — before the node writes its own files.
+- **Draining has a deadline.** A relay handed over from keeps carrying its open sessions for at
+  most `DRAIN_DEADLINE` (1 h; it reports how long it has been draining); after that the node ends
+  it — the process is pinned first (a pidfd), confirmed over its control socket to still be that
+  draining relay, then killed, so a reused pid is never signalled. Long-lived pooled connections
+  would otherwise keep an old relay (and its code) running forever; clients reconnect through the
+  new one. The node reaps every relay it started, so none lingers as a zombie.
 - **The node holds the relay's listening sockets.** Each answer to a push attaches (`SCM_RIGHTS`)
   the sockets of listeners the node does not hold yet; the node keeps them and gives them to every
   relay it has not given them to (a restarted, respawned or newly external relay, recognised by
   its pid) before pushing: that relay listens on them instead of binding. A relay crash, restart
   or handover therefore never frees a port — clients queue on the held socket, and no other
-  process can bind it in the gap.
+  process can bind it in the gap. A descriptor is held, handed on or listened on only if it is a
+  listening TCP socket bound exactly as its key says (address, port, interface): a relay is not
+  trusted to hand the node anything else.
 - **The relay holds its whole port range** (`Policy.reserve_ports`) on every listener address
   from its first policy; a port with no server refuses. Each answer reports the servers' ports it
   does not hold (`unbound`); the node routes no consumer to those (no DSN is rendered, so the
@@ -183,6 +200,37 @@ The relay down (no other path exists), a policy past its lease, the native isola
 wiped, a docker daemon whose bridges this node cannot see (no relay at all), a microVM or a remote
 docker daemon asking for `transport: unix` (refused at launch).
 
+## The NixOS unit
+
+The module runs the relay as its own system user and group, `boatramp-relay` (never the server's
+user): a compromised relay holds none of the server's files, keys or credentials.
+
+- **Control socket.** `/run/boatramp-db-relay` (`RuntimeDirectory`, `0750 boatramp-relay`) holds
+  `control.sock`, which the relay creates `0660` (`__db-relay --group-access`). The server's unit
+  carries the relay's group (`SupplementaryGroups`), so the server, and only processes in that
+  group, can push to it.
+- **Project socket directories — group ownership, not descriptor handover.** The server is not
+  root under the module, so it cannot give the relay a directory by `chown`; and handing the
+  relay a directory descriptor over the control socket grants nothing — creating a socket in a
+  directory needs write permission on it whatever path reaches it. So the root is shared through
+  the group, the simplest arrangement that keeps the server in control:
+  - `compute/dbsock` is the server's, mode `2711`, group `boatramp-relay`. The setgid bit makes
+    each project directory the server creates join the relay's group; the server makes it `0775`
+    (`ensure_db_socket_dir` keeps the bit, and fixes the group of a directory made before). The
+    relay creates its sockets there.
+  - The root is never group-writable: only the server can create, rename or replace a project
+    directory — which is what a container mounts — so the relay cannot redirect a mount. What the
+    relay can do inside a project directory (create or remove entries) is what it does anyway:
+    serve that project's sockets.
+- **It sees nothing else of the data directory.** The unit mounts an empty read-only tmpfs over
+  the data directory and binds only `compute/dbsock` back into it (`TemporaryFileSystem` +
+  `BindPaths`); the data directory stays `0750` for the server.
+- **Tested** by the `nixos-service` VM check: the relay's uid is `boatramp-relay`'s (not root,
+  not `nobody`, not the server's); the socket and directory modes; the relay's view of the data
+  directory; the server's user without the group, and a stranger, cannot reach the socket; with
+  the group it pushes a policy, and a tenant's login reaches its database through the relay while
+  another login is refused.
+
 ## Residual risks (accepted)
 
 - **MySQL logins are mostly not inspected.** The stock `mysql` image serves TLS, and clients use it
@@ -208,4 +256,8 @@ docker daemon asking for `transport: unix` (refused at launch).
   and a relay handover, revocation within a tick, a unix tenant on a read-only socket, the server
   never initiating (also after a ruleset flush) and relaunching after one.
 - `native_db_relay_live` (native bridge, root): the same on the native backend, plus admissions
-  stopping while the isolation tables are wiped, and no consumer ever relaunched for a changed env.
+  stopping while the isolation tables are wiped, no consumer ever relaunched for a changed env, the
+  relay's dedicated uid and file ownership, its descriptors, ports held across a relay crash, no
+  planted symlink followed, and a relay past its drain deadline ended (session and all).
+- `nixos-service` (NixOS VM): the relay unit as its own user, its group-accessible socket, its view
+  of the data directory, and a tenant served through it.
