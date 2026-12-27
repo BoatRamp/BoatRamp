@@ -71,7 +71,12 @@ versions.
   peer. An ephemeral flood fills only its own queue, so it never displaces a durable live copy.
   From cluster protocol 2 the task sends up to 256 events (1 MiB) in one request and the payload is
   base64 instead of a JSON number array (about a third the size). Each request times out after 2 s,
-  so a stuck peer cannot stall its queue. Below protocol 2 (a rolling upgrade from 0.80), durable
+  so a stuck peer cannot stall its queue, and after 3 timeouts in a row the peer is paused (its queue
+  dropped; 1 s, doubling to 30 s while it keeps failing) until it answers again. A node accepts a
+  relay request up to 8 MiB (it was 2 MiB, so a large durable live copy was refused and lost to that
+  peer's subscribers); a larger one is not sent and is counted in
+  `boatramp_stream_relay_oversize_total`. `boatramp_stream_relay_queue_depth{peer,kind}` shows each
+  queue's backlog. Below protocol 2 (a rolling upgrade from 0.80), durable
   live copies are relayed exactly as 0.80 relays them — one task per event per peer, unbounded — so
   a mixed cluster drops none that 0.80 would have delivered. Drops are
   counted in `boatramp_stream_relay_dropped_total{kind}`, timeouts in
@@ -165,9 +170,16 @@ versions.
   `http`-gated mesh module; dead code behind features a build leaves out (in `boatramp-server`,
   `boatramp-handlers`, `boatramp-firecracker`, `boatramp-node` and the `boatramp` CLI) is gated on
   the features that use it; and a lean CLI build takes the blob-migrate engine from
-  `boatramp-storage` directly. Linux builds other than x86_64 (aarch64) no longer carry
+  `boatramp-storage` directly. Dependencies only some features use are now optional on those
+  features, so cargo's `unused_dependencies` lint stays quiet on lean builds: `boatramp-db-relay`
+  in `boatramp-node` (`sql-postgres` / `sql-mysql`), `tokio-tungstenite` in `boatramp-server`
+  (`handlers`), `boatramp-cloudflare` in the CLI (`cluster`), and the base dependencies of
+  `boatramp-cluster` (`raft`), `boatramp-handlers` (`engine`), `boatramp-k8s` (`k8s-backend`) and
+  `boatramp-storage` (`notify`, `tokio-util`: `fs` / `slatedb`). The CLI asks for `getrandom`'s
+  `std` feature itself instead of relying on another dependency to enable it. Linux builds other than x86_64 (aarch64) no longer carry
   embedded-VMM-only code they never use. A nightly job (`scripts/clippy-feature-sweep.sh`, also
-  `just clippy-feature-sweep`) now checks every crate in `crate_order` this way on Linux.
+  `just clippy-feature-sweep`) now checks every crate in `crate_order` this way on Linux, and
+  also fails on an unused-dependency warning.
 
 ## [0.80.0] — 2026-12-26
 

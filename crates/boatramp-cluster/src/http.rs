@@ -393,6 +393,11 @@ impl HttpForwarder {
 pub fn stream_router(hubs: Arc<StreamHubs>) -> Router {
     Router::new()
         .route("/stream/broadcast", post(stream_broadcast))
+        // The largest relay request a sender sends (a protocol-2 batch or one large durable live
+        // copy); axum's 2 MiB default would refuse a large durable copy and lose it.
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::stream_relay::RELAY_MAX_REQUEST_BYTES,
+        ))
         .with_state(hubs)
 }
 

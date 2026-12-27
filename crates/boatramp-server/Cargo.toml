@@ -19,6 +19,7 @@ description = "boatramp HTTP server + API library (streaming static-site publish
 # static server stays lean. The CLI enables it through its own `handlers` flag.
 handlers = [
   "dep:boatramp-handlers",
+  "dep:tokio-tungstenite",
   "boatramp-handlers/engine",
   "boatramp-handlers/sql",
   "boatramp-handlers/messaging",
@@ -361,7 +362,8 @@ ipnet.workspace = true
 # WebSocket framing over an already-upgraded connection (handler `websocket` stream
 # routes): `from_raw_socket`, server role, no client/TLS/handshake features. The opening
 # handshake's accept key is computed directly (sha1 + base64, both already in the tree).
-tokio-tungstenite = { version = "0.24", default-features = false }
+# Optional: only the `handlers` stream/session/run paths use it (cargo's `unused_dependencies`).
+tokio-tungstenite = { version = "0.24", default-features = false, optional = true }
 sha1 = "0.10"
 tracing.workspace = true
 serde.workspace = true

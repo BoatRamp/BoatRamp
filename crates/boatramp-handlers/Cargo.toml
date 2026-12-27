@@ -52,6 +52,10 @@ tcpegress-gate-mutation = ["engine"]
 # (the world + dispatch path the gate drives). Also armed under `cfg(test)`; NEVER in a shipped build.
 tcp-listener-gate-mutation = ["tcp-listener"]
 engine = [
+  "dep:boatramp-core",
+  "dep:tokio",
+  "dep:thiserror",
+  "dep:ipnet",
   "dep:wasmtime",
   "dep:wasmtime-wasi",
   "dep:wasmtime-wasi-http",
@@ -211,16 +215,18 @@ egress-register = ["engine", "dep:async-trait"]
 run-streaming = ["engine", "dep:async-trait"]
 
 [dependencies]
-boatramp-core.workspace = true
+# Every module that uses it is behind `engine` (cargo's `unused_dependencies` on a featureless build).
+boatramp-core = { workspace = true, optional = true }
 # The always-compiled `boatramp-acme::dns` model (RecordKind / DnsProvider / validate_writable),
 # consumed by the `dns-publish` binding (WS3). Optional + feature-gated so a build without `dns-publish`
 # never pulls it; acme's own `default = []` keeps it to its light base deps (no provider HTTP clients).
 boatramp-acme = { workspace = true, optional = true }
-thiserror.workspace = true
-tokio = { workspace = true }
+# Optional with `engine`, like every module that uses it (cargo's `unused_dependencies`).
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 # CIDR matching for the gated `wasi:sockets` outbound-TCP allowlist (PLAN-handler-tcp-egress):
 # a `CIDR:port` allowlist entry is matched structurally against the resolved connect IP.
-ipnet.workspace = true
+ipnet = { workspace = true, optional = true }
 
 # `reexport-wasmparser`: the serve-path negative cache classifies a decode/validate failure by
 # wasmtime's OWN `wasmparser::BinaryReaderError` type (never a separately-versioned copy).

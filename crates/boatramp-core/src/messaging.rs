@@ -2182,6 +2182,48 @@ pub mod ephemeral_metrics {
     pub static RELAY_DROPPED_DURABLE: AtomicU64 = AtomicU64::new(0);
     /// Relay requests to a peer abandoned at the per-request timeout (a slow or stuck peer).
     pub static RELAY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+    /// Durable live copies not relayed because their encoded size is over the relay's per-request
+    /// bound (the receiver would refuse them).
+    pub static RELAY_OVERSIZE: AtomicU64 = AtomicU64::new(0);
+    /// Times a peer was paused after consecutive relay timeouts (its queued events dropped).
+    pub static RELAY_PEER_PAUSES: AtomicU64 = AtomicU64::new(0);
+
+    /// One relay queue's live depth per kind (events queued for a peer, not yet sent).
+    #[derive(Debug, Default)]
+    pub struct QueueDepth {
+        /// Durable live copies queued.
+        pub durable: AtomicU64,
+        /// Ephemeral events queued.
+        pub ephemeral: AtomicU64,
+    }
+
+    /// Every live relay queue, by peer (a process may hold several relays — the in-process test
+    /// clusters do — so the gauge sums the live ones per peer).
+    static QUEUE_DEPTHS: std::sync::Mutex<Vec<(u64, std::sync::Weak<QueueDepth>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Register a relay queue to `peer`; the gauge reads it until the returned handle is dropped.
+    pub fn register_queue(peer: u64) -> std::sync::Arc<QueueDepth> {
+        let depth = std::sync::Arc::new(QueueDepth::default());
+        let mut all = QUEUE_DEPTHS.lock().unwrap();
+        all.retain(|(_, w)| w.strong_count() > 0);
+        all.push((peer, std::sync::Arc::downgrade(&depth)));
+        depth
+    }
+
+    /// The current queue depth to each peer, summed over live relays: `(peer, durable, ephemeral)`.
+    pub fn queue_depths() -> Vec<(u64, u64, u64)> {
+        let mut out: std::collections::BTreeMap<u64, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for (peer, w) in QUEUE_DEPTHS.lock().unwrap().iter() {
+            if let Some(d) = w.upgrade() {
+                let e = out.entry(*peer).or_default();
+                e.0 += d.durable.load(Ordering::Relaxed);
+                e.1 += d.ephemeral.load(Ordering::Relaxed);
+            }
+        }
+        out.into_iter().map(|(p, (d, e))| (p, d, e)).collect()
+    }
     /// Ephemeral events delivered on this node only because the cluster's active wire protocol is
     /// below the one that relays them.
     pub static RELAY_LOCAL_ONLY: AtomicU64 = AtomicU64::new(0);
@@ -2231,6 +2273,28 @@ pub mod ephemeral_metrics {
             "boatramp_stream_relay_timeouts_total {}\n",
             get(&RELAY_TIMEOUTS)
         ));
+        out.push_str(&format!(
+            "# HELP boatramp_stream_relay_oversize_total Durable live copies not relayed because they are over the relay's per-request bound.\n\
+             # TYPE boatramp_stream_relay_oversize_total counter\n\
+             boatramp_stream_relay_oversize_total {}\n",
+            get(&RELAY_OVERSIZE)
+        ));
+        out.push_str(&format!(
+            "# HELP boatramp_stream_relay_peer_paused_total Times a peer's relay was paused after consecutive timeouts (its queued events dropped).\n\
+             # TYPE boatramp_stream_relay_peer_paused_total counter\n\
+             boatramp_stream_relay_peer_paused_total {}\n",
+            get(&RELAY_PEER_PAUSES)
+        ));
+        out.push_str(
+            "# HELP boatramp_stream_relay_queue_depth Live-stream events queued for a peer node, not yet sent, by kind.\n\
+             # TYPE boatramp_stream_relay_queue_depth gauge\n",
+        );
+        for (peer, durable, ephemeral) in queue_depths() {
+            out.push_str(&format!(
+                "boatramp_stream_relay_queue_depth{{peer=\"{peer}\",kind=\"durable\"}} {durable}\n\
+                 boatramp_stream_relay_queue_depth{{peer=\"{peer}\",kind=\"ephemeral\"}} {ephemeral}\n"
+            ));
+        }
         out.push_str(
             "# HELP boatramp_ephemeral_relay_local_only_total Ephemeral events kept on this node because the cluster protocol is below 2.\n\
              # TYPE boatramp_ephemeral_relay_local_only_total counter\n",
@@ -6485,6 +6549,9 @@ mod tests {
             "boatramp_stream_relay_dropped_total{kind=\"ephemeral\"}",
             "boatramp_stream_relay_dropped_total{kind=\"durable\"}",
             "boatramp_stream_relay_timeouts_total ",
+            "boatramp_stream_relay_oversize_total ",
+            "boatramp_stream_relay_peer_paused_total ",
+            "# TYPE boatramp_stream_relay_queue_depth gauge",
             "boatramp_ephemeral_relay_local_only_total ",
         ] {
             assert!(text.contains(name), "{name} missing:\n{text}");

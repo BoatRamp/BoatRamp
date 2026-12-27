@@ -14,11 +14,12 @@ repository.workspace = true
 description = "Kubernetes compute backend for boatramp: run a managed database (and, later, generic workloads) as native k8s resources (StatefulSet + Service + PVC) through the in-cluster API (kube-rs). Default-inert unless selected/auto-detected."
 
 [dependencies]
-boatramp-core.workspace = true
-async-trait.workspace = true
-serde.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
+# Only the `k8s-backend` modules use these (cargo's `unused_dependencies` on a lean build).
+boatramp-core = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 # The kube-rs client + the typed k8s-openapi resource objects + the rustls crypto
 # provider the client's TLS needs — all OPTIONAL and gated behind `k8s-backend`, so a
 # build that never turns the feature on is an inert shell and pulls none of the tree
@@ -54,6 +55,11 @@ default = ["k8s-backend"]
 # The in-cluster Kubernetes compute backend: the kube-rs client surface (incl. the `ws`
 # exec subresource) + the typed k8s-openapi objects the resource planner builds.
 k8s-backend = [
+  "dep:boatramp-core",
+  "dep:async-trait",
+  "dep:serde",
+  "dep:thiserror",
+  "dep:tracing",
   "dep:kube",
   "dep:k8s-openapi",
   "dep:rustls",

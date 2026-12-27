@@ -6,6 +6,11 @@
 //! pulls it in via its own `handlers` feature. A build without `engine` carries
 //! zero wasm dependencies.
 
+// The test-only async runtime (a dev-dependency): every test that uses it is behind `engine`, so
+// mark it used for a featureless test build (cargo's `unused_dependencies`).
+#[cfg(all(test, not(feature = "engine")))]
+use tokio as _;
+
 #[cfg(feature = "engine")]
 mod bindings;
 #[cfg(feature = "engine")]

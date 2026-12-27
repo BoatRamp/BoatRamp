@@ -342,6 +342,7 @@ run-streaming = ["handlers", "boatramp-server/run-streaming"]
 # node-local Raft store).
 cluster = [
   "handlers",
+  "dep:boatramp-cloudflare",
   # A cluster node serves blobs and falls back to the zero-config filesystem backend
   # (the default `--blobs fs`), so it needs `fs` compiled in. The slim cluster image
   # (`--no-default-features --features operator,cluster,tls`) does not list `fs`
@@ -446,8 +447,8 @@ boatramp-container.workspace = true
 # The remote-docker compute backend (cross-platform Engine API client).
 boatramp-docker.workspace = true
 # The Cloudflare compute backend + native CF deploy REST client (`boatramp
-# cloudflare --native`, no wrangler).
-boatramp-cloudflare.workspace = true
+# cloudflare --native`, no wrangler). The `cloudflare` command is built with `cluster`.
+boatramp-cloudflare = { workspace = true, optional = true }
 # In-process WebAssembly component composition for `boatramp compose`: fuse an
 # edge handler component with plugin components into one linked component.
 # `wac-graph` is the library behind the `wac` tool; `wasmparser` inspects the
@@ -528,7 +529,9 @@ boatramp-vz = { workspace = true, features = ["backend"] }
 # The JS build's wizer wrapper (src/function/build.rs): the effective uid for the ownership check of
 # a located wizer, `O_NOFOLLOW` for the wrapper's temp file, and a random temp name.
 libc = "0.2"
-getrandom = "0.2"
+# `std`: build.rs maps the error into `std::io::Error` (needs `getrandom::Error: std::error::Error`),
+# so the crate asks for it itself instead of relying on another dependency enabling it.
+getrandom = { version = "0.2", features = ["std"] }
 # `function init` (src/function/scaffold.rs): every template file is written through a handle to
 # the project directory it created (`mkdirat` / `openat` with `O_NOFOLLOW`), never by path. Already
 # in the dependency tree (tempfile, wasmtime), so this pins the same build.

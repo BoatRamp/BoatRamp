@@ -36,7 +36,10 @@ for crate in "${crates[@]}"; do
     [[ $mode == no-default ]] && flags=(--no-default-features)
     [[ -n "${SWEEP_TARGET:-}" ]] && flags+=(--target "$SWEEP_TARGET")
     log="$(mktemp)"
-    if "${SWEEP_CARGO:-cargo}" clippy -p "$crate" "${flags[@]}" --all-targets --locked -- -D warnings >"$log" 2>&1; then
+    # `-D warnings` covers rustc/clippy lints; cargo's own `unused_dependencies` (cargo 1.101+) only
+    # warns, so a dependency a crate's own feature set leaves unused is caught here explicitly.
+    if "${SWEEP_CARGO:-cargo}" clippy -p "$crate" "${flags[@]}" --all-targets --locked -- -D warnings >"$log" 2>&1 \
+      && ! grep -q 'warning: unused dependency' "$log"; then
       echo "ok    $crate ($mode)"
     else
       echo "FAIL  $crate ($mode)"

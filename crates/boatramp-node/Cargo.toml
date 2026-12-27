@@ -17,8 +17,10 @@ description = "Node assembly for boatramp: the parsed config model (and, increme
 boatramp-core.workspace = true
 boatramp-server.workspace = true
 boatramp-docker.workspace = true
-# The host-side database relay (`boatramp __db-relay`) and its control protocol.
-boatramp-db-relay.workspace = true
+# The host-side database relay (`boatramp __db-relay`) and its control protocol. Optional: only
+# the managed pg/mysql paths (`db_relay`, `managed_db_dsn`, both behind `sql-postgres` /
+# `sql-mysql`) use it, so a lean node does not link it (cargo's `unused_dependencies`).
+boatramp-db-relay = { workspace = true, optional = true }
 # Concrete compute backends assembled by `compute::build_compute` (the deps
 # boatramp-server deliberately avoids). Linux/KVM deps are `target_os`-gated in
 # these crates, so enabling them cross-platform is a no-op off Linux.
@@ -197,8 +199,12 @@ handlers = [
   "sql",
 ]
 # External bring-your-own SQL for the handler `sql` binding (each implies handlers).
-sql-postgres = ["handlers", "boatramp-storage/sql-postgres"]
-sql-mysql = ["handlers", "boatramp-storage/sql-mysql"]
+sql-postgres = [
+  "handlers",
+  "boatramp-storage/sql-postgres",
+  "dep:boatramp-db-relay",
+]
+sql-mysql = ["handlers", "boatramp-storage/sql-mysql", "dep:boatramp-db-relay"]
 # Native project export/import driver (env-clone): the cross-crate orchestration that
 # runs `pg_dump`/`pg_restore` in an ephemeral docker container, snapshots libsql,
 # exports the control-plane KV slice, and copies blobs, assembling/reading a BRPROJ
