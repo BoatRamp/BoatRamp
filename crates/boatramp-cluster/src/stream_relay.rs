@@ -297,7 +297,8 @@ impl RelayQueues {
     }
 }
 
-/// One peer's sender: wait for any event (durable first), drain more — durable before ephemeral —
+/// One peer's sender (it exits when the peer leaves the directory, counting what it still held as
+/// dropped): wait for any event (durable first), drain more — durable before ephemeral —
 /// up to the batch bounds (an event that would push a batch past `batch_max_bytes` waits for the
 /// next one), and send them: compact events as ONE batched request, legacy ones one request each.
 /// Every request is bounded by the send timeout. After `pause_after_timeouts` consecutive timeouts
@@ -320,7 +321,28 @@ async fn sender_task(
     let mut timeouts: u32 = 0;
     let mut pause = config.pause_initial;
     let mut paused_until: Option<tokio::time::Instant> = None;
+    // The peer left the directory (its queues' senders are gone): everything still queued for it
+    // is lost — count each item, per kind, so the drop metric accounts for every loss.
+    let departed = |durable: &mut tokio::sync::mpsc::Receiver<RelayItem>,
+                    ephemeral: &mut tokio::sync::mpsc::Receiver<RelayItem>,
+                    carry: Option<(RelayKind, RelayItem)>| {
+        if let Some((kind, _)) = carry {
+            ephemeral_metrics::inc(dropped_counter(kind));
+        }
+        while durable.try_recv().is_ok() {
+            taken(RelayKind::Durable);
+            ephemeral_metrics::inc(dropped_counter(RelayKind::Durable));
+        }
+        while ephemeral.try_recv().is_ok() {
+            taken(RelayKind::Ephemeral);
+            ephemeral_metrics::inc(dropped_counter(RelayKind::Ephemeral));
+        }
+    };
     loop {
+        if durable.is_closed() && ephemeral.is_closed() {
+            departed(&mut durable, &mut ephemeral, carry.take());
+            return;
+        }
         if let Some(until) = paused_until {
             // The pause window: durable live copies stay QUEUED (their bounded queue is the only
             // thing that can drop them — a remote resume ring can't fill a gap), ephemeral events
@@ -333,7 +355,11 @@ async fn sender_task(
                         taken(RelayKind::Ephemeral);
                         ephemeral_metrics::inc(dropped_counter(RelayKind::Ephemeral));
                     }
-                    None => return, // the peer left the directory (both queues closed)
+                    None => {
+                        // The peer left the directory (both queues closed).
+                        departed(&mut durable, &mut ephemeral, carry.take());
+                        return;
+                    }
                 },
             }
             continue;
@@ -863,6 +889,48 @@ mod tests {
             "no durable copy lost"
         );
         assert_eq!(depth(), Some((0, 0)));
+    }
+
+    /// A peer that leaves the directory while events are queued for it: every one is counted as
+    /// dropped (per kind), and its depth gauge returns to zero.
+    #[tokio::test]
+    async fn a_departed_peers_queued_events_are_counted_as_dropped() {
+        let send: RelaySend = Arc::new(|_peer, _body| Box::pin(std::future::pending::<()>()));
+        let queues = RelayQueues::new(
+            send,
+            RelayConfig {
+                batch_max_events: 1,
+                send_timeout: Duration::from_millis(30),
+                pause_after_timeouts: 0,
+                ..RelayConfig::default()
+            },
+        );
+        const PEER: NodeId = 90_003;
+        let depth = || {
+            ephemeral_metrics::queue_depths()
+                .into_iter()
+                .find(|(p, _, _)| *p == PEER)
+                .map(|(_, d, e)| (d, e))
+        };
+        for i in 0..5 {
+            queues.relay(
+                &[PEER],
+                RelayKind::Durable,
+                &compact_item(&format!("{i}"), b"x"),
+            );
+        }
+        for _ in 0..3 {
+            queues.relay(&[PEER], RelayKind::Ephemeral, &compact_item("", b"x"));
+        }
+        settle_until(|| depth() == Some((4, 3))).await; // one durable in flight
+        let (d0, e0) = (
+            ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED_DURABLE),
+            ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED_EPHEMERAL),
+        );
+        queues.relay(&[], RelayKind::Durable, &compact_item("x", b"x")); // the peer left
+        settle_until(|| depth().is_none_or(|d| d == (0, 0))).await;
+        assert!(ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED_DURABLE) - d0 >= 4);
+        assert!(ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED_EPHEMERAL) - e0 >= 3);
     }
 
     /// **Gate (E3-L2) — the queue-depth gauge.** Events waiting for a stuck peer show up per kind.
