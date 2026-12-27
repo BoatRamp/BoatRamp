@@ -123,7 +123,13 @@ versions.
   revoked, its parked snapshot removed, its record forgotten. `project rm --force` waits (up to a
   minute) for that before purging the project's records, and the cascade now runs to completion
   even when the client gives up (a timeout or dropped connection no longer stops it half-way; a
-  re-run is idempotent). A replica recorded on another node is left to that node. Their tokens,
+  re-run is idempotent). Force-deletes of one project are single-flight (a second one while the
+  first runs answers `409`; a cluster-wide lease expires after 15 minutes so a crashed node never
+  wedges the name), and a cascade re-checks the project's incarnation before every destructive
+  step, so one that outlives its project never touches a project re-created under the same name.
+  A deleted workload's replica recorded on another node has its tokens and dynamic credential
+  revoked at once; its record is forgotten once that node has been out of the cluster for 10
+  minutes (an operator-removed or lost node). Their tokens,
   credentials and relay access were already cut off with the project's incarnation and tenancy.
 - **A backstop sweep stops instances nothing claims.** Each pass, the leader asks each backend
   for the replica instances on its host (docker containers, native containers, embedded microVMs)
@@ -134,7 +140,10 @@ versions.
   node's owner marker, a microVM this process runs, a docker container labelled with this node's
   owner (`boatramp.owner`, new on every container from this release: a random id created once per
   node in `<data_dir>/compute/docker-owner-id`, so installations sharing a docker daemon — even
-  with the same data-directory path — never remove each other's). A docker container from an
+  with the same data-directory path — never remove each other's; the file records the host's
+  machine id, so a data directory copied to another host takes a fresh id, and a corrupt file is
+  set aside and replaced; without randomness the node runs with no owner id and only reports). A
+  docker container from an
   older release — 0.79 and earlier launched them with no labels at all (identified only by an exact
   parse of boatramp's naming on its project's network), 0.80 without an owner — is reported (the
   new `unclaimed_instances` alert) and left alone, unless `compute.reap_unclaimed_legacy = true`

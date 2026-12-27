@@ -47,6 +47,13 @@ boatramp project rm acme --force       # cascade, with a typed-name confirmation
 boatramp project rm acme --force --yes # cascade, unattended
 ```
 
+The cascade waits (up to a minute) for the project's compute replicas to be stopped, and it
+keeps running on the server even if your client times out or is interrupted: re-run the same
+command to see the outcome. While it is still running, a re-run answers `409` ("a force-delete
+of project `acme` is already in progress"); once it has finished, `404` (nothing left). A cascade
+never touches a project re-created under the same name while it ran: it stops with a `409`
+instead.
+
 ## 2. Target a project
 
 Every site-scoped command takes a `--project` flag; it falls back to

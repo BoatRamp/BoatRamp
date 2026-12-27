@@ -200,9 +200,19 @@ pub(super) async fn delete_project(
         // retirement wait alone can take up to a minute. The caller still gets the outcome when it
         // waits; one that gave up re-runs `project rm --force`, which picks up wherever the
         // cascade got to (every step is idempotent) and answers once the project is gone.
+        // Single-flight per project: a second force-delete while one runs (a retry after a
+        // client timeout, a parallel script) is refused — it would run on a stale plan, and could
+        // outlive the first and reach a project re-created after it.
+        let lease = match DeleteLease::acquire(&deploy, &proj).await {
+            Ok(lease) => lease,
+            Err(resp) => return resp,
+        };
         let deploy = deploy.clone();
         let cascade = tokio::spawn(async move {
-            force_delete_project(&deploy, deprovisioner, volumes, snapshot_store, &proj).await
+            let resp =
+                force_delete_project(&deploy, deprovisioner, volumes, snapshot_store, &proj).await;
+            lease.release(&deploy).await;
+            resp
         });
         return match cascade.await {
             Ok(response) => response,
@@ -286,6 +296,145 @@ const REPLICA_RETIRE_POLL: std::time::Duration = std::time::Duration::from_milli
 /// The `?force=true` cascade. Enumerates the project's resources once (capturing the
 /// volume names before teardown drops them), then tears everything down in a fixed,
 /// dependency-safe order and returns the executed plan.
+/// How long a force-delete's cluster-wide lease holds before another node may take it over (a
+/// node that crashed mid-cascade must not wedge the name). Well above a cascade's own duration
+/// (its replica wait is [`REPLICA_RETIRE_WAIT`]); a cascade outliving it is still stopped by its
+/// incarnation check before any step that would touch a re-created project.
+const DELETE_LEASE_TTL_SECS: u64 = 900;
+
+/// The single-flight claim on one project's force-delete: in this process (a set of names) and
+/// across the cluster (a replicated `project-delete-lease/<name>` record, taken by
+/// compare-and-swap, expiring after [`DELETE_LEASE_TTL_SECS`]).
+struct DeleteLease {
+    name: String,
+    record: Vec<u8>,
+    local: (usize, String),
+}
+
+fn delete_lease_key(name: &str) -> String {
+    format!("project-delete-lease/{name}")
+}
+
+/// The force-deletes this process runs, by (store, project) — the store's identity keeps two
+/// stores in one process (tests) apart.
+static DELETES_IN_PROGRESS: std::sync::Mutex<std::collections::BTreeSet<(usize, String)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+impl DeleteLease {
+    async fn acquire(deploy: &DeployStore, name: &str) -> Result<Self, Response> {
+        let busy = || {
+            (
+                StatusCode::CONFLICT,
+                format!(
+                    "a force-delete of project `{name}` is already in progress; re-run once it \
+                     has finished (it answers 404 when the project is gone)\n"
+                ),
+            )
+                .into_response()
+        };
+        let mine = (
+            Arc::as_ptr(deploy.kv()).cast::<()>() as usize,
+            name.to_string(),
+        );
+        if !DELETES_IN_PROGRESS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(mine.clone())
+        {
+            return Err(busy());
+        }
+        let local = |held: bool| {
+            if !held {
+                DELETES_IN_PROGRESS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&mine);
+            }
+        };
+        let now = boatramp_core::time::now_unix();
+        let mut holder = [0u8; 16];
+        let _ = getrandom::getrandom(&mut holder);
+        let record = serde_json::to_vec(&serde_json::json!({
+            "holder": hex::encode(holder),
+            "expires": now + DELETE_LEASE_TTL_SECS,
+        }))
+        .unwrap_or_default();
+        let key = delete_lease_key(name);
+        let kv = deploy.kv();
+        let current = match kv.get_fresh(&key).await {
+            Ok(c) => c,
+            Err(err) => {
+                local(false);
+                return Err(deploy_error_response(err.into()));
+            }
+        };
+        if let Some(cur) = &current {
+            let expires = serde_json::from_slice::<serde_json::Value>(cur)
+                .ok()
+                .and_then(|v| v.get("expires").and_then(serde_json::Value::as_u64))
+                .unwrap_or(0);
+            if expires > now {
+                local(false);
+                return Err(busy());
+            }
+            tracing::warn!(
+                project = name,
+                "force-delete: taking over an expired delete lease"
+            );
+        }
+        match kv
+            .compare_and_swap(&key, current.as_deref(), record.clone())
+            .await
+        {
+            Ok(true) => Ok(Self {
+                name: name.to_string(),
+                record,
+                local: mine.clone(),
+            }),
+            Ok(false) => {
+                local(false);
+                Err(busy())
+            }
+            Err(err) => {
+                local(false);
+                Err(deploy_error_response(err.into()))
+            }
+        }
+    }
+
+    async fn release(self, deploy: &DeployStore) {
+        let key = delete_lease_key(&self.name);
+        // Only our own lease (one taken over after expiry is the new holder's).
+        if deploy.kv().get_fresh(&key).await.ok().flatten().as_deref() == Some(&self.record[..])
+            && let Err(err) = deploy.kv().delete(&key).await
+        {
+            tracing::warn!(project = %self.name, %err, "force-delete: releasing the delete lease");
+        }
+        DELETES_IN_PROGRESS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.local);
+    }
+}
+
+/// The refusal when the project was deleted and re-created while this cascade ran.
+fn recreated_refusal(proj: &str, step: &str) -> Response {
+    tracing::warn!(
+        project = proj,
+        step,
+        "force-delete: the project was re-created while this cascade ran; it stops without \
+         touching the new project"
+    );
+    (
+        StatusCode::CONFLICT,
+        format!(
+            "project `{proj}` was deleted and re-created while this force-delete ran; it stopped \
+             before `{step}` without touching the new project\n"
+        ),
+    )
+        .into_response()
+}
+
 async fn force_delete_project(
     deploy: &DeployStore,
     deprovisioner: Option<Arc<dyn boatramp_core::sql::TenantDeprovisioner>>,
@@ -309,6 +458,24 @@ async fn force_delete_project(
                 .into_response();
         }
         Err(err) => return deploy_error_response(err),
+    };
+
+    // The incarnation this cascade deletes: re-checked before EVERY destructive step, so a cascade
+    // that outlives its own project (the name deleted and re-created meanwhile) stops instead of
+    // reaching the new one.
+    let incarnation = match deploy.project_incarnation(proj).await {
+        Ok(i) => i,
+        Err(err) => return deploy_error_response(err),
+    };
+    let current = |step: &'static str| {
+        let incarnation = incarnation.clone();
+        async move {
+            match deploy.project_incarnation(proj).await {
+                Ok(now) if now == incarnation => Ok(()),
+                Ok(_) => Err(recreated_refusal(proj, step)),
+                Err(err) => Err(deploy_error_response(err)),
+            }
+        }
     };
 
     // 1. Snapshot the plan up front — volume names must be captured BEFORE the
@@ -381,10 +548,9 @@ async fn force_delete_project(
     //    must not abort the cascade — what could not be dropped is recorded against this
     //    project's incarnation, so a later project of the same name can never adopt it).
     if let Some(deprovisioner) = &deprovisioner {
-        let incarnation = match deploy.project_incarnation(proj).await {
-            Ok(i) => i,
-            Err(err) => return deploy_error_response(err),
-        };
+        if let Err(resp) = current("deprovision").await {
+            return resp;
+        }
         deprovisioner.deprovision_project(proj, &incarnation).await;
     }
 
@@ -395,6 +561,9 @@ async fn force_delete_project(
     //    node's backstop sweep (a live, labelled instance no replica state or workload claims)
     //    stops it instead.
     for c in &plan.compute {
+        if let Err(resp) = current("compute").await {
+            return resp;
+        }
         if let Err(err) = deploy.delete_compute_workload(pref, &c.name).await {
             return deploy_error_response(err);
         }
@@ -418,12 +587,18 @@ async fn force_delete_project(
     }
     // 4. Functions (each a complete subtree sweep).
     for name in &plan.functions {
+        if let Err(resp) = current("functions").await {
+            return resp;
+        }
         if let Err(err) = deploy.delete_function(pref, name).await {
             return deploy_error_response(err);
         }
     }
     // 5. Sites (each also frees the global domain/wildcard/httpchallenge claims).
     for site in &plan.sites {
+        if let Err(resp) = current("sites").await {
+            return resp;
+        }
         if let Err(err) = deploy.delete_site(pref, site).await {
             return deploy_error_response(err);
         }
@@ -440,6 +615,9 @@ async fn force_delete_project(
     //    workloads that referenced them are gone). If no volume capability is wired,
     //    log and skip — a missing cap must not fail the cascade.
     let orphaned = plan.all_volumes();
+    if let Err(resp) = current("volumes").await {
+        return resp;
+    }
     if !orphaned.is_empty() {
         match &volumes {
             Some(volumes) => {
@@ -468,6 +646,9 @@ async fn force_delete_project(
     //     reconcile's own per-replica cleanup can never Stop them. Best-effort + logged: a
     //     storage hiccup must not abort the cascade (a lingering snapshot is a lesser evil than a
     //     half-deleted project, and the operator's Storage lifecycle still reclaims the orphan).
+    if let Err(resp) = current("snapshots").await {
+        return resp;
+    }
     if let Some(snapshot_store) = &snapshot_store {
         match snapshot_store.remove_project(proj).await {
             Ok(n) if n > 0 => tracing::info!(
@@ -487,6 +668,9 @@ async fn force_delete_project(
     // 8. Purge any residual KV (incl. the graphql registry/safelist) + the project
     //    pointer/history/reverse-index. The default-scope collision was checked at step 0, while
     //    the project's sites still attributed its data to it.
+    if let Err(resp) = current("purge").await {
+        return resp;
+    }
     if let Err(err) = deploy.purge_project_scoped(proj, &scope).await {
         return deploy_error_response(err);
     }
@@ -959,6 +1143,129 @@ mod tests {
             "the cascade waited for the reconcile to retire the replica"
         );
         assert!(deploy.get_project("acme").await.unwrap().is_none());
+    }
+
+    fn force_delete(
+        deploy: &DeployStore,
+        name: &str,
+    ) -> impl std::future::Future<Output = Response> + use<> {
+        delete_project(
+            State(deploy.clone()),
+            Extension(None),
+            Extension(None),
+            Extension(None),
+            Path(name.to_string()),
+            Query(DeleteProjectQuery {
+                force: true,
+                dry_run: false,
+            }),
+        )
+    }
+
+    /// Force-deletes of one project are single-flight: a second one while the first runs is
+    /// refused (409), never a second cascade on a stale plan.
+    #[tokio::test]
+    async fn a_second_force_delete_while_one_runs_is_refused() {
+        let deploy = deploy();
+        seed_full_project(&deploy, "solo").await;
+        // A replica nothing retires: the first cascade sits in its retirement wait.
+        deploy
+            .set_replica_state(ProjectRef::new("solo"), &running_replica("solo", "pg"))
+            .await
+            .unwrap();
+        let first = tokio::spawn(force_delete(&deploy, "solo"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Refused at once — not a second cascade that waits, then happens to stop.
+        let second = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            force_delete(&deploy, "solo"),
+        )
+        .await
+        .expect("the second force-delete ran a cascade instead of being refused");
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        assert!(
+            !first.is_finished(),
+            "the first cascade had already finished"
+        );
+        assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+        // Once it has finished, a re-run is free (and finds nothing left).
+        assert_eq!(
+            force_delete(&deploy, "solo").await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// Another node's live delete lease refuses the force-delete; an expired one (a node that
+    /// crashed mid-cascade) is taken over, so the name is never wedged.
+    #[tokio::test]
+    async fn another_node_s_delete_lease_refuses_until_it_expires() {
+        let deploy = deploy();
+        seed_full_project(&deploy, "leased").await;
+        let lease = |expires: u64| {
+            serde_json::to_vec(&serde_json::json!({"holder": "other", "expires": expires})).unwrap()
+        };
+        let now = boatramp_core::time::now_unix();
+        deploy
+            .kv()
+            .put(&delete_lease_key("leased"), lease(now + 600))
+            .await
+            .unwrap();
+        assert_eq!(
+            force_delete(&deploy, "leased").await.status(),
+            StatusCode::CONFLICT
+        );
+        assert!(deploy.get_project("leased").await.unwrap().is_some());
+        deploy
+            .kv()
+            .put(&delete_lease_key("leased"), lease(now - 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            force_delete(&deploy, "leased").await.status(),
+            StatusCode::OK
+        );
+        assert!(deploy.get_project("leased").await.unwrap().is_none());
+        assert!(
+            deploy
+                .kv()
+                .get(&delete_lease_key("leased"))
+                .await
+                .unwrap()
+                .is_none(),
+            "the lease outlived its cascade"
+        );
+    }
+
+    /// A cascade whose project is deleted and re-created while it waits stops before its next
+    /// destructive step: the new project's sites and functions are untouched.
+    #[tokio::test]
+    async fn a_cascade_never_touches_a_project_re_created_while_it_ran() {
+        let deploy = deploy();
+        seed_full_project(&deploy, "again").await;
+        let pref = ProjectRef::new("again");
+        deploy
+            .set_replica_state(pref, &running_replica("again", "pg"))
+            .await
+            .unwrap();
+        let old = tokio::spawn(force_delete(&deploy, "again"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Meanwhile the name is purged by other means and re-created, with a site and a function.
+        for site in ["www"] {
+            deploy.delete_site(pref, site).await.unwrap();
+        }
+        deploy.delete_function(pref, "worker").await.unwrap();
+        let scope = deploy.project_purge_scope("again").await.unwrap();
+        deploy.purge_project_scoped("again", &scope).await.unwrap();
+        seed_full_project(&deploy, "again").await;
+        let resp = old.await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::CONFLICT,
+            "the stale cascade went on"
+        );
+        assert!(deploy.get_project("again").await.unwrap().is_some());
+        assert!(deploy.get_function(pref, "worker").await.unwrap().is_some());
+        assert!(deploy.get_site_config(pref, "www").await.unwrap().is_some());
     }
 
     /// A caller that gives up mid-cascade (a client timeout drops the request) does not leave a

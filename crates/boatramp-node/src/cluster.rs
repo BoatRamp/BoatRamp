@@ -764,6 +764,16 @@ pub async fn bootstrap(
         });
     }
 
+    // The compute reconcile consults the cluster's membership for replicas recorded on other
+    // nodes (a deleted workload's replica on a node that left is forgotten after a grace).
+    {
+        let weak = Arc::downgrade(&node);
+        boatramp_core::compute::set_membership_source(move || {
+            weak.upgrade()
+                .map(|n| n.members().into_iter().map(|m| m.node).collect())
+        });
+    }
+
     Ok(ClusterSubstrate {
         node,
         messaging_spill,

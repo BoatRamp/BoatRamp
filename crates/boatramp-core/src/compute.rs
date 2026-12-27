@@ -675,6 +675,28 @@ impl HostInstance {
 /// a launch takes to record its replica state, so a just-created container is never swept.
 pub const UNCLAIMED_INSTANCE_GRACE_SECS: u64 = 300;
 
+/// How long a node must be missing from the cluster's membership before the records of its
+/// replicas of DELETED workloads are forgotten (their credentials are revoked at once).
+pub const GONE_NODE_GRACE_SECS: u64 = 600;
+
+/// The node ids currently in the cluster's membership, when this process can tell (`None`: no
+/// cluster — the reconcile's own nodes are the whole membership). Installed once by the node.
+type MembershipSource = Box<dyn Fn() -> Option<BTreeSet<u64>> + Send + Sync>;
+static MEMBERSHIP: std::sync::OnceLock<MembershipSource> = std::sync::OnceLock::new();
+
+/// Install the cluster membership the reconcile consults for replicas recorded on OTHER nodes
+/// (see [`GONE_NODE_GRACE_SECS`]). First call wins.
+pub fn set_membership_source(f: impl Fn() -> Option<BTreeSet<u64>> + Send + Sync + 'static) {
+    let _ = MEMBERSHIP.set(Box::new(f));
+}
+
+fn current_membership(local: &BTreeSet<u64>) -> BTreeSet<u64> {
+    MEMBERSHIP
+        .get()
+        .and_then(|f| f())
+        .map_or_else(|| local.clone(), |m| m.union(local).copied().collect())
+}
+
 /// The [`crate::health_alert::held_records`] source of the instances the backstop sweep found
 /// unclaimed but may not remove (see [`InstanceIdentity`]).
 pub const UNCLAIMED_INSTANCES_SOURCE: &str = "compute-unclaimed-instances";
@@ -8459,6 +8481,8 @@ async fn retire_undeclared_replicas(
     snapshot_store: Option<&dyn SnapshotStore>,
     report: &mut ReconcileReport,
 ) {
+    let membership = current_membership(local_nodes);
+    let now = crate::time::now_unix();
     let projects = match deploy.discover_projects().await {
         Ok(p) => p,
         Err(e) => {
@@ -8485,19 +8509,6 @@ async fn retire_undeclared_replicas(
             if declared.contains(&(project_name.clone(), state.handle.workload.clone())) {
                 continue;
             }
-            // Another node's replica: this pass's backends are not the ones running it, so it is
-            // neither stopped here nor forgotten (its record keeps claiming the live instance on
-            // that node until a pass driving that node retires it).
-            if !local_nodes.contains(&state.node) {
-                tracing::debug!(
-                    project = %project_name,
-                    workload = %state.handle.workload,
-                    replica = state.handle.replica,
-                    node = state.node,
-                    "compute: an undeclared workload's replica runs on another node; left to it",
-                );
-                continue;
-            }
             let bindings = match &state.active_spec {
                 Some(hash) => deploy
                     .get_compute_spec(hash)
@@ -8508,6 +8519,27 @@ async fn retire_undeclared_replicas(
                     .unwrap_or_default(),
                 None => Vec::new(),
             };
+            // Another node's replica: this pass's backends are not the ones running it, so it is
+            // not stopped here. Its ACCESS is cut at once (its workload is gone: shim tokens
+            // released, dynamic database credential revoked, parked snapshot removed); its record
+            // keeps claiming the instance running there until a pass on that node retires it — or,
+            // once the node has left the cluster for [`GONE_NODE_GRACE_SECS`], is forgotten.
+            if !local_nodes.contains(&state.node) {
+                retire_remote_replica(
+                    deploy,
+                    resolver,
+                    managed_db,
+                    snapshot_store,
+                    &project_name,
+                    &state,
+                    &bindings,
+                    &membership,
+                    now,
+                    report,
+                )
+                .await;
+                continue;
+            }
             tracing::info!(
                 project = %project_name,
                 workload = %state.handle.workload,
@@ -8528,6 +8560,113 @@ async fn retire_undeclared_replicas(
             )
             .await;
         }
+    }
+}
+
+/// A deleted workload's replica recorded on ANOTHER node (see [`retire_undeclared_replicas`]):
+/// cut its access once (retried until it succeeds), and forget its record once its node has been
+/// out of the cluster's `membership` for [`GONE_NODE_GRACE_SECS`] (a node removed by the operator,
+/// or lost for good) — nothing will ever stop it there, and with its credentials gone the record
+/// only kept a dead claim.
+#[allow(clippy::too_many_arguments)]
+async fn retire_remote_replica(
+    deploy: &DeployStore,
+    resolver: Option<&dyn ComputeBindingResolver>,
+    managed_db: Option<&dyn ManagedDbEnvResolver>,
+    snapshot_store: Option<&dyn SnapshotStore>,
+    project_name: &str,
+    state: &ObservedInstance,
+    bindings: &[ComputeBinding],
+    membership: &BTreeSet<u64>,
+    now: u64,
+    report: &mut ReconcileReport,
+) {
+    // Per process: which remote replicas have had their access cut, and since when each node has
+    // been missing from the membership.
+    static CUT: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    static GONE_SINCE: std::sync::Mutex<BTreeMap<u64, u64>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let h = &state.handle;
+    let key = format!(
+        "{}\0{project_name}/{}/{}",
+        state.node, h.workload, h.replica
+    );
+    let already = CUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&key);
+    if !already {
+        if let Some(resolver) = resolver
+            && !bindings.is_empty()
+        {
+            resolver
+                .release(project_name, &h.workload, h.replica, bindings)
+                .await;
+        }
+        let revoked = match managed_db {
+            Some(m) => m
+                .revoke_dynamic_db_cred(project_name, &h.workload, bindings, h.replica)
+                .await
+                .map_err(|e| {
+                    report.errors.push(format!(
+                        "{}/{} on node {}: revoke dynamic db cred (retried): {e}",
+                        h.workload, h.replica, state.node
+                    ));
+                })
+                .is_ok(),
+            None => true,
+        };
+        if let Some(store) = snapshot_store {
+            let _ = store.remove(&SnapshotKey::of_handle(h)).await;
+        }
+        if !revoked {
+            return;
+        }
+        tracing::info!(
+            project = %project_name,
+            workload = %h.workload,
+            replica = h.replica,
+            node = state.node,
+            "compute: a deleted workload's replica runs on another node; its access is revoked",
+        );
+        CUT.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone());
+    }
+    let gone_for = {
+        let mut gone = GONE_SINCE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if membership.contains(&state.node) {
+            gone.remove(&state.node);
+            return;
+        }
+        now.saturating_sub(*gone.entry(state.node).or_insert(now))
+    };
+    if gone_for < GONE_NODE_GRACE_SECS {
+        return;
+    }
+    match deploy
+        .delete_replica_state(ProjectRef::new(project_name), &h.workload, h.replica)
+        .await
+    {
+        Ok(()) => {
+            tracing::warn!(
+                project = %project_name,
+                workload = %h.workload,
+                replica = h.replica,
+                node = state.node,
+                "compute: forgot a deleted workload's replica on a node no longer in the cluster",
+            );
+            CUT.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+            report.stopped += 1;
+        }
+        Err(e) => report.errors.push(format!(
+            "{}/{} on node {}: forget: {e}",
+            h.workload, h.replica, state.node
+        )),
     }
 }
 
@@ -14798,6 +14937,73 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    /// A deleted workload's replica on ANOTHER node: its dynamic credential is revoked at once
+    /// (once), its record kept while the node is a member, and forgotten only after the node has
+    /// been out of the membership for the grace.
+    #[tokio::test]
+    async fn a_remote_replica_of_a_deleted_workload_loses_access_then_its_record_once_gone() {
+        let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
+        let state = ObservedInstance {
+            handle: InstanceHandle::new("remote".into(), "gone".into(), 3, "x".into()),
+            node: 9,
+            backend: "fake".into(),
+            endpoint: Endpoint::new(Scheme::Http, "127.0.0.1".into(), 80),
+            region: None,
+            healthy: true,
+            started_at: Some(1),
+            phase: ReplicaPhase::Running,
+            readiness: Readiness::Provisioned,
+            data_dir: None,
+            snapshot: None,
+            active_spec: None,
+            binding_key_fp: None,
+        };
+        let pref = crate::project::ProjectRef::new("remote");
+        deploy.set_replica_state(pref, &state).await.unwrap();
+        let db = RevokeSpyDb {
+            fail: false,
+            revokes: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let pass = |membership: BTreeSet<u64>, now: u64| {
+            let (deploy, db, state) = (&deploy, &db, &state);
+            async move {
+                let mut r = ReconcileReport::default();
+                retire_remote_replica(
+                    deploy,
+                    None,
+                    Some(db),
+                    None,
+                    "remote",
+                    state,
+                    &[],
+                    &membership,
+                    now,
+                    &mut r,
+                )
+                .await;
+                r
+            }
+        };
+        let left = || async {
+            deploy
+                .list_replica_states(pref, "gone")
+                .await
+                .unwrap()
+                .len()
+        };
+        let t = 1_000_000;
+        // Its node is a member: access cut once, record kept however long.
+        pass(BTreeSet::from([1, 9]), t).await;
+        pass(BTreeSet::from([1, 9]), t + 10 * GONE_NODE_GRACE_SECS).await;
+        assert_eq!(db.revokes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(left().await, 1);
+        // Its node left the cluster: kept through the grace, then forgotten.
+        pass(BTreeSet::from([1]), t + 20 * GONE_NODE_GRACE_SECS).await;
+        assert_eq!(left().await, 1, "forgotten without the grace");
+        let r = pass(BTreeSet::from([1]), t + 21 * GONE_NODE_GRACE_SECS + 1).await;
+        assert_eq!((r.stopped, left().await), (1, 0), "{r:?}");
     }
 
     /// Security HIGH-1: on Stop the dynamic-cred revoke runs BEFORE the replica record is

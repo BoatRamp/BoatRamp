@@ -133,8 +133,9 @@ Every earlier release left a deleted workload's replicas running: `compute rm` a
   installation's 0.79 / 0.80 replica — is removed too. Turn it on for the cleanup, then off again
   (the node logs a warning at start while it is on).
 - **Several installations on one docker daemon:** each 0.81 node labels its containers with its
-  own random id (kept in `<data_dir>/compute/docker-owner-id`), so none ever removes another's.
-  If you clone a node's data directory to create another node, delete that file on the copy.
+  own random id (kept in `<data_dir>/compute/docker-owner-id`, with the host's machine id), so none
+  ever removes another's. A data directory copied to another host is noticed at start: the node
+  logs a warning and takes a fresh id (the old file is kept as `docker-owner-id.copied-<time>`).
 - **Export/import one-shots:** a stopped one-shot is removed only by the node that started it;
   one started by 0.80 (whose owner label cannot tell installations apart) is left in place and
   logged — remove it by hand (`docker ps -a --filter label=boatramp.ephemeral`).
