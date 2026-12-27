@@ -84,8 +84,11 @@ three-node fleet pages once, not three times. A single node is always its own le
      hand (`docker rm -f boatramp-…`), or set `compute.reap_unclaimed_legacy = true`. Containers
      ANOTHER installation labelled as its own (a docker daemon shared by several installations)
      never raise it: they are listed for information only, in `GET /api/node-health`'s
-     `foreign_instances` section (`severity: "info"`) and the
-     `boatramp_compute_foreign_instances{backend}` gauge, and are never removed by this node.
+     `foreign_instances` section and the `boatramp_compute_foreign_instances{backend}` gauge, and
+     are never removed by this node. Each section entry is one backend at `severity: "info"` with
+     its `count`; the instance names (`<project>/<workload>/<replica>`, another installation's)
+     are added as `instances` only for a System·Admin caller — a System·Read caller (a monitoring
+     role such as `operator`) sees the counts alone.
    - `undecodable_records` (warning) — stored records this node cannot decode are held (kept, not
      acted on).
 

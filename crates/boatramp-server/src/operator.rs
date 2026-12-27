@@ -383,6 +383,8 @@ fn dir_size_recursive(dir: &std::path::Path, depth: u32) -> u64 {
 pub(super) async fn node_health(
     State(deploy): State<DeployStore>,
     Extension(handlers): Extension<Arc<HandlerRuntime>>,
+    Extension(auth): Extension<crate::auth::Auth>,
+    principal: Option<Extension<crate::auth::VerifiedPrincipal>>,
 ) -> Response {
     let mut obj = serde_json::Map::new();
     if let Some(dir) = handlers.data_dir() {
@@ -412,26 +414,57 @@ pub(super) async fn node_health(
             serde_json::Value::Array(unhealthy),
         );
     }
-    obj.insert("foreign_instances".into(), foreign_instances_section());
+    let names = may_see_instance_names(&auth, principal.as_ref().map(|Extension(p)| p)).await;
+    obj.insert("foreign_instances".into(), foreign_instances_section(names));
     Json(serde_json::Value::Object(obj)).into_response()
 }
 
-/// The `foreign_instances` node-health section: instances on this host that ANOTHER installation
-/// labelled as its own (a docker daemon shared by several installations), at `info` severity —
-/// for visibility only; this node never removes them.
+/// Whether the caller may see per-instance names (`<project>/<workload>/<replica>`) in node
+/// health: System·Admin only. The route itself is System·Read — a right broad monitoring roles
+/// hold — and another installation's project and workload names are not theirs to read. Fails
+/// CLOSED (counts only) when the policy store is unreachable or no principal was verified; open in
+/// dev mode (auth disabled), like every other control-plane gate.
 #[cfg(feature = "handlers")]
-fn foreign_instances_section() -> serde_json::Value {
+async fn may_see_instance_names(
+    auth: &crate::auth::Auth,
+    principal: Option<&crate::auth::VerifiedPrincipal>,
+) -> bool {
+    if auth.is_disabled() {
+        return true;
+    }
+    let admin = boatramp_core::authz::Right::new(
+        boatramp_core::authz::Resource::System,
+        None,
+        boatramp_core::authz::Action::Admin,
+    );
+    match principal {
+        Some(p) => auth
+            .authorize_roles(&p.roles, &admin, false)
+            .await
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// The `foreign_instances` node-health section: per backend, how many instances on this host
+/// ANOTHER installation labelled as its own (a docker daemon shared by several installations), at
+/// `info` severity — for visibility only; this node never removes them. The instances themselves
+/// are listed only when `names` (a System·Admin caller).
+#[cfg(feature = "handlers")]
+fn foreign_instances_section(names: bool) -> serde_json::Value {
     serde_json::Value::Array(
         boatramp_core::compute::isolation_metrics::foreign_instances()
             .into_iter()
-            .flat_map(|(backend, instances)| {
-                instances.into_iter().map(move |instance| {
-                    serde_json::json!({
-                        "backend": backend,
-                        "instance": instance,
-                        "severity": "info",
-                    })
-                })
+            .map(|(backend, instances)| {
+                let mut entry = serde_json::json!({
+                    "backend": backend,
+                    "count": instances.len(),
+                    "severity": "info",
+                });
+                if names {
+                    entry["instances"] = serde_json::json!(instances);
+                }
+                entry
             })
             .collect(),
     )
@@ -2006,21 +2039,65 @@ mod retention_merge_tests {
 
 #[cfg(all(test, feature = "handlers"))]
 mod foreign_tests {
-    /// Another installation's instances appear in node health at `info` severity, one entry each.
-    #[test]
-    fn node_health_lists_foreign_instances_at_info() {
+    use boatramp_core::authz::GrantedRole;
+    use boatramp_core::cose::{LocalSigner, Signer, TokenAlg};
+
+    fn principal(role: &str) -> crate::auth::VerifiedPrincipal {
+        crate::auth::VerifiedPrincipal {
+            subject: "t".into(),
+            roles: vec![GrantedRole::global(role)],
+        }
+    }
+
+    /// Node health shows every backend's foreign-instance COUNT to a System·Read caller (a broad
+    /// monitoring role), and the instance NAMES only to System·Admin.
+    #[tokio::test]
+    async fn foreign_instance_names_are_system_admin_only() {
         boatramp_core::compute::isolation_metrics::set_foreign_instances(
             "docker-nh-test",
             vec!["acme/web/0".into()],
         );
-        let section = super::foreign_instances_section();
-        let entry = section
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["backend"] == "docker-nh-test")
-            .expect("listed");
-        assert_eq!(entry["instance"], "acme/web/0");
-        assert_eq!(entry["severity"], "info");
+        let root = LocalSigner::generate(TokenAlg::Es256);
+        let auth = crate::auth::Auth::with_key(
+            root.public_key(),
+            std::sync::Arc::new(boatramp_core::kv::MemoryKv::new()),
+        );
+        // `operator`: the built-in node-level read role (System·Read, no System·Admin).
+        let reader = principal("operator");
+        let read = boatramp_core::authz::Right::new(
+            boatramp_core::authz::Resource::System,
+            None,
+            boatramp_core::authz::Action::Read,
+        );
+        assert!(
+            auth.authorize_roles(&reader.roles, &read, false)
+                .await
+                .unwrap(),
+            "the test's reader holds System·Read (it can reach /api/node-health)"
+        );
+        let entry = |names: bool| {
+            super::foreign_instances_section(names)
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["backend"] == "docker-nh-test")
+                .cloned()
+                .expect("listed")
+        };
+        // System·Read: the count, never the names.
+        let shown = super::may_see_instance_names(&auth, Some(&reader)).await;
+        assert!(!shown, "a System·Read caller sees instance names");
+        let e = entry(shown);
+        assert_eq!(
+            (e["count"].as_u64(), e["severity"].as_str()),
+            (Some(1), Some("info"))
+        );
+        assert!(e.get("instances").is_none(), "{e}");
+        // No verified principal: counts only (fail closed).
+        assert!(!super::may_see_instance_names(&auth, None).await);
+        // System·Admin: the names too.
+        let shown = super::may_see_instance_names(&auth, Some(&principal("admin"))).await;
+        assert!(shown, "System·Admin does not see instance names");
+        assert_eq!(entry(shown)["instances"], serde_json::json!(["acme/web/0"]));
     }
 }

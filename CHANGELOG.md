@@ -152,7 +152,8 @@ versions.
   machine id, so a data directory copied to another host takes a fresh id — a hostname, when that
   is all there is, only warns — and a corrupt file is set aside and replaced; without randomness
   the node runs with no owner id and only reports; another installation's containers it sees are
-  listed for information — node health's `foreign_instances` at `info`, the new
+  listed for information — node health's `foreign_instances` at `info` (per backend a count for
+  any System·Read caller; the instance names only for System·Admin), the new
   `boatramp_compute_foreign_instances{backend}` gauge — never a warning and never removed). A
   docker container from an
   older release — 0.79 and earlier launched them with no labels at all (identified only by an exact
