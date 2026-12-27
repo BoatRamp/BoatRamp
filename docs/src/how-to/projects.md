@@ -53,6 +53,8 @@ command to see the outcome. While it is still running, a re-run answers `409` ("
 of project `acme` is already in progress"); once it has finished, `404` (nothing left). A cascade
 never touches a project re-created under the same name while it ran: it stops with a `409`
 instead.
+While a force-delete runs, the name is off limits: creating, importing, cloning or syncing into
+it answers `409` until the cascade has finished.
 
 ## 2. Target a project
 

@@ -2587,16 +2587,18 @@ impl ComputeBackend for DockerBackend {
                 {
                     (InstanceIdentity::Labelled, id)
                 }
-                // Another installation's (its own owner id): none of this node's business. A
-                // container with only some boatramp labels is never guessed at.
-                Some(_) => continue,
+                // Another installation's (its own owner id): never removed, but reported if no
+                // record HERE claims it, so a leak on a shared daemon is visible. A container
+                // with only some boatramp labels is never guessed at.
+                Some(id) => (InstanceIdentity::Foreign, id),
                 None if labels.contains_key("boatramp.managed") => continue,
                 None => match legacy_identity(&c, &owned) {
                     Some(id) => (InstanceIdentity::Inferred, id),
                     None => continue,
                 },
             };
-            let removable = identity == InstanceIdentity::Owned || self.reap_unclaimed_legacy;
+            let removable = identity == InstanceIdentity::Owned
+                || (self.reap_unclaimed_legacy && identity != InstanceIdentity::Foreign);
             out.push(HostInstance::new(
                 InstanceHandle::new(project, workload, replica, name),
                 identity,
@@ -3619,17 +3621,22 @@ fn legacy_path_owner_of(data_dir: &Path) -> String {
 /// The file holding an installation's random owner id.
 const INSTALLATION_ID_FILE: &str = "compute/docker-owner-id";
 
-/// This host's identity (`/etc/machine-id`, else the kernel hostname), recorded next to the owner
-/// id so a data directory copied to another host is noticed.
+/// This host's identity, recorded next to the owner id so a data directory copied to another
+/// host is noticed: `machine-id:<id>` (`/etc/machine-id`), else `hostname:<name>` (the kernel
+/// hostname — which may change across restarts, e.g. a pod's, so a mismatch of it only warns).
 fn host_identity() -> Option<String> {
-    ["/etc/machine-id", "/proc/sys/kernel/hostname"]
-        .iter()
-        .find_map(|p| {
-            std::fs::read_to_string(p)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && !s.contains('\n'))
-        })
+    [
+        ("machine-id", "/etc/machine-id"),
+        ("hostname", "/proc/sys/kernel/hostname"),
+    ]
+    .iter()
+    .find_map(|(kind, p)| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.contains('\n'))
+            .map(|v| format!("{kind}:{v}"))
+    })
 }
 
 /// 128 random bits as hex, or `None` when the system's randomness is unavailable (never a
@@ -3689,7 +3696,18 @@ fn installation_id_with(
         if let (Some(recorded), Some(host)) = (recorded, host)
             && recorded != host
         {
-            return Some(Err("copied"));
+            // Only a machine id on both sides proves another host; a hostname may just have
+            // changed (a pod restarted under a new name): warned about, the id kept.
+            if recorded.starts_with("machine-id:") && host.starts_with("machine-id:") {
+                return Some(Err("copied"));
+            }
+            tracing::warn!(
+                path = %path.display(),
+                recorded,
+                now = host,
+                "docker: this node's owner id was recorded under another host identity; keeping \
+                 it (only a machine-id mismatch proves a copied data directory)",
+            );
         }
         Some(Ok(id.to_string()))
     };
@@ -3896,6 +3914,13 @@ impl DockerBackend {
 
 #[cfg(test)]
 mod tests {
+    /// A client that never needs a daemon (nor a socket file): these tests exercise only the
+    /// backend's own decisions; one that reached the daemon would fail fast on the closed port.
+    fn offline_client() -> Docker {
+        Docker::connect_with_http("http://127.0.0.1:9", 1, bollard::API_DEFAULT_VERSION)
+            .expect("an offline docker client")
+    }
+
     use super::*;
 
     /// `health` requires the app to be LISTENING, not merely running: a held-open connection is
@@ -4151,7 +4176,7 @@ mod tests {
     #[test]
     fn build_log_redactor_honors_the_two_tier_opt_out() {
         // `with_client` connects lazily (no daemon needed to construct the backend).
-        let backend = || DockerBackend::with_client(Docker::connect_with_defaults().unwrap());
+        let backend = || DockerBackend::with_client(offline_client());
         let req = |project_opt_out: bool| {
             let mut redaction = boatramp_core::compute::RedactionSet::new();
             redaction.push("postgres://u:P%40ss_FWD_UNIQ_dd11@bramp-db.flycast:5432/app".into());
@@ -4486,7 +4511,7 @@ mod tests {
 
     #[tokio::test]
     async fn materialize_refuses_local_reuse_under_multi_tenant_and_admits_it_single_tenant() {
-        let docker = Docker::connect_with_defaults().unwrap();
+        let docker = offline_client();
         let spec = |policy: PullPolicy| {
             ComputeSpec::builder(RootSource::Image("acme/app:local".into()), 1, 128, 0)
                 .pull_policy(policy)
@@ -4648,7 +4673,7 @@ mod tests {
     #[test]
     fn writable_root_is_off_by_default_on_the_backend() {
         // A backend built without the posture opt-in refuses to honor writable_root.
-        let docker = Docker::connect_with_defaults().unwrap();
+        let docker = offline_client();
         let backend = DockerBackend::with_client(docker);
         assert!(!backend.writable_root_allowed);
         assert!(
@@ -4671,7 +4696,7 @@ mod tests {
     #[test]
     fn cap_add_is_off_by_default_on_the_backend() {
         // Without the posture opt-in the backend keeps every capability dropped.
-        let docker = Docker::connect_with_defaults().unwrap();
+        let docker = offline_client();
         let backend = DockerBackend::with_client(docker);
         assert!(!backend.cap_add_allowed);
         assert!(
@@ -4719,7 +4744,7 @@ mod tests {
         // traversing name BEFORE it builds any daemon volume name or host path from it,
         // so it can only ever target a volume THIS backend named. `validate_volume` runs
         // first, so this fails without ever reaching the daemon (no live docker needed).
-        let docker = Docker::connect_with_defaults().unwrap();
+        let docker = offline_client();
         let named = DockerBackend::with_client(docker);
         assert!(named.remove_volume("../etc").await.is_err());
         assert!(named.remove_volume("a/b").await.is_err());
@@ -4729,7 +4754,7 @@ mod tests {
         // shared, so it can't `remove_dir_all` another backend's PGDATA.
         assert!(named.remove_volume("@acme@pg-x").await.is_err());
         // Same guards in Bind mode (the host-path removal), all before touching the fs.
-        let docker2 = Docker::connect_with_defaults().unwrap();
+        let docker2 = offline_client();
         let bind = DockerBackend::with_client(docker2).with_volume_mode(DockerVolumeMode::Bind);
         assert!(bind.remove_volume("..").await.is_err());
         assert!(bind.remove_volume("x/y").await.is_err());
@@ -4742,7 +4767,7 @@ mod tests {
         // staged volume dir is listed, removed (reports it existed), and removing it
         // again reports it is gone — the idempotent `db drop database` reclaim shape.
         let data = tempfile::tempdir().unwrap();
-        let docker = Docker::connect_with_defaults().unwrap();
+        let docker = offline_client();
         let backend = DockerBackend::with_client(docker)
             .with_volume_mode(DockerVolumeMode::Bind)
             .with_data_dir(data.path());
@@ -4820,7 +4845,7 @@ mod tests {
     fn installations_sharing_a_path_get_distinct_persistent_owner_ids() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
-        let host = Some("host-a");
+        let host = Some("machine-id:host-a");
         let id_a = installation_id(a.path(), host).unwrap();
         assert_eq!(id_a.len(), 32);
         assert_eq!(
@@ -4849,14 +4874,25 @@ mod tests {
             Some(fresh.clone()),
             "not persisted"
         );
-        // A data directory copied to another host: warned, a fresh id taken.
-        let copied = installation_id(b.path(), Some("host-b")).unwrap();
+        // A data directory copied to another host (machine ids differ): a fresh id taken.
+        let copied = installation_id(b.path(), Some("machine-id:host-b")).unwrap();
         assert_ne!(
             copied, fresh,
             "a copied data directory kept the original's owner"
         );
         assert!(aside(b.path(), "copied"));
-        assert_eq!(installation_id(b.path(), Some("host-b")), Some(copied));
+        assert_eq!(
+            installation_id(b.path(), Some("machine-id:host-b")),
+            Some(copied)
+        );
+        // Only a hostname to go by (it may change across restarts): warned, the id KEPT.
+        let d = tempfile::tempdir().unwrap();
+        let by_name = installation_id(d.path(), Some("hostname:pod-1")).unwrap();
+        assert_eq!(
+            installation_id(d.path(), Some("hostname:pod-2")),
+            Some(by_name),
+            "a hostname change regenerated the owner id"
+        );
         // No randomness: no owner at all (never a predictable id), and nothing persisted.
         let c = tempfile::tempdir().unwrap();
         assert_eq!(installation_id_with(c.path(), host, || None), None);

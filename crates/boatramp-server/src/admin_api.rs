@@ -4683,6 +4683,7 @@ fn parse_only_blobs(value: Option<&str>) -> Option<std::collections::BTreeSet<St
 /// follow-up); an EXTERNAL bring-your-own-URL binding applies with the operator's own credential
 /// against their own database; and chunked shadow-restore is dedicated/Single only (Shared deferred).
 pub(super) async fn project_import(
+    State(deploy): State<DeployStore>,
     Extension(cap): Extension<Option<Arc<dyn boatramp_core::project_export::ProjectExport>>>,
     Query(q): Query<ProjectImportQuery>,
     headers: HeaderMap,
@@ -4704,6 +4705,10 @@ pub(super) async fn project_import(
     }
     // A reserved internal-DNS label (`shared`) is never an import target.
     if let Some(resp) = reject_reserved_target(&q.project) {
+        return resp;
+    }
+    // Nor a project whose force-delete is running (the import would race its purge).
+    if let Some(resp) = crate::project_api::reject_deleting_target(&deploy, &q.project).await {
         return resp;
     }
     // Defense-in-depth: re-derive that this request is gated Project·Admin on THIS target project
@@ -5085,6 +5090,7 @@ pub(super) struct CloneFromRequest {
 /// terminal report/error. The plan/apply control flow lives in [`orchestrate_clone`] over a
 /// transport seam so it is unit-testable (the dry-run provably never opens the stream).
 pub(super) async fn clone_from(
+    State(deploy): State<DeployStore>,
     Extension(cap): Extension<Option<Arc<dyn boatramp_core::project_export::ProjectExport>>>,
     Extension(project): Extension<ProjectContext>,
     headers: HeaderMap,
@@ -5103,6 +5109,10 @@ pub(super) async fn clone_from(
     }
     // A reserved internal-DNS label (`shared`) is never a clone target.
     if let Some(resp) = reject_reserved_target(&target) {
+        return resp;
+    }
+    // Nor a project whose force-delete is running.
+    if let Some(resp) = crate::project_api::reject_deleting_target(&deploy, &target).await {
         return resp;
     }
     let source_project = req.source_project.clone().unwrap_or_else(|| target.clone());
@@ -7123,6 +7133,10 @@ pub(super) async fn kv_stratum_write(
     };
     // A `project sync` write never lands on a reserved internal-DNS label (`shared`).
     if let Some(resp) = reject_reserved_target(&target) {
+        return resp;
+    }
+    // Nor on a project whose force-delete is running.
+    if let Some(resp) = crate::project_api::reject_deleting_target(&deploy, &target).await {
         return resp;
     }
     // The source project only re-keys the leading segment; validate it so a `..`/`/` can't reshape
@@ -9918,6 +9932,7 @@ mod tests {
         }))
         .unwrap();
         let resp = clone_from(
+            State(test_deploy()),
             Extension(Some(cap)),
             Extension(ProjectContext("shared".to_string())),
             HeaderMap::new(),
@@ -9930,6 +9945,105 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("reserved"));
         assert!(!imported.load(Ordering::SeqCst), "nothing imported");
+    }
+
+    fn test_deploy() -> DeployStore {
+        DeployStore::new(
+            Arc::new(crate::test_support::MemStorage::default()),
+            Arc::new(boatramp_core::kv::MemoryKv::new()),
+        )
+    }
+
+    /// A store where `name`'s force-delete lease is held (unexpired).
+    async fn deleting(name: &str) -> DeployStore {
+        let deploy = test_deploy();
+        deploy
+            .kv()
+            .put(
+                &crate::project_api::delete_lease_key(name),
+                serde_json::to_vec(&serde_json::json!({
+                    "holder": "x",
+                    "expires": boatramp_core::time::now_unix() + 600,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        deploy
+    }
+
+    async fn refused_as_deleting(resp: Response) {
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("being force-deleted"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    /// While a project's force-delete runs, neither an import nor a clone nor a sync write may
+    /// land on its name (each would race the cascade's purge).
+    #[tokio::test]
+    async fn import_clone_and_sync_refuse_a_project_being_force_deleted() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let imported = Arc::new(AtomicBool::new(false));
+        let cap = || -> Arc<dyn boatramp_core::project_export::ProjectExport> {
+            Arc::new(FakeCloneCap {
+                present: std::collections::BTreeSet::new(),
+                imported: imported.clone(),
+            })
+        };
+        let uri: axum::http::Uri = "/api/project-import?project=acme&apply=true"
+            .parse()
+            .unwrap();
+        let q = Query::<ProjectImportQuery>::try_from_uri(&uri).unwrap();
+        refused_as_deleting(
+            project_import(
+                State(deleting("acme").await),
+                Extension(Some(cap())),
+                q,
+                HeaderMap::new(),
+                Body::empty(),
+            )
+            .await,
+        )
+        .await;
+        let req: CloneFromRequest = serde_json::from_value(serde_json::json!({
+            "source_url": "https://src.example.com",
+            "source_project": "acme",
+            "apply": true,
+        }))
+        .unwrap();
+        refused_as_deleting(
+            clone_from(
+                State(deleting("acme").await),
+                Extension(Some(cap())),
+                Extension(ProjectContext("acme".to_string())),
+                HeaderMap::new(),
+                Json(req),
+            )
+            .await,
+        )
+        .await;
+        assert!(!imported.load(Ordering::SeqCst), "nothing imported");
+        let deploy = deleting("acme").await;
+        let body: KvStratumWriteBody = serde_json::from_value(serde_json::json!({
+            "source_project": "acme",
+            "entries": [],
+        }))
+        .unwrap();
+        refused_as_deleting(
+            kv_stratum_write(
+                State(deploy),
+                RawQuery(Some("project=acme&piece=settings".to_string())),
+                Json(body),
+            )
+            .await,
+        )
+        .await;
     }
 
     /// `shared` (the database relay's DNS label) is never an import target: refused before the
@@ -9946,7 +10060,14 @@ mod tests {
             .parse()
             .unwrap();
         let q = Query::<ProjectImportQuery>::try_from_uri(&uri).unwrap();
-        let resp = project_import(Extension(Some(cap)), q, HeaderMap::new(), Body::empty()).await;
+        let resp = project_import(
+            State(test_deploy()),
+            Extension(Some(cap)),
+            q,
+            HeaderMap::new(),
+            Body::empty(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await

@@ -631,6 +631,10 @@ pub enum InstanceIdentity {
     /// Recorded by boatramp, but not provably by THIS node (docker labels without an owner, as
     /// 0.80 wrote them): reported; removed only with `compute.reap_unclaimed_legacy`.
     Labelled,
+    /// Labelled as ANOTHER installation's (its owner label names another node's id — a docker
+    /// daemon shared by several installations): reported so a leak there is visible, never
+    /// removed, whatever the configuration.
+    Foreign,
     /// Inferred from boatramp's own naming alone (an exact parse of `boatramp-<instance id>` on
     /// the parsed project's network — a container 0.79 or earlier launched carries no labels):
     /// reported; removed only with `compute.reap_unclaimed_legacy`.
@@ -8774,14 +8778,19 @@ async fn sweep_unclaimed_instances(
             if now.saturating_sub(first) < UNCLAIMED_INSTANCE_GRACE_SECS {
                 continue;
             }
-            let what = format!(
-                "{id}:{project}/{}/{} ({:?})",
-                h.workload, h.replica, inst.identity
-            );
+            let what = match inst.identity {
+                InstanceIdentity::Foreign => format!(
+                    "{id}:{project}/{}/{} (other installation's)",
+                    h.workload, h.replica
+                ),
+                identity => format!("{id}:{project}/{}/{} ({identity:?})", h.workload, h.replica),
+            };
             match inst.created_at {
                 None => reported.push(what),
                 Some(t) if now.saturating_sub(t) < UNCLAIMED_INSTANCE_GRACE_SECS => {}
-                Some(_) if inst.removable => remove.push((id, backend, inst, project, what)),
+                Some(_) if inst.removable && inst.identity != InstanceIdentity::Foreign => {
+                    remove.push((id, backend, inst, project, what));
+                }
                 Some(_) => {
                     tracing::warn!(
                         backend = %id,
@@ -13671,6 +13680,9 @@ mod tests {
                 ),
                 // Unclaimed, ours, but its creation time unknown: never removed, reported.
                 inst("gone", "api", 2, InstanceIdentity::Owned, None, true),
+                // Another installation's (a shared daemon): never removed — even when the backend
+                // would allow it — but reported as such.
+                inst("theirs", "app", 0, InstanceIdentity::Foreign, old, true),
                 // Unclaimed, inferred from its name (an 0.79 container): reported only.
                 inst(
                     "tff-staging",
@@ -13727,7 +13739,17 @@ mod tests {
             .get(UNCLAIMED_INSTANCES_SOURCE)
             .cloned()
             .unwrap_or_default();
-        assert_eq!(reported.len(), 2, "{reported:?}");
+        assert!(
+            !stopped.contains(&("theirs".into(), "app".into(), 0)),
+            "another installation's instance was removed"
+        );
+        assert_eq!(reported.len(), 3, "{reported:?}");
+        assert!(
+            reported
+                .iter()
+                .any(|k| k.contains("theirs/app/0 (other installation's)")),
+            "{reported:?}"
+        );
         assert!(reported.iter().any(|k| k.contains("tff-staging/ingest/0")));
         assert!(reported.iter().any(|k| k.contains("gone/api/2")));
         // A replica record claims an instance (whatever its workload): never swept.

@@ -87,6 +87,10 @@ pub(super) async fn create_project(
     if let Some(resp) = super::reject_reserved_target(name) {
         return resp;
     }
+    // Not while a force-delete of the name runs (it would race the cascade's purge).
+    if let Some(resp) = reject_deleting_target(&deploy, name).await {
+        return resp;
+    }
     match deploy.get_project(name).await {
         Ok(Some(_)) => {
             return (
@@ -209,9 +213,17 @@ pub(super) async fn delete_project(
         };
         let deploy = deploy.clone();
         let cascade = tokio::spawn(async move {
-            let resp =
-                force_delete_project(&deploy, deprovisioner, volumes, snapshot_store, &proj).await;
-            lease.release(&deploy).await;
+            // Released before answering; on any other end (a panic) by the lease's drop.
+            let resp = force_delete_project(
+                &deploy,
+                &lease,
+                deprovisioner,
+                volumes,
+                snapshot_store,
+                &proj,
+            )
+            .await;
+            lease.release().await;
             resp
         });
         return match cascade.await {
@@ -293,32 +305,81 @@ const REPLICA_RETIRE_WAIT: std::time::Duration = std::time::Duration::from_milli
 /// How often that wait looks.
 const REPLICA_RETIRE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The `?force=true` cascade. Enumerates the project's resources once (capturing the
-/// volume names before teardown drops them), then tears everything down in a fixed,
-/// dependency-safe order and returns the executed plan.
-/// How long a force-delete's cluster-wide lease holds before another node may take it over (a
-/// node that crashed mid-cascade must not wedge the name). Well above a cascade's own duration
-/// (its replica wait is [`REPLICA_RETIRE_WAIT`]); a cascade outliving it is still stopped by its
-/// incarnation check before any step that would touch a re-created project.
+/// How long a force-delete's cluster-wide lease holds unless renewed (a node that crashed
+/// mid-cascade must not wedge the name). The cascade renews it as it goes (see
+/// [`DeleteLease::renew`]), so a long one keeps it; a cascade that still outlives it is stopped by
+/// its incarnation check before any step that would touch a re-created project.
 const DELETE_LEASE_TTL_SECS: u64 = 900;
 
-/// The single-flight claim on one project's force-delete: in this process (a set of names) and
-/// across the cluster (a replicated `project-delete-lease/<name>` record, taken by
-/// compare-and-swap, expiring after [`DELETE_LEASE_TTL_SECS`]).
-struct DeleteLease {
-    name: String,
-    record: Vec<u8>,
-    local: (usize, String),
+/// The key of a project's force-delete lease.
+pub(crate) fn delete_lease_key(name: &str) -> String {
+    format!("project-delete-lease/{name}")
 }
 
-fn delete_lease_key(name: &str) -> String {
-    format!("project-delete-lease/{name}")
+/// A delete-lease record's holder and expiry.
+fn lease_fields(record: &[u8]) -> (String, u64) {
+    let v = serde_json::from_slice::<serde_json::Value>(record).unwrap_or_default();
+    (
+        v.get("holder")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?")
+            .to_string(),
+        v.get("expires")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    )
+}
+
+/// What the takeover of an expired lease logs: whose it was and when it expired.
+fn takeover_note(record: &[u8], now: u64) -> String {
+    let (holder, expires) = lease_fields(record);
+    format!(
+        "taking over an expired delete lease (holder {holder}, expired at {expires}, {}s ago)",
+        now.saturating_sub(expires)
+    )
+}
+
+/// Whether a project's force-delete lease is held (unexpired) right now — the project's name is
+/// then off limits to anything that would (re-)create it: a create, an import, a clone, a sync.
+pub(crate) async fn reject_deleting_target(deploy: &DeployStore, name: &str) -> Option<Response> {
+    match deploy.kv().get_fresh(&delete_lease_key(name)).await {
+        Ok(Some(record)) if lease_fields(&record).1 > boatramp_core::time::now_unix() => Some(
+            (
+                StatusCode::CONFLICT,
+                format!("project `{name}` is being force-deleted; retry once that has finished\n"),
+            )
+                .into_response(),
+        ),
+        Ok(_) => None,
+        Err(err) => Some(deploy_error_response(err.into())),
+    }
+}
+
+/// The single-flight claim on one project's force-delete: in this process (a set of names) and
+/// across the cluster (a replicated [`delete_lease_key`] record, taken by compare-and-swap,
+/// renewed as the cascade runs, expiring [`DELETE_LEASE_TTL_SECS`] after its last renewal).
+/// Released on drop — whatever ends the cascade, a panic included.
+struct DeleteLease {
+    deploy: DeployStore,
+    name: String,
+    holder: String,
+    record: std::sync::Mutex<Vec<u8>>,
+    expires: std::sync::atomic::AtomicU64,
+    local: (usize, String),
+    /// Set once [`release`](Self::release) has removed the cluster-wide record (the drop then
+    /// only clears this process's claim).
+    released: std::sync::atomic::AtomicBool,
 }
 
 /// The force-deletes this process runs, by (store, project) — the store's identity keeps two
 /// stores in one process (tests) apart.
 static DELETES_IN_PROGRESS: std::sync::Mutex<std::collections::BTreeSet<(usize, String)>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn lease_record(holder: &str, expires: u64) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({ "holder": holder, "expires": expires }))
+        .unwrap_or_default()
+}
 
 impl DeleteLease {
     async fn acquire(deploy: &DeployStore, name: &str) -> Result<Self, Response> {
@@ -343,77 +404,157 @@ impl DeleteLease {
         {
             return Err(busy());
         }
-        let local = |held: bool| {
-            if !held {
-                DELETES_IN_PROGRESS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&mine);
-            }
+        let unmark = || {
+            DELETES_IN_PROGRESS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&mine);
         };
         let now = boatramp_core::time::now_unix();
         let mut holder = [0u8; 16];
         let _ = getrandom::getrandom(&mut holder);
-        let record = serde_json::to_vec(&serde_json::json!({
-            "holder": hex::encode(holder),
-            "expires": now + DELETE_LEASE_TTL_SECS,
-        }))
-        .unwrap_or_default();
+        let holder = hex::encode(holder);
+        let expires = now + DELETE_LEASE_TTL_SECS;
+        let record = lease_record(&holder, expires);
         let key = delete_lease_key(name);
         let kv = deploy.kv();
         let current = match kv.get_fresh(&key).await {
             Ok(c) => c,
             Err(err) => {
-                local(false);
+                unmark();
                 return Err(deploy_error_response(err.into()));
             }
         };
         if let Some(cur) = &current {
-            let expires = serde_json::from_slice::<serde_json::Value>(cur)
-                .ok()
-                .and_then(|v| v.get("expires").and_then(serde_json::Value::as_u64))
-                .unwrap_or(0);
-            if expires > now {
-                local(false);
+            if lease_fields(cur).1 > now {
+                unmark();
                 return Err(busy());
             }
-            tracing::warn!(
-                project = name,
-                "force-delete: taking over an expired delete lease"
-            );
+            tracing::warn!(project = name, "force-delete: {}", takeover_note(cur, now));
         }
         match kv
             .compare_and_swap(&key, current.as_deref(), record.clone())
             .await
         {
             Ok(true) => Ok(Self {
+                deploy: deploy.clone(),
                 name: name.to_string(),
-                record,
+                holder,
+                record: std::sync::Mutex::new(record),
+                expires: std::sync::atomic::AtomicU64::new(expires),
                 local: mine.clone(),
+                released: std::sync::atomic::AtomicBool::new(false),
             }),
             Ok(false) => {
-                local(false);
+                unmark();
                 Err(busy())
             }
             Err(err) => {
-                local(false);
+                unmark();
                 Err(deploy_error_response(err.into()))
             }
         }
     }
 
-    async fn release(self, deploy: &DeployStore) {
-        let key = delete_lease_key(&self.name);
-        // Only our own lease (one taken over after expiry is the new holder's).
-        if deploy.kv().get_fresh(&key).await.ok().flatten().as_deref() == Some(&self.record[..])
-            && let Err(err) = deploy.kv().delete(&key).await
-        {
-            tracing::warn!(project = %self.name, %err, "force-delete: releasing the delete lease");
+    /// Keep the lease ours while the cascade runs: once half its time has passed, extend it by
+    /// compare-and-swap on our own record. A lease that is no longer ours (taken over after it
+    /// expired) stops the cascade.
+    async fn renew(&self) -> Result<(), Response> {
+        use std::sync::atomic::Ordering;
+        let now = boatramp_core::time::now_unix();
+        if now + DELETE_LEASE_TTL_SECS / 2 < self.expires.load(Ordering::SeqCst) {
+            return Ok(());
         }
+        let expires = now + DELETE_LEASE_TTL_SECS;
+        let new = lease_record(&self.holder, expires);
+        let old = self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match self
+            .deploy
+            .kv()
+            .compare_and_swap(&delete_lease_key(&self.name), Some(&old), new.clone())
+            .await
+        {
+            Ok(true) => {
+                *self
+                    .record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = new;
+                self.expires.store(expires, Ordering::SeqCst);
+                Ok(())
+            }
+            Ok(false) => {
+                tracing::warn!(
+                    project = %self.name,
+                    "force-delete: lost the delete lease (it expired and was taken over); stopping"
+                );
+                Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "the force-delete of project `{}` lost its lease to another one; it \
+                         stopped\n",
+                        self.name
+                    ),
+                )
+                    .into_response())
+            }
+            Err(err) => Err(deploy_error_response(err.into())),
+        }
+    }
+}
+
+/// Remove `name`'s lease record if it is still `record` (ours — one taken over after expiry is
+/// the new holder's).
+async fn release_lease_record(deploy: &DeployStore, name: &str, record: &[u8]) {
+    let key = delete_lease_key(name);
+    let kv = deploy.kv();
+    if kv.get_fresh(&key).await.ok().flatten().as_deref() == Some(record)
+        && let Err(err) = kv.delete(&key).await
+    {
+        tracing::warn!(project = %name, %err, "force-delete: releasing the delete lease");
+    }
+}
+
+impl DeleteLease {
+    /// Release the cluster-wide record now (the cascade's normal end, before it answers, so a
+    /// re-run right after is never refused). Whatever else ends the cascade (a panic), the drop
+    /// releases it.
+    async fn release(&self) {
+        let record = self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        release_lease_record(&self.deploy, &self.name, &record).await;
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for DeleteLease {
+    fn drop(&mut self) {
+        // This process's claim goes at once; the cluster-wide record (only our own — one taken
+        // over after expiry is the new holder's) as soon as the runtime runs the release.
         DELETES_IN_PROGRESS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.local);
+        let record = std::mem::take(
+            &mut *self
+                .record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let (deploy, name) = (self.deploy.clone(), self.name.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { release_lease_record(&deploy, &name, &record).await });
+        }
     }
 }
 
@@ -435,8 +576,12 @@ fn recreated_refusal(proj: &str, step: &str) -> Response {
         .into_response()
 }
 
+/// The `?force=true` cascade. Enumerates the project's resources once (capturing the
+/// volume names before teardown drops them), then tears everything down in a fixed,
+/// dependency-safe order and returns the executed plan.
 async fn force_delete_project(
     deploy: &DeployStore,
+    lease: &DeleteLease,
     deprovisioner: Option<Arc<dyn boatramp_core::sql::TenantDeprovisioner>>,
     volumes: Option<Arc<dyn boatramp_core::compute::ComputeVolumes>>,
     snapshot_store: Option<Arc<dyn boatramp_core::compute::SnapshotStore>>,
@@ -470,6 +615,7 @@ async fn force_delete_project(
     let current = |step: &'static str| {
         let incarnation = incarnation.clone();
         async move {
+            lease.renew().await?;
             match deploy.project_incarnation(proj).await {
                 Ok(now) if now == incarnation => Ok(()),
                 Ok(_) => Err(recreated_refusal(proj, step)),
@@ -581,7 +727,12 @@ async fn force_delete_project(
                 );
                 break;
             }
-            Ok(_) => tokio::time::sleep(REPLICA_RETIRE_POLL).await,
+            Ok(_) => {
+                if let Err(resp) = lease.renew().await {
+                    return resp;
+                }
+                tokio::time::sleep(REPLICA_RETIRE_POLL).await;
+            }
             Err(err) => return deploy_error_response(err),
         }
     }
@@ -1542,6 +1693,124 @@ mod tests {
     /// own `default/<site>` scope. The reservation lives ONLY here (project-create) — NOT in
     /// `validate_resource_name`, which MUST keep accepting `default` as a site/database/project
     /// name string (DEFAULT_DB_NAME + role-target/project-scope routing rely on it).
+    fn create(name: &str) -> CreateProjectRequest {
+        CreateProjectRequest {
+            name: name.to_string(),
+            display: String::new(),
+            description: String::new(),
+            region: None,
+        }
+    }
+
+    /// While a force-delete of a name runs, the name cannot be (re-)created; once its lease has
+    /// expired or gone, it can.
+    #[tokio::test]
+    async fn create_project_refuses_a_name_being_force_deleted() {
+        let deploy = deploy();
+        let put = |expires: u64| {
+            let deploy = deploy.clone();
+            async move {
+                deploy
+                    .kv()
+                    .put(
+                        &delete_lease_key("reborn"),
+                        lease_record("someone", expires),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let now = boatramp_core::time::now_unix();
+        put(now + 600).await;
+        let resp = create_project(State(deploy.clone()), Json(create("reborn"))).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(deploy.get_project("reborn").await.unwrap().is_none());
+        put(now - 1).await;
+        let resp = create_project(State(deploy.clone()), Json(create("reborn"))).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+    }
+
+    /// A cascade that panics releases its lease (the guard drops on unwind): the next
+    /// force-delete runs instead of being refused for good.
+    #[tokio::test]
+    async fn a_panicking_cascade_releases_its_lease() {
+        struct Panics;
+        #[async_trait::async_trait]
+        impl TenantDeprovisioner for Panics {
+            async fn deprovision_project(&self, _p: &str, _i: &str) {
+                panic!("deprovisioner blew up");
+            }
+            async fn deprovision_site(&self, _p: &str, _s: &str) {}
+        }
+        let deploy = deploy();
+        seed_full_project(&deploy, "boom").await;
+        let call = |deprov: Option<Arc<dyn TenantDeprovisioner>>| {
+            delete_project(
+                State(deploy.clone()),
+                Extension(deprov),
+                Extension(None),
+                Extension(None),
+                Path("boom".to_string()),
+                Query(DeleteProjectQuery {
+                    force: true,
+                    dry_run: false,
+                }),
+            )
+        };
+        let resp = call(Some(Arc::new(Panics))).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // The cluster-wide release runs on the runtime right after: give it a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let resp = call(None).await;
+            if resp.status() != StatusCode::CONFLICT {
+                assert_eq!(resp.status(), StatusCode::OK);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the panicked cascade's lease is held for good"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(deploy.get_project("boom").await.unwrap().is_none());
+    }
+
+    /// The lease is renewed by compare-and-swap on our own record; one taken over by another
+    /// holder stops the cascade.
+    #[tokio::test]
+    async fn a_lease_is_renewed_while_ours_and_lost_when_taken_over() {
+        let deploy = deploy();
+        let lease = DeleteLease::acquire(&deploy, "long").await.unwrap();
+        let key = delete_lease_key("long");
+        // Pretend most of its time has passed.
+        lease.expires.store(1, std::sync::atomic::Ordering::SeqCst);
+        lease.renew().await.unwrap();
+        let (holder, expires) = lease_fields(&deploy.kv().get(&key).await.unwrap().unwrap());
+        assert_eq!(holder, lease.holder);
+        assert!(expires > boatramp_core::time::now_unix() + DELETE_LEASE_TTL_SECS / 2);
+        // Taken over (after it expired) by another holder: renewal refuses.
+        deploy
+            .kv()
+            .put(&key, lease_record("other", u64::MAX))
+            .await
+            .unwrap();
+        lease.expires.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            lease.renew().await.unwrap_err().status(),
+            StatusCode::CONFLICT
+        );
+        drop(lease);
+    }
+
+    #[test]
+    fn a_lease_takeover_names_the_expired_holder() {
+        let note = takeover_note(&lease_record("abc123", 1_000), 1_060);
+        assert!(note.contains("abc123"), "{note}");
+        assert!(note.contains("1000"), "{note}");
+        assert!(note.contains("60s ago"), "{note}");
+    }
+
     #[tokio::test]
     async fn create_project_reserves_the_relay_dns_label() {
         let deploy = deploy();

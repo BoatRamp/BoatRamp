@@ -389,12 +389,11 @@
             src = workspaceSrc;
             operation = "test";
             cargoFeatures = "--no-default-features --features boatramp/fs,boatramp/slatedb";
-            # boatramp-docker's tests drive a real Docker daemon (bind-mode volumes,
-            # cap-add, writable-root) — absent in the hermetic sandbox. Route that package
-            # to the Phase-2 NixOS-VM path (which has Docker); the cert-needing aws/azure
-            # client tests stay here, fixed by the SSL_CERT_FILE in check-musl.nix. This is a
-            # sandbox-CAPABILITY exclusion (no Docker daemon), NOT a contention one.
-            excludePackages = "--exclude boatramp-docker";
+            # boatramp-docker's LIB tests are hermetic (an offline client: no daemon, no socket
+            # file), so they run here with the rest; its daemon-driving `docker_live` gates run in
+            # the test-boatramp-docker NixOS VM. The cert-needing aws/azure client tests are fixed
+            # by the SSL_CERT_FILE in check-musl.nix.
+            excludePackages = "";
             # No per-test skips: the whole workspace lib suite runs on this shared, contended
             # crane lane, and boatramp-cluster is back IN. The convergence/delivery tests that
             # used to flake under contention — raft apply/membership polls, the scheduler &
