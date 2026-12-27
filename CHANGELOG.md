@@ -211,6 +211,13 @@ you roll; coming from 0.79.x, read the 0.80.0 notes too.
 
 ### Fixed
 
+- **A guest that never yields can no longer stop handler timeouts.** Every handler timeout is an
+  epoch deadline, and the epoch was advanced by a task on the same async runtime the guests run on.
+  Wasm runs inside a task's poll, so a looping guest holds its worker until its deadline fires. When
+  the ticker task couldn't get a worker (every worker held by spinning guests, or the ticker stuck
+  in the busy worker's unstealable LIFO slot), the epoch stopped and the guest ran forever, along
+  with every other deadline on the node. The epoch now advances on a dedicated OS thread, whatever
+  the runtime is doing. (Seen as a CI hang in `async_lane_uses_its_own_ceiling_not_the_sync_one`.)
 - **A deleted workload's replicas are stopped.** Since the reconcile began converging only
   against declared workloads, `compute rm` and `project rm --force` removed a workload's record but
   never stopped its replicas: the containers / microVMs kept running, unrouted, holding CPU,

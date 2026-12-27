@@ -50,6 +50,49 @@ const INVOKE_CALLER: &[u8] = include_bytes!("fixtures/invoke-caller.wasm");
 #[cfg(feature = "graphql")]
 const GRAPHQL_RUN_CALLER: &[u8] = include_bytes!("fixtures/graphql-run-caller.wasm");
 
+/// The hard wall-clock bound on a looping-guest test (its guest ceiling is 100ms or 10s of fuel).
+const LOOPING_GUEST_TEST_SECS: u64 = 60;
+
+/// Run `body` on its OWN tokio runtime (`workers` worker threads) on a separate OS thread, and fail
+/// the test if it hasn't finished within `secs`. The watchdog is a plain OS-thread wait, so it fires
+/// even when every worker of the test's runtime is wedged (a guest that never yields holds a worker,
+/// and a stalled timer can't fire a `tokio::time::timeout`) — a hang regression fails in seconds
+/// instead of running until the CI job limit. A panic inside `body` is re-raised here.
+fn within<F, Fut>(secs: u64, workers: usize, body: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(body());
+        let _ = done_tx.send(());
+        // A wedged runtime is leaked on the timeout path (its threads are parked forever); a
+        // finished one shuts down without waiting on any stuck task.
+        rt.shutdown_background();
+    });
+    match done_rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+        Ok(()) => {
+            let _ = worker.join();
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            // The body panicked before finishing: re-raise its panic.
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
+            }
+            panic!("the test body exited without finishing");
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the test body did not finish within {secs}s (hung)");
+        }
+    }
+}
+
 fn engine() -> HandlerEngine {
     HandlerEngine::new(Limits::default(), 16).expect("engine")
 }
@@ -638,35 +681,39 @@ async fn trapping_handler_is_a_trap_error() {
     assert!(matches!(err, HandlerError::Trap(_)), "{err}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn looping_handler_times_out() {
-    let limits = Limits {
-        timeout_ms: 100,
-        ..Limits::default()
-    };
-    let engine = HandlerEngine::new(limits, 16).expect("engine");
-    let err = engine
-        .serve("http-200", HTTP_200, request_path("/loop"), no_caps())
-        .await
-        .expect_err("infinite loop times out");
-    assert!(matches!(err, HandlerError::Timeout), "{err}");
+#[test]
+fn looping_handler_times_out() {
+    within(LOOPING_GUEST_TEST_SECS, 2, || async {
+        let limits = Limits {
+            timeout_ms: 100,
+            ..Limits::default()
+        };
+        let engine = HandlerEngine::new(limits, 16).expect("engine");
+        let err = engine
+            .serve("http-200", HTTP_200, request_path("/loop"), no_caps())
+            .await
+            .expect_err("infinite loop times out");
+        assert!(matches!(err, HandlerError::Timeout), "{err}");
+    });
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn looping_handler_runs_out_of_fuel() {
-    // A generous wall-clock budget but a finite CPU fuel budget: the infinite
-    // loop exhausts fuel and traps before the timeout fires.
-    let limits = Limits {
-        timeout_ms: 10_000,
-        fuel: Some(50_000_000),
-        ..Limits::default()
-    };
-    let engine = HandlerEngine::new(limits, 16).expect("engine");
-    let err = engine
-        .serve("http-200", HTTP_200, request_path("/loop"), no_caps())
-        .await
-        .expect_err("infinite loop exhausts fuel");
-    assert!(matches!(err, HandlerError::OutOfFuel), "{err}");
+#[test]
+fn looping_handler_runs_out_of_fuel() {
+    within(LOOPING_GUEST_TEST_SECS, 2, || async {
+        // A generous wall-clock budget but a finite CPU fuel budget: the infinite
+        // loop exhausts fuel and traps before the timeout fires.
+        let limits = Limits {
+            timeout_ms: 10_000,
+            fuel: Some(50_000_000),
+            ..Limits::default()
+        };
+        let engine = HandlerEngine::new(limits, 16).expect("engine");
+        let err = engine
+            .serve("http-200", HTTP_200, request_path("/loop"), no_caps())
+            .await
+            .expect_err("infinite loop exhausts fuel");
+        assert!(matches!(err, HandlerError::OutOfFuel), "{err}");
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -689,65 +736,94 @@ async fn handler_over_its_memory_ceiling_is_out_of_memory() {
     assert!(matches!(err, HandlerError::OutOfMemory), "{err}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn sync_lane_clamps_a_declared_timeout_to_the_engine_ceiling() {
-    // The engine sync ceiling is 100ms; a handler that *declares* a far larger
-    // budget is clamped down to it (an override may only lower, never raise) —
-    // so a connection-bearing request can never hold longer than the ceiling.
-    let limits = Limits {
-        timeout_ms: 100,
-        ..Limits::default()
-    };
-    let engine = HandlerEngine::new(limits, 16).expect("engine");
-    let declares_10s = Limits {
-        timeout_ms: 10_000,
-        ..Limits::default()
-    };
-    let err = engine
-        .serve_with_limits(
-            "http-200",
-            HTTP_200,
-            request_path("/loop"),
-            no_caps(),
-            declares_10s,
-        )
-        .await
-        .expect_err("declared 10s is clamped to the 100ms sync ceiling");
-    assert!(matches!(err, HandlerError::Timeout), "{err}");
+#[test]
+fn sync_lane_clamps_a_declared_timeout_to_the_engine_ceiling() {
+    within(LOOPING_GUEST_TEST_SECS, 2, || async {
+        // The engine sync ceiling is 100ms; a handler that *declares* a far larger
+        // budget is clamped down to it (an override may only lower, never raise) —
+        // so a connection-bearing request can never hold longer than the ceiling.
+        let limits = Limits {
+            timeout_ms: 100,
+            ..Limits::default()
+        };
+        let engine = HandlerEngine::new(limits, 16).expect("engine");
+        let declares_10s = Limits {
+            timeout_ms: 10_000,
+            ..Limits::default()
+        };
+        let err = engine
+            .serve_with_limits(
+                "http-200",
+                HTTP_200,
+                request_path("/loop"),
+                no_caps(),
+                declares_10s,
+            )
+            .await
+            .expect_err("declared 10s is clamped to the 100ms sync ceiling");
+        assert!(matches!(err, HandlerError::Timeout), "{err}");
+    });
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn async_lane_uses_its_own_ceiling_not_the_sync_one() {
-    // Sync ceiling is a generous 10s, but the async ceiling is 100ms. A call on
-    // the async lane is bounded by the *async* ceiling — proof the two lanes are
-    // clamped independently (here the async job traps fast despite the roomy sync
-    // ceiling; in production the roles are reversed — async is the larger one).
-    let sync_ceiling = Limits {
-        timeout_ms: 10_000,
-        ..Limits::default()
-    };
-    let async_ceiling = Limits {
-        timeout_ms: 100,
-        ..Limits::default()
-    };
-    let engine = HandlerEngine::new(sync_ceiling, 16)
-        .expect("engine")
-        .with_async_limits(async_ceiling);
-    let declares_10s = Limits {
-        timeout_ms: 10_000,
-        ..Limits::default()
-    };
-    let err = engine
-        .serve_with_limits_async(
-            "http-200",
-            HTTP_200,
-            request_path("/loop"),
-            no_caps(),
-            declares_10s,
+/// **Gate — a guest that never yields cannot stop its own timeout.** The looping guest runs on
+/// the ONLY worker of a one-worker runtime, so nothing else on that runtime can run until it
+/// returns. Its 100ms ceiling must still fire: the epoch that drives every handler timeout cannot
+/// depend on the scheduler the guests occupy. (Before the fix the epoch ticker was a task on that
+/// runtime and this hung forever; the same starvation hit a busy multi-worker runtime whenever the
+/// ticker could not get a worker.)
+#[test]
+fn a_looping_guest_times_out_even_when_it_holds_every_worker() {
+    within(30, 1, || async {
+        let engine = HandlerEngine::new(
+            Limits {
+                timeout_ms: 100,
+                ..Limits::default()
+            },
+            16,
         )
-        .await
-        .expect_err("the async lane clamps to its own 100ms ceiling");
-    assert!(matches!(err, HandlerError::Timeout), "{err}");
+        .expect("engine");
+        let err = engine
+            .serve("http-200", HTTP_200, request_path("/loop"), no_caps())
+            .await
+            .expect_err("the looping guest is stopped by its ceiling");
+        assert!(matches!(err, HandlerError::Timeout), "{err}");
+    });
+}
+
+#[test]
+fn async_lane_uses_its_own_ceiling_not_the_sync_one() {
+    within(LOOPING_GUEST_TEST_SECS, 2, || async {
+        // Sync ceiling is a generous 10s, but the async ceiling is 100ms. A call on
+        // the async lane is bounded by the *async* ceiling — proof the two lanes are
+        // clamped independently (here the async job traps fast despite the roomy sync
+        // ceiling; in production the roles are reversed — async is the larger one).
+        let sync_ceiling = Limits {
+            timeout_ms: 10_000,
+            ..Limits::default()
+        };
+        let async_ceiling = Limits {
+            timeout_ms: 100,
+            ..Limits::default()
+        };
+        let engine = HandlerEngine::new(sync_ceiling, 16)
+            .expect("engine")
+            .with_async_limits(async_ceiling);
+        let declares_10s = Limits {
+            timeout_ms: 10_000,
+            ..Limits::default()
+        };
+        let err = engine
+            .serve_with_limits_async(
+                "http-200",
+                HTTP_200,
+                request_path("/loop"),
+                no_caps(),
+                declares_10s,
+            )
+            .await
+            .expect_err("the async lane clamps to its own 100ms ceiling");
+        assert!(matches!(err, HandlerError::Timeout), "{err}");
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -771,36 +847,38 @@ async fn async_ceiling_defaults_to_the_sync_ceiling_until_opted_in() {
     assert_eq!(raised.async_max_concurrency(), 8);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn streaming_lane_clamps_to_its_own_ceiling() {
-    // A streaming response runs on the streaming lane, clamped to *its* ceiling — separate
-    // from the sync request lane — so a per-invocation request for more is capped here.
-    let sync_ceiling = Limits {
-        timeout_ms: 10_000,
-        ..Limits::default()
-    };
-    let streaming_ceiling = Limits {
-        timeout_ms: 100,
-        ..Limits::default()
-    };
-    let engine = HandlerEngine::new(sync_ceiling, 16)
-        .expect("engine")
-        .with_streaming_limits(streaming_ceiling);
-    let declares_10s = Limits {
-        timeout_ms: 10_000,
-        ..Limits::default()
-    };
-    let err = engine
-        .serve_with_limits_streaming(
-            "http-200",
-            HTTP_200,
-            request_path("/loop"),
-            no_caps(),
-            declares_10s,
-        )
-        .await
-        .expect_err("the streaming lane clamps to its own 100ms ceiling");
-    assert!(matches!(err, HandlerError::Timeout), "{err}");
+#[test]
+fn streaming_lane_clamps_to_its_own_ceiling() {
+    within(LOOPING_GUEST_TEST_SECS, 2, || async {
+        // A streaming response runs on the streaming lane, clamped to *its* ceiling — separate
+        // from the sync request lane — so a per-invocation request for more is capped here.
+        let sync_ceiling = Limits {
+            timeout_ms: 10_000,
+            ..Limits::default()
+        };
+        let streaming_ceiling = Limits {
+            timeout_ms: 100,
+            ..Limits::default()
+        };
+        let engine = HandlerEngine::new(sync_ceiling, 16)
+            .expect("engine")
+            .with_streaming_limits(streaming_ceiling);
+        let declares_10s = Limits {
+            timeout_ms: 10_000,
+            ..Limits::default()
+        };
+        let err = engine
+            .serve_with_limits_streaming(
+                "http-200",
+                HTTP_200,
+                request_path("/loop"),
+                no_caps(),
+                declares_10s,
+            )
+            .await
+            .expect_err("the streaming lane clamps to its own 100ms ceiling");
+        assert!(matches!(err, HandlerError::Timeout), "{err}");
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1071,6 +1149,11 @@ mod consumer_drain_isolation {
             timeout_ms: 100,
             ..Limits::default()
         };
+        // Compile the consumer BEFORE starting the clock: a cold compile is no part of the backstop
+        // and, on a loaded host, can take longer than every bound below (it once did: 20 s).
+        engine
+            .precompile_consumer("event-consumer", EVENT_CONSUMER)
+            .expect("the consumer compiles");
 
         let started = Instant::now();
         // Outer guard: the backstop must return LONG before this elapses. If the backstop is removed

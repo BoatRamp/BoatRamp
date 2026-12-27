@@ -2217,12 +2217,52 @@ pub struct HandlerEngine {
     /// `None` ⇒ the world linker offers only `wasi:io` + boatramp's bindings, so a component importing
     /// an embedder interface fails to link (a clear missing-import compile error).
     host_interfaces: Option<Arc<dyn HostInterfaces>>,
-    epoch_ticker: tokio::task::JoinHandle<()>,
+    /// Advances the wasmtime epoch that every store deadline (every handler timeout) is measured in.
+    /// Held only for its lifetime: dropping the engine stops the ticker thread.
+    _epoch_ticker: EpochTicker,
 }
 
-impl Drop for HandlerEngine {
+/// The epoch ticker: a dedicated OS thread incrementing the engine's epoch every
+/// [`EPOCH_TICK_MS`]. It is deliberately NOT a task on the async runtime: wasm runs synchronously
+/// inside a task's poll, so a guest that never yields holds its worker until its deadline fires —
+/// and a ticker on that same runtime could then be starved of a worker (every worker busy with
+/// spinning guests, or the ticker parked in the busy worker's unstealable LIFO slot), leaving the
+/// epoch frozen and the guest running forever. On its own thread it advances regardless of what the
+/// runtime is doing. Stopped (and joined) when the engine is dropped.
+struct EpochTicker {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EpochTicker {
+    fn start(engine: Engine) -> Result<Self, HandlerError> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("boatramp-epoch".into())
+            .spawn(move || {
+                while !stopping.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
+                    engine.increment_epoch();
+                }
+            })
+            .map_err(|e| {
+                HandlerError::Internal(format!("starting the epoch ticker thread: {e}"))
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for EpochTicker {
     fn drop(&mut self) {
-        self.epoch_ticker.abort();
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            // At most one tick (10ms) away from noticing the flag.
+            let _ = thread.join();
+        }
     }
 }
 
@@ -2352,15 +2392,9 @@ impl HandlerEngine {
     ) -> Result<Self, HandlerError> {
         let capacity = NonZeroUsize::new(cache_size.max(1)).expect("cache size >= 1");
         let cache = Mutex::new(LruCache::new(capacity));
-        // Tick the epoch so store deadlines fire (timeouts).
-        let ticker_engine = engine.clone();
-        let epoch_ticker = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(EPOCH_TICK_MS));
-            loop {
-                interval.tick().await;
-                ticker_engine.increment_epoch();
-            }
-        });
+        // Tick the epoch so store deadlines fire (timeouts) — on its own OS thread, so no state of
+        // the async runtime (every worker held by a spinning guest) can stop it.
+        let epoch_ticker = EpochTicker::start(engine.clone())?;
         Ok(Self {
             engine,
             stats: Arc::new(crate::instance_stats::InstanceStats::default()),
@@ -2466,7 +2500,7 @@ impl HandlerEngine {
             // caller opts in via `with_host_interfaces`. An engine built without it behaves as before.
             host_interfaces: None,
             limits,
-            epoch_ticker,
+            _epoch_ticker: epoch_ticker,
         })
     }
 
