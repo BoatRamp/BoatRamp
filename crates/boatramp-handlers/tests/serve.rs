@@ -790,6 +790,82 @@ fn a_looping_guest_times_out_even_when_it_holds_every_worker() {
     });
 }
 
+/// **Gate — a spinning guest yields its worker.** As many looping guests as the runtime has workers
+/// (one on the sync lane, one on the async lane, each with a 3 s ceiling) must not stall an unrelated
+/// quick request: it is served well before either ceiling, because every guest yields to the runtime
+/// each epoch tick. Each looping guest still traps at its OWN ceiling — the ceiling is absolute, so
+/// yielding never extends it. (Mutation-verified: without the yield the quick request waits for a
+/// looping guest's ceiling.)
+#[test]
+fn looping_guests_yield_so_a_quick_request_is_still_served() {
+    within(LOOPING_GUEST_TEST_SECS, 2, || async {
+        const CEILING: std::time::Duration = std::time::Duration::from_secs(3);
+        let ceiling = Limits {
+            timeout_ms: CEILING.as_millis() as u64,
+            ..Limits::default()
+        };
+        let engine = Arc::new(
+            HandlerEngine::new(ceiling, 16)
+                .expect("engine")
+                .with_async_limits(ceiling),
+        );
+        // Compile once up front, so the timings below measure scheduling, not a cold compile.
+        engine
+            .serve("http-200", HTTP_200, request(), no_caps())
+            .await
+            .expect("warm-up serve");
+
+        let started = std::time::Instant::now();
+        let sync_loop = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                let r = engine
+                    .serve("http-200", HTTP_200, request_path("/loop"), no_caps())
+                    .await;
+                (r, std::time::Instant::now())
+            })
+        };
+        let async_loop = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                let r = engine
+                    .serve_with_limits_async(
+                        "http-200",
+                        HTTP_200,
+                        request_path("/loop"),
+                        no_caps(),
+                        ceiling,
+                    )
+                    .await;
+                (r, std::time::Instant::now())
+            })
+        };
+        // Let both loopers take a worker each, then ask for an unrelated quick response.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let quick = engine
+            .serve("http-200", HTTP_200, request(), no_caps())
+            .await
+            .expect("the quick request is served");
+        let quick_at = started.elapsed();
+        assert_eq!(quick.status(), 200);
+        assert!(
+            quick_at < CEILING * 2 / 3,
+            "the quick request waited {quick_at:?}: a looping guest held its worker"
+        );
+
+        for (lane, task) in [("sync", sync_loop), ("async", async_loop)] {
+            let (result, done) = task.await.expect("looper task");
+            let err = result.expect_err("a looping guest never answers");
+            assert!(matches!(err, HandlerError::Timeout), "{lane}: {err}");
+            let ran = done - started;
+            assert!(
+                ran >= CEILING - std::time::Duration::from_millis(200),
+                "{lane}: trapped after {ran:?}, before its {CEILING:?} ceiling"
+            );
+        }
+    });
+}
+
 #[test]
 fn async_lane_uses_its_own_ceiling_not_the_sync_one() {
     within(LOOPING_GUEST_TEST_SECS, 2, || async {

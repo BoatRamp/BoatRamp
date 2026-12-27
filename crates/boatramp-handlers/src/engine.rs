@@ -2228,43 +2228,48 @@ pub struct HandlerEngine {
 /// and a ticker on that same runtime could then be starved of a worker (every worker busy with
 /// spinning guests, or the ticker parked in the busy worker's unstealable LIFO slot), leaving the
 /// epoch frozen and the guest running forever. On its own thread it advances regardless of what the
-/// runtime is doing. Stopped (and joined) when the engine is dropped.
+/// runtime is doing. Dropping the engine signals it to stop; it is never joined (a drop may run on an
+/// async worker), and exits within one tick.
 struct EpochTicker {
     stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// Set by the thread as it exits (the leak-free check).
+    #[cfg_attr(not(test), allow(dead_code))]
+    exited: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EpochTicker {
     fn start(engine: Engine) -> Result<Self, HandlerError> {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopping = stop.clone();
-        let thread = std::thread::Builder::new()
+        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stopping, exiting) = (stop.clone(), exited.clone());
+        // Detached: the thread is never joined (a drop on an async worker must not block it). It
+        // notices the stop flag within one tick and exits, releasing its `Engine` clone.
+        std::thread::Builder::new()
             .name("boatramp-epoch".into())
             .spawn(move || {
                 while !stopping.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
                     engine.increment_epoch();
                 }
+                exiting.store(true, Ordering::Release);
             })
             .map_err(|e| {
                 HandlerError::Internal(format!("starting the epoch ticker thread: {e}"))
             })?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
+        Ok(Self { stop, exited })
     }
 }
 
 impl Drop for EpochTicker {
     fn drop(&mut self) {
+        // Signal and return at once; the detached thread exits within one tick.
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            // At most one tick (10ms) away from noticing the flag.
-            let _ = thread.join();
-        }
     }
 }
+
+/// How many epoch ticks a request / consumer / session / world-lane guest runs between cooperative
+/// yields to the async runtime (one tick = [`EPOCH_TICK_MS`]).
+const GUEST_YIELD_TICKS: u64 = 1;
 
 impl HandlerEngine {
     /// Build the engine with `limits`, caching up to `cache_size` compiled
@@ -4917,9 +4922,27 @@ impl HandlerEngine {
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
-        // Deadline in epoch ticks; trap when exceeded.
-        let ticks = (limits.timeout_ms / EPOCH_TICK_MS).max(1);
-        store.set_epoch_deadline(ticks);
+        // The wall-clock ceiling, enforced cooperatively. Every `GUEST_YIELD_TICKS` epoch ticks the
+        // guest yields to the runtime (a `tokio::task::yield_now`, which re-queues it behind other
+        // work), so a spinning guest never holds a worker for its whole ceiling: as many looping
+        // guests as workers cannot stall an unrelated request. The ceiling itself is ABSOLUTE,
+        // measured from this store's creation: once `timeout_ms` has elapsed the next check traps
+        // (`Trap::Interrupt`, classified `Timeout`), so yielding can never extend it. Every lane runs
+        // its guest through the async (`*_async`) entry points, which is what a yield needs. The
+        // connection lane replaces this with its long-lived yield-only behaviour.
+        let started = std::time::Instant::now();
+        let ceiling = Duration::from_millis(limits.timeout_ms);
+        store.epoch_deadline_callback(move |_| {
+            if started.elapsed() >= ceiling {
+                Ok(wasmtime::UpdateDeadline::Interrupt)
+            } else {
+                Ok(wasmtime::UpdateDeadline::YieldCustom(
+                    GUEST_YIELD_TICKS,
+                    Box::pin(tokio::task::yield_now()),
+                ))
+            }
+        });
+        store.set_epoch_deadline(GUEST_YIELD_TICKS);
         // CPU fuel budget (`None` = unmetered → the maximum, so the guest never
         // traps on fuel). The engine has `consume_fuel` on, so a budget must be
         // set or the guest would trap immediately.
@@ -5938,6 +5961,27 @@ mod commit_gate_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The epoch ticker never blocks the dropping thread (it is detached, not joined), yet it does
+    /// not leak: after the engine is dropped the thread exits within about one tick.
+    #[test]
+    fn dropping_the_engine_stops_the_detached_epoch_ticker() {
+        let engine = HandlerEngine::new(Limits::default(), 1).expect("engine");
+        let exited = engine._epoch_ticker.exited.clone();
+        assert!(
+            !exited.load(Ordering::Acquire),
+            "running while the engine lives"
+        );
+        drop(engine);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !exited.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            exited.load(Ordering::Acquire),
+            "the ticker thread exited after the drop"
+        );
+    }
+
     use super::*;
 
     #[test]

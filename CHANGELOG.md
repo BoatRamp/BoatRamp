@@ -218,6 +218,10 @@ you roll; coming from 0.79.x, read the 0.80.0 notes too.
   in the busy worker's unstealable LIFO slot), the epoch stopped and the guest ran forever, along
   with every other deadline on the node. The epoch now advances on a dedicated OS thread, whatever
   the runtime is doing. (Seen as a CI hang in `async_lane_uses_its_own_ceiling_not_the_sync_one`.)
+  Guests on every lane also yield to the runtime every epoch tick (10 ms), so as many looping guests
+  as worker threads no longer stall unrelated requests until their ceilings (minutes, on the async
+  lane). The ceiling stays absolute: it is measured from the invocation's start, so yielding never
+  extends it.
 - **A deleted workload's replicas are stopped.** Since the reconcile began converging only
   against declared workloads, `compute rm` and `project rm --force` removed a workload's record but
   never stopped its replicas: the containers / microVMs kept running, unrouted, holding CPU,
