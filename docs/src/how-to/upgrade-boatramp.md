@@ -154,6 +154,49 @@ so a replica 0.79 launched (and 0.80 kept running) could not reach a shared mana
 was relaunched. 0.81 recognises it by its exact container name while its replica record says it
 runs on that node.
 
+### Clusters: wire protocol 2
+
+The leader raises the cluster wire protocol to `2` once every node runs 0.81
+(`boatramp cluster status` shows `protocol: active 2`). During the rolling upgrade, ephemeral
+publishes reach only the publishing node's subscribers, and durable live copies are relayed exactly
+as 0.80 relays them. **To roll back to 0.80**, run `boatramp cluster protocol pin 1` against the
+leader first, then roll the nodes back; protocol 2 adds no log entries, so no
+`cluster protocol compact` is needed. See
+[Protocol 2](./deploy-cluster.md#protocol-2-081-ephemeral-publishes-across-nodes). A single node
+needs nothing.
+
+### Messaging: ephemeral publish, and the shim's `429`
+
+- **Guests:** the published WIT is `boatramp:handlers@0.18.0`, which adds one interface,
+  `messaging-ephemeral`. Already-deployed guests are unaffected, and a producer rebuilt with the
+  0.81 SDKs that does not call `publish_ephemeral` / `publishEphemeral` imports exactly what it did
+  before, so it still runs on older hosts. A guest that does call it requires the host's
+  `messaging-ephemeral` feature: an older host refuses that deploy cleanly.
+- **Ephemeral publishes are rate- and size-limited by default** (64 KiB per payload; 100 per
+  second per topic without a topic policy, 1000 per project and 5000 per node). Tune them with the
+  `[handlers]` keys `messaging_ephemeral_max_payload_bytes`, `messaging_ephemeral_topic_rate_per_sec`,
+  `messaging_ephemeral_project_rate_per_sec` and `messaging_ephemeral_node_rate_per_sec`
+  ([reference](../reference/boatramp-cfg.md#handlers)). Durable publishes are unchanged.
+- **Compute workers:** a messaging-shim `POST /publish/{topic}` over the topic's `max_rate_per_sec`
+  now answers `429 Too Many Requests` with `Retry-After`, instead of `502`. A worker that retried
+  any `502` keeps working; one that treated every non-`2xx` as fatal should back off on `429`.
+- **`streams[].publish_ephemeral`** is accepted only on a `websocket: true` stream with a
+  `publish_topic`; a site config that sets it anywhere else is refused.
+
+### `project rm --force` is single-flight
+
+A force-delete now keeps running on the server after the client gives up, and only one runs per
+project at a time: a second one, or creating, importing, cloning or syncing into the name while it
+runs, answers `409`. Scripts that re-run `project rm --force` until it succeeds keep working (a
+finished cascade answers `404`); one that immediately re-creates the project should retry its
+create on `409`.
+
+### Coming from 0.79.x
+
+Upgrading straight from 0.79 to 0.81 is supported; read the
+[0.79.x → 0.80.x notes](#upgrading-079x--080x) as well (the database relay, its ports, user and
+firewall). The orphan cleanup above covers containers 0.79 launched without labels.
+
 ## Upgrading 0.79.x → 0.80.x
 
 ### Shared managed databases go through the database relay

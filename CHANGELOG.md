@@ -7,6 +7,18 @@ versions.
 
 ## [Unreleased]
 
+The next minor release, 0.81.0. It adds **ephemeral publish**: fan-out-only messages (presence,
+live typing) that reach the stream subscribers attached right now and store nothing, from guests
+(WIT `boatramp:handlers@0.18.0`, the Rust and TypeScript SDKs), compute workers and browsers over a
+WebSocket stream, bounded by default per payload, topic, project and node. The cross-node
+live-stream relay is rewritten (bounded per-peer queues, batching, pause/backoff) behind cluster
+wire protocol `2`. It also stops the containers deleted workloads left running in every earlier
+release, makes `project rm --force` single-flight and resilient to a client disconnect, and makes
+every publishable crate clippy-clean in its default and no-default builds. No store migration is
+needed. Read the upgrade notes, **Breaking changes (operators)**, and the
+[0.80.x → 0.81.x upgrade notes](docs/src/how-to/upgrade-boatramp.md#upgrading-080x--081x) before
+you roll; coming from 0.79.x, read the 0.80.0 notes too.
+
 ### Upgrade notes
 
 - **Compute containers left running by `compute rm` / `project rm`** (every earlier release left
@@ -14,24 +26,99 @@ versions.
   remain. A container whose records are gone (a deleted project) is stopped if this node can prove
   it is its own; a docker container launched by 0.79 or 0.80 is only reported (the
   `unclaimed_instances` alert, naming each) — remove it by hand, or set
-  `compute.reap_unclaimed_legacy = true` to let the sweep remove it. A docker project network left
-  behind is removed with its last container.
+  `compute.reap_unclaimed_legacy = true` for one cleanup pass to let the sweep remove it (check the
+  alert's list first: it matches by name and labels alone). A docker project network left behind
+  is removed with its last container.
+- **Several installations on one docker daemon:** each node now labels its containers with its own
+  random owner id (`<data_dir>/compute/docker-owner-id`) and never removes another's; the others'
+  containers are listed for information only (`foreign_instances`).
+- **Clusters: the wire protocol goes to `2`.** The leader raises it once every node runs 0.81.
+  Until then (a rolling upgrade from 0.80), an ephemeral publish reaches only the publishing node's
+  subscribers, and durable live copies are relayed exactly as 0.80 relays them. To roll back to
+  0.80, run `boatramp cluster protocol pin 1` first; protocol 2 adds no log entries, so no
+  `compact` is needed. See
+  [Protocol 2](docs/src/how-to/deploy-cluster.md#protocol-2-081-ephemeral-publishes-across-nodes).
 - **Guests:** the published WIT is `boatramp:handlers@0.18.0`, which adds one interface,
   `messaging-ephemeral`. It is additive: already-deployed guests are unaffected, and a producer
   that does not use ephemeral publish keeps working on older hosts, rebuilt with the 0.81 SDKs or
   not (it imports exactly what it did before). Only a guest that imports `messaging-ephemeral` needs
   a 0.81+ host; it requires the `messaging-ephemeral` feature, so an older host refuses that deploy
   cleanly.
+- **Ephemeral publishes are limited by default** (64 KiB payload; 100/s per topic without a topic
+  policy, 1000/s per project, 5000/s per node); tune the four `handlers.messaging_ephemeral_*`
+  keys. Durable publishes are unchanged.
 - **Compute workers:** a messaging-shim publish over the topic's rate limit now answers `429` with
   `Retry-After` instead of `502` (see **Changed**).
-- **Clusters: the wire protocol goes to `2`.** The leader raises it once every node runs 0.81.
-  Until then (a rolling upgrade from 0.80), an ephemeral publish reaches only the publishing node's
-  subscribers. To roll back to 0.80, run `boatramp cluster protocol pin 1` first; protocol 2 adds no
-  log entries, so no `compact` is needed. See
-  [Protocol 2](docs/src/how-to/deploy-cluster.md#protocol-2-081-ephemeral-publishes-across-nodes).
-- **Library users:** `messaging::StreamEvent::payload` is now `bytes::Bytes`, and
-  `messaging::MessagingError` is `#[non_exhaustive]` with a new `PayloadTooLarge` variant. See
-  **Breaking changes (public library crates)**.
+- **`project rm --force`** keeps running on the server after the client gives up and is
+  single-flight: a second force-delete, or a create / import / clone / sync into the name while it
+  runs, answers `409`. Retry a re-create on `409`.
+- **Library users:** `messaging::StreamEvent::payload` is now `bytes::Bytes`;
+  `messaging::MessagingError` is `#[non_exhaustive]` with a new `PayloadTooLarge` variant; and
+  `config::ComputeConfig` / `config::HandlersConfig` gain fields. See **Breaking changes (public
+  library crates)**.
+
+### Breaking changes (public library crates)
+
+- **`boatramp-core`:**
+  - `messaging::StreamEvent::payload` is `bytes::Bytes` (was `Vec<u8>`), so the fan-out shares one
+    buffer among all subscribers instead of copying it per subscriber; compare with
+    `&event.payload[..]`, or call `.to_vec()` where a `Vec` is needed.
+  - `messaging::MessagingError` is now `#[non_exhaustive]` (match it with a `_` arm) and gains
+    `PayloadTooLarge { topic, len, max }`.
+  - Defaulted trait methods (existing implementors keep compiling): `Messaging::publish_ephemeral`
+    (default `Ok(0)`, for a backend with no live channel), `Messaging::set_ephemeral_limits`
+    (default no-op), and `compute::ComputeBackend::host_instances` (default `None`: the backend
+    cannot list its host's instances, so the backstop sweep skips it).
+  - Additive: `messaging::EphemeralLimits` (`#[non_exhaustive]`, with builders),
+    `EphemeralGovernor`, `DEFAULT_EPHEMERAL_{MAX_PAYLOAD_BYTES,TOPIC_RATE,PROJECT_RATE,NODE_RATE}`,
+    `EPHEMERAL_EVENT_ID` with `StreamEvent::is_ephemeral`, `StreamHubs::broadcast_ephemeral`,
+    `LogMessaging::with_ephemeral_limits`, the `ephemeral_metrics` module;
+    `compute::InstanceIdentity` and `compute::HostInstance` (both `#[non_exhaustive]`),
+    `UNCLAIMED_INSTANCE_GRACE_SECS`, `GONE_NODE_GRACE_SECS`, `set_membership_source`,
+    `UNCLAIMED_INSTANCES_SOURCE`, `sweep_unclaimed_instances_at`, and
+    `health_alert::signal::UNCLAIMED_INSTANCES`.
+- **`boatramp-node`:** `config::ComputeConfig` gains `reap_unclaimed_legacy`, and
+  `config::HandlersConfig` gains `messaging_ephemeral_max_payload_bytes`,
+  `messaging_ephemeral_topic_rate_per_sec`, `messaging_ephemeral_project_rate_per_sec` and
+  `messaging_ephemeral_node_rate_per_sec` (a struct literal needs them, or `..Default::default()`).
+- **`boatramp-cluster`:** `raft::PROTOCOL` is `2` (a wire change, not an API break;
+  `protocol_min_version(2)` is `"0.81.0"`). Additive: the defaulted `messaging::StreamBus::broadcast_ephemeral`
+  (every bus in the crate overrides it), `RaftMessaging::with_ephemeral_limits`, `with_protocol_view`
+  on `HttpStreamBus` and `OverlayStreamBus` (without it they keep ephemeral events local and use the
+  legacy payload encoding), and the new `stream_relay` module (`Relay`, `RelayQueues`,
+  `RelayConfig`, `RelayMessage`, `RelayKind`, `RelayItem`, `RelaySend`, `StreamBroadcast`,
+  `STREAM_RELAY_MIN_PROTOCOL`, `RELAY_MAX_REQUEST_BYTES`). Its base dependencies are now optional
+  behind `raft` (no public item moves).
+- **`boatramp-types`** (additive): `config::StreamConfig` gains `publish_ephemeral` (with a builder
+  setter; `StreamConfig` is `#[non_exhaustive]`); `compute::isolation_metrics::set_foreign_instances`
+  / `foreign_instances`.
+- **`boatramp-docker`** (additive): `DockerBackend::with_reap_unclaimed_legacy`; every container
+  gains a `boatramp.owner` label. `boatramp-docker`, `boatramp-container` and
+  `boatramp-firecracker` implement `host_instances`.
+- **`boatramp-sdk`** (additive): `messaging::publish_ephemeral` / `publish_ephemeral_json`; the
+  acknowledged host WIT is `0.18.0`. **`@boatramp/sdk`**: `messaging.publishEphemeral` /
+  `publishEphemeralJson`.
+- **Guest WIT:** `boatramp:handlers` `0.18.0` adds the `messaging-ephemeral` interface
+  (`publish-ephemeral`), imported by the `messaging-host` world. Append-only: already-deployed
+  guests keep working, and a guest that imports it requires a 0.18-capable host.
+
+### Breaking changes (operators)
+
+- **Deleted workloads' replicas are stopped, and unclaimed instances swept.** Containers and
+  microVMs that `compute rm` / `project rm` left running are stopped on the first pass after the
+  upgrade; instances no record claims are stopped after 5 minutes when provably this node's own,
+  else reported (`unclaimed_instances`). Anything you relied on staying up after deleting its
+  workload stops.
+- **Cluster wire protocol `2`.** Once every node runs 0.81, a 0.80 node cannot read the relay
+  payloads: pin the protocol to `1` (`boatramp cluster protocol pin 1`) before rolling back.
+- **The messaging shim answers a rate-limited publish with `429` + `Retry-After`** (was `502`), and
+  an oversized ephemeral body with `413`.
+- **`project rm --force` is single-flight**: a concurrent force-delete, or a create / import /
+  clone / sync into a name being force-deleted, answers `409`.
+- **`streams[].publish_ephemeral` is validated:** a stream that sets it without `websocket: true`
+  and a `publish_topic` is refused.
+- **A node now accepts a stream-relay request up to 8 MiB over the HTTP mesh** (was 2 MiB) and 4 MiB
+  over the overlay mesh.
 
 ### Added
 
@@ -86,7 +173,7 @@ versions.
   live copies are relayed exactly as 0.80 relays them — one task per event per peer, unbounded — so
   a mixed cluster drops none that 0.80 would have delivered. Drops are
   counted in `boatramp_stream_relay_dropped_total{kind}`, timeouts in
-  `boatramp_stream_relay_timeouts_total`. Ephemeral publishes kept on the
+  `boatramp_stream_relay_timeouts_total`, peer pauses in `boatramp_stream_relay_peer_paused_total`. Ephemeral publishes kept on the
   publishing node because the protocol is below 2 are counted in
   `boatramp_ephemeral_relay_local_only_total`.
 - **`streams[].publish_ephemeral`** (default `false`): a WebSocket stream's client→server frames are
@@ -95,25 +182,6 @@ versions.
   as the durable inbound publish; it needs `websocket: true` and a `publish_topic`, and a config that
   sets it elsewhere is refused. See
   [Push events to browsers over SSE](docs/src/how-to/background-work.md#push-events-to-browsers-over-sse-streams).
-- **Library users** (additive, no code change needed): `messaging::Messaging` gains the defaulted
-  `publish_ephemeral` (a backend with no live channel returns `Ok(0)`), `messaging::StreamHubs`
-  gains `broadcast_ephemeral`, `messaging::EPHEMERAL_EVENT_ID` marks an ephemeral `StreamEvent`
-  (`StreamEvent::is_ephemeral`), the cluster `StreamBus` gains the defaulted `broadcast_ephemeral`
-  (every bus in `boatramp-cluster` overrides it), and `config::StreamConfig` gains
-  `publish_ephemeral` (with a builder setter; `StreamConfig` is `#[non_exhaustive]`).
-
-### Breaking changes (public library crates)
-
-- **`boatramp-core`:** `messaging::StreamEvent::payload` is `bytes::Bytes` (was `Vec<u8>`), so the
-  fan-out shares one buffer among all subscribers instead of copying it per subscriber; compare
-  with `&event.payload[..]`, or call `.to_vec()` where a `Vec` is needed. `messaging::MessagingError`
-  is now `#[non_exhaustive]` (match it with a `_` arm) and gains `PayloadTooLarge { topic, len, max }`.
-  Additive: `messaging::EphemeralLimits` (with `EphemeralGovernor`), `Messaging::set_ephemeral_limits`
-  (defaulted), `LogMessaging::with_ephemeral_limits`, and `messaging::ephemeral_metrics`.
-- **`boatramp-cluster`:** `raft::PROTOCOL` is `2`. The stream buses' relay moves to the new
-  `stream_relay` module (`Relay`, `RelayQueues`, `RelayConfig`, `RelayMessage`, `StreamBroadcast`); `HttpStreamBus` and
-  `OverlayStreamBus` gain `with_protocol_view`, without which they keep ephemeral events local and
-  use the legacy payload encoding. `RaftMessaging` gains `with_ephemeral_limits`.
 
 ### Changed
 
@@ -122,6 +190,22 @@ versions.
   with a `Retry-After` from the limiter (a one-per-second-or-faster rate retries after `1`s), so a
   worker can back off. It was a `502 messaging backend unavailable`, as if the backend had failed.
   An ephemeral body over the payload cap gets `413`. Genuine backend faults are still `502`.
+
+### Security
+
+- **Ephemeral publish cannot be used to flood a node.** Nothing paces it the way a durable commit
+  does, so every surface (guest, compute shim, WebSocket inbound) goes through one admission gate:
+  a payload cap, the topic's rate (its policy's or a default), a per-project rate and a node-wide
+  rate, with idle per-topic state pruned so a flood of distinct topic names creates none.
+- **The cross-node relay is bounded.** Per-peer queues replace one task per event per peer, a stuck
+  peer is timed out and paused, and the request size is capped on both meshes, so a peer or a
+  publisher can no longer make a node hold unbounded relay work.
+- **A force-delete never touches a project re-created under the same name.** The cascade re-checks
+  the project's incarnation before every destructive step and stops with `409` if it changed; the
+  name is reserved while the cascade runs.
+- **Installations sharing a docker daemon never remove each other's containers or one-shots.**
+  Ownership is a random per-node id bound to the host's machine id, not a digest of the
+  data-directory path, which two installations can share.
 
 ### Fixed
 
