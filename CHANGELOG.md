@@ -71,11 +71,12 @@ versions.
   peer. An ephemeral flood fills only its own queue, so it never displaces a durable live copy.
   From cluster protocol 2 the task sends up to 256 events (1 MiB) in one request and the payload is
   base64 instead of a JSON number array (about a third the size). Each request times out after 2 s,
-  so a stuck peer cannot stall its queue, and after 3 timeouts in a row the peer is paused (its queue
-  dropped; 1 s, doubling to 30 s while it keeps failing) until it answers again. A node accepts a
-  relay request up to 8 MiB (it was 2 MiB, so a large durable live copy was refused and lost to that
-  peer's subscribers); a larger one is not sent and is counted in
-  `boatramp_stream_relay_oversize_total`. `boatramp_stream_relay_queue_depth{peer,kind}` shows each
+  so a stuck peer cannot stall its queue, and after 3 timeouts in a row the peer is paused (1 s,
+  doubling to 30 s while it keeps failing) until it answers again: its ephemeral events are shed,
+  while durable live copies stay queued and are delivered when it recovers. A node accepts a relay
+  request up to 8 MiB over the HTTP mesh (it was 2 MiB, so a large durable live copy was refused
+  and lost to that peer's subscribers) and 4 MiB over the overlay mesh; a larger one is not sent
+  and is counted in `boatramp_stream_relay_oversize_total`. `boatramp_stream_relay_queue_depth{peer,kind}` shows each
   queue's backlog. Below protocol 2 (a rolling upgrade from 0.80), durable
   live copies are relayed exactly as 0.80 relays them — one task per event per peer, unbounded — so
   a mixed cluster drops none that 0.80 would have delivered. Drops are

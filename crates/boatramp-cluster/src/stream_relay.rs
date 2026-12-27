@@ -47,8 +47,9 @@ use crate::raft::{NodeId, ProtocolView};
 /// and batches (see [`crate::raft::PROTOCOL`]).
 pub const STREAM_RELAY_MIN_PROTOCOL: u32 = 2;
 
-/// The largest relay request a protocol-2 sender sends, and the body limit a receiver accepts
-/// (HTTP `/stream/broadcast`; the overlay's frame bound is larger). A batch never exceeds
+/// The largest relay request a protocol-2 sender sends over the HTTP mesh, and the body limit its
+/// `/stream/broadcast` accepts. The overlay mesh's stream frame is smaller (4 MiB, unchunked), so the
+/// overlay bus bounds its relay to that instead. A batch never exceeds
 /// [`RelayConfig::batch_max_bytes`]; a single encoded event above this is not relayed (counted in
 /// `boatramp_stream_relay_oversize_total`) rather than sent and refused.
 pub const RELAY_MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -150,8 +151,9 @@ pub struct RelayConfig {
     pub send_timeout: Duration,
     /// The largest single encoded event relayed (at most [`RELAY_MAX_REQUEST_BYTES`]).
     pub max_event_bytes: usize,
-    /// Consecutive timeouts after which a peer is paused: its queued events are dropped and new
-    /// ones are dropped as they arrive until the pause ends; then the next batch is the probe.
+    /// Consecutive timeouts after which a peer is paused: its ephemeral events (queued and arriving)
+    /// are dropped until the pause ends, while durable live copies stay queued; then the next batch
+    /// is the probe.
     pub pause_after_timeouts: u32,
     /// The first pause; each further consecutive pause doubles it, up to `pause_max`.
     pub pause_initial: Duration,
@@ -299,8 +301,8 @@ impl RelayQueues {
 /// up to the batch bounds (an event that would push a batch past `batch_max_bytes` waits for the
 /// next one), and send them: compact events as ONE batched request, legacy ones one request each.
 /// Every request is bounded by the send timeout. After `pause_after_timeouts` consecutive timeouts
-/// the peer is paused: everything queued is dropped (counted per kind), events arriving during the
-/// pause are dropped as they come, and when it ends the next batch is the probe — a success resumes
+/// the peer is paused: its queued and arriving EPHEMERAL events are dropped (counted), while durable
+/// live copies stay queued in their bounded queue; when the pause ends the next batch is the probe — a success resumes
 /// normal relaying, another timeout pauses it again for twice as long (up to `pause_max`).
 async fn sender_task(
     peer: NodeId,
@@ -319,7 +321,24 @@ async fn sender_task(
     let mut pause = config.pause_initial;
     let mut paused_until: Option<tokio::time::Instant> = None;
     loop {
-        let (kind, first) = match carry.take() {
+        if let Some(until) = paused_until {
+            // The pause window: durable live copies stay QUEUED (their bounded queue is the only
+            // thing that can drop them — a remote resume ring can't fill a gap), ephemeral events
+            // are dropped as they arrive. When the window ends, the next batch is the probe.
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(until) => paused_until = None,
+                item = ephemeral.recv() => match item {
+                    Some(_) => {
+                        taken(RelayKind::Ephemeral);
+                        ephemeral_metrics::inc(dropped_counter(RelayKind::Ephemeral));
+                    }
+                    None => return, // the peer left the directory (both queues closed)
+                },
+            }
+            continue;
+        }
+        let (_, first) = match carry.take() {
             Some(c) => c,
             None => {
                 let next = tokio::select! {
@@ -332,13 +351,6 @@ async fn sender_task(
                 next
             }
         };
-        if let Some(until) = paused_until {
-            if tokio::time::Instant::now() < until {
-                ephemeral_metrics::inc(dropped_counter(kind));
-                continue;
-            }
-            paused_until = None;
-        }
         let mut items = vec![first];
         let mut bytes = items[0].body.len();
         while items.len() < config.batch_max_events.max(1) {
@@ -377,13 +389,11 @@ async fn sender_task(
             }
         }
         if config.pause_after_timeouts > 0 && timeouts >= config.pause_after_timeouts {
-            // Drop everything queued for the stuck peer, and pause it.
-            if let Some((kind, _)) = carry.take() {
-                ephemeral_metrics::inc(dropped_counter(kind));
-            }
-            while durable.try_recv().is_ok() {
-                taken(RelayKind::Durable);
-                ephemeral_metrics::inc(dropped_counter(RelayKind::Durable));
+            // Pause the stuck peer: shed its queued EPHEMERAL events; durable live copies (and a
+            // carried-over durable one) stay queued for when it answers again.
+            if let Some((RelayKind::Ephemeral, _)) = carry {
+                carry = None;
+                ephemeral_metrics::inc(dropped_counter(RelayKind::Ephemeral));
             }
             while ephemeral.try_recv().is_ok() {
                 taken(RelayKind::Ephemeral);
@@ -770,23 +780,26 @@ mod tests {
         assert!(ephemeral_metrics::get(&ephemeral_metrics::RELAY_OVERSIZE) > oversize);
     }
 
-    /// **Gate (E3-L3) — a peer that keeps timing out is paused.** After `pause_after_timeouts`
-    /// consecutive timeouts its queued events are dropped (counted) instead of each waiting out a
-    /// timeout, the pause is counted, and once it answers again the next event goes through.
-    /// (Mutation-verified: without the pause every queued event is attempted.)
+    /// **Gate (E3-L3 + E4-L1) — a peer that keeps timing out is paused, without losing durable
+    /// copies.** After `pause_after_timeouts` consecutive timeouts the peer is paused: its queued
+    /// ephemeral events are shed, no further sends are attempted during the window, but every
+    /// durable live copy stays QUEUED — and once the peer answers again they are all delivered.
+    /// (Mutation-verified: without the pause every queued event is attempted; dropping durable
+    /// copies at the pause loses them.)
     #[tokio::test]
-    async fn a_peer_that_keeps_timing_out_is_paused_then_resumed() {
+    async fn a_paused_peer_sheds_ephemeral_but_keeps_durable_queued() {
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let attempts = Arc::new(AtomicUsize::new(0));
-        let delivered = Arc::new(AtomicUsize::new(0));
-        let (h, a, d) = (healthy.clone(), attempts.clone(), delivered.clone());
-        let send: RelaySend = Arc::new(move |_peer, _body| {
+        let durable_delivered = Arc::new(AtomicUsize::new(0));
+        let (h, a, d) = (healthy.clone(), attempts.clone(), durable_delivered.clone());
+        let send: RelaySend = Arc::new(move |_peer, body| {
             a.fetch_add(1, Ordering::Relaxed);
             let up = h.load(Ordering::Relaxed);
             let d = d.clone();
             Box::pin(async move {
                 if up {
-                    d.fetch_add(1, Ordering::Relaxed);
+                    let n = decoded(&body).iter().filter(|e| !e.id.is_empty()).count();
+                    d.fetch_add(n, Ordering::Relaxed);
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -798,39 +811,58 @@ mod tests {
                 send_timeout: Duration::from_millis(10),
                 batch_max_events: 1,
                 pause_after_timeouts: 2,
-                pause_initial: Duration::from_millis(50),
+                pause_initial: Duration::from_millis(100),
                 pause_max: Duration::from_millis(200),
                 ..RelayConfig::default()
             },
         );
+        const PEER: NodeId = 90_002;
+        let depth = || {
+            ephemeral_metrics::queue_depths()
+                .into_iter()
+                .find(|(p, _, _)| *p == PEER)
+                .map(|(_, d, e)| (d, e))
+        };
         let pauses = ephemeral_metrics::get(&ephemeral_metrics::RELAY_PEER_PAUSES);
-        let dropped = ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED_DURABLE);
         for i in 0..20 {
             queues.relay(
-                &[2],
+                &[PEER],
                 RelayKind::Durable,
-                &compact_item(&format!("{i}"), b"x"),
+                &compact_item(&format!("{i:04}"), b"x"),
             );
+            queues.relay(&[PEER], RelayKind::Ephemeral, &compact_item("", b"typing"));
         }
         settle_until(|| ephemeral_metrics::get(&ephemeral_metrics::RELAY_PEER_PAUSES) > pauses)
             .await;
-        assert!(ephemeral_metrics::get(&ephemeral_metrics::RELAY_PEER_PAUSES) > pauses);
-        assert!(
-            ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED_DURABLE) - dropped >= 18,
-            "the stuck peer's queue was dropped"
+        // Paused after the first two durable sends timed out: the 18 other durable copies wait,
+        // the ephemeral ones are gone, and nothing more is attempted.
+        settle_until(|| depth() == Some((18, 0))).await;
+        assert_eq!(
+            depth(),
+            Some((18, 0)),
+            "durable stays queued, ephemeral is shed"
         );
         assert_eq!(
             attempts.load(Ordering::Relaxed),
             2,
-            "two timeouts, then no more attempts"
+            "no sends during the pause"
         );
+        // Ephemeral events published during the pause are shed as they arrive; durable ones queue.
+        queues.relay(&[PEER], RelayKind::Ephemeral, &compact_item("", b"typing"));
+        queues.relay(&[PEER], RelayKind::Durable, &compact_item("late", b"x"));
+        settle_until(|| depth() == Some((19, 0))).await;
+        assert_eq!(depth(), Some((19, 0)));
 
-        // The peer recovers: after the pause, the next event is the probe and goes through.
+        // The peer recovers: when the pause ends the probe succeeds and every queued durable copy
+        // (the 18 plus the late one) is delivered.
         healthy.store(true, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        queues.relay(&[2], RelayKind::Durable, &compact_item("after", b"x"));
-        settle_until(|| delivered.load(Ordering::Relaxed) == 1).await;
-        assert_eq!(delivered.load(Ordering::Relaxed), 1, "relaying resumed");
+        settle_until(|| durable_delivered.load(Ordering::Relaxed) == 19).await;
+        assert_eq!(
+            durable_delivered.load(Ordering::Relaxed),
+            19,
+            "no durable copy lost"
+        );
+        assert_eq!(depth(), Some((0, 0)));
     }
 
     /// **Gate (E3-L2) — the queue-depth gauge.** Events waiting for a stuck peer show up per kind.

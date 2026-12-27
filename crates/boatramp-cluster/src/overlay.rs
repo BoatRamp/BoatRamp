@@ -71,6 +71,17 @@ const SMALL_MESH_FRAME: usize = 4 * 1024 * 1024;
 /// tasks/buffers by opening many bi-streams at once — the accept loop backpressures past this.
 const MAX_INFLIGHT_STREAMS_PER_CONN: usize = 64;
 
+/// The overlay stream relay's bounds. A `K_STREAM` RPC body is one length-prefixed frame (no
+/// chunking) that the receiver refuses past [`SMALL_MESH_FRAME`] — below the HTTP mesh's
+/// [`RELAY_MAX_REQUEST_BYTES`](crate::stream_relay::RELAY_MAX_REQUEST_BYTES) — so the overlay bus
+/// sends at most that: a larger live copy is counted as oversize instead of failing at the peer.
+pub(crate) fn overlay_relay_config() -> crate::stream_relay::RelayConfig {
+    let mut config = crate::stream_relay::RelayConfig::default();
+    config.max_event_bytes = config.max_event_bytes.min(SMALL_MESH_FRAME);
+    config.batch_max_bytes = config.batch_max_bytes.min(SMALL_MESH_FRAME);
+    config
+}
+
 /// The body ceiling for an RPC `kind`: consensus append-entries and snapshot chunks can be large;
 /// vote, client-write, and stream frames are small.
 fn max_for_kind(kind: u8) -> usize {
@@ -477,7 +488,11 @@ impl OverlayStreamBus {
         Self {
             local: hubs,
             peers,
-            relay: Arc::new(crate::stream_relay::Relay::new(self_id, send)),
+            relay: Arc::new(crate::stream_relay::Relay::with_config(
+                self_id,
+                send,
+                overlay_relay_config(),
+            )),
         }
     }
 
@@ -768,6 +783,87 @@ mod tests {
         }
 
         for raft in rafts.into_values() {
+            raft.shutdown().await.unwrap();
+        }
+    }
+
+    /// **Gate (E4-L2) — the overlay stream relay is bounded to the overlay frame.** A `K_STREAM`
+    /// body is one unchunked frame the receiver refuses past [`SMALL_MESH_FRAME`], so the overlay
+    /// bus sends at most that: over a real two-node overlay mesh a 2 MiB durable live copy arrives,
+    /// and a 5 MiB one is counted as oversize instead of being sent and refused. (Mutation-verified:
+    /// the HTTP-sized default bound sends the 5 MiB copy, which the peer refuses uncounted.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn overlay_stream_relay_is_bounded_to_the_overlay_frame() {
+        use boatramp_core::messaging::ephemeral_metrics;
+        use futures::StreamExt;
+
+        let config = overlay_relay_config();
+        assert!(config.max_event_bytes <= max_for_kind(K_STREAM));
+        assert!(config.batch_max_bytes <= max_for_kind(K_STREAM));
+
+        let tls = mesh_cluster(2);
+        let mut endpoints = BTreeMap::new();
+        let mut peers_map = BTreeMap::new();
+        for id in 1..=2u64 {
+            let ep = overlay::mesh_endpoint(&tls[&id], "127.0.0.1:0".parse().unwrap()).unwrap();
+            peers_map.insert(id, format!("https://{}", ep.local_addr().unwrap()));
+            endpoints.insert(id, ep);
+        }
+        let peers = Peers::new(peers_map);
+        let mut hubs = BTreeMap::new();
+        let mut buses = BTreeMap::new();
+        let mut rafts = Vec::new();
+        for id in 1..=2u64 {
+            let endpoint = endpoints.remove(&id).unwrap();
+            let mesh = Arc::new(OverlayMesh::new(
+                endpoint.clone(),
+                tls[&id].clone(),
+                peers.clone(),
+            ));
+            let raft = Raft::new(
+                id,
+                raft_config(),
+                OverlayNetworkFactory::new(mesh.clone()),
+                LogStore::default(),
+                StateMachineStore::default(),
+            )
+            .await
+            .unwrap();
+            let node_hubs = Arc::new(StreamHubs::new());
+            serve_mesh(endpoint, raft.clone(), node_hubs.clone(), None);
+            let view = crate::raft::ProtocolView::default();
+            view.set(crate::stream_relay::STREAM_RELAY_MIN_PROTOCOL);
+            let bus = OverlayStreamBus::new(id, node_hubs.clone(), peers.clone(), mesh)
+                .with_protocol_view(view);
+            hubs.insert(id, node_hubs);
+            buses.insert(id, bus);
+            rafts.push(raft);
+        }
+
+        let mut remote = hubs[&2].subscribe("t", None);
+        // 2 MiB, about 2.7 MiB once base64-encoded: inside the 4 MiB frame.
+        let fits = vec![3u8; 2 * 1024 * 1024];
+        buses[&1].broadcast("t", "0001-fits", &fits);
+        let got = tokio::time::timeout(Duration::from_secs(30), remote.next())
+            .await
+            .expect("a 2 MiB live copy crosses the overlay mesh")
+            .unwrap();
+        assert_eq!(got.payload.len(), fits.len());
+
+        let before = ephemeral_metrics::get(&ephemeral_metrics::RELAY_OVERSIZE);
+        buses[&1].broadcast("t", "0002-too-big", &vec![5u8; 5 * 1024 * 1024]);
+        assert!(
+            ephemeral_metrics::get(&ephemeral_metrics::RELAY_OVERSIZE) > before,
+            "a live copy past the overlay frame is counted as oversize, not sent"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), remote.next())
+                .await
+                .is_err(),
+            "and never reaches the peer"
+        );
+
+        for raft in rafts {
             raft.shutdown().await.unwrap();
         }
     }
