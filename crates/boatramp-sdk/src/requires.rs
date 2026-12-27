@@ -87,6 +87,13 @@ pub const TABLE: &[Entry] = &[
         },
         token: "tenancy-persona-issuer",
     },
+    Entry {
+        source: Source::Function {
+            interface: "boatramp:handlers/messaging-producer",
+            function: "publish-ephemeral",
+        },
+        token: "messaging-ephemeral",
+    },
     // Export-level.
     Entry {
         source: Source::Export("boatramp:handlers/session-handler"),

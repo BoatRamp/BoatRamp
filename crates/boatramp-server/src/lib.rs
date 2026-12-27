@@ -7729,6 +7729,70 @@ mod tests {
         );
     }
 
+    /// **Gate — an ephemeral publish never raises the orphaned signal.** An ephemeral publish onto a
+    /// topic NO consumer or stream covers stores nothing (the KV keyspace is unchanged), so the
+    /// maintenance pass finds no orphaned topic, no orphan gauge and no orphan WARN for it — while a
+    /// durable publish onto the same uncovered topic does (the control that proves the pass ran).
+    #[cfg(feature = "handlers")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ephemeral_publish_is_never_an_orphan() {
+        let storage = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> =
+            Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate(TokenAlg::Es256));
+        let (rt, deploy) = setup_consumer_topic(
+            storage,
+            kv.clone(),
+            messaging.clone(),
+            "bus:sync/{tenant}/import",
+            "loader",
+            signer,
+        )
+        .await;
+        let inner = rt.inner.clone().unwrap();
+
+        let before = kv.list_prefix("").await.unwrap();
+        assert_eq!(
+            messaging
+                .publish_ephemeral("default/bus/nobody/listening", b"typing")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            kv.list_prefix("").await.unwrap(),
+            before,
+            "an ephemeral publish writes no KV record"
+        );
+        run_ticks(&inner, &deploy, 1).await;
+        assert!(
+            inner.metrics.orphaned_topics().is_empty(),
+            "nothing stored, nothing orphaned: {:?}",
+            inner.metrics.orphaned_topics()
+        );
+        assert!(
+            !inner
+                .metrics
+                .render_orphaned_gauges()
+                .contains("kind=\"unmatched\"} 1"),
+            "no orphan gauge"
+        );
+
+        // Control: a DURABLE publish onto the same uncovered topic IS orphaned by the same pass.
+        messaging
+            .publish("default/bus/nobody/listening", b"stuck")
+            .await
+            .unwrap();
+        run_ticks(&inner, &deploy, 1).await;
+        assert!(
+            inner
+                .metrics
+                .orphaned_topics()
+                .contains_key("default/bus/nobody/listening")
+        );
+    }
+
     /// **Gate — stream-backed vs. mismatched orphans.** A topic that backs a declared `streams:`
     /// endpoint (queueing while no client is attached) is classified `stream`, never as a mismatch;
     /// a topic no declared consumer or stream matches is `unmatched` — both in the per-project gauges.

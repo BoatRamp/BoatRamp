@@ -445,6 +445,21 @@ impl StreamBus for HttpStreamBus {
     fn broadcast(&self, topic: &str, id: &str, payload: &[u8]) {
         // Deliver to this node's own subscribers immediately.
         self.local.broadcast(topic, id, payload);
+        self.relay(topic, id, payload);
+    }
+
+    fn broadcast_ephemeral(&self, local: &StreamHubs, topic: &str, payload: &[u8]) -> u32 {
+        // `local` is this node's hubs (the same ones `self.local` names); count there, relay the
+        // rest under the empty ephemeral id.
+        let delivered = local.broadcast_ephemeral(topic, payload);
+        self.relay(topic, boatramp_core::messaging::EPHEMERAL_EVENT_ID, payload);
+        delivered
+    }
+}
+
+impl HttpStreamBus {
+    /// Relay an event to every peer's `/stream/broadcast` (not this node's own hubs).
+    fn relay(&self, topic: &str, id: &str, payload: &[u8]) {
         // Relay to peers, fire-and-forget (a dropped hop is tolerated), each over
         // that peer's pinned mutual-TLS connection. Snapshot the live directory.
         for (peer, url) in self.peers.snapshot() {

@@ -3,6 +3,9 @@
 //! - **Produce** over `boatramp:handlers/messaging-producer`: [`publish`] / [`publish_json`], a
 //!   [`Message`] with one delivery option ([`delay`](Message::delay), [`ttl`](Message::ttl) or
 //!   [`priority`](Message::priority)), and an all-or-nothing [`batch`].
+//! - **Fan out live, store nothing** with [`publish_ephemeral`] / [`publish_ephemeral_json`]: the
+//!   message goes only to the stream subscribers attached right now (presence, live typing) and is
+//!   dropped when nobody listens. Needs the host's `messaging-ephemeral` feature.
 //! - **Consume** with [`#[consumer]`](macro@crate::consumer): the host calls the component once per
 //!   delivered message; `Ok` acks, `Err` (or a trap) redelivers and eventually dead-letters. A
 //!   component that declares a consumer exposes the `boatramp:handlers/messaging-handler` entry
@@ -164,6 +167,32 @@ pub fn publish(topic: &str, data: impl AsRef<[u8]>) -> Result<(), MessagingError
 /// Publish `value` serialized as JSON to `topic`.
 pub fn publish_json<T: serde::Serialize + ?Sized>(topic: &str, value: &T) -> Result<()> {
     Ok(host::publish(topic, &serde_json::to_vec(value)?)?)
+}
+
+/// Publish `data` to `topic` **ephemerally**: hand it to the live stream subscribers attached right
+/// now (an SSE / WebSocket / Connect / GraphQL-subscription stream over the topic) and store
+/// nothing — no queue record, no consumer delivery, no TTL or dead-letter. If nobody is listening it
+/// is dropped. Meant for presence and live-typing data that is worthless once stale; anything that
+/// must arrive goes through [`publish`].
+///
+/// Returns how many live subscribers **on this node** it was handed to (`0` = nobody here was
+/// listening). Best effort and at most once: a subscriber whose buffer is full skips it, and in a
+/// cluster the copies relayed to other nodes' subscribers are not counted. An ephemeral event has
+/// no event id, so a client reconnecting with `Last-Event-ID` is never replayed it. Same topic
+/// namespacing, grant and rate limit as [`publish`].
+///
+/// Requires the host's `messaging-ephemeral` feature (`boatramp function build` derives it).
+///
+/// ```ignore
+/// let watching = messaging::publish_ephemeral("bus:doc/42/presence", br#"{"user":"ada","typing":true}"#)?;
+/// ```
+pub fn publish_ephemeral(topic: &str, data: impl AsRef<[u8]>) -> Result<u32, MessagingError> {
+    host::publish_ephemeral(topic, data.as_ref())
+}
+
+/// [`publish_ephemeral`] with `value` serialized as JSON.
+pub fn publish_ephemeral_json<T: serde::Serialize + ?Sized>(topic: &str, value: &T) -> Result<u32> {
+    Ok(host::publish_ephemeral(topic, &serde_json::to_vec(value)?)?)
 }
 
 /// Publish many messages in ONE durable write: all are enqueued, or none is. Each message may
@@ -455,6 +484,9 @@ mod host {
     ) -> Result<(), MessagingError> {
         p::publish_with_priority(topic, data, priority).map_err(err)
     }
+    pub(super) fn publish_ephemeral(topic: &str, data: &[u8]) -> Result<u32, MessagingError> {
+        p::publish_ephemeral(topic, data).map_err(err)
+    }
     pub(super) fn publish_batch(messages: Vec<(String, Vec<u8>)>) -> Result<(), MessagingError> {
         let out: Vec<t::Outgoing> = messages
             .into_iter()
@@ -515,6 +547,9 @@ mod host {
         Err(MessagingError::Other(PRODUCER.into()))
     }
     pub(super) fn publish_with_priority(_: &str, _: &[u8], _: u8) -> Result<(), MessagingError> {
+        Err(MessagingError::Other(PRODUCER.into()))
+    }
+    pub(super) fn publish_ephemeral(_: &str, _: &[u8]) -> Result<u32, MessagingError> {
         Err(MessagingError::Other(PRODUCER.into()))
     }
     pub(super) fn publish_batch(_: Vec<(String, Vec<u8>)>) -> Result<(), MessagingError> {

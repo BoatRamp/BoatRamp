@@ -10,6 +10,9 @@
 //!
 //! - `POST /publish/{*topic}` — body = payload → publishes to `{project}/bus/<topic>`, the exact
 //!   keyspace a `wasi:messaging` producer that calls `publish("bus:<topic>", …)` reaches.
+//! - `POST /publish-ephemeral/{*topic}` — the same target and gate, but fan-out only: the body goes
+//!   to the live stream subscribers attached right now and is never stored (the guest
+//!   `publish-ephemeral`). Answers `{"delivered": <n>}`, the count on THIS node.
 //! - `POST /claim/{*topic}`  — leases up to `?max` messages for `?lease_ms` (at-least-once,
 //!   competing-consumer work queue — the trait's [`Messaging::claim`]); returns each payload +
 //!   an opaque ack handle.
@@ -194,6 +197,8 @@ impl MessagingShim {
     /// segment). Mount it on a node-internal listener (see [`spawn_messaging_shim`]).
     ///
     /// - `POST /publish/{*topic}` — body = payload (optional `?delay_ms`/`?ttl_ms`/`?priority`).
+    /// - `POST /publish-ephemeral/{*topic}` — body = payload, fan-out only (never stored); answers
+    ///   `{"delivered": n}`.
     /// - `POST /claim/{*topic}`   — lease up to `?max` msgs for `?lease_ms` (`?max_attempts`);
     ///   returns each payload + an opaque ack handle.
     /// - `POST /ack`              — body `{ "handle": … }`: delete the message for good.
@@ -202,6 +207,7 @@ impl MessagingShim {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/publish/{*topic}", post(publish))
+            .route("/publish-ephemeral/{*topic}", post(publish_ephemeral))
             .route("/claim/{*topic}", post(claim))
             .route("/ack", post(ack))
             .route("/nack", post(nack))
@@ -619,6 +625,34 @@ async fn publish(
             // a coarse, non-leaking reason — the same discipline the blob shim's `storage_fault`
             // enforces.
             tracing::warn!(key, error = %err, "compute messaging-shim publish fault");
+            (StatusCode::BAD_GATEWAY, "messaging backend unavailable\n").into_response()
+        }
+    }
+}
+
+/// `POST /publish-ephemeral/{*topic}`: the guest `publish-ephemeral` for a native workload. The SAME
+/// authenticate + [`authorize`] gate and `{project}/bus/<topic>` key as [`publish`], so a token that
+/// may not publish a topic may not fan out to it either; then the body is handed to the topic's live
+/// stream subscribers and stored nowhere. Answers `200 {"delivered": n}` — how many subscribers on
+/// THIS node took it (`0` = nobody here was listening; the message is gone). Unscoped, like
+/// `publish` (a live copy carries no signed context in any case).
+async fn publish_ephemeral(
+    State(shim): State<MessagingShim>,
+    headers: HeaderMap,
+    Path(topic): Path<String>,
+    body: Bytes,
+) -> Response {
+    let token = bearer(&headers);
+    let scope = shim.authenticate(token.as_deref()).await;
+    let (messaging, key) = match authorize(scope.as_ref(), &topic) {
+        Ok(v) => v,
+        Err(denied) => return denied.into_response(),
+    };
+    match messaging.publish_ephemeral(&key, &body).await {
+        Ok(delivered) => Json(serde_json::json!({ "delivered": delivered })).into_response(),
+        Err(err) => {
+            // The same non-leaking fault discipline as `publish`.
+            tracing::warn!(key, error = %err, "compute messaging-shim ephemeral publish fault");
             (StatusCode::BAD_GATEWAY, "messaging backend unavailable\n").into_response()
         }
     }
@@ -1249,6 +1283,69 @@ mod tests {
         );
         // An unscoped (native) producer stamps no signed context.
         assert_eq!(published[0].2, None);
+    }
+
+    /// `POST /publish-ephemeral/{topic}` runs the SAME gate as `publish` (401 unauthenticated, 403
+    /// cross-topic, 400 traversal), hands an admitted body to the live subscribers of the exact
+    /// `{project}/bus/<topic>` key, answers the local count, and stores nothing — nothing to claim.
+    #[tokio::test]
+    async fn publish_ephemeral_runs_the_publish_gate_and_stores_nothing() {
+        let shim = MessagingShim::new();
+        let storage = Arc::new(MemStorage::default());
+        let kv = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> =
+            Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+        let resolver = resolver(&shim, messaging.clone());
+        let bound = token_of(
+            &resolver
+                .resolve("default", "mx", 0, &[messaging_binding("presence")])
+                .await,
+        );
+        let wide = token_of(
+            &resolver
+                .resolve("default", "mx", 1, &[messaging_binding("")])
+                .await,
+        );
+
+        let (status, _) = request(&shim, "/publish-ephemeral/presence", None, b"x").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = request(&shim, "/publish-ephemeral/other", Some(&bound), b"x").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "cross-topic, like publish");
+        let (status, _) = request(&shim, "/publish-ephemeral/../escape", Some(&wide), b"x").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "traversal, like publish");
+
+        // Nobody listening: delivered to no one.
+        let (status, body) =
+            request(&shim, "/publish-ephemeral/presence", Some(&bound), b"x").await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["delivered"], 0);
+
+        // A live subscriber on the exact bus key receives it, and is counted.
+        let mut sub = messaging.subscribe("default/bus/presence", None);
+        let (status, body) = request(
+            &shim,
+            "/publish-ephemeral/presence",
+            Some(&bound),
+            b"typing",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["delivered"], 1);
+        assert_eq!(sub.next().await.unwrap().payload, b"typing");
+
+        // Nothing stored, nothing to claim.
+        assert!(kv.list_prefix("").await.unwrap().is_empty());
+        assert!(
+            Storage::list(storage.as_ref(), "")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (status, msgs) = claim_via_shim(&shim, "presence", &bound).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(msgs.is_empty());
     }
 
     #[tokio::test]

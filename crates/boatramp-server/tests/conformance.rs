@@ -6585,6 +6585,108 @@ async fn stream_route_fans_out_text_and_binary_events() {
     );
 }
 
+/// End-to-end: an **ephemeral** publish reaches a live SSE subscriber through the real `router()`
+/// (counted as one), is framed WITHOUT an `id:` line (so the client's `Last-Event-ID` stays on the
+/// last durable event), and adds nothing to the KV store — while a durable publish on the same
+/// stream still carries its id.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_route_delivers_an_ephemeral_publish_without_an_id_or_a_record() {
+    use boatramp_core::config::{HandlersSiteConfig, StreamConfig};
+    use boatramp_core::kv::KvStore as _;
+    use boatramp_core::messaging::{LogMessaging, Messaging};
+    use boatramp_handlers::{HandlerEngine, Limits};
+    use std::time::Duration;
+
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    let manifest = Manifest {
+        files: BTreeMap::new(),
+        config: DeployConfig {
+            streams: vec![
+                StreamConfig::builder("/presence")
+                    .topics(vec!["presence".to_string()])
+                    .build(),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "blog", &id)
+        .await
+        .unwrap();
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "blog",
+            &SiteConfig {
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let log = Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+    let messaging: Arc<dyn Messaging> = log.clone();
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, Some(messaging));
+    let app = router(deploy, Auth::disabled(), runtime);
+
+    let mut req = Request::builder()
+        .method("GET")
+        .uri("/_sites/blog/presence")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+
+    let before = kv.list_prefix("").await.unwrap();
+    let handed = log
+        .publish_ephemeral("default/blog/presence", b"alice is typing")
+        .await
+        .unwrap();
+    assert_eq!(handed, 1, "the one live SSE subscriber");
+    let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("timed out waiting for the ephemeral event")
+        .expect("stream ended")
+        .expect("body error");
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains("event: presence"), "got: {text:?}");
+    assert!(text.contains("data: alice is typing"), "got: {text:?}");
+    assert!(
+        !text.contains("id:"),
+        "an ephemeral event carries no id: {text:?}"
+    );
+    assert_eq!(
+        kv.list_prefix("").await.unwrap(),
+        before,
+        "an ephemeral publish adds no KV record"
+    );
+
+    log.publish("default/blog/presence", b"joined")
+        .await
+        .unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("timed out waiting for the durable event")
+        .expect("stream ended")
+        .expect("body error");
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains("data: joined"), "got: {text:?}");
+    assert!(
+        text.contains("id: "),
+        "a durable event keeps its id: {text:?}"
+    );
+}
+
 #[cfg(feature = "handlers")]
 fn base64_encode_bytes(bytes: &[u8]) -> String {
     use base64::Engine;

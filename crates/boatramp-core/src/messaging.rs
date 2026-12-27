@@ -427,6 +427,32 @@ pub trait Messaging: Send + Sync {
         self.publish_ctx(topic, payload, signed_context).await
     }
 
+    /// Publish **ephemerally** (fan-out only): hand `payload` to the live
+    /// [`subscribe`](Self::subscribe) streams of `topic` and store NOTHING — no
+    /// index record, payload object, ready marker, TTL, dead-letter or scheduler
+    /// work. With nobody listening the message is simply dropped. For presence and
+    /// live-typing data that is worthless once stale.
+    ///
+    /// Returns how many live subscribers **on this node** it was handed to
+    /// (best-effort, at-most-once; `0` = nobody here was listening). A cluster
+    /// backend also relays it to every peer's subscribers over the same
+    /// best-effort stream bus a normal publish's live copy uses, but those are not
+    /// counted. The event carries no id ([`EPHEMERAL_EVENT_ID`]) and never enters
+    /// the `Last-Event-ID` resume ring. It carries no signed context, exactly like
+    /// a normal publish's live copy. The topic's operator rate limit applies (a
+    /// breach is [`MessagingError::RateExceeded`]); its depth cap does not, since
+    /// nothing is added to the backlog.
+    ///
+    /// The default (a backend with no live channel, whose `subscribe` is empty)
+    /// has no subscriber to hand it to, so it returns `Ok(0)`.
+    async fn publish_ephemeral(
+        &self,
+        _topic: &str,
+        _payload: &[u8],
+    ) -> Result<u32, MessagingError> {
+        Ok(0)
+    }
+
     /// Atomically claim up to `max_batch` deliverable messages from `topic`,
     /// leasing each for `lease` (after which an un-acked message is redelivered).
     /// A message that has already been delivered `max_attempts` times is moved to
@@ -1130,12 +1156,32 @@ impl Default for Wake {
 
 /// A live broadcast event delivered to SSE subscribers: the durable message id
 /// (so clients can resume with `Last-Event-ID`) plus the payload bytes.
+///
+/// An **ephemeral** event ([`Messaging::publish_ephemeral`]) has an EMPTY `id`
+/// ([`EPHEMERAL_EVENT_ID`]): it was never stored, so there is nothing to resume
+/// from. An SSE writer omits the `id:` field for it, which leaves the client's
+/// `Last-Event-ID` on the last durable event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamEvent {
-    /// The publishing message's durable id (monotonic, sortable as a string).
+    /// The publishing message's durable id (monotonic, sortable as a string), or
+    /// empty for an ephemeral event.
     pub id: String,
     /// The message body.
     pub payload: Vec<u8>,
+}
+
+/// The `id` an **ephemeral** live event carries: empty, since no durable message
+/// stands behind it. A durable id is never empty, so the two never collide. The
+/// cross-node stream bus relays an ephemeral event with this id, which is how a
+/// receiving node knows to keep it out of its resume ring (no wire change).
+pub const EPHEMERAL_EVENT_ID: &str = "";
+
+impl StreamEvent {
+    /// Whether this is an ephemeral (never-stored, never-resumable) event.
+    #[must_use]
+    pub fn is_ephemeral(&self) -> bool {
+        self.id == EPHEMERAL_EVENT_ID
+    }
 }
 
 /// Per-message index record. The payload itself lives in [`Storage`]; only this
@@ -1830,29 +1876,60 @@ impl StreamHubs {
     /// dropped; a subscriber whose buffer is full has the message skipped (not
     /// blocked). Does nothing for a topic with no local hub (no subscribers), so
     /// idle topics accrue no ring.
+    ///
+    /// An event whose `id` is [`EPHEMERAL_EVENT_ID`] (one relayed from a peer's
+    /// [`broadcast_ephemeral`](Self::broadcast_ephemeral)) is fanned out the same
+    /// way but kept out of the ring.
     pub fn broadcast(&self, topic: &str, id: &str, payload: &[u8]) {
         let event = StreamEvent {
             id: id.to_string(),
             payload: payload.to_vec(),
         };
+        self.fan_out(topic, event);
+    }
+
+    /// Fan an **ephemeral** event out to this node's live subscribers of `topic`
+    /// and return how many it was handed to. The same 64-slot subscriber buffer as
+    /// [`broadcast`](Self::broadcast) (a full one skips the event; a gone one is
+    /// dropped and not counted), but the event NEVER enters the resume ring: it has
+    /// no id, so a reconnecting client can neither be replayed it nor resume after
+    /// it. `0` when nobody here is subscribed (no hub is created for it).
+    pub fn broadcast_ephemeral(&self, topic: &str, payload: &[u8]) -> u32 {
+        let event = StreamEvent {
+            id: EPHEMERAL_EVENT_ID.to_string(),
+            payload: payload.to_vec(),
+        };
+        self.fan_out(topic, event)
+    }
+
+    /// The one fan-out: hand `event` to every live subscriber of `topic`, ring it
+    /// unless it is ephemeral, and return how many subscribers accepted it.
+    fn fan_out(&self, topic: &str, event: StreamEvent) -> u32 {
         let mut live = self.live.lock().unwrap();
         let Some(hub) = live.get_mut(topic) else {
-            return; // no subscribers → nothing to buffer or deliver
+            return 0; // no subscribers → nothing to buffer or deliver
         };
+        let mut delivered: u32 = 0;
         hub.subscribers
             .retain_mut(|tx| match tx.try_send(event.clone()) {
-                Ok(()) => true,
+                Ok(()) => {
+                    delivered = delivered.saturating_add(1);
+                    true
+                }
                 Err(err) => !err.is_disconnected(), // keep on full, drop if gone
             });
-        hub.recent.push_back(event);
-        while hub.recent.len() > STREAM_RING {
-            hub.recent.pop_front();
+        if !event.is_ephemeral() {
+            hub.recent.push_back(event);
+            while hub.recent.len() > STREAM_RING {
+                hub.recent.pop_front();
+            }
         }
         // When the last subscriber has gone, drop the hub (and its ring): resume
         // is best-effort and only spans overlapping subscribers.
         if hub.subscribers.is_empty() {
             live.remove(topic);
         }
+        delivered
     }
 
     /// Subscribe to this node's live feed for `topic`, replaying the buffered
@@ -2090,6 +2167,20 @@ impl LogMessaging {
         //    remaining budget, the whole publish is rejected and nothing is enqueued.
         if let Some(rate) = policy.max_rate_per_sec
             && !self.try_take_tokens(topic, rate, n)
+        {
+            return Err(MessagingError::RateExceeded(topic.to_string()));
+        }
+        Ok(())
+    }
+
+    /// The policy gate for an **ephemeral** publish: the topic's rate limit only (one token). Its
+    /// depth cap guards the stored backlog, which an ephemeral publish never adds to.
+    async fn enforce_ephemeral_policy(&self, topic: &str) -> Result<(), MessagingError> {
+        if let Some(rate) = self
+            .resolve_policy(topic)
+            .await?
+            .and_then(|p| p.max_rate_per_sec)
+            && !self.try_take_tokens(topic, rate, 1)
         {
             return Err(MessagingError::RateExceeded(topic.to_string()));
         }
@@ -2882,6 +2973,13 @@ impl Messaging for LogMessaging {
         self.signal_ready(); // ready-set durable (B12) — wake the drainer
         self.hubs.broadcast(topic, &id, payload);
         Ok(())
+    }
+
+    async fn publish_ephemeral(&self, topic: &str, payload: &[u8]) -> Result<u32, MessagingError> {
+        // The topic's operator rate limit applies exactly as for a publish; nothing is built,
+        // committed, marked ready or woken — the live fan-out is the whole publish.
+        self.enforce_ephemeral_policy(topic).await?;
+        Ok(self.hubs.broadcast_ephemeral(topic, payload))
     }
 
     async fn publish_batch_ctx(
@@ -5799,6 +5897,155 @@ mod tests {
         // Then it switches to the live feed.
         mq.publish("events", b"four").await.unwrap();
         assert_eq!(resumed.next().await.unwrap().payload, b"four");
+    }
+
+    /// Every KV key and every stored object, for the "an ephemeral publish stores NOTHING" gates.
+    async fn everything_stored(storage: &MemStorage, kv: &MemoryKv) -> (Vec<String>, Vec<String>) {
+        use crate::kv::KvStore as _;
+        let keys = kv.list_prefix("").await.unwrap();
+        let objects = Storage::list(storage, "")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        (keys, objects)
+    }
+
+    /// **Gate — an ephemeral publish is never stored.** With NO subscriber it is dropped: zero KV
+    /// records (no index, ready marker, due entry, retained log), zero payload objects, nothing ready,
+    /// indexed, due or in the backlog, and the count is 0. With a subscriber it is delivered — and
+    /// STILL nothing is stored. (Mutation-verified: routing `publish_ephemeral` through
+    /// `publish_ctx` turns this red.)
+    #[tokio::test]
+    async fn ephemeral_publish_stores_nothing_and_drops_without_a_subscriber() {
+        use futures::StreamExt;
+        let storage = Arc::new(MemStorage::default());
+        let kv = Arc::new(MemoryKv::new());
+        let mq = LogMessaging::new(storage.clone(), kv.clone());
+
+        assert_eq!(
+            mq.publish_ephemeral("presence/room-1", b"typing")
+                .await
+                .unwrap(),
+            0,
+            "nobody listening: handed to no one"
+        );
+        let mut sub = mq.subscribe("presence/room-1", None);
+        assert_eq!(
+            mq.publish_ephemeral("presence/room-1", b"here")
+                .await
+                .unwrap(),
+            1
+        );
+        let got = sub.next().await.unwrap();
+        assert_eq!(got.payload, b"here");
+        assert!(got.is_ephemeral(), "an ephemeral event carries no id");
+
+        assert_eq!(
+            everything_stored(&storage, &kv).await,
+            (Vec::new(), Vec::new()),
+            "an ephemeral publish must store nothing"
+        );
+        assert!(mq.ready_topics().await.unwrap().is_empty());
+        assert!(mq.indexed_topics().await.unwrap().is_empty());
+        assert!(mq.due_topics().await.unwrap().is_empty());
+        assert_eq!(mq.backlog("presence/room-1").await.unwrap(), 0);
+        assert!(
+            mq.claim("presence/room-1", LEASE, 10, 5)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing to claim"
+        );
+    }
+
+    /// The count is the number of live subscribers on this node it was handed to: each subscriber of
+    /// the topic counts once, a subscriber of another topic does not, a dropped one does not, and a
+    /// subscriber whose 64-slot buffer is full skips it (not counted, not blocked).
+    #[tokio::test]
+    async fn ephemeral_publish_counts_the_local_subscribers_it_reached() {
+        use futures::StreamExt;
+        let mq = mq();
+        let mut a = mq.subscribe("presence", None);
+        let mut b = mq.subscribe("presence", None);
+        let _other = mq.subscribe("elsewhere", None);
+        assert_eq!(mq.publish_ephemeral("presence", b"1").await.unwrap(), 2);
+        assert_eq!(a.next().await.unwrap().payload, b"1");
+        assert_eq!(b.next().await.unwrap().payload, b"1");
+        drop(b);
+        assert_eq!(mq.publish_ephemeral("presence", b"2").await.unwrap(), 1);
+        assert_eq!(a.next().await.unwrap().payload, b"2");
+
+        // Fill `a`'s buffer without reading it; once full, a further event skips it.
+        let mut handed = 0;
+        for _ in 0..200 {
+            handed += mq.publish_ephemeral("presence", b"x").await.unwrap();
+        }
+        assert!(handed < 200, "a full buffer skips the event: {handed}");
+        assert_eq!(mq.publish_ephemeral("presence", b"y").await.unwrap(), 0);
+    }
+
+    /// An ephemeral event never enters the `Last-Event-ID` resume ring: a client resuming from the
+    /// last DURABLE id is replayed only the durable events after it, never an ephemeral one — and a
+    /// burst of ephemeral events (more than the ring holds) does not evict a durable event from it.
+    #[tokio::test]
+    async fn ephemeral_events_are_not_in_the_resume_ring() {
+        use futures::StreamExt;
+        let mq = mq();
+        // Never read: it only keeps the topic's hub (and ring) alive; its buffer fills and skips.
+        let _hub = mq.subscribe("events", None);
+        let mut keepalive = mq.subscribe("events", None);
+        mq.publish("events", b"durable-1").await.unwrap();
+        let first = keepalive.next().await.unwrap();
+        for _ in 0..(STREAM_RING * 2) {
+            mq.publish_ephemeral("events", b"ephemeral").await.unwrap();
+            keepalive.next().await.unwrap();
+        }
+        mq.publish("events", b"durable-2").await.unwrap();
+        assert_eq!(first.payload, b"durable-1");
+        assert!(!first.is_ephemeral());
+
+        let mut resumed = mq.subscribe("events", Some(&first.id));
+        assert_eq!(
+            resumed.next().await.unwrap().payload,
+            b"durable-2",
+            "the ring replays durable events only"
+        );
+        // Resuming from the very start (an id below everything) replays only the two durable ones.
+        let mut from_start = mq.subscribe("events", Some("0"));
+        assert_eq!(from_start.next().await.unwrap().payload, b"durable-1");
+        assert_eq!(from_start.next().await.unwrap().payload, b"durable-2");
+        mq.publish("events", b"live").await.unwrap();
+        assert_eq!(from_start.next().await.unwrap().payload, b"live");
+    }
+
+    /// The topic's operator rate limit applies to an ephemeral publish exactly as to a publish (and
+    /// draws from the same per-node bucket); its depth cap does not, since nothing is enqueued.
+    #[tokio::test]
+    async fn ephemeral_publish_honours_the_rate_limit_but_not_the_depth_cap() {
+        let mq = mq();
+        mq.set_topic_policy(
+            "presence",
+            TopicPolicy::new()
+                .with_max_rate_per_sec(Some(2))
+                .with_max_depth(Some(0)),
+        )
+        .await
+        .unwrap();
+        assert!(mq.publish_ephemeral("presence", b"1").await.is_ok());
+        assert!(mq.publish_ephemeral("presence", b"2").await.is_ok());
+        assert!(matches!(
+            mq.publish_ephemeral("presence", b"3").await,
+            Err(MessagingError::RateExceeded(_))
+        ));
+        assert!(
+            matches!(
+                mq.publish("presence", b"4").await,
+                Err(MessagingError::DepthExceeded(_) | MessagingError::RateExceeded(_))
+            ),
+            "a durable publish is still capped"
+        );
     }
 
     #[tokio::test]

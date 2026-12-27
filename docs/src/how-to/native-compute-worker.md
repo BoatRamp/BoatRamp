@@ -38,6 +38,7 @@ a `wasi:messaging` producer publishes to and a consumer claims from.
 | Method & path | Purpose |
 |---|---|
 | `POST /publish/{topic}` | Publish; the request body is the raw message payload. Optional `?delay_ms=`, `?ttl_ms=`, `?priority=`. |
+| `POST /publish-ephemeral/{topic}` | [Ephemeral publish](./handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing): hand the body to the topic's live stream subscribers and store nothing. Returns `{"delivered":<n>}`, the subscribers on this node it reached. Same token and topic rules as `/publish`. |
 | `POST /claim/{topic}` | Lease up to `?max=` messages (default 1), with `?lease_ms=` and `?max_attempts=`. Returns `{"messages":[…]}`. |
 | `POST /ack` | Acknowledge one message: body `{"handle":"<opaque>"}`. Removes it from the queue. |
 | `POST /nack` | Negative-acknowledge: body `{"handle":"<opaque>"}`. Redelivers it (the attempt is charged again). |

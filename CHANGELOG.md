@@ -7,6 +7,44 @@ versions.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Guests:** the published WIT is `boatramp:handlers@0.18.0`. It is additive: an already-deployed
+  guest is unaffected, and a guest that imports the new `publish-ephemeral` needs a 0.81+ host (it
+  requires the `messaging-ephemeral` feature, so an older host refuses the deploy cleanly). A
+  TypeScript component built with this SDK imports the whole `messaging-producer` interface, so any
+  TypeScript producer rebuilt with it requires `messaging-ephemeral` too (the same as
+  `tenancy-persona-issuer` in 0.17); a Rust component requires it only when it calls the function.
+
+### Added
+
+- **Ephemeral (fan-out only) publish** for presence, live typing and other data that is worthless
+  once stale. `messaging-producer.publish-ephemeral(topic, data) -> result<u32, error>` (WIT
+  `0.18.0`, advertised as the `messaging-ephemeral` feature) hands a message to the stream
+  subscribers attached right now (SSE, WebSocket, Connect, GraphQL subscriptions) and stores
+  nothing: no queue record, payload object, ready marker, TTL, dead-letter or scheduler work, so a
+  topic nobody watches no longer piles up a backlog or shows up as orphaned. With nobody listening
+  the message is dropped. It returns how many live subscribers on this node it reached; in a
+  cluster it is also relayed to the other nodes' subscribers over the existing best-effort stream
+  bus, and those are not counted. It has the same grant, namespacing (`bus:` and component-private
+  topics) and topic rate limit as `publish` (the depth cap does not apply). Its events carry no SSE
+  `id:` and never enter the `Last-Event-ID` resume ring, so a reconnecting client is never replayed
+  one and still resumes durable events from where it left off. SDKs: `messaging::publish_ephemeral`
+  / `publish_ephemeral_json` (Rust) and `messaging.publishEphemeral` / `publishEphemeralJson`
+  (TypeScript). A native compute worker gets `POST /publish-ephemeral/{topic}` on the messaging
+  shim (`{"delivered": n}`). See
+  [the messaging binding](docs/src/how-to/handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing).
+- **Library users** (additive, no code change needed): `messaging::Messaging` gains the defaulted
+  `publish_ephemeral` (a backend with no live channel returns `Ok(0)`), `messaging::StreamHubs`
+  gains `broadcast_ephemeral`, `messaging::EPHEMERAL_EVENT_ID` marks an ephemeral `StreamEvent`
+  (`StreamEvent::is_ephemeral`), and the cluster `StreamBus` gains the defaulted
+  `broadcast_ephemeral` (every bus in `boatramp-cluster` overrides it).
+
+### Fixed
+
+- **`boatramp-node`'s tests build on Windows again:** the control-socket file-mode tests use
+  `std::os::unix` and are now Unix-only.
+
 ## [0.80.0] — 2026-12-26
 
 The next minor release, 0.80.0. It brings the **database relay**: compute containers in every

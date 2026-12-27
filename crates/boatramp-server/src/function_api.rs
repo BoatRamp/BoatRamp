@@ -402,6 +402,18 @@ pub fn host_capability_features_detailed() -> Vec<CapabilityFeature> {
             lifecycle: Experimental,
         });
     }
+    // The EPHEMERAL publish (`messaging-producer.publish-ephemeral`, 0.18.0): fan a message out to the
+    // live subscribers attached right now and store nothing (presence / live-typing data). A new
+    // function on the existing `messaging-producer` interface, riding the same `wasi:messaging` grant,
+    // so it is available whenever handlers are compiled. A guest importing it declares
+    // `requires = ["messaging-ephemeral"]`; a host predating it refuses the deploy cleanly instead of
+    // failing to link the import. Experimental until the shape settles.
+    if cfg!(feature = "handlers") {
+        f.push(CapabilityFeature {
+            name: "messaging-ephemeral",
+            lifecycle: Experimental,
+        });
+    }
     // The read-only `messaging-stats` capability: surface the already-computed per-topic bus gauges
     // (dead-letter/backlog/in-flight + per-group depth) to a granted guest, tenant-scoped by a
     // host-filled `{tenant}` template. Available whenever handlers are compiled (which pulls in the

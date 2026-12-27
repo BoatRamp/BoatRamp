@@ -955,10 +955,23 @@ pub(super) async fn serve_graphql_subscription(
 /// for `Last-Event-ID` resume.
 #[cfg(feature = "handlers")]
 fn graphql_sse_next(id: &str, payload: &[u8]) -> axum::response::sse::Event {
-    axum::response::sse::Event::default()
-        .id(id)
+    with_resume_id(axum::response::sse::Event::default(), id)
         .event("next")
         .data(graphql_sse_data(payload))
+}
+
+/// Set the SSE `id:` to a durable message id — and set NONE for an ephemeral event (empty id,
+/// [`boatramp_core::messaging::EPHEMERAL_EVENT_ID`]). Per the SSE spec an event without an `id:`
+/// field leaves the client's last-event-id untouched, so after an ephemeral event a reconnecting
+/// client still resumes from the last DURABLE event (an `id:` with an empty value would instead
+/// reset it and lose the resume point).
+#[cfg(feature = "handlers")]
+fn with_resume_id(event: axum::response::sse::Event, id: &str) -> axum::response::sse::Event {
+    if id == boatramp_core::messaging::EPHEMERAL_EVENT_ID {
+        event
+    } else {
+        event.id(id)
+    }
 }
 
 /// The `data` for a graphql-sse `next` event: the payload verbatim when it is UTF-8 and
@@ -1541,12 +1554,13 @@ fn stream_event(topic: &str, id: &str, payload: &[u8]) -> axum::response::sse::E
     match std::str::from_utf8(payload) {
         // `Event::data` splits on '\n' into multiple `data:` lines but panics on
         // a lone '\r'; route those through base64 instead.
-        Ok(text) if !text.contains('\r') => Event::default().id(id).event(topic).data(text),
+        Ok(text) if !text.contains('\r') => {
+            with_resume_id(Event::default(), id).event(topic).data(text)
+        }
         _ => {
             use base64::Engine;
             let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
-            Event::default()
-                .id(id)
+            with_resume_id(Event::default(), id)
                 .event(format!("{topic}.b64"))
                 .data(encoded)
         }

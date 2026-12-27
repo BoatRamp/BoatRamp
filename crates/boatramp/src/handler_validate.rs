@@ -363,7 +363,14 @@ mod imp {
     /// NEW function, not a `sealed-principal` field, so an already-deployed `current-principal`
     /// guest keeps linking; advertised as the `tenancy-persona-issuer` feature (a guest importing it
     /// declares that `requires`, and a pre-0.17 host refuses the deploy).
-    const HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 17, 0);
+    ///
+    /// `0.18.0` (ephemeral publish): a NEW `messaging-producer.publish-ephemeral(topic, data) ->
+    /// result<u32, error>` function — fan-out to the live subscribers attached right now, storing
+    /// nothing; returns how many on THIS node it was handed to. A new function on an existing
+    /// interface, under the same `wasi:messaging` grant (additive: a guest that does not import it is
+    /// unaffected); advertised as the `messaging-ephemeral` feature (a guest importing it declares
+    /// that `requires`, and a pre-0.18 host refuses the deploy).
+    const HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 18, 0);
 
     /// The capability surface a host advertises (see the crate-level re-export).
     #[derive(Debug, serde::Serialize)]

@@ -143,6 +143,75 @@ Publish at a delivery **priority**: a higher-`priority` message is claimed befor
 FIFO within the same priority. Work-queue topics only. `priority == 0` is normal (identical to
 `publish`).
 
+## Ephemeral publish: fan out live, store nothing
+
+Presence ("Ada is viewing"), live typing and cursor positions are worthless a second later, and
+nobody has to receive them. A normal `publish` is the wrong tool for them: it durably enqueues every
+message, so with no consumer the topic fills with records that are kept, reported as
+[orphaned](./background-work.md#watch-lag-and-dead-letters) and eventually swept. **`publish-ephemeral`**
+sends a message only to the [stream](./background-work.md#push-events-to-browsers-over-sse-streams)
+subscribers attached right now, and stores nothing:
+
+```wit
+publish-ephemeral: func(topic: string, data: list<u8>) -> result<u32, error>
+```
+
+A browser watches the document's presence feed through a `stream` route:
+
+```ron
+routing: (
+    streams: [
+        ( route: "/live/doc/{doc}", topics: ["bus:doc/{doc}/presence"],
+          authz: ( ... ) ),  // scope it per document: see "Per-subscriber scoped streams"
+    ],
+),
+```
+
+and the handler that receives a keystroke fans it out:
+
+```rust
+use boatramp_sdk::messaging;
+
+// Typing indicator: lost if nobody is watching, and that is fine.
+let watching = messaging::publish_ephemeral_json(
+    &format!("bus:doc/{doc}/presence"),
+    &serde_json::json!({ "user": user, "typing": true }),
+)?;
+```
+
+```ts
+import * as messaging from "@boatramp/sdk/messaging";
+
+const watching = messaging.publishEphemeralJson(`bus:doc/${doc}/presence`, { user, typing: true });
+```
+
+What it does and does not do:
+
+- **Nothing is stored.** No queue record, payload object, ready marker, TTL, dead-letter, retained
+  group log or scheduler work. A `#[consumer]` never receives it, and nothing is left to claim,
+  sweep or report as orphaned.
+- **Only live subscribers get it.** With nobody attached it is dropped. The return value is how
+  many live subscribers **on this node** it was handed to (`0` = nobody here was listening). It is
+  best effort and at most once: a subscriber whose 64-message buffer is full skips it.
+- **In a cluster** it is also relayed to the other nodes' subscribers over the same best-effort
+  stream bus a normal publish's live copy uses. Those copies are **not** in the count, so `0` on a
+  cluster means "nobody on this node", not "nobody anywhere".
+- **No resume.** The event carries no SSE `id:` and never enters the `Last-Event-ID` resume ring, so
+  a reconnecting client is never replayed it. Because the `id:` field is omitted (not sent empty),
+  the client's `Last-Event-ID` stays on the last *durable* event, so durable events on the same
+  stream still resume correctly. Send the current state again when a client reconnects; do not rely
+  on catching up on past ephemeral events.
+- **Same rules as `publish`.** The same `wasi:messaging` grant (an ungranted component gets
+  `access-denied`), the same namespacing (plain topics are component-private, `bus:` topics are
+  project-wide) and the topic's operator **rate limit** (`max_rate_per_sec`; a breach is `other`).
+  The depth cap (`max_depth`) does not apply, since nothing joins the backlog. Like a normal
+  publish's live copy it carries no signed tenant context.
+
+A component that calls it requires the host's `messaging-ephemeral` feature (`boatramp function
+build` derives it), so a deploy to a host older than 0.81 is refused rather than failing to link.
+A native compute worker reaches it as `POST /publish-ephemeral/{topic}` on the
+[messaging shim](./native-compute-worker.md#messaging-shim--the-project-bus).
+
 ## Read bus stats (`messaging-stats`)
 
 A component that needs to *show* how a flow is doing — "is this customer's sync backed up or

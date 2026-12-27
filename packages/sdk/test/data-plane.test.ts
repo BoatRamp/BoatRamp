@@ -132,6 +132,14 @@ test("messaging: one delivery option per message, plain batches, stats", () => {
   } catch (e) {
     expect((e as messaging.MessagingError).kind).toBe("access-denied");
   }
+  // Ephemeral: fan-out only, returns the host's local count; a host error maps like publish's.
+  host.answer("messaging.publish-ephemeral", 3);
+  expect(messaging.publishEphemeral("bus:doc/1/presence", "typing")).toBe(3);
+  expect(messaging.publishEphemeralJson("bus:doc/1/presence", { typing: false })).toBe(0);
+  expect(host.calls.at(-2)?.fn).toBe("publish-ephemeral");
+  expect(new TextDecoder().decode(host.calls.at(-1)?.args[1] as Uint8Array)).toBe('{"typing":false}');
+  host.answer("messaging.publish-ephemeral", new HostError({ tag: "access-denied" }));
+  expect(() => messaging.publishEphemeral("t", "x")).toThrow(messaging.MessagingError);
   host.answer("messaging-stats.get", { deadLetterCount: 2n, backlog: 3n, inFlight: 1n });
   expect(messaging.stats.get("t")).toEqual({ deadLetterCount: 2n, backlog: 3n, inFlight: 1n });
   host.answer("messaging-stats.groups", new HostError({ tag: "not-declared" }));

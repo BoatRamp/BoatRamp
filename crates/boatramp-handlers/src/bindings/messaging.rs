@@ -187,6 +187,26 @@ impl messaging_producer::Host for MessagingHost<'_> {
             .map_err(|err| messaging_types::Error::Other(err.to_string()))
     }
 
+    async fn publish_ephemeral(
+        &mut self,
+        topic: String,
+        data: Vec<u8>,
+    ) -> Result<u32, messaging_types::Error> {
+        let Some(binding) = self.binding else {
+            return Err(messaging_types::Error::AccessDenied);
+        };
+        // The same grant and host namespacing as `publish` (a `bus:` topic reaches the project bus,
+        // anything else the component-private prefix). No signed context is stamped: an ephemeral
+        // event is only ever a live copy, and a publish's live copy carries none either (the
+        // envelope rides the durable record, for the async-lane consumer — which never sees this).
+        let namespaced = binding.namespace(&topic);
+        binding
+            .messaging
+            .publish_ephemeral(&namespaced, &data)
+            .await
+            .map_err(|err| messaging_types::Error::Other(err.to_string()))
+    }
+
     async fn publish_batch(
         &mut self,
         messages: Vec<messaging_types::Outgoing>,
@@ -261,6 +281,8 @@ mod tests {
     #[derive(Default)]
     struct FakeMessaging {
         published: Mutex<Vec<PublishRecord>>,
+        /// Ephemeral publishes: the namespaced topic and payload.
+        ephemeral: Mutex<Vec<(String, Vec<u8>)>>,
     }
 
     #[async_trait::async_trait]
@@ -280,6 +302,17 @@ mod tests {
                 signed_context.map(str::to_owned),
             ));
             Ok(())
+        }
+        async fn publish_ephemeral(
+            &self,
+            topic: &str,
+            payload: &[u8],
+        ) -> Result<u32, MessagingError> {
+            self.ephemeral
+                .lock()
+                .unwrap()
+                .push((topic.to_string(), payload.to_vec()));
+            Ok(7)
         }
         async fn claim(
             &self,
@@ -327,6 +360,53 @@ mod tests {
         // A plain topic stays in the component-private namespace.
         assert_eq!(published[0].0, "blog/production/orders/created");
         assert_eq!(published[0].1, b"hello");
+    }
+
+    /// `publish-ephemeral` is namespaced exactly like `publish` (plain → component-private, `bus:` →
+    /// project bus), returns the substrate's live count, and never reaches a durable publish verb.
+    #[tokio::test]
+    async fn publish_ephemeral_namespaces_like_publish_and_never_enqueues() {
+        let backend = Arc::new(FakeMessaging::default());
+        let binding = binding_with_context(backend.clone(), Some("ctx".to_string()));
+        let mut host = MessagingHost::new(Some(&binding));
+        let n = host
+            .publish_ephemeral("presence/room-1".into(), b"typing".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(n, 7, "the substrate's live count is returned as-is");
+        host.publish_ephemeral("bus:presence".into(), b"here".to_vec())
+            .await
+            .unwrap();
+        let ephemeral = backend.ephemeral.lock().unwrap();
+        assert_eq!(
+            *ephemeral,
+            vec![
+                (
+                    "blog/production/presence/room-1".to_string(),
+                    b"typing".to_vec()
+                ),
+                ("acme/bus/presence".to_string(), b"here".to_vec()),
+            ]
+        );
+        assert!(
+            backend.published.lock().unwrap().is_empty(),
+            "an ephemeral publish never reaches a durable publish"
+        );
+    }
+
+    /// Without the `wasi:messaging` grant, `publish-ephemeral` is refused `access-denied` — exactly
+    /// like `publish`.
+    #[tokio::test]
+    async fn publish_ephemeral_without_the_grant_is_refused_like_publish() {
+        let mut host = MessagingHost::new(None);
+        assert!(matches!(
+            host.publish("t".into(), b"x".to_vec()).await,
+            Err(messaging_types::Error::AccessDenied)
+        ));
+        assert!(matches!(
+            host.publish_ephemeral("t".into(), b"x".to_vec()).await,
+            Err(messaging_types::Error::AccessDenied)
+        ));
     }
 
     #[tokio::test]

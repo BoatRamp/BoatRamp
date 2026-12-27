@@ -46,6 +46,12 @@ export const TABLE: readonly Entry[] = [
     },
     token: "tenancy-persona-issuer",
   },
+  {
+    source: {
+      function: { interface: "boatramp:handlers/messaging-producer", function: "publish-ephemeral" },
+    },
+    token: "messaging-ephemeral",
+  },
   // Export-level.
   { source: { export: "boatramp:handlers/session-handler" }, token: "session" },
   { source: { export: "boatramp:handlers/tcp-connection-handler" }, token: "tcp-listener" },

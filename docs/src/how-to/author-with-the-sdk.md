@@ -274,7 +274,9 @@ does not import their interfaces (`listPage` is its own `blob-list` feature). Se
 ## Publish and consume messages
 
 `messaging` publishes to topics — `publish`, a `Message` with one delivery option (`delay`, `ttl`
-or `priority`), an all-or-nothing `batch` — and reads topic gauges (`messaging::stats`).
+or `priority`), an all-or-nothing `batch`, and `publish_ephemeral` / `publishEphemeral` for
+presence-style data that goes only to live stream subscribers and is never stored — and reads
+topic gauges (`messaging::stats`).
 A **consumer** is declared like a handler and registers itself; the host calls it once per
 delivered message, and an error redelivers it:
 

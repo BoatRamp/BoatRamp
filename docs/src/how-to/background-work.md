@@ -223,7 +223,11 @@ routing: (
 ```
 
 Publish from anywhere in the project — e.g. a handler that assigns a conversation emits the event on
-the bus, and every connected browser sees it without the handler knowing who is listening:
+the bus, and every connected browser sees it without the handler knowing who is listening.
+For data that only matters to whoever is watching right now (presence, typing indicators), use an
+[ephemeral publish](./handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing)
+instead: it reaches the connected subscribers and is never stored, so a feed nobody is watching
+does not pile up a backlog.
 
 ```rust
 // inside a normal request handler, consumer, or function

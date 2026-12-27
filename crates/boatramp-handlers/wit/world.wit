@@ -400,6 +400,21 @@ interface messaging-producer {
   /// Publish `data` to `topic` with a delivery PRIORITY: higher `priority` is
   /// delivered before lower, FIFO within a priority. `priority == 0` = normal.
   publish-with-priority: func(topic: string, data: list<u8>, priority: u8) -> result<_, error>;
+
+  /// Publish `data` to `topic` EPHEMERALLY (`0.18.0`): hand it to the live
+  /// subscribers attached right now (SSE / WebSocket / Connect / GraphQL
+  /// subscription streams over the topic) and store NOTHING — no queue record,
+  /// TTL, dead-letter or consumer delivery. With nobody listening it is dropped.
+  /// For presence and live-typing data that is worthless once stale.
+  ///
+  /// Returns how many live subscribers ON THIS NODE it was handed to (best
+  /// effort, at most once; `0` = nobody here was listening). In a cluster it is
+  /// also relayed to the other nodes' subscribers, best effort, and those are
+  /// NOT counted. A subscriber whose buffer is full skips it. It carries no
+  /// event id, so it is never replayed by a `Last-Event-ID` resume. Same
+  /// namespacing, grant and topic rate limit as `publish`; `other` on a breach.
+  /// Advertised as the `messaging-ephemeral` feature.
+  publish-ephemeral: func(topic: string, data: list<u8>) -> result<u32, error>;
 }
 
 /// The consumer half: the host calls `handle` once per delivered message. A

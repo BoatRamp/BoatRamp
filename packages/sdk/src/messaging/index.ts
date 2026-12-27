@@ -2,6 +2,8 @@
 //
 // - Produce (`boatramp:handlers/messaging-producer`): `publish` / `publishJson`, a `Message` with
 //   ONE delivery option (`delay` / `ttl` / `priority`), and an all-or-nothing `batch`.
+// - Fan out live, store nothing: `publishEphemeral` / `publishEphemeralJson` go only to the stream
+//   subscribers attached right now (presence, live typing); nobody listening = dropped.
 // - Consume: `consumer({ topic }, fn)` (re-exported here from the package root) — the host calls
 //   the component once per delivered message; returning acks, throwing redelivers.
 // - Observe: `stats.get` / `stats.groups` (`boatramp:handlers/messaging-stats`).
@@ -23,6 +25,8 @@ export {
   MessagingError,
   type MessagingErrorKind,
   publish,
+  publishEphemeral,
+  publishEphemeralJson,
   publishJson,
 } from "./producer.js";
 export * as stats from "./stats.js";

@@ -73,6 +73,7 @@ declare module "boatramp:handlers/messaging-producer" {
   export function publishDelayed(topic: string, data: Uint8Array, delayMs: bigint): void;
   export function publishWithTtl(topic: string, data: Uint8Array, ttlMs: bigint): void;
   export function publishWithPriority(topic: string, data: Uint8Array, priority: number): void;
+  export function publishEphemeral(topic: string, data: Uint8Array): number;
 }
 
 declare module "boatramp:handlers/messaging-stats" {

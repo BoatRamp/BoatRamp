@@ -1196,6 +1196,24 @@ mod tests {
             .expect("stream live");
         assert_eq!(ev.payload, b"hello");
 
+        // An ephemeral publish crosses the real mesh too (relayed under the empty id, so the
+        // receiving node keeps it out of its resume ring); the publishing node has no subscriber of
+        // its own here, so its count is 0.
+        assert_eq!(
+            nodes[&3]
+                .messaging
+                .publish_ephemeral("events", b"typing")
+                .await
+                .unwrap(),
+            0
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(20), sub.next())
+            .await
+            .expect("an ephemeral event should arrive over the mesh")
+            .expect("stream live");
+        assert_eq!(ev.payload, b"typing");
+        assert!(ev.is_ephemeral());
+
         // Durable consumer path: publish, then claim from any node (the claim is
         // a leader proposal forwarded over the mesh).
         nodes[&follower]

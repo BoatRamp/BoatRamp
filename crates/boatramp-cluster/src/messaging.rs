@@ -50,6 +50,22 @@ use crate::raft::{AppliedState, Forwarder, NodeId, WriteOp, WriteResponse};
 pub trait StreamBus: Send + Sync {
     /// Deliver a published event to every node's local stream fan-out.
     fn broadcast(&self, topic: &str, id: &str, payload: &[u8]);
+
+    /// Deliver an **ephemeral** event ([`Messaging::publish_ephemeral`]): to `local` (this node's
+    /// own hubs) first, returning how many of its subscribers took it, then to every other node's
+    /// hubs, best-effort and uncounted. It is relayed with the empty
+    /// [`EPHEMERAL_EVENT_ID`](messaging::EPHEMERAL_EVENT_ID), which keeps it out of every
+    /// receiver's resume ring (an older receiver rings it under that id, which no resume ever
+    /// replays).
+    ///
+    /// The default cannot tell this node's hubs from a peer's, so it delivers everywhere through
+    /// [`broadcast`](Self::broadcast) and reports `0` (count unknown). Every bus in this crate
+    /// overrides it with the exact local count.
+    fn broadcast_ephemeral(&self, local: &StreamHubs, topic: &str, payload: &[u8]) -> u32 {
+        let _ = local;
+        self.broadcast(topic, messaging::EPHEMERAL_EVENT_ID, payload);
+        0
+    }
 }
 
 /// The in-process [`StreamBus`] for single-binary / test clusters: it holds
@@ -81,6 +97,16 @@ impl StreamBus for InProcessStreamBus {
         for hubs in self.hubs.lock().unwrap().iter() {
             hubs.broadcast(topic, id, payload);
         }
+    }
+
+    fn broadcast_ephemeral(&self, local: &StreamHubs, topic: &str, payload: &[u8]) -> u32 {
+        let delivered = local.broadcast_ephemeral(topic, payload);
+        for hubs in self.hubs.lock().unwrap().iter() {
+            if !std::ptr::eq(hubs.as_ref(), local) {
+                hubs.broadcast_ephemeral(topic, payload);
+            }
+        }
+        delivered
     }
 }
 
@@ -1129,6 +1155,22 @@ impl Messaging for RaftMessaging {
         self.group_commit(vec![op]).await?;
         self.bus.broadcast(topic, &id, payload);
         Ok(())
+    }
+
+    async fn publish_ephemeral(&self, topic: &str, payload: &[u8]) -> Result<u32, MessagingError> {
+        // The topic's operator rate limit applies exactly as for a publish (its depth cap guards the
+        // stored backlog, which this never adds to). Nothing is proposed, replicated or stored: the
+        // live fan-out — this node's subscribers (counted) and every peer's (best-effort) — is the
+        // whole publish.
+        if let Some(rate) = self
+            .resolve_policy(topic)
+            .await?
+            .and_then(|p| p.max_rate_per_sec)
+            && !self.try_take_tokens(topic, rate, 1)
+        {
+            return Err(MessagingError::RateExceeded(topic.to_string()));
+        }
+        Ok(self.bus.broadcast_ephemeral(&self.hubs, topic, payload))
     }
 
     async fn publish_batch_ctx(
@@ -5791,6 +5833,61 @@ mod tests {
             .expect("event should arrive")
             .expect("stream is live");
         assert_eq!(ev.payload, b"local");
+
+        shutdown(rafts).await;
+    }
+
+    /// **Stream gate — ephemeral publish in a cluster.** It reaches a subscriber on ANOTHER node over
+    /// the stream bus, and the count is LOCAL only (a subscriber on another node is not counted). It
+    /// replicates nothing: no node's applied state gains a record, and no node can claim it.
+    #[serial_test::serial]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cluster_ephemeral_publish_crosses_nodes_and_stores_nothing() {
+        let (rafts, mqs) = cluster_mq(3).await;
+        let mut remote = mqs[&2].subscribe("presence", None);
+
+        // Nobody subscribed on node 1 itself: the count is 0, but node 2's subscriber still gets it.
+        assert_eq!(
+            mqs[&1]
+                .publish_ephemeral("presence", b"typing")
+                .await
+                .unwrap(),
+            0
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(20), remote.next())
+            .await
+            .expect("an ephemeral event crosses nodes")
+            .expect("stream is live");
+        assert_eq!(ev.payload, b"typing");
+        assert!(ev.is_ephemeral());
+
+        // A local subscriber is counted; the remote one is not.
+        let mut local = mqs[&1].subscribe("presence", None);
+        assert_eq!(
+            mqs[&1]
+                .publish_ephemeral("presence", b"here")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(local.next().await.unwrap().payload, b"here");
+        let ev = tokio::time::timeout(Duration::from_secs(20), remote.next())
+            .await
+            .expect("an ephemeral event crosses nodes")
+            .expect("stream is live");
+        assert_eq!(ev.payload, b"here");
+
+        // Nothing replicated: no node indexes the topic or has anything to claim.
+        for mq in mqs.values() {
+            assert!(mq.indexed_topics().await.unwrap().is_empty());
+            assert_eq!(mq.backlog("presence").await.unwrap(), 0);
+            assert!(
+                mq.claim("presence", Duration::from_secs(30), 10, 5)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
 
         shutdown(rafts).await;
     }
