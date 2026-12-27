@@ -7,6 +7,8 @@ versions.
 
 ## [Unreleased]
 
+## [0.81.0] — 2026-12-27
+
 The next minor release, 0.81.0. It adds **ephemeral publish**: fan-out-only messages (presence,
 live typing) that reach the stream subscribers attached right now and store nothing, from guests
 (WIT `boatramp:handlers@0.18.0`, the Rust and TypeScript SDKs), compute workers and browsers over a
