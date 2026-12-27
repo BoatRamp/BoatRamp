@@ -1860,6 +1860,8 @@ pub fn grouped_message_needed(states: &[GroupState], id: &str) -> bool {
 /// - [`per_topic_rate_per_sec`](Self::per_topic_rate_per_sec): the default per-topic rate, used when
 ///   the topic's operator policy sets no `max_rate_per_sec` (a set one applies instead, from the
 ///   same bucket a durable publish draws on).
+/// - [`per_project_rate_per_sec`](Self::per_project_rate_per_sec): a ceiling across all of one
+///   project's topics, so one tenant spreading over many topics cannot take the whole node budget.
 /// - [`node_rate_per_sec`](Self::node_rate_per_sec): a node-wide ceiling across every topic, so many
 ///   topics cannot add up to a flood.
 ///
@@ -1872,6 +1874,9 @@ pub struct EphemeralLimits {
     pub max_payload_bytes: usize,
     /// The default per-topic ephemeral rate, per second (default 100; `0` = none).
     pub per_topic_rate_per_sec: u32,
+    /// The per-project ephemeral rate, per second, across all of one project's topics (default
+    /// 1000; `0` = none) — so one tenant cannot take the whole node budget.
+    pub per_project_rate_per_sec: u32,
     /// The node-wide ephemeral rate, per second (default 5000; `0` = none).
     pub node_rate_per_sec: u32,
 }
@@ -1881,6 +1886,7 @@ impl Default for EphemeralLimits {
         Self {
             max_payload_bytes: DEFAULT_EPHEMERAL_MAX_PAYLOAD_BYTES,
             per_topic_rate_per_sec: DEFAULT_EPHEMERAL_TOPIC_RATE,
+            per_project_rate_per_sec: DEFAULT_EPHEMERAL_PROJECT_RATE,
             node_rate_per_sec: DEFAULT_EPHEMERAL_NODE_RATE,
         }
     }
@@ -1899,6 +1905,12 @@ impl EphemeralLimits {
         self.per_topic_rate_per_sec = v;
         self
     }
+    /// Set the per-project rate (`0` = none).
+    #[must_use]
+    pub fn with_per_project_rate_per_sec(mut self, v: u32) -> Self {
+        self.per_project_rate_per_sec = v;
+        self
+    }
     /// Set the node-wide rate (`0` = none).
     #[must_use]
     pub fn with_node_rate_per_sec(mut self, v: u32) -> Self {
@@ -1911,6 +1923,8 @@ impl EphemeralLimits {
 pub const DEFAULT_EPHEMERAL_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 /// The default per-topic ephemeral rate (messages per second).
 pub const DEFAULT_EPHEMERAL_TOPIC_RATE: u32 = 100;
+/// The default per-project ephemeral rate (messages per second).
+pub const DEFAULT_EPHEMERAL_PROJECT_RATE: u32 = 1000;
 /// The default node-wide ephemeral rate (messages per second).
 pub const DEFAULT_EPHEMERAL_NODE_RATE: u32 = 5000;
 
@@ -1967,41 +1981,91 @@ impl RateBucket {
 }
 
 /// The admission gate every coordinator runs an ephemeral publish through (one implementation for
-/// the single-node and the cluster backend): the payload cap, the default per-topic rate (when the
-/// topic's own policy sets none) and the node-wide rate. Refusals are counted in
+/// the single-node and the cluster backend): the payload cap, the per-topic rate (the topic's own
+/// policy, or the default), the per-project rate and the node-wide rate. Refusals are counted in
 /// [`ephemeral_metrics`].
+///
+/// The limits are atomics, so the refusal path under a flood reads them without a lock; the token
+/// buckets each take one short-held mutex.
 #[derive(Debug, Default)]
 pub struct EphemeralGovernor {
-    limits: std::sync::RwLock<EphemeralLimits>,
+    max_payload_bytes: std::sync::atomic::AtomicUsize,
+    topic_rate: std::sync::atomic::AtomicU32,
+    project_rate: std::sync::atomic::AtomicU32,
+    node_rate: std::sync::atomic::AtomicU32,
     node: std::sync::Mutex<Option<RateBucket>>,
     topics: std::sync::Mutex<HashMap<String, RateBucket>>,
+    projects: std::sync::Mutex<HashMap<String, RateBucket>>,
+}
+
+/// The project an ephemeral topic belongs to: its first path segment. Every host-namespaced topic
+/// is project-qualified (`{project}/{site}/…`, `{project}/bus/…`), so this is the tenant the
+/// per-project bucket keys on.
+fn topic_project(topic: &str) -> &str {
+    topic.split('/').next().unwrap_or(topic)
+}
+
+/// Take one token for `key` from a bounded map of buckets at `rate` (`0` = no limit). Past
+/// [`EPHEMERAL_BUCKETS_SOFT_MAX`] entries, a new key first prunes the buckets that have refilled to
+/// full.
+fn take_keyed(map: &std::sync::Mutex<HashMap<String, RateBucket>>, key: &str, rate: u32) -> bool {
+    if rate == 0 {
+        return true;
+    }
+    let now = now_unix_ms();
+    let mut map = map.lock().unwrap();
+    if !map.contains_key(key) && map.len() >= EPHEMERAL_BUCKETS_SOFT_MAX {
+        map.retain(|_, b| !b.is_full(rate, now));
+    }
+    map.entry(key.to_string())
+        .or_insert_with(|| RateBucket::full(rate, now))
+        .try_take(rate, now)
 }
 
 impl EphemeralGovernor {
     /// A governor enforcing `limits`.
     pub fn new(limits: EphemeralLimits) -> Self {
-        Self {
-            limits: std::sync::RwLock::new(limits),
-            node: std::sync::Mutex::new(None),
-            topics: std::sync::Mutex::new(HashMap::new()),
-        }
+        let gov = Self::default();
+        gov.set_limits(limits);
+        gov
     }
 
-    /// The limits it enforces.
+    /// The limits it enforces (each read atomically).
     pub fn limits(&self) -> EphemeralLimits {
-        *self.limits.read().unwrap()
+        use std::sync::atomic::Ordering::Relaxed;
+        EphemeralLimits {
+            max_payload_bytes: self.max_payload_bytes.load(Relaxed),
+            per_topic_rate_per_sec: self.topic_rate.load(Relaxed),
+            per_project_rate_per_sec: self.project_rate.load(Relaxed),
+            node_rate_per_sec: self.node_rate.load(Relaxed),
+        }
     }
 
     /// Replace the limits (node configuration at start-up); the buckets start over full.
     pub fn set_limits(&self, limits: EphemeralLimits) {
-        *self.limits.write().unwrap() = limits;
+        use std::sync::atomic::Ordering::Relaxed;
+        self.max_payload_bytes
+            .store(limits.max_payload_bytes, Relaxed);
+        self.topic_rate
+            .store(limits.per_topic_rate_per_sec, Relaxed);
+        self.project_rate
+            .store(limits.per_project_rate_per_sec, Relaxed);
+        self.node_rate.store(limits.node_rate_per_sec, Relaxed);
         *self.node.lock().unwrap() = None;
         self.topics.lock().unwrap().clear();
+        self.projects.lock().unwrap().clear();
+    }
+
+    fn refuse_rate(topic: &str) -> MessagingError {
+        ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_RATE);
+        MessagingError::RateExceeded(topic.to_string())
     }
 
     /// The payload cap, checked before anything else (so an oversized payload costs no token).
     pub fn check_payload(&self, topic: &str, len: usize) -> Result<(), MessagingError> {
-        let max = self.limits().max_payload_bytes;
+        let max = self
+            .max_payload_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
         if len > max {
             ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_SIZE);
             return Err(MessagingError::PayloadTooLarge {
@@ -2016,49 +2080,46 @@ impl EphemeralGovernor {
     /// Take one token from the DEFAULT per-topic bucket (a topic whose policy sets no rate of its
     /// own). `0` = no default rate.
     pub fn take_topic_default(&self, topic: &str) -> Result<(), MessagingError> {
-        let rate = self.limits().per_topic_rate_per_sec;
-        if rate == 0 {
-            return Ok(());
-        }
-        let now = now_unix_ms();
-        let mut topics = self.topics.lock().unwrap();
-        if !topics.contains_key(topic) && topics.len() >= EPHEMERAL_BUCKETS_SOFT_MAX {
-            topics.retain(|_, b| !b.is_full(rate, now));
-        }
-        let bucket = topics
-            .entry(topic.to_string())
-            .or_insert_with(|| RateBucket::full(rate, now));
-        if bucket.try_take(rate, now) {
+        let rate = self.topic_rate.load(std::sync::atomic::Ordering::Relaxed);
+        if take_keyed(&self.topics, topic, rate) {
             Ok(())
         } else {
-            ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_RATE);
-            Err(MessagingError::RateExceeded(topic.to_string()))
+            Err(Self::refuse_rate(topic))
         }
     }
 
-    /// Refuse up front when the node-wide bucket is already empty — before a topic bucket is
-    /// created or drawn — so a flood of distinct topic names cannot grow the per-topic map faster
-    /// than the node rate admits.
+    /// Take one token from the topic's PROJECT bucket, so one tenant cannot take the whole node
+    /// budget. `0` = no per-project rate.
+    pub fn take_project(&self, topic: &str) -> Result<(), MessagingError> {
+        let rate = self.project_rate.load(std::sync::atomic::Ordering::Relaxed);
+        if take_keyed(&self.projects, topic_project(topic), rate) {
+            Ok(())
+        } else {
+            Err(Self::refuse_rate(topic))
+        }
+    }
+
+    /// Refuse up front when the node-wide bucket is already empty — before a topic or project
+    /// bucket is created or drawn — so a flood of distinct names cannot grow those maps faster than
+    /// the node rate admits.
     pub fn node_exhausted(&self, topic: &str) -> Result<(), MessagingError> {
-        let rate = self.limits().node_rate_per_sec;
+        let rate = self.node_rate.load(std::sync::atomic::Ordering::Relaxed);
         if rate == 0 {
             return Ok(());
         }
         let now = now_unix_ms();
         let node = self.node.lock().unwrap();
         match node.as_ref() {
-            Some(bucket) if !bucket.has_token(rate, now) => {
-                ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_RATE);
-                Err(MessagingError::RateExceeded(topic.to_string()))
-            }
+            Some(bucket) if !bucket.has_token(rate, now) => Err(Self::refuse_rate(topic)),
             _ => Ok(()),
         }
     }
 
-    /// Take one token from the node-wide bucket, AFTER the topic's own (so a refused noisy topic
-    /// never spends the budget every other topic shares). `0` = no node-wide rate.
+    /// Take one token from the node-wide bucket, AFTER the topic's and the project's own (so a
+    /// refused noisy topic or tenant never spends the budget every other one shares). `0` = no
+    /// node-wide rate.
     pub fn take_node(&self, topic: &str) -> Result<(), MessagingError> {
-        let rate = self.limits().node_rate_per_sec;
+        let rate = self.node_rate.load(std::sync::atomic::Ordering::Relaxed);
         if rate == 0 {
             return Ok(());
         }
@@ -2068,15 +2129,15 @@ impl EphemeralGovernor {
         if bucket.try_take(rate, now) {
             Ok(())
         } else {
-            ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_RATE);
-            Err(MessagingError::RateExceeded(topic.to_string()))
+            Err(Self::refuse_rate(topic))
         }
     }
 
     /// The whole admission, in order: the payload cap; an empty node-wide bucket (refused before any
-    /// topic state is touched); the topic's own operator rate (`policy_rate`, drawn through
-    /// `take_policy` from the bucket a durable publish shares) or, when the policy sets none, the
-    /// default per-topic ephemeral rate; then one token from the node-wide bucket.
+    /// topic or project state is touched); the topic's own operator rate (`policy_rate`, drawn
+    /// through `take_policy` from the bucket a durable publish shares) or, when the policy sets
+    /// none, the default per-topic ephemeral rate; the per-project rate; then one token from the
+    /// node-wide bucket.
     pub fn admit(
         &self,
         topic: &str,
@@ -2089,12 +2150,12 @@ impl EphemeralGovernor {
         match policy_rate {
             Some(rate) => {
                 if !take_policy(rate) {
-                    ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_RATE);
-                    return Err(MessagingError::RateExceeded(topic.to_string()));
+                    return Err(Self::refuse_rate(topic));
                 }
             }
             None => self.take_topic_default(topic)?,
         }
+        self.take_project(topic)?;
         self.take_node(topic)
     }
 
@@ -2110,13 +2171,17 @@ impl EphemeralGovernor {
 pub mod ephemeral_metrics {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Ephemeral publishes refused by a rate limit (topic default, topic policy or node-wide).
+    /// Ephemeral publishes refused by a rate limit (topic default or policy, project, or node-wide).
     pub static REFUSED_RATE: AtomicU64 = AtomicU64::new(0);
     /// Ephemeral publishes refused for an oversized payload.
     pub static REFUSED_SIZE: AtomicU64 = AtomicU64::new(0);
-    /// Live-stream events (durable live copies and ephemeral) NOT relayed to a peer because that
-    /// peer's bounded relay queue was full.
-    pub static RELAY_DROPPED: AtomicU64 = AtomicU64::new(0);
+    /// Ephemeral events NOT relayed to a peer because that peer's ephemeral relay queue was full.
+    pub static RELAY_DROPPED_EPHEMERAL: AtomicU64 = AtomicU64::new(0);
+    /// Durable live copies NOT relayed to a peer because that peer's durable relay queue was full
+    /// (its own queue, which ephemeral traffic never fills — explicit back-pressure, counted).
+    pub static RELAY_DROPPED_DURABLE: AtomicU64 = AtomicU64::new(0);
+    /// Relay requests to a peer abandoned at the per-request timeout (a slow or stuck peer).
+    pub static RELAY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
     /// Ephemeral events delivered on this node only because the cluster's active wire protocol is
     /// below the one that relays them.
     pub static RELAY_LOCAL_ONLY: AtomicU64 = AtomicU64::new(0);
@@ -2147,12 +2212,24 @@ pub mod ephemeral_metrics {
             get(&REFUSED_SIZE)
         ));
         out.push_str(
-            "# HELP boatramp_stream_relay_dropped_total Live-stream events not relayed to a peer because its relay queue was full.\n\
+            "# HELP boatramp_stream_relay_dropped_total Live-stream events not relayed to a peer because its relay queue for that kind was full.\n\
              # TYPE boatramp_stream_relay_dropped_total counter\n",
         );
         out.push_str(&format!(
-            "boatramp_stream_relay_dropped_total {}\n",
-            get(&RELAY_DROPPED)
+            "boatramp_stream_relay_dropped_total{{kind=\"ephemeral\"}} {}\n",
+            get(&RELAY_DROPPED_EPHEMERAL)
+        ));
+        out.push_str(&format!(
+            "boatramp_stream_relay_dropped_total{{kind=\"durable\"}} {}\n",
+            get(&RELAY_DROPPED_DURABLE)
+        ));
+        out.push_str(
+            "# HELP boatramp_stream_relay_timeouts_total Relay requests to a peer abandoned at the per-request timeout.\n\
+             # TYPE boatramp_stream_relay_timeouts_total counter\n",
+        );
+        out.push_str(&format!(
+            "boatramp_stream_relay_timeouts_total {}\n",
+            get(&RELAY_TIMEOUTS)
         ));
         out.push_str(
             "# HELP boatramp_ephemeral_relay_local_only_total Ephemeral events kept on this node because the cluster protocol is below 2.\n\
@@ -6263,8 +6340,51 @@ mod tests {
         mq().with_ephemeral_limits(
             EphemeralLimits::default()
                 .with_per_topic_rate_per_sec(0)
+                .with_per_project_rate_per_sec(0)
                 .with_node_rate_per_sec(0),
         )
+    }
+
+    /// **Gate (E2-L1) — per-project fairness.** One project spreading over many topics is capped by
+    /// its project bucket while another project still publishes; a project refused by its own bucket
+    /// spends none of the node budget. (Mutation-verified: dropping the project bucket turns this
+    /// red.)
+    #[tokio::test]
+    async fn ephemeral_publish_is_fair_across_projects() {
+        let refused =
+            |r: Result<u32, MessagingError>| matches!(r, Err(MessagingError::RateExceeded(_)));
+        let m = mq().with_ephemeral_limits(
+            EphemeralLimits::default()
+                .with_per_topic_rate_per_sec(0)
+                .with_per_project_rate_per_sec(2)
+                .with_node_rate_per_sec(0),
+        );
+        assert!(m.publish_ephemeral("acme/bus/t1", b"x").await.is_ok());
+        assert!(m.publish_ephemeral("acme/site/t2", b"x").await.is_ok());
+        assert!(
+            refused(m.publish_ephemeral("acme/bus/t3", b"x").await),
+            "a third topic of the same project is over its project rate"
+        );
+        assert!(
+            m.publish_ephemeral("globex/bus/t1", b"x").await.is_ok(),
+            "another project is unaffected"
+        );
+
+        // A project refused by its own bucket keeps the node budget for the others.
+        let m = mq().with_ephemeral_limits(
+            EphemeralLimits::default()
+                .with_per_topic_rate_per_sec(0)
+                .with_per_project_rate_per_sec(1)
+                .with_node_rate_per_sec(2),
+        );
+        assert!(m.publish_ephemeral("acme/bus/a", b"x").await.is_ok()); // node: 1 left
+        assert!(refused(m.publish_ephemeral("acme/bus/b", b"x").await)); // project refuses
+        assert!(m.publish_ephemeral("globex/bus/a", b"x").await.is_ok()); // node: 0 left
+        assert!(refused(m.publish_ephemeral("initech/bus/a", b"x").await));
+        assert_eq!(
+            EphemeralLimits::default().per_project_rate_per_sec,
+            DEFAULT_EPHEMERAL_PROJECT_RATE
+        );
     }
 
     /// **Gate (E-M1a) — a default ephemeral rate applies with no topic policy.** Per topic (one
@@ -6362,7 +6482,9 @@ mod tests {
         for name in [
             "boatramp_ephemeral_refused_total{reason=\"rate\"}",
             "boatramp_ephemeral_refused_total{reason=\"size\"}",
-            "boatramp_stream_relay_dropped_total ",
+            "boatramp_stream_relay_dropped_total{kind=\"ephemeral\"}",
+            "boatramp_stream_relay_dropped_total{kind=\"durable\"}",
+            "boatramp_stream_relay_timeouts_total ",
             "boatramp_ephemeral_relay_local_only_total ",
         ] {
             assert!(text.contains(name), "{name} missing:\n{text}");

@@ -657,6 +657,11 @@ pub async fn build_handler_runtime(
                     .and_then(|h| h.messaging_ephemeral_topic_rate_per_sec)
                     .unwrap_or(d.per_topic_rate_per_sec),
             )
+            .with_per_project_rate_per_sec(
+                handlers_cfg
+                    .and_then(|h| h.messaging_ephemeral_project_rate_per_sec)
+                    .unwrap_or(d.per_project_rate_per_sec),
+            )
             .with_node_rate_per_sec(
                 handlers_cfg
                     .and_then(|h| h.messaging_ephemeral_node_rate_per_sec)

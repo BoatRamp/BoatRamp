@@ -398,9 +398,9 @@ pub fn stream_router(hubs: Arc<StreamHubs>) -> Router {
 
 async fn stream_broadcast(
     State(hubs): State<Arc<StreamHubs>>,
-    Json(ev): Json<crate::stream_relay::StreamBroadcast>,
+    Json(msg): Json<crate::stream_relay::RelayMessage>,
 ) -> Json<()> {
-    ev.deliver(&hubs);
+    msg.deliver(&hubs);
     Json(())
 }
 

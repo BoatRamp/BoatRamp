@@ -46,8 +46,9 @@ Ephemeral publish and the cross-node live-stream relay:
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `boatramp_ephemeral_refused_total` | counter | `reason` | [Ephemeral publishes](../how-to/handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing) refused. `reason="rate"`: over a topic rate (the default `messaging_ephemeral_topic_rate_per_sec`, or the topic policy's `max_rate_per_sec`) or the node-wide `messaging_ephemeral_node_rate_per_sec`; `reason="size"`: a payload over `messaging_ephemeral_max_payload_bytes`. |
-| `boatramp_stream_relay_dropped_total` | counter | — | Live-stream events (a durable publish's live copy, or an ephemeral publish) not relayed to a peer node because that peer's bounded relay queue was full. A steady rise means a peer is too slow or unreachable. |
+| `boatramp_ephemeral_refused_total` | counter | `reason` | [Ephemeral publishes](../how-to/handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing) refused. `reason="rate"`: over a topic rate (the default `messaging_ephemeral_topic_rate_per_sec`, or the topic policy's `max_rate_per_sec`), the per-project `messaging_ephemeral_project_rate_per_sec`, or the node-wide `messaging_ephemeral_node_rate_per_sec`; `reason="size"`: a payload over `messaging_ephemeral_max_payload_bytes`. |
+| `boatramp_stream_relay_dropped_total` | counter | `kind` | Live-stream events not relayed to a peer node because that peer's relay queue for the kind was full. `kind="ephemeral"`: an ephemeral publish (shed first under load). `kind="durable"`: a durable publish's live copy — on its own, larger queue, which ephemeral traffic never fills; any rise means a peer is far behind or unreachable. |
+| `boatramp_stream_relay_timeouts_total` | counter | — | Relay requests to a peer node abandoned after 2 s (a slow or stuck peer); its queue moves on to the next batch. |
 | `boatramp_ephemeral_relay_local_only_total` | counter | — | Ephemeral publishes delivered only on the publishing node because the cluster protocol is below 2 (a rolling upgrade from 0.80 is in progress). |
 
 With the `handlers` feature the exporter also renders per-`(site, trigger,

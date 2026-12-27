@@ -200,14 +200,17 @@ What it does and does not do:
 - **In a cluster** it is also relayed to the other nodes' subscribers over the same best-effort
   stream bus a normal publish's live copy uses. Those copies are **not** in the count, so `0` on a
   cluster means "nobody on this node", not "nobody anywhere". The relay to each peer goes through
-  a bounded queue; when a peer cannot keep up, events for it are dropped (counted in
-  `boatramp_stream_relay_dropped_total`). Cross-node delivery needs cluster
+  bounded queues, batched; ephemeral events have their own queue, so a flood of them never pushes
+  out a durable publish's live copy. When a peer cannot keep up, ephemeral events for it are
+  dropped (counted in `boatramp_stream_relay_dropped_total{kind="ephemeral"}`). Cross-node delivery needs cluster
   [protocol 2](./deploy-cluster.md#protocol-2-081-ephemeral-publishes-across-nodes): while any node
   still runs 0.80, ephemeral publishes reach only the publishing node's subscribers.
 - **Bounded.** Nothing paces an ephemeral publish the way a durable commit paces a publish, so the
   node limits it: a payload over `messaging_ephemeral_max_payload_bytes` (default 64 KiB) is refused,
   as is a topic past `messaging_ephemeral_topic_rate_per_sec` (default 100 per second, unless the
-  topic's operator policy sets `max_rate_per_sec`) or the node past
+  topic's operator policy sets `max_rate_per_sec`), a project past
+  `messaging_ephemeral_project_rate_per_sec` (default 1000 per second across its topics, so one
+  tenant can't take the whole node's share) or the node past
   `messaging_ephemeral_node_rate_per_sec` (default 5000 per second across all topics). See the
   [`handlers` config](../reference/boatramp-cfg.md). Refusals are counted in
   `boatramp_ephemeral_refused_total{reason}`.

@@ -2510,6 +2510,10 @@ pub struct HandlersConfig {
     /// one-second burst; a breach is refused (shim `429`). Absent ⇒ 100; `0` ⇒ no default per-topic
     /// rate.
     pub messaging_ephemeral_topic_rate_per_sec: Option<u32>,
+    /// **Ephemeral publish — per-project rate**, messages per second across all of one project's
+    /// topics, so one tenant spreading over many topics cannot take the whole node budget. Absent ⇒
+    /// 1000; `0` ⇒ none.
+    pub messaging_ephemeral_project_rate_per_sec: Option<u32>,
     /// **Ephemeral publish — node-wide rate**, messages per second across every topic on this node,
     /// so many topics cannot add up to a flood (each peer relay is also bounded). Absent ⇒ 5000;
     /// `0` ⇒ none.

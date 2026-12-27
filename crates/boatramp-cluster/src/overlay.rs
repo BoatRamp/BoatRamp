@@ -628,8 +628,8 @@ async fn dispatch(
             write_lp(&mut send, &serde_json::to_vec(&crate::raft::PROTOCOL)?).await?;
         }
         K_STREAM => {
-            let ev: crate::stream_relay::StreamBroadcast = serde_json::from_slice(&body)?;
-            ev.deliver(&ctx.hubs);
+            let msg: crate::stream_relay::RelayMessage = serde_json::from_slice(&body)?;
+            msg.deliver(&ctx.hubs);
             write_lp(&mut send, &serde_json::to_vec(&())?).await?;
         }
         other => return Err(MeshError::Stream(format!("unknown mesh rpc kind {other}"))),

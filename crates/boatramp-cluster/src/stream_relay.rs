@@ -3,12 +3,20 @@
 //! other nodes' [`StreamHubs`].
 //!
 //! - **One wire shape** ([`StreamBroadcast`]), encoded ONCE per event and shared by every peer. From
-//!   cluster protocol [`STREAM_RELAY_MIN_PROTOCOL`] the payload travels base64 (`b64`); below it,
-//!   as the legacy JSON number array (`payload`) an older peer decodes. A receiver accepts both.
-//! - **Bounded per-peer queues** ([`RelayQueues`]): one queue + one sender task per peer, instead of
-//!   a task per event per peer. A full queue drops the event for that peer (best-effort, like a full
-//!   subscriber buffer) and counts it in
-//!   [`ephemeral_metrics::RELAY_DROPPED`](boatramp_core::messaging::ephemeral_metrics::RELAY_DROPPED).
+//!   cluster protocol [`STREAM_RELAY_MIN_PROTOCOL`] the payload travels base64 (`b64`) and events
+//!   travel in **batches** ([`RelayMessage::Batch`]); below it, one event per request with the
+//!   legacy JSON number array (`payload`) an older peer decodes. A receiver accepts all three.
+//! - **Two bounded queues per peer** ([`RelayQueues`]), one for durable live copies and one for
+//!   ephemeral events, drained by one sender task per peer that takes the DURABLE queue first. An
+//!   ephemeral flood fills only the ephemeral queue, so it never displaces a durable live copy (which
+//!   a remote resume ring needs). A full queue drops the event for that peer, counted per kind in
+//!   `boatramp_stream_relay_dropped_total{kind}`; the durable queue is sized so a healthy peer never
+//!   fills it, and a drop there is explicit back-pressure.
+//! - **Batched sends**: the sender drains up to [`RelayConfig::batch_max_events`] events (or
+//!   [`RelayConfig::batch_max_bytes`]) into one request, so throughput is a batch per round trip,
+//!   not an event. One request in flight per peer keeps each kind in order.
+//! - **A per-request timeout** ([`RelayConfig::send_timeout`]), so a stuck peer cannot stall its
+//!   queue forever; an abandoned request is counted in `boatramp_stream_relay_timeouts_total`.
 //! - **The ephemeral gate**: an ephemeral event (empty id) is relayed only once the cluster's active
 //!   protocol is at least [`STREAM_RELAY_MIN_PROTOCOL`]. A 0.80 peer would ring it under the empty
 //!   id and frame it with an empty SSE `id:`, which resets a browser's `Last-Event-ID`; below the
@@ -17,25 +25,23 @@
 //! Not interest-gated: every peer gets every relayed event. Skipping peers with no subscriber
 //! would need each node to publish its subscribed-topic set and keep it current on every
 //! attach/detach (a new mesh exchange, and a race where an event published right after a remote
-//! attach is skipped); the per-topic and node-wide ephemeral rates plus these bounded queues bound
+//! attach is skipped); the ephemeral rates (topic, project, node) plus these bounded queues bound
 //! the fan-out instead.
 //!
 //! [`StreamBus`]: crate::messaging::StreamBus
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use boatramp_core::messaging::{EPHEMERAL_EVENT_ID, StreamHubs, ephemeral_metrics};
 
 use crate::raft::{NodeId, ProtocolView};
 
-/// The cluster protocol from which the relay carries ephemeral events and encodes payloads
-/// compactly (see [`crate::raft::PROTOCOL`]).
+/// The cluster protocol from which the relay carries ephemeral events, encodes payloads compactly
+/// and batches (see [`crate::raft::PROTOCOL`]).
 pub const STREAM_RELAY_MIN_PROTOCOL: u32 = 2;
-
-/// Events one peer's relay queue holds before further events for that peer are dropped.
-pub const RELAY_QUEUE_CAPACITY: usize = 1024;
 
 /// A live stream event relayed between nodes (JSON over the HTTP mesh's `/stream/broadcast`, or
 /// the overlay's `K_STREAM` RPC).
@@ -91,58 +97,208 @@ impl StreamBroadcast {
     }
 }
 
-/// How a relay queue's sender task delivers one encoded event to its peer.
+/// A relayed message on the wire: one event (every protocol), or a batch (protocol 2+).
+#[derive(serde::Deserialize, Debug)]
+#[serde(untagged)]
+pub enum RelayMessage {
+    /// Several events in one request (protocol 2+).
+    Batch {
+        /// The events, in order.
+        batch: Vec<StreamBroadcast>,
+    },
+    /// One event.
+    Single(StreamBroadcast),
+}
+
+impl RelayMessage {
+    /// Deliver every event into this node's hubs, in order.
+    pub fn deliver(self, hubs: &StreamHubs) {
+        match self {
+            Self::Batch { batch } => batch.into_iter().for_each(|ev| ev.deliver(hubs)),
+            Self::Single(ev) => ev.deliver(hubs),
+        }
+    }
+}
+
+/// How a relay queue's sender task delivers one request body to its peer.
 pub type RelaySend =
     Arc<dyn Fn(NodeId, bytes::Bytes) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
-/// Bounded per-peer relay queues, each drained by one sender task.
+/// The relay's queue, batch and timeout bounds.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct RelayConfig {
+    /// Durable live copies one peer's queue holds.
+    pub durable_capacity: usize,
+    /// Ephemeral events one peer's queue holds.
+    pub ephemeral_capacity: usize,
+    /// The most events in one batched request.
+    pub batch_max_events: usize,
+    /// The most encoded bytes in one batched request (a single larger event still goes alone).
+    pub batch_max_bytes: usize,
+    /// How long one request may take before it is abandoned.
+    pub send_timeout: Duration,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            durable_capacity: 8192,
+            ephemeral_capacity: 1024,
+            batch_max_events: 256,
+            batch_max_bytes: 1024 * 1024,
+            send_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Which queue an event rides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayKind {
+    /// A durable publish's live copy.
+    Durable,
+    /// An ephemeral publish.
+    Ephemeral,
+}
+
+/// One queued event: its single-event wire body, and whether that body is compact (batchable).
+#[derive(Debug, Clone)]
+pub struct RelayItem {
+    body: bytes::Bytes,
+    compact: bool,
+}
+
+struct PeerQueues {
+    durable: tokio::sync::mpsc::Sender<RelayItem>,
+    ephemeral: tokio::sync::mpsc::Sender<RelayItem>,
+}
+
+/// Per-peer relay queues (durable and ephemeral), each peer drained by one batching sender task.
 pub struct RelayQueues {
     send: RelaySend,
-    capacity: usize,
-    queues: Mutex<HashMap<NodeId, tokio::sync::mpsc::Sender<bytes::Bytes>>>,
+    config: RelayConfig,
+    peers: Mutex<HashMap<NodeId, PeerQueues>>,
 }
 
 impl RelayQueues {
-    /// Queues delivering through `send`, each holding up to `capacity` events.
-    pub fn new(send: RelaySend, capacity: usize) -> Self {
+    /// Queues delivering through `send`, bounded by `config`.
+    pub fn new(send: RelaySend, config: RelayConfig) -> Self {
         Self {
             send,
-            capacity: capacity.max(1),
-            queues: Mutex::new(HashMap::new()),
+            config,
+            peers: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Queue `body` for each of `peers`. A peer whose queue is full drops it (counted); a peer that
-    /// left the directory has its queue (and sender task) closed.
-    pub fn relay(&self, peers: &[NodeId], body: &bytes::Bytes) {
-        let mut queues = self.queues.lock().unwrap();
-        queues.retain(|peer, _| peers.contains(peer));
+    /// Queue `item` (of `kind`) for each of `peers`. A peer whose queue for that kind is full drops
+    /// it (counted per kind); a peer that left the directory has its queues (and task) closed.
+    pub fn relay(&self, peers: &[NodeId], kind: RelayKind, item: &RelayItem) {
+        let mut map = self.peers.lock().unwrap();
+        map.retain(|peer, _| peers.contains(peer));
         for &peer in peers {
-            let tx = queues.entry(peer).or_insert_with(|| self.spawn(peer));
-            match tx.try_send(body.clone()) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    ephemeral_metrics::inc(&ephemeral_metrics::RELAY_DROPPED);
-                }
+            let queues = map.entry(peer).or_insert_with(|| self.spawn(peer));
+            let tx = match kind {
+                RelayKind::Durable => &queues.durable,
+                RelayKind::Ephemeral => &queues.ephemeral,
+            };
+            let dropped = match tx.try_send(item.clone()) {
+                Ok(()) => false,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     // The sender task ended (its runtime shut down): start a fresh one next time.
-                    queues.remove(&peer);
-                    ephemeral_metrics::inc(&ephemeral_metrics::RELAY_DROPPED);
+                    map.remove(&peer);
+                    true
                 }
+            };
+            if dropped {
+                ephemeral_metrics::inc(match kind {
+                    RelayKind::Durable => &ephemeral_metrics::RELAY_DROPPED_DURABLE,
+                    RelayKind::Ephemeral => &ephemeral_metrics::RELAY_DROPPED_EPHEMERAL,
+                });
             }
         }
     }
 
-    fn spawn(&self, peer: NodeId) -> tokio::sync::mpsc::Sender<bytes::Bytes> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(self.capacity);
-        let send = self.send.clone();
-        tokio::spawn(async move {
-            while let Some(body) = rx.recv().await {
-                send(peer, body).await;
-            }
-        });
-        tx
+    fn spawn(&self, peer: NodeId) -> PeerQueues {
+        let (durable_tx, durable_rx) =
+            tokio::sync::mpsc::channel(self.config.durable_capacity.max(1));
+        let (ephemeral_tx, ephemeral_rx) =
+            tokio::sync::mpsc::channel(self.config.ephemeral_capacity.max(1));
+        tokio::spawn(sender_task(
+            peer,
+            self.send.clone(),
+            self.config,
+            durable_rx,
+            ephemeral_rx,
+        ));
+        PeerQueues {
+            durable: durable_tx,
+            ephemeral: ephemeral_tx,
+        }
     }
+}
+
+/// One peer's sender: wait for any event (durable first), drain more — durable before ephemeral —
+/// up to the batch bounds, and send them: compact events as ONE batched request, legacy ones one
+/// request each. Every request is bounded by the send timeout.
+async fn sender_task(
+    peer: NodeId,
+    send: RelaySend,
+    config: RelayConfig,
+    mut durable: tokio::sync::mpsc::Receiver<RelayItem>,
+    mut ephemeral: tokio::sync::mpsc::Receiver<RelayItem>,
+) {
+    loop {
+        let first = tokio::select! {
+            biased;
+            Some(item) = durable.recv() => item,
+            Some(item) = ephemeral.recv() => item,
+            else => return, // both queues closed: the peer left
+        };
+        let mut items = vec![first];
+        let mut bytes = items[0].body.len();
+        while items.len() < config.batch_max_events.max(1) && bytes < config.batch_max_bytes {
+            let next = match durable.try_recv() {
+                Ok(item) => item,
+                Err(_) => match ephemeral.try_recv() {
+                    Ok(item) => item,
+                    Err(_) => break,
+                },
+            };
+            bytes += next.body.len();
+            items.push(next);
+        }
+        let (compact, legacy): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.compact);
+        let mut requests: Vec<bytes::Bytes> = legacy.into_iter().map(|i| i.body).collect();
+        match compact.len() {
+            0 => {}
+            1 => requests.push(compact[0].body.clone()),
+            _ => requests.push(batch_body(&compact)),
+        }
+        for body in requests {
+            if tokio::time::timeout(config.send_timeout, send(peer, body))
+                .await
+                .is_err()
+            {
+                ephemeral_metrics::inc(&ephemeral_metrics::RELAY_TIMEOUTS);
+            }
+        }
+    }
+}
+
+/// `{"batch":[<event>,<event>,…]}` from already-encoded single-event bodies (no re-encoding).
+fn batch_body(items: &[RelayItem]) -> bytes::Bytes {
+    let len = items.iter().map(|i| i.body.len() + 1).sum::<usize>() + 12;
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(b"{\"batch\":[");
+    for (n, item) in items.iter().enumerate() {
+        if n > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&item.body);
+    }
+    out.extend_from_slice(b"]}");
+    bytes::Bytes::from(out)
 }
 
 /// The relay decision shared by both mesh buses: encode once, gate ephemeral events on the active
@@ -156,15 +312,20 @@ pub struct Relay {
 impl Relay {
     /// A relay for node `self_id` delivering through `send`.
     pub fn new(self_id: NodeId, send: RelaySend) -> Self {
+        Self::with_config(self_id, send, RelayConfig::default())
+    }
+
+    /// [`new`](Self::new) with explicit bounds.
+    pub fn with_config(self_id: NodeId, send: RelaySend, config: RelayConfig) -> Self {
         Self {
             self_id,
             protocol: std::sync::OnceLock::new(),
-            queues: RelayQueues::new(send, RELAY_QUEUE_CAPACITY),
+            queues: RelayQueues::new(send, config),
         }
     }
 
     /// Gate on the cluster's active protocol (set once; without a view the relay assumes
-    /// protocol `0`: legacy encoding, and ephemeral events stay local).
+    /// protocol `0`: legacy encoding, no batching, and ephemeral events stay local).
     pub fn set_protocol_view(&self, view: ProtocolView) {
         let _ = self.protocol.set(view);
     }
@@ -182,7 +343,12 @@ impl Relay {
         payload: &[u8],
     ) {
         let protocol_2 = self.active() >= STREAM_RELAY_MIN_PROTOCOL;
-        if id == EPHEMERAL_EVENT_ID && !protocol_2 {
+        let kind = if id == EPHEMERAL_EVENT_ID {
+            RelayKind::Ephemeral
+        } else {
+            RelayKind::Durable
+        };
+        if kind == RelayKind::Ephemeral && !protocol_2 {
             ephemeral_metrics::inc(&ephemeral_metrics::RELAY_LOCAL_ONLY);
             return;
         }
@@ -193,8 +359,11 @@ impl Relay {
         if peers.is_empty() {
             return;
         }
-        let body = StreamBroadcast::encode(topic, id, payload, protocol_2);
-        self.queues.relay(&peers, &body);
+        let item = RelayItem {
+            body: StreamBroadcast::encode(topic, id, payload, protocol_2),
+            compact: protocol_2,
+        };
+        self.queues.relay(&peers, kind, &item);
     }
 }
 
@@ -203,12 +372,31 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn decoded(body: &[u8]) -> StreamBroadcast {
-        serde_json::from_slice(body).unwrap()
+    fn decoded(body: &[u8]) -> Vec<StreamBroadcast> {
+        match serde_json::from_slice::<RelayMessage>(body).unwrap() {
+            RelayMessage::Batch { batch } => batch,
+            RelayMessage::Single(ev) => vec![ev],
+        }
+    }
+
+    fn compact_item(id: &str, payload: &[u8]) -> RelayItem {
+        RelayItem {
+            body: StreamBroadcast::encode("t", id, payload, true),
+            compact: true,
+        }
+    }
+
+    async fn settle_until(mut done: impl FnMut() -> bool) {
+        for _ in 0..10_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// Protocol 2 sends base64; below it, the legacy array an older peer decodes (with `payload`
-    /// present even when empty). A receiver decodes both into the same event.
+    /// present even when empty). A receiver decodes both — and a batch — into the same events.
     #[test]
     fn the_payload_is_compact_from_protocol_2_and_legacy_below() {
         let payload = vec![0u8, 1, 2, 250, 255];
@@ -225,11 +413,17 @@ mod tests {
                 .unwrap()
                 .contains("\"payload\":[]")
         );
+        let batch = batch_body(&[
+            compact_item("id-1", &payload),
+            compact_item("id-1", &payload),
+        ]);
 
-        for body in [compact, legacy] {
+        for body in [compact, legacy, batch] {
             let hubs = StreamHubs::new();
             let mut sub = hubs.subscribe("t", None);
-            decoded(&body).deliver(&hubs);
+            serde_json::from_slice::<RelayMessage>(&body)
+                .unwrap()
+                .deliver(&hubs);
             let got = futures::executor::block_on(futures::StreamExt::next(&mut sub)).unwrap();
             assert_eq!(&got.payload[..], &payload[..]);
             assert_eq!(got.id, "id-1");
@@ -240,13 +434,16 @@ mod tests {
     }
 
     /// Below protocol 2 an ephemeral event is not relayed at all (counted), while a durable live
-    /// copy still is; from protocol 2 both are.
+    /// copy still is (one legacy request each); from protocol 2 both are, compactly.
     #[tokio::test]
     async fn ephemeral_events_are_relayed_only_from_protocol_2() {
         let sent = Arc::new(Mutex::new(Vec::<(NodeId, StreamBroadcast)>::new()));
         let sink = sent.clone();
         let send: RelaySend = Arc::new(move |peer, body| {
-            sink.lock().unwrap().push((peer, decoded(&body)));
+            let mut got = sink.lock().unwrap();
+            for ev in decoded(&body) {
+                got.push((peer, ev));
+            }
             Box::pin(async {})
         });
         let view = ProtocolView::default();
@@ -256,17 +453,12 @@ mod tests {
 
         relay.relay([1, 2, 3], "t", EPHEMERAL_EVENT_ID, b"typing");
         relay.relay([1, 2, 3], "t", "0001-a", b"durable");
-        let settle = || async {
-            for _ in 0..2000 {
-                tokio::task::yield_now().await;
-            }
-        };
-        settle().await;
+        settle_until(|| sent.lock().unwrap().len() >= 2).await;
         {
             let got = sent.lock().unwrap();
             assert!(
-                got.iter().all(|(_, e)| e.id == "0001-a"),
-                "no ephemeral relay below protocol 2: {got:?}"
+                got.iter().all(|(_, e)| e.id == "0001-a" && e.b64.is_none()),
+                "no ephemeral relay below protocol 2, and legacy encoding: {got:?}"
             );
             let mut peers: Vec<NodeId> = got.iter().map(|(p, _)| *p).collect();
             peers.sort_unstable();
@@ -276,68 +468,135 @@ mod tests {
 
         view.set(STREAM_RELAY_MIN_PROTOCOL);
         relay.relay([1, 2, 3], "t", EPHEMERAL_EVENT_ID, b"typing");
-        for _ in 0..200 {
-            if sent
-                .lock()
+        settle_until(|| {
+            sent.lock()
                 .unwrap()
                 .iter()
                 .filter(|(_, e)| e.id.is_empty())
                 .count()
                 == 2
-            {
-                break;
-            }
-            settle().await;
-        }
+        })
+        .await;
         let got = sent.lock().unwrap();
         let ephemeral: Vec<_> = got.iter().filter(|(_, e)| e.id.is_empty()).collect();
         assert_eq!(ephemeral.len(), 2, "relayed to both peers from protocol 2");
         assert!(ephemeral.iter().all(|(_, e)| e.b64.is_some()), "compactly");
     }
 
-    /// A peer whose sender is stuck fills its queue; further events for it are dropped and
-    /// counted — never an unbounded pile of tasks — while another peer keeps flowing.
+    /// **Gate (E2-M1a) — an ephemeral flood never displaces a durable live copy.** A slow peer is
+    /// flooded with ephemeral events (far past its ephemeral queue) interleaved with durable ones:
+    /// every durable copy still arrives, and only ephemeral events are dropped. (Mutation-verified:
+    /// one shared queue for both kinds turns this red.)
     #[tokio::test]
-    async fn a_full_peer_queue_drops_and_counts_instead_of_spawning() {
-        let delivered_to_3 = Arc::new(AtomicUsize::new(0));
-        let counter = delivered_to_3.clone();
-        let (_block_tx, block_rx) = tokio::sync::watch::channel(());
-        let send: RelaySend = Arc::new(move |peer, _body| {
-            let counter = counter.clone();
-            let mut block = block_rx.clone();
+    async fn an_ephemeral_flood_drops_no_durable_live_copy() {
+        let durable_seen = Arc::new(AtomicUsize::new(0));
+        let seen = durable_seen.clone();
+        let send: RelaySend = Arc::new(move |_peer, body| {
+            let seen = seen.clone();
             Box::pin(async move {
-                if peer == 2 {
-                    // Peer 2 never answers: its sender task parks on the first event.
-                    let _ = block.changed().await;
-                    std::future::pending::<()>().await;
-                } else {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                }
+                // A slow peer: a round trip per request.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let n = decoded(&body).iter().filter(|e| !e.id.is_empty()).count();
+                seen.fetch_add(n, Ordering::Relaxed);
             })
         });
-        let queues = RelayQueues::new(send, 4);
-        let before = ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED);
-        let body = bytes::Bytes::from_static(b"{}");
-        for _ in 0..50 {
-            queues.relay(&[2, 3], &body);
-            tokio::task::yield_now().await;
-        }
-        let dropped = ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED) - before;
-        // Peer 2 holds at most one in flight + 4 queued; the rest of its 50 are dropped.
-        assert!(dropped >= 50 - 5, "dropped {dropped}");
-        for _ in 0..2000 {
-            if delivered_to_3.load(Ordering::Relaxed) == 50 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            delivered_to_3.load(Ordering::Relaxed),
-            50,
-            "a healthy peer is unaffected by a stuck one"
+        let queues = RelayQueues::new(
+            send,
+            RelayConfig {
+                durable_capacity: 1024,
+                ephemeral_capacity: 64,
+                batch_max_events: 8,
+                ..RelayConfig::default()
+            },
         );
-        // Removing a peer from the directory closes its queue.
-        queues.relay(&[3], &body);
-        assert_eq!(queues.queues.lock().unwrap().len(), 1);
+        let before = ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED_EPHEMERAL);
+        const DURABLE: usize = 200;
+        for i in 0..5000 {
+            queues.relay(&[2], RelayKind::Ephemeral, &compact_item("", b"typing"));
+            if i % 25 == 0 {
+                queues.relay(
+                    &[2],
+                    RelayKind::Durable,
+                    &compact_item(&format!("{i:08}"), b"d"),
+                );
+            }
+        }
+        settle_until(|| durable_seen.load(Ordering::Relaxed) >= DURABLE).await;
+        assert_eq!(
+            durable_seen.load(Ordering::Relaxed),
+            DURABLE,
+            "every durable live copy reached the slow peer"
+        );
+        assert!(
+            ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED_EPHEMERAL) - before > 1000,
+            "the flood was shed from the ephemeral queue"
+        );
+    }
+
+    /// **Gate (E2-M1b) — batching.** A thousand events reach the peer in a handful of requests, not
+    /// a thousand. (Mutation-verified: a batch size of one turns this red.)
+    #[tokio::test]
+    async fn the_sender_batches_many_events_into_few_requests() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(AtomicUsize::new(0));
+        let (r, e) = (requests.clone(), events.clone());
+        let send: RelaySend = Arc::new(move |_peer, body| {
+            let (r, e) = (r.clone(), e.clone());
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                r.fetch_add(1, Ordering::Relaxed);
+                e.fetch_add(decoded(&body).len(), Ordering::Relaxed);
+            })
+        });
+        let queues = RelayQueues::new(send, RelayConfig::default());
+        for i in 0..1000 {
+            queues.relay(
+                &[2],
+                RelayKind::Durable,
+                &compact_item(&format!("{i:08}"), b"x"),
+            );
+        }
+        settle_until(|| events.load(Ordering::Relaxed) == 1000).await;
+        assert_eq!(events.load(Ordering::Relaxed), 1000);
+        let n = requests.load(Ordering::Relaxed);
+        assert!(n <= 1000 / 256 + 3, "{n} requests for 1000 events");
+    }
+
+    /// **Gate (E2-L2) — the per-request timeout.** A peer that never answers costs one timeout per
+    /// request (counted), and its sender moves on to the next events instead of stalling forever.
+    #[tokio::test]
+    async fn a_stuck_peer_times_out_and_the_queue_moves_on() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let a = attempts.clone();
+        let send: RelaySend = Arc::new(move |_peer, _body| {
+            a.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::pending::<()>())
+        });
+        let queues = RelayQueues::new(
+            send,
+            RelayConfig {
+                send_timeout: Duration::from_millis(20),
+                batch_max_events: 1,
+                ..RelayConfig::default()
+            },
+        );
+        let before = ephemeral_metrics::get(&ephemeral_metrics::RELAY_TIMEOUTS);
+        for i in 0..3 {
+            queues.relay(
+                &[2],
+                RelayKind::Durable,
+                &compact_item(&format!("{i}"), b"x"),
+            );
+        }
+        settle_until(|| attempts.load(Ordering::Relaxed) == 3).await;
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            3,
+            "each queued request was tried"
+        );
+        assert!(ephemeral_metrics::get(&ephemeral_metrics::RELAY_TIMEOUTS) - before >= 2);
+        // Removing a peer from the directory closes its queues.
+        queues.relay(&[3], RelayKind::Durable, &compact_item("x", b"x"));
+        assert_eq!(queues.peers.lock().unwrap().len(), 1);
     }
 }

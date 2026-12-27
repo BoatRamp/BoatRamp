@@ -52,14 +52,21 @@ versions.
   - a default per-topic rate, `handlers.messaging_ephemeral_topic_rate_per_sec` (default 100 per
     second) for a topic whose operator policy sets no `max_rate_per_sec` (a set one applies
     instead);
+  - a per-project rate across one project's topics,
+    `handlers.messaging_ephemeral_project_rate_per_sec` (default 1000 per second), so one tenant
+    cannot take the whole node budget;
   - a node-wide rate across all topics, `handlers.messaging_ephemeral_node_rate_per_sec` (default
     5000 per second).
   Refusals are counted in `boatramp_ephemeral_refused_total{reason}`.
-- **Bounded cross-node live-stream relay.** Each node relays live events (a durable publish's live
-  copy, and ephemeral publishes) to each peer through a bounded queue drained by one task per
-  peer, instead of one task per event per peer. A peer that cannot keep up has events dropped for
-  it, counted in `boatramp_stream_relay_dropped_total`. From cluster protocol 2 the relayed payload
-  is base64 instead of a JSON number array (about a third the size). Ephemeral publishes kept on the
+- **Bounded, batched cross-node live-stream relay.** Each node relays live events to each peer
+  through two bounded queues — one for durable publishes' live copies, one for ephemeral
+  publishes — drained (durable first) by one task per peer, instead of one task per event per
+  peer. An ephemeral flood fills only its own queue, so it never displaces a durable live copy.
+  From cluster protocol 2 the task sends up to 256 events (1 MiB) in one request and the payload is
+  base64 instead of a JSON number array (about a third the size); below it, one event per request
+  as before. Each request times out after 2 s, so a stuck peer cannot stall its queue. Drops are
+  counted in `boatramp_stream_relay_dropped_total{kind}`, timeouts in
+  `boatramp_stream_relay_timeouts_total`. Ephemeral publishes kept on the
   publishing node because the protocol is below 2 are counted in
   `boatramp_ephemeral_relay_local_only_total`.
 - **`streams[].publish_ephemeral`** (default `false`): a WebSocket stream's client→server frames are
@@ -84,7 +91,7 @@ versions.
   Additive: `messaging::EphemeralLimits` (with `EphemeralGovernor`), `Messaging::set_ephemeral_limits`
   (defaulted), `LogMessaging::with_ephemeral_limits`, and `messaging::ephemeral_metrics`.
 - **`boatramp-cluster`:** `raft::PROTOCOL` is `2`. The stream buses' relay moves to the new
-  `stream_relay` module (`Relay`, `RelayQueues`, `StreamBroadcast`); `HttpStreamBus` and
+  `stream_relay` module (`Relay`, `RelayQueues`, `RelayConfig`, `RelayMessage`, `StreamBroadcast`); `HttpStreamBus` and
   `OverlayStreamBus` gain `with_protocol_view`, without which they keep ephemeral events local and
   use the legacy payload encoding. `RaftMessaging` gains `with_ephemeral_limits`.
 
@@ -100,7 +107,6 @@ versions.
 
 - **`boatramp-node`'s tests build on Windows again:** the control-socket file-mode tests use
   `std::os::unix` and are now Unix-only.
-
 ## [0.80.0] — 2026-12-26
 
 The next minor release, 0.80.0. It brings the **database relay**: compute containers in every
