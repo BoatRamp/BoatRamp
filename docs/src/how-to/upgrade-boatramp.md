@@ -127,6 +127,18 @@ Every earlier release left a deleted workload's replicas running: `compute rm` a
   (`boatramp-<project>-<workload>-<n>`, or `boatramp-<workload>-<n>` in `default`) on that
   project's boatramp network, never by a similar-looking name.
 
+  **Before turning `reap_unclaimed_legacy` on**, check the alert's list: name and labels are all
+  it goes by, so a container you created yourself with a boatramp-style name on a boatramp
+  project network — or, on a docker daemon shared by several boatramp installations, another
+  installation's 0.79 / 0.80 replica — is removed too. Turn it on for the cleanup, then off again
+  (the node logs a warning at start while it is on).
+- **Several installations on one docker daemon:** each 0.81 node labels its containers with its
+  own random id (kept in `<data_dir>/compute/docker-owner-id`), so none ever removes another's.
+  If you clone a node's data directory to create another node, delete that file on the copy.
+- **Export/import one-shots:** a stopped one-shot is removed only by the node that started it;
+  one started by 0.80 (whose owner label cannot tell installations apart) is left in place and
+  logged — remove it by hand (`docker ps -a --filter label=boatramp.ephemeral`).
+
 A docker project network is removed with its last container, so a project re-created under the
 same name gets a fresh network.
 

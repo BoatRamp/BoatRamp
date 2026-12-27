@@ -1749,6 +1749,11 @@ pub struct ComputeConfig {
     /// labelled without this node's owner (0.80). Default `false`: such a container is reported
     /// (the `unclaimed_instances` alert) and left alone; a container this node labelled as its
     /// own is removed either way once nothing claims it.
+    ///
+    /// CAUTION: with this on, the match is by name and labels alone — a container YOU created
+    /// with a boatramp-style name on a boatramp project network, or another installation's
+    /// pre-0.81 replica on a shared daemon, is removed too. Turn it on for a cleanup, then off.
+    /// The node logs a warning at start while it is on.
     #[serde(default)]
     pub reap_unclaimed_legacy: bool,
     /// Run the host-side database relay: compute guests reach a `tenant: shared` managed database

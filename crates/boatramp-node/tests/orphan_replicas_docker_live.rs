@@ -272,6 +272,57 @@ async fn deleted_and_unclaimed_replicas_are_retired() {
     assert_eq!(network_id("boatramp-net-acme"), None);
     eprintln!("== unclaimed own container: swept past the grace period only");
 
+    // ── 3b. two installations on one daemon, with the SAME data-directory path: neither takes
+    //        the other's containers for its own ──
+    register(&deploy, "acme", "web").await;
+    reconcile(backends.clone()).await;
+    assert!(exists("boatramp-acme-web-0"));
+    // Installation B: the same path (its own disk, so its own owner id) and its own records
+    // (none of them claim A's replica).
+    let id_file = data_dir.path().join("compute/docker-owner-id");
+    // (Its owner id lives on its own disk; at this path here it is A's — set it aside.)
+    let id_a = std::fs::read_to_string(&id_file).ok();
+    let _ = std::fs::remove_file(&id_file);
+    let other_store = tempfile::tempdir().expect("tempdir");
+    let deploy_b = DeployStore::new(
+        Arc::new(boatramp_storage::FsStorage::new(
+            other_store.path().to_path_buf(),
+        )),
+        Arc::new(MemoryKv::new()),
+    );
+    let mut backends_b = BackendRegistry::new();
+    backends_b.insert("docker".into(), backend(false) as Arc<dyn ComputeBackend>);
+    let t = now();
+    for at in [t, t + UNCLAIMED_INSTANCE_GRACE_SECS + 5] {
+        let r = sweep_unclaimed_instances_at(&deploy_b, &backends_b, at)
+            .await
+            .unwrap();
+        assert_eq!(r.stopped, 0, "B swept A's replica: {r:?}");
+    }
+    assert!(
+        exists("boatramp-acme-web-0"),
+        "installation B removed A's replica"
+    );
+    assert!(
+        !reported().iter().any(|k| k.contains("acme/web/0")),
+        "B reported A's replica as unclaimed: {:?}",
+        reported()
+    );
+    let id_b = std::fs::read_to_string(&id_file).ok();
+    assert!(
+        id_a.is_some() && id_b.is_some(),
+        "the owner ids are persisted"
+    );
+    assert_ne!(id_a, id_b, "two installations got one owner id");
+    std::fs::write(&id_file, id_a.unwrap()).unwrap();
+    deploy
+        .delete_compute_workload(ProjectRef::new("acme"), "web")
+        .await
+        .unwrap();
+    reconcile(backends.clone()).await;
+    assert!(!exists("boatramp-acme-web-0"));
+    eprintln!("== two installations sharing a path and a daemon: neither sweeps the other");
+
     // ── 4. an unlabelled 0.79-style replica: reported by default, removed on opt-in ──
     // The project network as 0.79 created it (labelled), and one boatramp did not create.
     let (ok, out) = docker(&[
@@ -300,6 +351,16 @@ async fn deleted_and_unclaimed_replicas_are_retired() {
         "boatramp-legacy-api",
         "legacy-api-0",
     ];
+    // This node sees them first now; only past the grace on its OWN clock do they count.
+    let r = sweep_unclaimed_instances_at(&deploy, &backends, now())
+        .await
+        .unwrap();
+    assert_eq!(r.stopped, 0, "{r:?}");
+    assert!(
+        reported().is_empty(),
+        "reported on first sight: {:?}",
+        reported()
+    );
     let later = now() + UNCLAIMED_INSTANCE_GRACE_SECS + 5;
     let r = sweep_unclaimed_instances_at(&deploy, &backends, later)
         .await

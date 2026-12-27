@@ -511,7 +511,19 @@ pub async fn build_compute(
                     // networks kept apart even after a firewall reload) cannot be installed.
                     .with_network_guard_required(strict)
                     .with_network_guard_mode(cfg.docker_network_guard)
-                    .with_reap_unclaimed_legacy(cfg.reap_unclaimed_legacy)
+                    .with_reap_unclaimed_legacy({
+                        if cfg.reap_unclaimed_legacy {
+                            tracing::warn!(
+                                "compute.reap_unclaimed_legacy is ON: the backstop sweep removes \
+                                 ANY docker container on this daemon named exactly like a \
+                                 boatramp replica (`boatramp-<project>-<workload>-<n>`) on a \
+                                 boatramp project network, or carrying boatramp's labels without \
+                                 an owner, that no record here claims — including one you \
+                                 created yourself, or another installation's on a shared daemon"
+                            );
+                        }
+                        cfg.reap_unclaimed_legacy
+                    })
                     .with_internal_dns_domain(&cfg.dns_domain)
                     // Node-global guest-log secret redaction (System·Admin opt-out; on by
                     // default). Never a tenant knob. The admission gate (tier 2) decides whether

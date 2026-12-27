@@ -263,6 +263,10 @@ pub struct DockerBackend {
     /// replica)`): a container an older release launched without labels is recognised as one of
     /// them by its exact name (see [`legacy_identity`]).
     members: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String, u32)>>>,
+    /// This installation's random owner id ([`installation_id`]), read or created on first use.
+    owner: std::sync::Arc<std::sync::OnceLock<String>>,
+    /// Stopped one-shots already reported as not this node's (each is warned about once).
+    reported_one_shots: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// `compute.reap_unclaimed_legacy`: the backstop sweep may remove an unclaimed container that
     /// is not provably this node's own (unlabelled, or labelled without this node's owner).
     reap_unclaimed_legacy: bool,
@@ -401,6 +405,8 @@ impl DockerBackend {
             internal_domain: boatramp_core::compute::DEFAULT_INTERNAL_DNS_DOMAIN.to_string(),
             shared_servers: std::sync::Arc::default(),
             members: std::sync::Arc::default(),
+            owner: std::sync::Arc::default(),
+            reported_one_shots: std::sync::Arc::default(),
             reap_unclaimed_legacy: false,
             dns_servers: None,
             ephemeral_in_flight: std::sync::Arc::default(),
@@ -427,6 +433,8 @@ impl DockerBackend {
             internal_domain: boatramp_core::compute::DEFAULT_INTERNAL_DNS_DOMAIN.to_string(),
             shared_servers: std::sync::Arc::default(),
             members: std::sync::Arc::default(),
+            owner: std::sync::Arc::default(),
+            reported_one_shots: std::sync::Arc::default(),
             reap_unclaimed_legacy: false,
             dns_servers: None,
             ephemeral_in_flight: std::sync::Arc::default(),
@@ -656,6 +664,8 @@ impl DockerBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let owner = self.ephemeral_owner();
+        let legacy_owner = self.legacy_path_owner();
         for c in list {
             let name = c
                 .names
@@ -664,11 +674,32 @@ impl DockerBackend {
                 .map(|n| n.trim_start_matches('/').to_string())
                 .unwrap_or_default();
             let labels = c.labels.clone().unwrap_or_default();
-            if name.is_empty()
-                || in_flight.contains(&name)
-                || !stale_one_shot(&labels, c.state.as_deref(), &self.ephemeral_owner())
-            {
+            if name.is_empty() || in_flight.contains(&name) {
                 continue;
+            }
+            match stale_one_shot(&labels, c.state.as_deref(), &owner, legacy_owner.as_deref()) {
+                OneShot::Stale => {}
+                OneShot::Keep => continue,
+                OneShot::NotOurs => {
+                    // Another installation's, or one 0.80 labelled with a path digest that
+                    // cannot tell installations apart: reported once, never removed.
+                    if c.state.as_deref() != Some("running")
+                        && self
+                            .reported_one_shots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(name.clone())
+                    {
+                        tracing::warn!(
+                            container = %name,
+                            state = ?c.state,
+                            "docker: a stopped one-shot that is not provably this node's own is \
+                             left in place — remove it by hand, or set \
+                             `compute.reap_unclaimed_legacy = true`",
+                        );
+                    }
+                    continue;
+                }
             }
             tracing::info!(container = %name, state = ?c.state, "docker: removing a stale one-shot");
             self.force_remove_container(&name).await;
@@ -776,9 +807,22 @@ impl DockerBackend {
         self
     }
 
-    /// This node's one-shot owner label (see [`EPHEMERAL_OWNER_LABEL`]).
+    /// This node's owner value — on its replicas ([`OWNER_LABEL`]) and one-shots
+    /// ([`EPHEMERAL_OWNER_LABEL`]): a random installation id persisted under the data directory
+    /// ([`installation_id`]), so two installations sharing one daemon never take each other's
+    /// containers for their own, whatever their data-directory paths.
     fn ephemeral_owner(&self) -> String {
-        ephemeral_owner_of(&self.data_dir)
+        self.owner
+            .get_or_init(|| installation_id(&self.data_dir))
+            .clone()
+    }
+
+    /// The owner value 0.80 put on one-shots (a digest of the data-directory PATH, which two
+    /// installations with the same path share): honoured as this node's own only with
+    /// `compute.reap_unclaimed_legacy`.
+    fn legacy_path_owner(&self) -> Option<String> {
+        self.reap_unclaimed_legacy
+            .then(|| legacy_path_owner_of(&self.data_dir))
     }
 
     /// Whether the daemon answers a `ping` — used to decide whether to register
@@ -2523,9 +2567,17 @@ impl ComputeBackend for DockerBackend {
                 Some(id) if labels.get(OWNER_LABEL) == Some(&owner) => {
                     (InstanceIdentity::Owned, id)
                 }
-                // Labelled by another node (or by 0.80, before the owner label): not ours to
-                // prove; and a container with only some boatramp labels is never guessed at.
-                Some(id) if !labels.contains_key(OWNER_LABEL) => (InstanceIdentity::Labelled, id),
+                // Labelled by 0.80 (no owner), or with an owner derived from a data-directory PATH
+                // (which another installation can share): not provably ours — reported.
+                Some(id)
+                    if labels
+                        .get(OWNER_LABEL)
+                        .is_none_or(|o| *o == legacy_path_owner_of(&self.data_dir)) =>
+                {
+                    (InstanceIdentity::Labelled, id)
+                }
+                // Another installation's (its own owner id): none of this node's business. A
+                // container with only some boatramp labels is never guessed at.
                 Some(_) => continue,
                 None if labels.contains_key("boatramp.managed") => continue,
                 None => match legacy_identity(&c, &owned) {
@@ -3502,22 +3554,99 @@ fn ephemeral_instance() -> &'static str {
     })
 }
 
-/// Whether a one-shot (its labels, its state) is stale for the node `owner`: not running, or
-/// started by an EARLIER process of this node (it died mid-run, so nothing will ever reap it).
-/// A running one-shot of another node (another data directory) is left alone.
-fn stale_one_shot(labels: &HashMap<String, String>, state: Option<&str>, owner: &str) -> bool {
-    if state != Some("running") {
-        return true;
-    }
-    labels.get(EPHEMERAL_OWNER_LABEL).map(String::as_str) == Some(owner)
-        && labels.get(EPHEMERAL_INSTANCE_LABEL).map(String::as_str) != Some(ephemeral_instance())
+/// What the stale sweep does with a one-shot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OneShot {
+    /// This node's, and stale: remove it.
+    Stale,
+    /// This node's, and live (this process runs it): keep it.
+    Keep,
+    /// Not provably this node's (another installation's, or unowned): never touched.
+    NotOurs,
 }
 
-/// The owner label of a node whose data directory is `data_dir`.
-fn ephemeral_owner_of(data_dir: &Path) -> String {
+/// Classify a one-shot (its labels, its state) for the node `owner` (and, with the operator's
+/// opt-in, the 0.80 path-digest owner `legacy`): this node's is stale when it is not running or an
+/// EARLIER process of this node started it (it died mid-run, so nothing else will reap it).
+/// Another installation's one-shot — even a stopped one, which may be one it has created and not
+/// yet started — is never ours to remove.
+fn stale_one_shot(
+    labels: &HashMap<String, String>,
+    state: Option<&str>,
+    owner: &str,
+    legacy: Option<&str>,
+) -> OneShot {
+    let label = labels.get(EPHEMERAL_OWNER_LABEL).map(String::as_str);
+    let ours = label == Some(owner) || (legacy.is_some() && label == legacy);
+    if !ours {
+        return OneShot::NotOurs;
+    }
+    if state != Some("running")
+        || labels.get(EPHEMERAL_INSTANCE_LABEL).map(String::as_str) != Some(ephemeral_instance())
+    {
+        OneShot::Stale
+    } else {
+        OneShot::Keep
+    }
+}
+
+/// The owner value 0.80 derived from a data directory's PATH (see
+/// [`DockerBackend::legacy_path_owner`]).
+fn legacy_path_owner_of(data_dir: &Path) -> String {
     use sha2::Digest;
     let d = sha2::Sha256::digest(data_dir.to_string_lossy().as_bytes());
     d.iter().take(8).map(|x| format!("{x:02x}")).collect()
+}
+
+/// The file holding an installation's random owner id.
+const INSTALLATION_ID_FILE: &str = "compute/docker-owner-id";
+
+/// This installation's owner id: 128 random bits, created ONCE under `<data_dir>` (written to a
+/// temporary file and hard-linked into place, so two processes racing to create it agree on one
+/// value — the link fails for the loser, which reads the winner's) and read back on every later
+/// start. Per node, not per cluster: each node runs its own docker daemon's containers, and a
+/// node-local random value is unique across installations without trusting any configured name
+/// (node ids are small integers every installation reuses; two data directories may share a path).
+/// A data directory copied to another node carries its id along — clear the file on the copy.
+/// If the id cannot be read or persisted, this process uses a fresh random one, so its own
+/// containers are, at worst, later reported instead of removed.
+fn installation_id(data_dir: &Path) -> String {
+    let valid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let path = data_dir.join(INSTALLATION_ID_FILE);
+    let fresh = || {
+        let mut b = [0u8; 16];
+        let _ = getrandom::getrandom(&mut b);
+        b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+    };
+    let read = |p: &Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| valid(s))
+    };
+    if let Some(id) = read(&path) {
+        return id;
+    }
+    let id = fresh();
+    let tmp = path.with_extension(format!("tmp-{}", ephemeral_instance()));
+    let created = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&tmp, format!("{id}\n")))
+        .and_then(|()| std::fs::hard_link(&tmp, &path));
+    let _ = std::fs::remove_file(&tmp);
+    match created {
+        Ok(()) => id,
+        // Lost the race (or the file appeared): the winner's id is the one.
+        Err(_) => read(&path).unwrap_or_else(|| {
+            tracing::warn!(
+                path = %path.display(),
+                "docker: cannot persist this node's owner id; using a temporary one (its \
+                 containers will be reported, not removed, after a restart)",
+            );
+            id
+        }),
+    }
 }
 
 /// Removes a one-shot's name from the in-flight set when its run ends (any exit path).
@@ -4597,11 +4726,27 @@ mod tests {
         );
     }
 
+    /// Two installations with the SAME data-directory path (sharing one docker daemon) get
+    /// different owner ids; one installation keeps its id across restarts.
     #[test]
-    fn only_this_node_s_earlier_one_shots_are_stale_while_running() {
-        let me = ephemeral_owner_of(Path::new("/var/lib/boatramp"));
-        let other = ephemeral_owner_of(Path::new("/srv/other"));
-        assert_ne!(me, other);
+    fn installations_sharing_a_path_get_distinct_persistent_owner_ids() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let id_a = installation_id(a.path());
+        assert_eq!(id_a.len(), 32);
+        assert_eq!(installation_id(a.path()), id_a, "kept across restarts");
+        // b stands for another installation at the same path (its own disk): its own id.
+        assert_ne!(installation_id(b.path()), id_a);
+        // A corrupt file is never taken for an id.
+        std::fs::write(b.path().join(INSTALLATION_ID_FILE), "x").unwrap();
+        assert_ne!(installation_id(b.path()), "x");
+    }
+
+    #[test]
+    fn only_this_node_s_earlier_one_shots_are_stale() {
+        let me = "a".repeat(32);
+        let other = "b".repeat(32);
+        let legacy = legacy_path_owner_of(Path::new("/var/lib/boatramp"));
         let labels = |owner: &str, instance: &str| {
             HashMap::from([
                 (EPHEMERAL_LABEL.to_string(), "true".to_string()),
@@ -4610,18 +4755,26 @@ mod tests {
             ])
         };
         let now = ephemeral_instance();
-        // Not running: always stale.
-        assert!(stale_one_shot(&labels(&other, now), Some("exited"), &me));
-        assert!(stale_one_shot(&labels(&me, now), Some("created"), &me));
-        // Running: stale only when an earlier process of THIS node started it.
-        assert!(stale_one_shot(&labels(&me, "0000"), Some("running"), &me));
-        assert!(!stale_one_shot(&labels(&me, now), Some("running"), &me));
-        assert!(!stale_one_shot(
-            &labels(&other, "0000"),
-            Some("running"),
-            &me
-        ));
-        assert!(!stale_one_shot(&HashMap::new(), Some("running"), &me));
+        let c = |owner: &str, instance: &str, state: &str| {
+            stale_one_shot(&labels(owner, instance), Some(state), &me, None)
+        };
+        // Ours: stale when not running, or started by an earlier process.
+        assert_eq!(c(&me, now, "created"), OneShot::Stale);
+        assert_eq!(c(&me, "0000", "running"), OneShot::Stale);
+        assert_eq!(c(&me, now, "running"), OneShot::Keep);
+        // Another installation's — even stopped (it may be about to start it): never ours.
+        assert_eq!(c(&other, now, "exited"), OneShot::NotOurs);
+        assert_eq!(c(&other, "0000", "running"), OneShot::NotOurs);
+        assert_eq!(
+            stale_one_shot(&HashMap::new(), Some("exited"), &me, None),
+            OneShot::NotOurs
+        );
+        // 0.80's path-digest owner: not ours, unless the operator opted in.
+        assert_eq!(c(&legacy, "0000", "exited"), OneShot::NotOurs);
+        assert_eq!(
+            stale_one_shot(&labels(&legacy, "0000"), Some("exited"), &me, Some(&legacy)),
+            OneShot::Stale
+        );
     }
 
     #[test]

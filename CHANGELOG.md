@@ -121,17 +121,30 @@ versions.
   retires every replica whose workload is no longer declared on its next pass — the same path as
   a scale-down: the instance stopped, its shim tokens released, its dynamic database credential
   revoked, its parked snapshot removed, its record forgotten. `project rm --force` waits (up to a
-  minute) for that before purging the project's records. Their tokens, credentials and relay
-  access were already cut off with the project's incarnation and tenancy.
+  minute) for that before purging the project's records, and the cascade now runs to completion
+  even when the client gives up (a timeout or dropped connection no longer stops it half-way; a
+  re-run is idempotent). A replica recorded on another node is left to that node. Their tokens,
+  credentials and relay access were already cut off with the project's incarnation and tenancy.
 - **A backstop sweep stops instances nothing claims.** Each pass, the leader asks each backend
   for the replica instances on its host (docker containers, native containers, embedded microVMs)
-  and stops any that no replica record and no declared workload claims, past a 5-minute grace,
-  logging each. It removes only what is provably this node's own: a native container with this
+  and stops any that no replica record and no declared workload claims, logging each. The
+  5-minute grace counts on both the instance's creation time and the node's own first sight of
+  it (a skewed clock cannot shorten it; an instance with no known creation time is reported, never
+  removed). It removes only what is provably this node's own: a native container with this
   node's owner marker, a microVM this process runs, a docker container labelled with this node's
-  owner (`boatramp.owner`, new on every container from this release). A docker container from an
+  owner (`boatramp.owner`, new on every container from this release: a random id created once per
+  node in `<data_dir>/compute/docker-owner-id`, so installations sharing a docker daemon — even
+  with the same data-directory path — never remove each other's). A docker container from an
   older release — 0.79 and earlier launched them with no labels at all (identified only by an exact
   parse of boatramp's naming on its project's network), 0.80 without an owner — is reported (the
-  new `unclaimed_instances` alert) and left alone, unless `compute.reap_unclaimed_legacy = true`.
+  new `unclaimed_instances` alert) and left alone, unless `compute.reap_unclaimed_legacy = true`
+  (which matches by name and labels alone, so it can also remove a container you named like a
+  boatramp replica on a boatramp network; the node warns at start while it is on).
+- **Export/import one-shots of another installation on a shared docker daemon are left alone.**
+  0.80 owned one-shots by a digest of the data-directory path, which two installations can share,
+  and removed any stopped one-shot, including one another node had created and not yet started.
+  One-shots now carry the node's random owner id; a node removes only its own, and one 0.80
+  labelled is logged and left (removed only with `compute.reap_unclaimed_legacy`).
 - **Shared-database consumers launched by 0.79 on docker are recognised by the relay.** 0.80
   identified a docker guest by its labels only, so a 0.79-launched (unlabelled) replica was no
   guest until relaunched; it is now recognised by its exact container name while its replica

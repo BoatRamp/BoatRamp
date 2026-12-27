@@ -195,7 +195,26 @@ pub(super) async fn delete_project(
     }
 
     if q.force {
-        return force_delete_project(&deploy, deprovisioner, volumes, snapshot_store, &proj).await;
+        // The cascade runs in its OWN task: a client that gives up (a timeout, a dropped
+        // connection) drops this handler, never the cascade half-way through — the replicas'
+        // retirement wait alone can take up to a minute. The caller still gets the outcome when it
+        // waits; one that gave up re-runs `project rm --force`, which picks up wherever the
+        // cascade got to (every step is idempotent) and answers once the project is gone.
+        let deploy = deploy.clone();
+        let cascade = tokio::spawn(async move {
+            force_delete_project(&deploy, deprovisioner, volumes, snapshot_store, &proj).await
+        });
+        return match cascade.await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::error!(%err, "project force-delete task failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "project force-delete failed; re-run it to finish\n",
+                )
+                    .into_response()
+            }
+        };
     }
 
     // The failsafe path: delete only an empty project. The incarnation is read BEFORE anything is
@@ -940,6 +959,51 @@ mod tests {
             "the cascade waited for the reconcile to retire the replica"
         );
         assert!(deploy.get_project("acme").await.unwrap().is_none());
+    }
+
+    /// A caller that gives up mid-cascade (a client timeout drops the request) does not leave a
+    /// half-deleted project: the cascade finishes on its own, and a re-run answers cleanly.
+    #[tokio::test]
+    async fn force_delete_finishes_when_the_caller_gives_up() {
+        let deploy = deploy();
+        seed_full_project(&deploy, "acme").await;
+        let pref = ProjectRef::new("acme");
+        // A replica nothing retires: the cascade waits out its whole retirement wait.
+        deploy
+            .set_replica_state(pref, &running_replica("acme", "pg"))
+            .await
+            .unwrap();
+        let call = || {
+            delete_project(
+                State(deploy.clone()),
+                Extension(None),
+                Extension(None),
+                Extension(None),
+                Path("acme".to_string()),
+                Query(DeleteProjectQuery {
+                    force: true,
+                    dry_run: false,
+                }),
+            )
+        };
+        // The caller gives up while the cascade is waiting.
+        let gave_up = tokio::time::timeout(std::time::Duration::from_millis(50), call()).await;
+        assert!(
+            gave_up.is_err(),
+            "the cascade finished before the caller gave up"
+        );
+        assert!(deploy.get_project("acme").await.unwrap().is_some());
+        // The cascade still completes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while deploy.get_project("acme").await.unwrap().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cascade stopped when its caller gave up"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // A re-run (the caller retrying) is idempotent: nothing is left, so it says so.
+        assert_eq!(call().await.status(), StatusCode::NOT_FOUND);
     }
 
     /// U14 data-retention: the force-delete cascade sweeps the tenant's parked cross-node

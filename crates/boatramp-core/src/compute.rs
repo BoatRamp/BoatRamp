@@ -7854,6 +7854,7 @@ pub async fn reconcile_once(
         deploy,
         backends,
         &declared,
+        &nodes.iter().map(|n| n.id).collect(),
         resolver,
         managed_db,
         snapshot_store,
@@ -8452,6 +8453,7 @@ async fn retire_undeclared_replicas(
     deploy: &DeployStore,
     backends: &BackendRegistry,
     declared: &BTreeSet<(String, String)>,
+    local_nodes: &BTreeSet<u64>,
     resolver: Option<&dyn ComputeBindingResolver>,
     managed_db: Option<&dyn ManagedDbEnvResolver>,
     snapshot_store: Option<&dyn SnapshotStore>,
@@ -8481,6 +8483,19 @@ async fn retire_undeclared_replicas(
         };
         for state in states {
             if declared.contains(&(project_name.clone(), state.handle.workload.clone())) {
+                continue;
+            }
+            // Another node's replica: this pass's backends are not the ones running it, so it is
+            // neither stopped here nor forgotten (its record keeps claiming the live instance on
+            // that node until a pass driving that node retires it).
+            if !local_nodes.contains(&state.node) {
+                tracing::debug!(
+                    project = %project_name,
+                    workload = %state.handle.workload,
+                    replica = state.handle.replica,
+                    node = state.node,
+                    "compute: an undeclared workload's replica runs on another node; left to it",
+                );
                 continue;
             }
             let bindings = match &state.active_spec {
@@ -8568,13 +8583,14 @@ async fn sweep_unclaimed_instances(
             return;
         }
     };
-    let mut reported = Vec::new();
-    let mut enumerated = false;
+    // Every unclaimed instance the backends see (the project normalised).
+    let mut listed = Vec::new();
+    let mut unclaimed: Vec<(&String, &Arc<dyn ComputeBackend>, HostInstance, String)> = Vec::new();
     for (id, backend) in backends {
         let Some(instances) = backend.host_instances().await else {
             continue;
         };
-        enumerated = true;
+        listed.push(id);
         for inst in instances {
             let h = &inst.handle;
             let project = if h.project.is_empty() {
@@ -8591,37 +8607,68 @@ async fn sweep_unclaimed_instances(
                 Some(Some(n)) if h.replica < *n => continue,
                 _ => {}
             }
-            // Too young to be sure its launch has recorded it (an unknown age counts as old: the
-            // backends report creation times; the native marker's age stands in).
-            if inst
-                .created_at
-                .is_some_and(|t| now.saturating_sub(t) < UNCLAIMED_INSTANCE_GRACE_SECS)
-            {
+            unclaimed.push((id, backend, inst, project));
+        }
+    }
+    // Which are old enough, by BOTH clocks: this node's own first sight of each (so a skewed
+    // daemon or host clock can never shorten the grace) and its recorded creation time (so a node
+    // that just started does not count a long-lived instance as new forever). An unknown creation
+    // time is never old enough to remove: such an instance is reported instead.
+    let mut remove = Vec::new();
+    let mut reported = Vec::new();
+    {
+        static FIRST_SEEN: std::sync::Mutex<BTreeMap<String, u64>> =
+            std::sync::Mutex::new(BTreeMap::new());
+        let mut first_seen = FIRST_SEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen_now = BTreeSet::new();
+        let enumerated_by: BTreeSet<String> = listed.iter().map(|id| format!("{id}\0")).collect();
+        for (id, backend, inst, project) in unclaimed {
+            let h = &inst.handle;
+            let key = format!(
+                "{id}\0{project}/{}/{}\0{}",
+                h.workload, h.replica, h.backend_ref
+            );
+            seen_now.insert(key.clone());
+            let first = *first_seen.entry(key).or_insert(now);
+            if now.saturating_sub(first) < UNCLAIMED_INSTANCE_GRACE_SECS {
                 continue;
             }
             let what = format!(
                 "{id}:{project}/{}/{} ({:?})",
                 h.workload, h.replica, inst.identity
             );
-            if inst.removable {
-                match backend.stop(h).await {
-                    Ok(()) => {
-                        tracing::warn!(
-                            backend = %id,
-                            project = %project,
-                            workload = %h.workload,
-                            replica = h.replica,
-                            identity = ?inst.identity,
-                            reference = %h.backend_ref,
-                            "compute: removed an instance no replica record or workload claims",
-                        );
-                        report.stopped += 1;
-                    }
-                    Err(e) => report
-                        .errors
-                        .push(format!("unclaimed instance {what}: stop: {e}")),
+            match inst.created_at {
+                None => reported.push(what),
+                Some(t) if now.saturating_sub(t) < UNCLAIMED_INSTANCE_GRACE_SECS => {}
+                Some(_) if inst.removable => remove.push((id, backend, inst, project, what)),
+                Some(_) => {
+                    tracing::warn!(
+                        backend = %id,
+                        project = %project,
+                        workload = %h.workload,
+                        replica = h.replica,
+                        identity = ?inst.identity,
+                        reference = %h.backend_ref,
+                        "compute: an instance no replica record or workload claims is still \
+                         running; not removed (its identity is not this node's own) — remove it \
+                         by hand, or set `compute.reap_unclaimed_legacy = true`",
+                    );
+                    reported.push(what);
                 }
-            } else {
+            }
+        }
+        // Forget what is gone (or claimed again) — for the backends that listed this pass; one
+        // that could not list keeps its first-seen times.
+        first_seen.retain(|k, _| {
+            seen_now.contains(k) || !enumerated_by.iter().any(|b| k.starts_with(b.as_str()))
+        });
+    }
+    for (id, backend, inst, project, what) in remove {
+        let h = &inst.handle;
+        match backend.stop(h).await {
+            Ok(()) => {
                 tracing::warn!(
                     backend = %id,
                     project = %project,
@@ -8629,16 +8676,17 @@ async fn sweep_unclaimed_instances(
                     replica = h.replica,
                     identity = ?inst.identity,
                     reference = %h.backend_ref,
-                    "compute: an instance no replica record or workload claims is still running; \
-                     not removed (its identity is not this node's own) — remove it by hand, or set \
-                     `compute.reap_unclaimed_legacy = true`",
+                    "compute: removed an instance no replica record or workload claims",
                 );
-                reported.push(what);
+                report.stopped += 1;
             }
+            Err(e) => report
+                .errors
+                .push(format!("unclaimed instance {what}: stop: {e}")),
         }
     }
     // Only a node with a backend that can enumerate reports (or clears) the alert.
-    if enumerated {
+    if !listed.is_empty() {
         crate::health_alert::held_records::report(UNCLAIMED_INSTANCES_SOURCE, reported);
     }
 }
@@ -13349,6 +13397,24 @@ mod tests {
         };
         assert_eq!(run().await.unwrap().launched, 4);
         assert!(deploy.delete_compute_workload(acme, "gone").await.unwrap());
+        // A replica of the deleted workload recorded on ANOTHER node: not this pass's to stop or
+        // forget (its record keeps claiming the instance running there).
+        let elsewhere = ObservedInstance {
+            handle: InstanceHandle::new("acme".into(), "gone".into(), 7, "x".into()),
+            node: 2,
+            backend: "fake".into(),
+            endpoint: Endpoint::new(Scheme::Http, "127.0.0.1".into(), 80),
+            region: None,
+            healthy: true,
+            started_at: Some(1),
+            phase: ReplicaPhase::Running,
+            readiness: Readiness::Provisioned,
+            data_dir: None,
+            snapshot: None,
+            active_spec: None,
+            binding_key_fp: None,
+        };
+        deploy.set_replica_state(acme, &elsewhere).await.unwrap();
         let r = run().await.unwrap();
         assert_eq!(r.stopped, 2, "{:?}", r.errors);
         let mut stopped = recorder.0.lock().unwrap().clone();
@@ -13360,13 +13426,9 @@ mod tests {
                 ("acme".to_string(), "gone".to_string(), 1)
             ]
         );
-        assert!(
-            deploy
-                .list_replica_states(acme, "gone")
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let left = deploy.list_replica_states(acme, "gone").await.unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!((left[0].node, left[0].handle.replica), (2, 7));
         assert_eq!(
             deploy
                 .list_replica_states(acme, "kept")
@@ -13444,6 +13506,7 @@ mod tests {
             .await
             .unwrap();
         let old = Some(1_000);
+        let t0 = crate::time::now_unix();
         let inst = |p: &str, w: &str, r: u32, identity, created: Option<u64>, removable| {
             HostInstance::new(
                 InstanceHandle::new(p.into(), w.into(), r, format!("boatramp-{p}-{w}-{r}")),
@@ -13464,9 +13527,11 @@ mod tests {
                     "api",
                     1,
                     InstanceIdentity::Owned,
-                    Some(crate::time::now_unix()),
+                    Some(t0 + UNCLAIMED_INSTANCE_GRACE_SECS),
                     true,
                 ),
+                // Unclaimed, ours, but its creation time unknown: never removed, reported.
+                inst("gone", "api", 2, InstanceIdentity::Owned, None, true),
                 // Unclaimed, inferred from its name (an 0.79 container): reported only.
                 inst(
                     "tff-staging",
@@ -13481,22 +13546,21 @@ mod tests {
         });
         let mut backends: BackendRegistry = BTreeMap::new();
         backends.insert("fake".into(), backend.clone());
-        let r = reconcile_once(
-            &deploy,
-            &backends,
-            &[fake_node()],
-            &BackendPolicy::default(),
-            &AlwaysActive,
-            None,
-            None,
-            None,
-            None,
-            BinPackTuning::default(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let declared = BTreeMap::from([(("acme".to_string(), "web".to_string()), Some(1))]);
+        let sweep = |now: u64| {
+            let (deploy, backends, declared) = (&deploy, &backends, &declared);
+            async move {
+                let mut r = ReconcileReport::default();
+                sweep_unclaimed_instances(deploy, backends, declared, now, &mut r).await;
+                r
+            }
+        };
+        // First sight: nothing is old enough by THIS node's clock yet, however old the daemon
+        // says the instances are.
+        let r = sweep(t0).await;
+        assert_eq!(r.stopped, 0, "{r:?}");
+        assert!(backend.stopped.lock().unwrap().is_empty());
+        let r = sweep(t0 + UNCLAIMED_INSTANCE_GRACE_SECS + 1).await;
         let stopped = backend.stopped.lock().unwrap().clone();
         assert!(
             stopped.contains(&("gone".into(), "api".into(), 0)),
@@ -13506,6 +13570,10 @@ mod tests {
         assert!(
             !stopped.contains(&("gone".into(), "api".into(), 1)),
             "too young"
+        );
+        assert!(
+            !stopped.contains(&("gone".into(), "api".into(), 2)),
+            "an unknown age was taken for old"
         );
         assert!(
             !stopped.contains(&("tff-staging".into(), "ingest".into(), 0)),
@@ -13520,14 +13588,9 @@ mod tests {
             .get(UNCLAIMED_INSTANCES_SOURCE)
             .cloned()
             .unwrap_or_default();
-        assert_eq!(reported.len(), 1, "{reported:?}");
-        assert!(
-            reported
-                .iter()
-                .next()
-                .unwrap()
-                .contains("tff-staging/ingest/0")
-        );
+        assert_eq!(reported.len(), 2, "{reported:?}");
+        assert!(reported.iter().any(|k| k.contains("tff-staging/ingest/0")));
+        assert!(reported.iter().any(|k| k.contains("gone/api/2")));
         // A replica record claims an instance (whatever its workload): never swept.
         let claimed = ObservedInstance {
             handle: InstanceHandle::new("other".into(), "db".into(), 0, "x".into()),
