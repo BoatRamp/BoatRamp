@@ -2053,7 +2053,7 @@ Build an ext4 rootfs from an OCI image, upload it, and set the workload. Needs t
 
 ### `boatramp compute rm`
 
-Remove a workload (its replicas are stopped)
+Remove a workload (the next reconcile pass stops its replicas)
 
 **Usage:** `boatramp compute rm <NAME>`
 

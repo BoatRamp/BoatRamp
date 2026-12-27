@@ -929,6 +929,17 @@ mod tests {
         assert_eq!(f[0].severity, AlertSeverity::Warning);
         assert_eq!(f[0].subject, "shared");
         assert!(f[0].message.contains("shared"));
+        // Instances nothing claims (not removed by the sweep): a warning naming each.
+        let mut unclaimed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        unclaimed.insert(
+            boatramp_core::compute::UNCLAIMED_INSTANCES_SOURCE.to_string(),
+            BTreeSet::from(["docker:legacy/api/0 (Inferred)".to_string()]),
+        );
+        let f = held_records_firing(&unclaimed);
+        assert_eq!(f[0].signal, signal::UNCLAIMED_INSTANCES);
+        assert_eq!(f[0].severity, AlertSeverity::Warning);
+        assert!(f[0].message.contains("docker:legacy/api/0"));
+        assert!(f[0].message.contains("reap_unclaimed_legacy"));
     }
 
     /// One workload record this build cannot decode keeps the desired set intact (it used to

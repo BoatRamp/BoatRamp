@@ -107,6 +107,36 @@ crossing.
   form. The same applies to the `BOATRAMP_ON_DEMAND_TLS_CHALLENGE` environment
   variable.
 
+## Upgrading 0.80.x → 0.81.x
+
+### Containers left running by deleted workloads are stopped
+
+Every earlier release left a deleted workload's replicas running: `compute rm` and
+`project rm --force` removed the record, never the container or microVM. 0.81 retires them:
+
+- **Records still there** (`compute rm`, or a project deleted without `--force`): the first
+  reconcile pass after the upgrade stops each replica and forgets its record.
+- **Records gone** (`project rm --force` purged them): a backstop sweep stops an instance no record
+  or workload claims, once it has been unclaimed for 5 minutes, but only when the node can prove it
+  launched it — a native container with its owner marker, or a docker container carrying the
+  `boatramp.owner` label 0.81 adds. A docker container launched by 0.79 (no labels) or 0.80 (no
+  owner) is **reported, not removed**: the `unclaimed_instances` alert names each one as
+  `docker:<project>/<workload>/<replica>`. Check them (`docker ps -a --filter name=boatramp-`) and
+  remove them by hand (`docker rm -f boatramp-…`), or set `compute.reap_unclaimed_legacy = true`
+  to let the sweep remove them. An unlabelled container is only ever matched by its exact name
+  (`boatramp-<project>-<workload>-<n>`, or `boatramp-<workload>-<n>` in `default`) on that
+  project's boatramp network, never by a similar-looking name.
+
+A docker project network is removed with its last container, so a project re-created under the
+same name gets a fresh network.
+
+### Docker replicas launched by 0.79 reach shared databases again
+
+0.80 recognised a docker guest of the database relay only by the labels it puts on new containers,
+so a replica 0.79 launched (and 0.80 kept running) could not reach a shared managed database until it
+was relaunched. 0.81 recognises it by its exact container name while its replica record says it
+runs on that node.
+
 ## Upgrading 0.79.x → 0.80.x
 
 ### Shared managed databases go through the database relay
