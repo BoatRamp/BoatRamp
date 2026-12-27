@@ -313,7 +313,10 @@ const DELETE_LEASE_TTL_SECS: u64 = 900;
 
 /// The key of a project's force-delete lease.
 pub(crate) fn delete_lease_key(name: &str) -> String {
-    format!("project-delete-lease/{name}")
+    format!(
+        "{}{name}",
+        boatramp_core::migrate::PROJECT_DELETE_LEASE_PREFIX
+    )
 }
 
 /// A delete-lease record's holder and expiry.

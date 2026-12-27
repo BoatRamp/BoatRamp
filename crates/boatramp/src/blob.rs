@@ -18,6 +18,11 @@ pub enum Error {
     #[error(transparent)]
     Client(#[from] crate::client::ClientError),
     /// A bad flag combination (e.g. neither/both `--key` and `--prefix`).
+    // Built only by the subcommands a `fallback` build without `blob-upload` does not have.
+    #[cfg_attr(
+        all(feature = "fallback", not(feature = "blob-upload")),
+        allow(dead_code)
+    )]
     #[error("{0}")]
     Usage(String),
     /// Loading/parsing a `--from`/`--to` node config file failed (`blob migrate`).

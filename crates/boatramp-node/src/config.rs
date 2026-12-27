@@ -567,6 +567,7 @@ impl ServerConfig {
         config.validate_s3_ingress_containers()?;
         config.validate_control_listen()?;
         config.validate_serve_limits()?;
+        config.validate_handler_limits()?;
         config.validate_db_relay_ports()?;
         Ok(config)
     }
@@ -937,6 +938,60 @@ impl ServerConfig {
             .ok_or_else(|| ConfigError::InvalidDbRelayPorts {
                 value: compute.db_relay_ports.clone(),
             })
+    }
+
+    /// Validate the `[handlers]` ephemeral-publish limits. A payload cap of `0` is REFUSED (it
+    /// would refuse every ephemeral publish; "no cap" is not offered either — an ephemeral event is
+    /// fanned out to every subscriber and relayed to every peer, so it is always bounded), as is a
+    /// cap above [`MAX_EPHEMERAL_PAYLOAD_BYTES`]. A rate of `0` keeps its meaning ("none" for that
+    /// level); a rate above [`MAX_EPHEMERAL_RATE_PER_SEC`] is refused.
+    fn validate_handler_limits(&self) -> Result<(), ConfigError> {
+        let Some(h) = self.handlers.as_ref() else {
+            return Ok(());
+        };
+        match h.messaging_ephemeral_max_payload_bytes {
+            Some(0) => {
+                return Err(ConfigError::InvalidServeLimit {
+                    field: "handlers.messaging_ephemeral_max_payload_bytes",
+                    reason: "must be > 0 — a cap of 0 would refuse every ephemeral publish, and an \
+                             uncapped fan-out is not offered",
+                    cure: " — omit it for the built-in default (65536), or set 1-1048576",
+                });
+            }
+            Some(n) if n > MAX_EPHEMERAL_PAYLOAD_BYTES => {
+                return Err(ConfigError::InvalidServeLimit {
+                    field: "handlers.messaging_ephemeral_max_payload_bytes",
+                    reason: "must be at most 1048576 (1 MiB) — every ephemeral event is fanned out \
+                             to each live subscriber and relayed to each peer",
+                    cure: " — omit it for the built-in default (65536), or set 1-1048576",
+                });
+            }
+            _ => {}
+        }
+        for (field, rate) in [
+            (
+                "handlers.messaging_ephemeral_topic_rate_per_sec",
+                h.messaging_ephemeral_topic_rate_per_sec,
+            ),
+            (
+                "handlers.messaging_ephemeral_project_rate_per_sec",
+                h.messaging_ephemeral_project_rate_per_sec,
+            ),
+            (
+                "handlers.messaging_ephemeral_node_rate_per_sec",
+                h.messaging_ephemeral_node_rate_per_sec,
+            ),
+        ] {
+            if rate.is_some_and(|r| r > MAX_EPHEMERAL_RATE_PER_SEC) {
+                return Err(ConfigError::InvalidServeLimit {
+                    field,
+                    reason: "must be at most 1000000 per second",
+                    cure: " — omit it for the built-in default, set 0 for no limit at this level, \
+                           or 1-1000000",
+                });
+            }
+        }
+        Ok(())
     }
 
     fn validate_serve_limits(&self) -> Result<(), ConfigError> {
@@ -1331,6 +1386,24 @@ const HANDLER_COLDSTART_ENV_VARS: &[&str] = &[
     "BOATRAMP_HANDLERS_AOT_ARTIFACT_CACHE",
     "BOATRAMP_HANDLERS_AOT_ARTIFACT_MAX_BYTES",
 ];
+
+/// The `[handlers]` ephemeral-publish limits (payload cap + the three rates), mirroring the
+/// `messaging_ephemeral_*` fields on [`HandlersConfig`]. Kept in sync by the forgot-a-knob guard
+/// test.
+const HANDLER_EPHEMERAL_ENV_VARS: &[&str] = &[
+    "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_MAX_PAYLOAD_BYTES",
+    "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_TOPIC_RATE_PER_SEC",
+    "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_PROJECT_RATE_PER_SEC",
+    "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_NODE_RATE_PER_SEC",
+];
+
+/// The largest ephemeral payload cap an operator may set: an ephemeral event is fanned out to
+/// every live subscriber and relayed to every peer, so it stays well below the relay's per-event
+/// bound.
+pub const MAX_EPHEMERAL_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+/// The largest ephemeral rate an operator may set (per topic, per project or per node).
+pub const MAX_EPHEMERAL_RATE_PER_SEC: u32 = 1_000_000;
 
 /// The `[serve.s3_ingress_cloud]` env levers (the blob-upload minter's cloud-brokering policy),
 /// mirroring the fields on [`S3IngressCloud`]. Kept in sync by the forgot-a-knob guard test. These are
@@ -6321,6 +6394,96 @@ mod tests {
     }
 
     #[test]
+    fn env_wires_the_ephemeral_limits_over_the_default() {
+        // The ephemeral-publish limits are env-settable like their `[handlers]` neighbours; every
+        // lever is registered in HANDLER_EPHEMERAL_ENV_VARS — a forgot-a-knob guard.
+        let mut cfg = ServerConfig::default();
+        cfg.apply_env_overrides(&env(&[
+            (
+                "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_MAX_PAYLOAD_BYTES",
+                "4096",
+            ),
+            (
+                "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_TOPIC_RATE_PER_SEC",
+                "10",
+            ),
+            (
+                "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_PROJECT_RATE_PER_SEC",
+                "0",
+            ),
+            (
+                "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_NODE_RATE_PER_SEC",
+                "900",
+            ),
+        ]))
+        .expect("valid env overrides apply");
+        let h = cfg.handlers.expect("handlers materialised from env");
+        assert_eq!(h.messaging_ephemeral_max_payload_bytes, Some(4096));
+        assert_eq!(h.messaging_ephemeral_topic_rate_per_sec, Some(10));
+        assert_eq!(h.messaging_ephemeral_project_rate_per_sec, Some(0));
+        assert_eq!(h.messaging_ephemeral_node_rate_per_sec, Some(900));
+        for var in [
+            "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_MAX_PAYLOAD_BYTES",
+            "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_TOPIC_RATE_PER_SEC",
+            "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_PROJECT_RATE_PER_SEC",
+            "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_NODE_RATE_PER_SEC",
+        ] {
+            assert!(
+                HANDLER_EPHEMERAL_ENV_VARS.contains(&var),
+                "{var} missing from HANDLER_EPHEMERAL_ENV_VARS"
+            );
+        }
+    }
+
+    /// The ephemeral limits are range-checked at load: a payload cap of 0 (which would refuse
+    /// every publish) or over 1 MiB, and a rate over 1,000,000/s, are refused; a rate of 0 ("none")
+    /// and the in-range values load.
+    #[test]
+    fn ephemeral_limits_are_range_checked_at_load() {
+        let refused = |vars: &[(&str, &str)]| {
+            let mut cfg = ServerConfig::default();
+            matches!(
+                cfg.apply_env_overrides(&env(vars)),
+                Err(ConfigError::InvalidServeLimit { .. })
+            )
+        };
+        assert!(refused(&[(
+            "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_MAX_PAYLOAD_BYTES",
+            "0"
+        )]));
+        assert!(refused(&[(
+            "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_MAX_PAYLOAD_BYTES",
+            "1048577"
+        )]));
+        assert!(refused(&[(
+            "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_NODE_RATE_PER_SEC",
+            "1000001"
+        )]));
+        let mut cfg = ServerConfig::default();
+        cfg.apply_env_overrides(&env(&[
+            (
+                "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_MAX_PAYLOAD_BYTES",
+                "1048576",
+            ),
+            (
+                "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_TOPIC_RATE_PER_SEC",
+                "0",
+            ),
+            (
+                "BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_NODE_RATE_PER_SEC",
+                "1000000",
+            ),
+        ]))
+        .expect("in-range limits load");
+        // The file path is checked the same way.
+        let file = "(handlers: (messaging_ephemeral_max_payload_bytes: 0))";
+        assert!(matches!(
+            ServerConfig::parse_with_format(file, ConfigFormat::Ron),
+            Err(ConfigError::InvalidServeLimit { .. })
+        ));
+    }
+
+    #[test]
     fn env_wires_the_s3_ingress_cloud_knobs_over_the_default() {
         // The blob-upload minter's cloud-brokering policy is env-settable, so the Tigris presigned-only
         // deployment needs no `boatramp.cfg` for it. Every lever is registered in
@@ -8328,6 +8491,7 @@ pub(crate) mod figment_resolve {
             .chain(HANDLER_CONCURRENCY_ENV_VARS)
             .chain(HANDLER_BLOB_HEDGE_ENV_VARS)
             .chain(HANDLER_COLDSTART_ENV_VARS)
+            .chain(HANDLER_EPHEMERAL_ENV_VARS)
         {
             let field = field_of(var, "BOATRAMP_HANDLERS_");
             emit(&mut d, source, var, &["handlers", field.as_str()]);
@@ -8688,6 +8852,7 @@ pub(crate) mod figment_resolve {
         cfg.validate_blob_backend_projects()?;
         cfg.validate_listeners()?;
         cfg.validate_serve_limits()?;
+        cfg.validate_handler_limits()?;
         Ok(cfg)
     }
 
@@ -8719,6 +8884,7 @@ pub(crate) mod figment_resolve {
         cfg.validate_blob_backend_projects()?;
         cfg.validate_listeners()?;
         cfg.validate_serve_limits()?;
+        cfg.validate_handler_limits()?;
         Ok(cfg)
     }
 
@@ -8819,6 +8985,7 @@ pub(crate) mod figment_resolve {
                 .chain(HANDLER_CONCURRENCY_ENV_VARS)
                 .chain(HANDLER_BLOB_HEDGE_ENV_VARS)
                 .chain(HANDLER_COLDSTART_ENV_VARS)
+                .chain(HANDLER_EPHEMERAL_ENV_VARS)
                 .chain(S3_INGRESS_CLOUD_ENV_VARS)
                 .chain(SECRETS_ENV_VARS)
                 .chain(CLUSTER_ENV_VARS)

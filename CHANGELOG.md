@@ -64,7 +64,12 @@ versions.
     cannot take the whole node budget;
   - a node-wide rate across all topics, `handlers.messaging_ephemeral_node_rate_per_sec` (default
     5000 per second).
-  Refusals are counted in `boatramp_ephemeral_refused_total{reason}`.
+  Refusals are counted in `boatramp_ephemeral_refused_total{reason}`. Each is settable by env
+  (`BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_MAX_PAYLOAD_BYTES`, `…_TOPIC_RATE_PER_SEC`,
+  `…_PROJECT_RATE_PER_SEC`, `…_NODE_RATE_PER_SEC`) and range-checked at load: the payload cap is
+  1 B–1 MiB (`0`, which would refuse every publish, is refused — an uncapped fan-out is not
+  offered); each rate is 0–1,000,000 per second, `0` meaning no limit at that level. A node built
+  without the handler runtime applies them to the cluster coordinator's relayed events too.
 - **Bounded, batched cross-node live-stream relay.** Each node relays live events to each peer
   through two bounded queues — one for durable publishes' live copies, one for ephemeral
   publishes — drained (durable first) by one task per peer, instead of one task per event per

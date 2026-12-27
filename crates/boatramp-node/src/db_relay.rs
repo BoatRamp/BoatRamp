@@ -40,7 +40,8 @@ pub const TICK: Duration = Duration::from_secs(2);
 pub const LEASE: Duration = Duration::from_secs(20);
 
 /// The KV prefix of the persisted relay port of each shared server (`db-relay-port/<server>`).
-pub const PORT_PREFIX: &str = "db-relay-port/";
+/// A global KV family ([`boatramp_core::migrate::GLOBAL_FAMILIES`]): no migration moves it.
+pub const PORT_PREFIX: &str = boatramp_core::migrate::DB_RELAY_PORT_PREFIX;
 
 /// The relay's settings (`[compute]`: `db_relay`, `db_relay_ports`,
 /// `db_relay_max_sessions_per_tenant`).

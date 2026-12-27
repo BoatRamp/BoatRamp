@@ -228,7 +228,19 @@ pub const GLOBAL_FAMILIES: &[&str] = &[
     // Secrets keyed per cluster / per node (the env-digest key, the shims' token keys).
     "cluster-secrets/",
     "node-secrets/",
+    // A project's force-delete single-flight lease (keyed by NAME, outlives the project's own
+    // records by design) — see [`PROJECT_DELETE_LEASE_PREFIX`].
+    PROJECT_DELETE_LEASE_PREFIX,
+    // The database relay's persisted port per shared server (0.80).
+    DB_RELAY_PORT_PREFIX,
 ];
+
+/// The KV prefix of a project's force-delete lease (`project-delete-lease/<name>`).
+pub const PROJECT_DELETE_LEASE_PREFIX: &str = "project-delete-lease/";
+
+/// The KV prefix of the database relay's persisted port per shared server
+/// (`db-relay-port/<server>`).
+pub const DB_RELAY_PORT_PREFIX: &str = "db-relay-port/";
 
 // ---- the marker ------------------------------------------------------------------
 
@@ -2266,6 +2278,50 @@ mod tests {
             last, CURRENT_VERSION,
             "CURRENT_VERSION == the top migration"
         );
+    }
+
+    /// Every family is classified exactly once: no prefix sits in two of the lists (a family both
+    /// moved and left in place, or rewritten and global, would be migrated inconsistently), and no
+    /// prefix of one list is a prefix of another's (`compute/` vs `compute_state/` is a different
+    /// family, `project/` vs `project-history/` likewise — only an exact `/`-terminated family
+    /// counts).
+    #[test]
+    fn every_family_is_classified_exactly_once() {
+        let lists: [(&str, &[&str]); 5] = [
+            ("mutable", MUTABLE_FAMILIES),
+            ("domain", DOMAIN_FAMILIES),
+            ("default-scope", DEFAULT_SCOPE_FAMILIES),
+            ("default-scope-blob", DEFAULT_SCOPE_BLOB_FAMILIES),
+            ("global", GLOBAL_FAMILIES),
+        ];
+        let mut seen: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+        for (class, families) in lists {
+            for f in families {
+                assert!(
+                    f.ends_with('/'),
+                    "{class} family {f:?} is not `/`-terminated"
+                );
+                if let Some(other) = seen.insert(f, class) {
+                    assert_eq!(
+                        other, class,
+                        "{f} is classified twice ({other} and {class})"
+                    );
+                }
+            }
+        }
+        // The global families the code writes outside a project's keyspace — each must be listed.
+        for written in [
+            PROJECT_DELETE_LEASE_PREFIX,
+            DB_RELAY_PORT_PREFIX,
+            "cluster-secrets/",
+            "node-secrets/",
+        ] {
+            assert_eq!(
+                seen.get(written).copied(),
+                Some("global"),
+                "{written} is not a global family"
+            );
+        }
     }
 
     /// The secrets families are global: a fresh store holding only them needs no migration, and

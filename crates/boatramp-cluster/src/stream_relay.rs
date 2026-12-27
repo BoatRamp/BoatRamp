@@ -57,6 +57,7 @@ pub const RELAY_MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 /// A live stream event relayed between nodes (JSON over the HTTP mesh's `/stream/broadcast`, or
 /// the overlay's `K_STREAM` RPC).
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamBroadcast {
     /// The (namespaced) topic.
     pub topic: String,
@@ -79,6 +80,18 @@ struct LegacyBroadcast<'a> {
 }
 
 impl StreamBroadcast {
+    /// An event for `topic` (`id` empty for an ephemeral one) carrying `payload` (the compact
+    /// protocol-2 encoding).
+    #[must_use]
+    pub fn new(topic: impl Into<String>, id: impl Into<String>, payload: &[u8]) -> Self {
+        Self {
+            topic: topic.into(),
+            id: id.into(),
+            payload: Vec::new(),
+            b64: Some(base64::engine::general_purpose::STANDARD.encode(payload)),
+        }
+    }
+
     /// Encode an event for the wire: compact (base64) when `compact`, else the legacy shape.
     pub fn encode(topic: &str, id: &str, payload: &[u8], compact: bool) -> bytes::Bytes {
         let json = if compact {
@@ -111,17 +124,32 @@ impl StreamBroadcast {
 /// A relayed message on the wire: one event (every protocol), or a batch (protocol 2+).
 #[derive(serde::Deserialize, Debug)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum RelayMessage {
     /// Several events in one request (protocol 2+).
+    #[non_exhaustive]
     Batch {
         /// The events, in order.
         batch: Vec<StreamBroadcast>,
     },
     /// One event.
+    #[non_exhaustive]
     Single(StreamBroadcast),
 }
 
 impl RelayMessage {
+    /// A batch of events (protocol 2+).
+    #[must_use]
+    pub fn batch(events: Vec<StreamBroadcast>) -> Self {
+        Self::Batch { batch: events }
+    }
+
+    /// One event.
+    #[must_use]
+    pub fn single(event: StreamBroadcast) -> Self {
+        Self::Single(event)
+    }
+
     /// Deliver every event into this node's hubs, in order.
     pub fn deliver(self, hubs: &StreamHubs) {
         match self {
@@ -179,6 +207,7 @@ impl Default for RelayConfig {
 
 /// Which queue an event rides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RelayKind {
     /// A durable publish's live copy.
     Durable,
@@ -191,6 +220,18 @@ pub enum RelayKind {
 pub struct RelayItem {
     body: bytes::Bytes,
     compact: bool,
+}
+
+impl RelayItem {
+    /// An item for `topic`'s event `id` (empty for ephemeral) carrying `payload`, encoded once
+    /// (compact — batchable — when `compact`, else the pre-protocol-2 shape).
+    #[must_use]
+    pub fn new(topic: &str, id: &str, payload: &[u8], compact: bool) -> Self {
+        Self {
+            body: StreamBroadcast::encode(topic, id, payload, compact),
+            compact,
+        }
+    }
 }
 
 struct PeerQueues {
@@ -535,6 +576,24 @@ impl Relay {
 
 #[cfg(test)]
 mod tests {
+    /// The public wire types build through their constructors (they are `#[non_exhaustive]`), and
+    /// what they build round-trips through the wire decoding.
+    #[test]
+    fn the_wire_types_build_through_constructors() {
+        let ev = super::StreamBroadcast::new("acme/bus/t", "", b"typing");
+        let json = serde_json::to_vec(&ev).unwrap();
+        let back: super::StreamBroadcast = serde_json::from_slice(&json).unwrap();
+        assert_eq!(back, ev);
+        let batch = super::RelayMessage::batch(vec![super::StreamBroadcast::new("a", "1", b"x")]);
+        assert!(matches!(batch, super::RelayMessage::Batch { ref batch } if batch.len() == 1));
+        let single = super::RelayMessage::single(ev);
+        assert!(matches!(single, super::RelayMessage::Single(_)));
+        let item = super::RelayItem::new("acme/bus/t", "", b"x", true);
+        assert!(item.compact);
+        let decoded: super::RelayMessage = serde_json::from_slice(&item.body).unwrap();
+        assert!(matches!(decoded, super::RelayMessage::Single(e) if e.topic == "acme/bus/t"));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

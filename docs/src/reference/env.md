@@ -249,6 +249,12 @@ the token itself). See [Handler bindings](../how-to/handler-bindings.md).
 | `BOATRAMP_FC_*` | — | Embedded-VMM / Firecracker compute-backend settings (kernel, rootfs, bridge, subnet, …). See [Run compute workloads](../how-to/compute.md). |
 | `BOATRAMP_VMM_SERIAL` | — | Attach the microVM serial console (debugging). |
 
+The [ephemeral-publish](../how-to/handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing)
+limits are `BOATRAMP_HANDLERS_MESSAGING_EPHEMERAL_MAX_PAYLOAD_BYTES` (1–1048576, default 65536;
+`0` is refused), `…_TOPIC_RATE_PER_SEC` (default 100), `…_PROJECT_RATE_PER_SEC` (default 1000) and
+`…_NODE_RATE_PER_SEC` (default 5000) — each rate 0–1000000 per second, `0` meaning no limit at that
+level. Out-of-range values are refused at load.
+
 Other scalar `[handlers]` runtime levers (the serve-admission / blob-hedge / cold-start
 knobs) follow the same `BOATRAMP_HANDLERS_<FIELD>` convention; the authoritative list +
 defaults are in the [`[handlers]`](./boatramp-cfg.md#handlers) config reference.

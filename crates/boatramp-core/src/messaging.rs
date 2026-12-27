@@ -2190,6 +2190,7 @@ pub mod ephemeral_metrics {
 
     /// One relay queue's live depth per kind (events queued for a peer, not yet sent).
     #[derive(Debug, Default)]
+    #[non_exhaustive]
     pub struct QueueDepth {
         /// Durable live copies queued.
         pub durable: AtomicU64,

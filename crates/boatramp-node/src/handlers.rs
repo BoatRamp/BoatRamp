@@ -643,32 +643,7 @@ pub async fn build_handler_runtime(
         });
     // Ephemeral (fan-out only) publish limits — applied to whichever substrate serves (the
     // single-node log or the cluster coordinator). Absent fields keep the defaults.
-    {
-        use boatramp_core::messaging::EphemeralLimits;
-        let d = EphemeralLimits::default();
-        let limits = d
-            .with_max_payload_bytes(
-                handlers_cfg
-                    .and_then(|h| h.messaging_ephemeral_max_payload_bytes)
-                    .unwrap_or(d.max_payload_bytes),
-            )
-            .with_per_topic_rate_per_sec(
-                handlers_cfg
-                    .and_then(|h| h.messaging_ephemeral_topic_rate_per_sec)
-                    .unwrap_or(d.per_topic_rate_per_sec),
-            )
-            .with_per_project_rate_per_sec(
-                handlers_cfg
-                    .and_then(|h| h.messaging_ephemeral_project_rate_per_sec)
-                    .unwrap_or(d.per_project_rate_per_sec),
-            )
-            .with_node_rate_per_sec(
-                handlers_cfg
-                    .and_then(|h| h.messaging_ephemeral_node_rate_per_sec)
-                    .unwrap_or(d.node_rate_per_sec),
-            );
-        messaging.set_ephemeral_limits(limits);
-    }
+    messaging.set_ephemeral_limits(ephemeral_limits(handlers_cfg));
     // Keep a KV handle for the internal secret store before `kv` is moved into the
     // runtime below.
     let kv_for_secrets = kv.clone();
@@ -1129,6 +1104,42 @@ async fn build_sql_backends(
     }
 }
 
+/// The node's ephemeral-publish limits from `[handlers]` (absent fields keep the defaults) — one
+/// builder for every build: with the handler runtime they govern its messaging substrate; without
+/// it, the cluster coordinator's (relayed ephemeral events still fan out to this node's
+/// subscribers), so a configured limit is never silently ignored.
+pub fn ephemeral_limits(
+    handlers_cfg: Option<&crate::config::HandlersConfig>,
+) -> boatramp_core::messaging::EphemeralLimits {
+    let d = boatramp_core::messaging::EphemeralLimits::default();
+    let max_payload = d.max_payload_bytes;
+    let (topic, project, node) = (
+        d.per_topic_rate_per_sec,
+        d.per_project_rate_per_sec,
+        d.node_rate_per_sec,
+    );
+    d.with_max_payload_bytes(
+        handlers_cfg
+            .and_then(|h| h.messaging_ephemeral_max_payload_bytes)
+            .unwrap_or(max_payload),
+    )
+    .with_per_topic_rate_per_sec(
+        handlers_cfg
+            .and_then(|h| h.messaging_ephemeral_topic_rate_per_sec)
+            .unwrap_or(topic),
+    )
+    .with_per_project_rate_per_sec(
+        handlers_cfg
+            .and_then(|h| h.messaging_ephemeral_project_rate_per_sec)
+            .unwrap_or(project),
+    )
+    .with_node_rate_per_sec(
+        handlers_cfg
+            .and_then(|h| h.messaging_ephemeral_node_rate_per_sec)
+            .unwrap_or(node),
+    )
+}
+
 #[cfg(not(feature = "handlers"))]
 #[allow(clippy::too_many_arguments)]
 pub async fn build_handler_runtime(
@@ -1139,8 +1150,10 @@ pub async fn build_handler_runtime(
     // + the single node.rs caller).
     _per_project_blob_backends: std::collections::HashMap<String, Arc<dyn boatramp_core::Storage>>,
     _data_dir: &Path,
-    _handlers_cfg: Option<&crate::config::HandlersConfig>,
-    _messaging_override: Option<Arc<dyn boatramp_core::messaging::Messaging>>,
+    handlers_cfg: Option<&crate::config::HandlersConfig>,
+    // A lean node runs no guest messaging, but a cluster node still fans relayed ephemeral events
+    // out to its subscribers through the coordinator: the configured limits govern it here too.
+    messaging_override: Option<Arc<dyn boatramp_core::messaging::Messaging>>,
     _max_blob_bytes: u64,
     _max_component_bytes: u64,
     _allow_guest_private_egress: bool,
@@ -1191,7 +1204,40 @@ pub async fn build_handler_runtime(
     // declared-DB fallback gate (cap-req #28 review, F2) is ignored.
     _has_managed_compute_backend: bool,
 ) -> Result<boatramp_server::HandlerRuntime> {
+    if let Some(messaging) = messaging_override {
+        messaging.set_ephemeral_limits(ephemeral_limits(handlers_cfg));
+    }
     Ok(boatramp_server::HandlerRuntime::disabled())
+}
+
+#[cfg(test)]
+mod ephemeral_limit_tests {
+    /// The `[handlers]` ephemeral limits map onto the substrate's limits (absent ⇒ the default),
+    /// in every build — a lean node applies them to the cluster coordinator too.
+    #[test]
+    fn configured_ephemeral_limits_reach_the_substrate() {
+        let d = boatramp_core::messaging::EphemeralLimits::default();
+        let none = super::ephemeral_limits(None);
+        assert_eq!(none.max_payload_bytes, d.max_payload_bytes);
+        assert_eq!(none.node_rate_per_sec, d.node_rate_per_sec);
+        let cfg = crate::config::HandlersConfig {
+            messaging_ephemeral_max_payload_bytes: Some(4096),
+            messaging_ephemeral_topic_rate_per_sec: Some(0),
+            messaging_ephemeral_project_rate_per_sec: Some(7),
+            messaging_ephemeral_node_rate_per_sec: Some(9),
+            ..Default::default()
+        };
+        let l = super::ephemeral_limits(Some(&cfg));
+        assert_eq!(
+            (
+                l.max_payload_bytes,
+                l.per_topic_rate_per_sec,
+                l.per_project_rate_per_sec,
+                l.node_rate_per_sec
+            ),
+            (4096, 0, 7, 9)
+        );
+    }
 }
 
 #[cfg(all(test, any(feature = "sql-postgres", feature = "sql-mysql")))]
