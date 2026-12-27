@@ -53,6 +53,7 @@ re-keying (a migration — see [Upgrade a store to project scoping](../how-to/up
 | `node-secrets/<node-id>/shim-token-key` | this node's compute binding-shim token key (sealed with the `[secrets]` envelope), so running replicas' shim tokens survive a node restart. Global, never migrated or exported |
 | `db-relay-port/<server>` | the database relay port a `tenant: shared` server was given from `compute.db_relay_ports` (compare-and-swap, never reassigned: running consumers carry it in their DSN) |
 | `tenant-tombstone/<proj>/<db>` | a soft-delete record written by 0.77 or earlier; migrated into `managed-sql-orphan/` |
+| `project-delete-lease/<proj>` | the single-flight lease of a running `project rm --force` cascade (`{holder, expires}`): renewed as the cascade runs, released however it ends, and expiring 15 minutes after its last renewal. While it is held, a second force-delete and a create / import / clone / sync into the name answer `409` |
 | `ack-undecodable/<record key>` | an operator acknowledgement of an undecodable record (prune / reaper / force-delete stop holding it) |
 | `owner/<kind>/<name>` | reverse index: a resource `(kind, name)` → its owning project (single-membership guard) |
 | `authz/policy` | the RBAC policy (roles → rights); absent ⇒ the built-in default |

@@ -33,7 +33,7 @@ target the reserved `default` project and stay byte-identical to pre-0.2.0.
 | `GET` | `/api/projects` | List projects. |
 | `POST` | `/api/projects` | Create a project. |
 | `GET` | `/api/projects/:project` | Get one project's record. |
-| `DELETE` | `/api/projects/:project` | Delete an empty project (refused while it owns resources or is `default`). |
+| `DELETE` | `/api/projects/:project[?force=true][&dry_run=true]` | Delete an empty project (refused while it owns resources or is `default`). `dry_run=true` returns the teardown plan and changes nothing; `force=true` cascades: it tears down everything the project owns, waits (up to a minute) for its compute replicas to be stopped, then removes the project. The cascade runs to completion on the server even if the client disconnects, and a re-run is idempotent (`404` once nothing is left). Force-deletes are single-flight per project: a second one while one runs, or a create / import / clone / sync into the name meanwhile, answers `409`; a cascade that finds the project re-created under the same name stops with `409`. See [Projects](../how-to/projects.md). |
 | any | `/api/projects/:project/sites/…` | Per-project site endpoints — the same shapes as [Sites & deployments](#sites--deployments), scoped to the project. |
 | any | `/api/projects/:project/{functions,compute,workflows,graphql}/…` | Per-project function / compute / workflow / GraphQL-admin endpoints, scoped to the project. |
 
