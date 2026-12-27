@@ -620,6 +620,65 @@ pub struct IsolationView {
     pub shared_servers: BTreeSet<String>,
 }
 
+/// How a [`HostInstance`]'s identity was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum InstanceIdentity {
+    /// Recorded by this node itself (docker labels carrying this node's owner, the native owner
+    /// marker in this node's data directory): the sweep may remove it.
+    Owned,
+    /// Recorded by boatramp, but not provably by THIS node (docker labels without an owner, as
+    /// 0.80 wrote them): reported; removed only with `compute.reap_unclaimed_legacy`.
+    Labelled,
+    /// Inferred from boatramp's own naming alone (an exact parse of `boatramp-<instance id>` on
+    /// the parsed project's network — a container 0.79 or earlier launched carries no labels):
+    /// reported; removed only with `compute.reap_unclaimed_legacy`.
+    Inferred,
+}
+
+/// A replica instance a backend found on its host ([`ComputeBackend::host_instances`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HostInstance {
+    /// Its handle (`project` / `workload` / `replica` as identified, and the backend's reference
+    /// to stop it by).
+    pub handle: InstanceHandle,
+    /// How that identity was established.
+    pub identity: InstanceIdentity,
+    /// When it was created (unix seconds), when the backend knows.
+    pub created_at: Option<u64>,
+    /// Whether the backend lets the sweep remove it when unclaimed: always for
+    /// [`InstanceIdentity::Owned`]; for the others only when the operator opted in.
+    pub removable: bool,
+}
+
+impl HostInstance {
+    /// An instance with `handle`, identified as `identity`, created at `created_at`.
+    #[must_use]
+    pub fn new(
+        handle: InstanceHandle,
+        identity: InstanceIdentity,
+        created_at: Option<u64>,
+        removable: bool,
+    ) -> Self {
+        Self {
+            handle,
+            identity,
+            created_at,
+            removable,
+        }
+    }
+}
+
+/// How long an instance must exist before the backstop sweep treats it as unclaimed: longer than
+/// a launch takes to record its replica state, so a just-created container is never swept.
+pub const UNCLAIMED_INSTANCE_GRACE_SECS: u64 = 300;
+
+/// The [`crate::health_alert::held_records`] source of the instances the backstop sweep found
+/// unclaimed but may not remove (see [`InstanceIdentity`]).
+pub const UNCLAIMED_INSTANCES_SOURCE: &str = "compute-unclaimed-instances";
+
 /// The host name a guest uses for a shared managed-database server: `<alias>.shared.<domain>`,
 /// answered with the host-side database relay's address (the native internal DNS answers it
 /// with the bridge gateway; docker maps it to `host-gateway`). A dot never appears in a workload
@@ -1134,8 +1193,9 @@ pub trait ComputeControl: Send + Sync {
 
 /// A candidate / reaped ORPHANED replica in a [`ComputeReaper`] report. An orphan is a
 /// replica whose DESIRED workload is absent (`compute get` 404) AND whose backing
-/// container is affirmatively gone — stranded state the reconcile plane ignores (it
-/// converges only against desired workloads). Carries no secret.
+/// container is affirmatively gone — a record whose instance vanished on its own (the
+/// reconcile retires an undeclared workload's LIVE replicas itself, and its backstop sweep
+/// stops a live instance no record claims). Carries no secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrphanReplica {
     /// Owning project.
@@ -1368,6 +1428,15 @@ pub trait ComputeBackend: Send + Sync {
     /// source addresses can be trusted now; `None` ⇒ its guests cannot reach a relay on this
     /// host (a remote docker daemon, a VM backend without a host bridge…).
     async fn relay_endpoints(&self) -> Option<RelayEndpoints> {
+        None
+    }
+
+    /// Every replica instance (container, VM) this backend finds on its host, with the identity
+    /// it carries — for the reconcile's backstop sweep of instances no replica record or declared
+    /// workload claims (a project deleted before its replicas were stopped, state lost). `None`
+    /// (the default): this backend cannot enumerate its instances, and none is ever swept.
+    /// One-shots (export/import clients) are never listed.
+    async fn host_instances(&self) -> Option<Vec<HostInstance>> {
         None
     }
 
@@ -6181,6 +6250,30 @@ pub async fn reconcile_once(
     // build cannot decode never fails the pass for another project: it is HELD (see below).
     let listing = deploy.list_compute_workloads_all().await?;
     let mut workloads = listing.rows;
+    // Every (project, workload) declared this tick — decodable or HELD: a replica of anything
+    // else is retired after the per-workload pass (`retire_undeclared_replicas`).
+    let declared: BTreeSet<(String, String)> = workloads
+        .iter()
+        .map(|(p, w)| (p.clone(), w.name.clone()))
+        .chain(
+            listing
+                .held
+                .iter()
+                .map(|h| (h.project.clone(), h.name.clone())),
+        )
+        .collect();
+    // Their replica counts (`None`: held, count unknown) — the backstop sweep's claim on ordinals
+    // a workload declares but has no record for yet.
+    let declared_replicas: BTreeMap<(String, String), Option<u32>> = workloads
+        .iter()
+        .map(|(p, w)| ((p.clone(), w.name.clone()), Some(w.replicas)))
+        .chain(
+            listing
+                .held
+                .iter()
+                .map(|h| ((h.project.clone(), h.name.clone()), None)),
+        )
+        .collect();
     // HELD workloads: desired state unknown, so touch nothing — their replicas are charged against
     // capacity (never double-booked), every replica's IP stays reserved (as if parked), the pull
     // GC keeps their slots, and they are left out of placement + preemption entirely.
@@ -7475,82 +7568,22 @@ pub async fn reconcile_once(
                     }
                 }
                 Action::Stop { handle } => {
-                    if let Some(b) = observed
+                    let backend = observed
                         .iter()
                         .find(|o| o.handle == handle)
-                        .and_then(|o| backends.get(&o.backend))
-                        && let Err(e) = b.stop(&handle).await
-                    {
-                        report
-                            .errors
-                            .push(format!("{}/{}: stop: {e}", handle.workload, handle.replica));
-                    }
-                    // Revoke this replica's shim tokens (idempotent; independent of the DB cred).
-                    if let Some(resolver) = resolver
-                        && !spec.bindings.is_empty()
-                    {
-                        resolver
-                            .release(
-                                &project_name,
-                                &handle.workload,
-                                handle.replica,
-                                &spec.bindings,
-                            )
-                            .await;
-                    }
-                    // Phase 2 (PLAN-compute-managed-db, Security HIGH-1): revoke + drop this
-                    // replica's DYNAMIC database credential BEFORE forgetting the replica, so a
-                    // revoke failure (e.g. a transient DB outage) is RETRIABLE: the replica
-                    // record is kept, the next reconcile re-plans this Stop and retries the
-                    // revoke, and the credential never lingers un-dropped past a forgotten
-                    // record. The revoke is idempotent (a non-consumer / already-gone role /
-                    // already-deleted password are all no-ops), so re-running is harmless. A
-                    // stop that is MISSED entirely (crash, node loss, permanent scale-down) is
-                    // caught by the orphan reaper's dynamic-cred sweep, which drops any cred
-                    // whose replica record is gone.
-                    if let Some(m) = managed_db
-                        && let Err(e) = m
-                            .revoke_dynamic_db_cred(
-                                &project_name,
-                                &handle.workload,
-                                &spec.bindings,
-                                handle.replica,
-                            )
-                            .await
-                    {
-                        report.errors.push(format!(
-                            "{}/{}: revoke dynamic db cred (replica kept for retry): {e}",
-                            handle.workload, handle.replica
-                        ));
-                        // Keep the replica record so the next pass retries; do NOT forget it.
-                        continue;
-                    }
-                    // U14 cross-node s2z: a stopped replica keeps no parked snapshot, so
-                    // delete any artifact it exported to tenant-scoped Storage (lifecycle:
-                    // scale-down, redeploy, out-of-range Zero discard all route through Stop).
-                    // Best-effort + idempotent (removing a missing object is not an error); a
-                    // missed delete is an unreferenced object the operator's Storage lifecycle
-                    // reclaims, never a cross-tenant exposure (the key is project-scoped).
-                    if let Some(store) = snapshot_store
-                        && let Err(e) = store.remove(&SnapshotKey::of_handle(&handle)).await
-                    {
-                        report.errors.push(format!(
-                            "{}/{}: snapshot storage cleanup: {e}",
-                            handle.workload, handle.replica
-                        ));
-                    }
-                    // Credential is gone (or there was none) — now it is safe to forget the
-                    // replica. A delete failure is surfaced but still terminal for this pass.
-                    match deploy
-                        .delete_replica_state(project, &handle.workload, handle.replica)
-                        .await
-                    {
-                        Ok(()) => report.stopped += 1,
-                        Err(e) => report.errors.push(format!(
-                            "{}/{}: forget: {e}",
-                            handle.workload, handle.replica
-                        )),
-                    }
+                        .and_then(|o| backends.get(&o.backend));
+                    retire_replica(
+                        deploy,
+                        backend,
+                        resolver,
+                        managed_db,
+                        snapshot_store,
+                        &project_name,
+                        &handle,
+                        &spec.bindings,
+                        &mut report,
+                    )
+                    .await;
                 }
                 Action::Snapshot { handle } => {
                     let Some(obs) = observed.iter().find(|o| o.handle == handle).cloned() else {
@@ -7814,6 +7847,28 @@ pub async fn reconcile_once(
             }
         }
     }
+
+    // Replicas whose workload is no longer declared (a `compute rm`, a project delete): stopped
+    // and forgotten, through the same retirement path as a scale-down.
+    retire_undeclared_replicas(
+        deploy,
+        backends,
+        &declared,
+        resolver,
+        managed_db,
+        snapshot_store,
+        &mut report,
+    )
+    .await;
+    // The backstop: instances on this host that nothing claims at all.
+    sweep_unclaimed_instances(
+        deploy,
+        backends,
+        &declared_replicas,
+        crate::time::now_unix(),
+        &mut report,
+    )
+    .await;
 
     // A2 pool-vs-reality reconciliation: after converging every workload, ask each
     // backend to reclaim any IP it still holds for a replica whose container is gone
@@ -8301,6 +8356,291 @@ async fn env_rotation(
         .filter(|s| s.handle.replica != first)
         .all(|s| settled(s) && !tokens_lost.contains(&s.handle.replica))
         .then_some(first)
+}
+
+/// Stop one replica and forget it: the backend stop, its shim tokens released, its dynamic
+/// database credential revoked (a revoke failure KEEPS the record, so the next pass retries — the
+/// credential never outlives a forgotten replica), its parked snapshot removed, then its state
+/// deleted. The one retirement path for a scaled-down, redeployed or discarded replica AND for a
+/// replica whose workload is no longer declared. Whether the replica was forgotten.
+#[allow(clippy::too_many_arguments)]
+async fn retire_replica(
+    deploy: &DeployStore,
+    backend: Option<&Arc<dyn ComputeBackend>>,
+    resolver: Option<&dyn ComputeBindingResolver>,
+    managed_db: Option<&dyn ManagedDbEnvResolver>,
+    snapshot_store: Option<&dyn SnapshotStore>,
+    project_name: &str,
+    handle: &InstanceHandle,
+    bindings: &[ComputeBinding],
+    report: &mut ReconcileReport,
+) -> bool {
+    let project = ProjectRef::new(project_name);
+    if let Some(b) = backend
+        && let Err(e) = b.stop(handle).await
+    {
+        report
+            .errors
+            .push(format!("{}/{}: stop: {e}", handle.workload, handle.replica));
+    }
+    // Revoke this replica's shim tokens (idempotent; independent of the DB cred).
+    if let Some(resolver) = resolver
+        && !bindings.is_empty()
+    {
+        resolver
+            .release(project_name, &handle.workload, handle.replica, bindings)
+            .await;
+    }
+    // Phase 2 (PLAN-compute-managed-db, Security HIGH-1): revoke + drop this replica's DYNAMIC
+    // database credential BEFORE forgetting the replica, so a revoke failure (e.g. a transient DB
+    // outage) is RETRIABLE: the replica record is kept, the next reconcile re-plans this stop and
+    // retries the revoke, and the credential never lingers un-dropped past a forgotten record. The
+    // revoke is idempotent (a non-consumer / already-gone role / already-deleted password are all
+    // no-ops), so re-running is harmless. A stop that is MISSED entirely (crash, node loss) is
+    // caught by the orphan reaper's dynamic-cred sweep, which drops any cred whose replica record
+    // is gone.
+    if let Some(m) = managed_db
+        && let Err(e) = m
+            .revoke_dynamic_db_cred(project_name, &handle.workload, bindings, handle.replica)
+            .await
+    {
+        report.errors.push(format!(
+            "{}/{}: revoke dynamic db cred (replica kept for retry): {e}",
+            handle.workload, handle.replica
+        ));
+        return false;
+    }
+    // U14 cross-node s2z: a stopped replica keeps no parked snapshot, so delete any artifact it
+    // exported to tenant-scoped Storage. Best-effort + idempotent; a missed delete is an
+    // unreferenced object the operator's Storage lifecycle reclaims, never a cross-tenant exposure
+    // (the key is project-scoped).
+    if let Some(store) = snapshot_store
+        && let Err(e) = store.remove(&SnapshotKey::of_handle(handle)).await
+    {
+        report.errors.push(format!(
+            "{}/{}: snapshot storage cleanup: {e}",
+            handle.workload, handle.replica
+        ));
+    }
+    // Credential is gone (or there was none) — now it is safe to forget the replica. A delete
+    // failure is surfaced but still terminal for this pass.
+    match deploy
+        .delete_replica_state(project, &handle.workload, handle.replica)
+        .await
+    {
+        Ok(()) => {
+            report.stopped += 1;
+            true
+        }
+        Err(e) => {
+            report.errors.push(format!(
+                "{}/{}: forget: {e}",
+                handle.workload, handle.replica
+            ));
+            false
+        }
+    }
+}
+
+/// Retire every replica whose workload is no longer declared (deleted by `compute rm`, or by a
+/// `project rm --force` cascade): the per-workload planning only sees declared workloads, so
+/// without this a deleted workload's containers / VMs kept running, unrouted, until removed by
+/// hand. A HELD workload (its record cannot be decoded) is declared-unknown, never retired. Each
+/// replica goes through [`retire_replica`], with the bindings of the spec it was launched with.
+#[allow(clippy::too_many_arguments)]
+async fn retire_undeclared_replicas(
+    deploy: &DeployStore,
+    backends: &BackendRegistry,
+    declared: &BTreeSet<(String, String)>,
+    resolver: Option<&dyn ComputeBindingResolver>,
+    managed_db: Option<&dyn ManagedDbEnvResolver>,
+    snapshot_store: Option<&dyn SnapshotStore>,
+    report: &mut ReconcileReport,
+) {
+    let projects = match deploy.discover_projects().await {
+        Ok(p) => p,
+        Err(e) => {
+            report
+                .errors
+                .push(format!("undeclared-replica sweep: list projects: {e}"));
+            return;
+        }
+    };
+    for project_name in projects {
+        let states = match deploy
+            .list_project_replica_states(ProjectRef::new(&project_name))
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                report.errors.push(format!(
+                    "{project_name}: undeclared-replica sweep: list replicas: {e}"
+                ));
+                continue;
+            }
+        };
+        for state in states {
+            if declared.contains(&(project_name.clone(), state.handle.workload.clone())) {
+                continue;
+            }
+            let bindings = match &state.active_spec {
+                Some(hash) => deploy
+                    .get_compute_spec(hash)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.bindings)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            tracing::info!(
+                project = %project_name,
+                workload = %state.handle.workload,
+                replica = state.handle.replica,
+                backend = %state.backend,
+                "compute: retiring a replica whose workload is no longer declared",
+            );
+            retire_replica(
+                deploy,
+                backends.get(&state.backend),
+                resolver,
+                managed_db,
+                snapshot_store,
+                &project_name,
+                &state.handle,
+                &bindings,
+                report,
+            )
+            .await;
+        }
+    }
+}
+
+/// Run only the backstop sweep (see [`reconcile_once`]) as of `now` (unix seconds) — for an
+/// operator tool or a live gate that cannot wait out [`UNCLAIMED_INSTANCE_GRACE_SECS`].
+pub async fn sweep_unclaimed_instances_at(
+    deploy: &DeployStore,
+    backends: &BackendRegistry,
+    now: u64,
+) -> Result<ReconcileReport, crate::error::DeployError> {
+    let listing = deploy.list_compute_workloads_all().await?;
+    let declared: BTreeMap<(String, String), Option<u32>> = listing
+        .rows
+        .iter()
+        .map(|(p, w)| ((p.clone(), w.name.clone()), Some(w.replicas)))
+        .chain(
+            listing
+                .held
+                .iter()
+                .map(|h| ((h.project.clone(), h.name.clone()), None)),
+        )
+        .collect();
+    let mut report = ReconcileReport::default();
+    sweep_unclaimed_instances(deploy, backends, &declared, now, &mut report).await;
+    Ok(report)
+}
+
+/// The backstop sweep: every instance a backend finds on its host that NO replica record claims
+/// and whose workload is not declared (a held workload claims every ordinal; a declared one its
+/// ordinals below `replicas`), past [`UNCLAIMED_INSTANCE_GRACE_SECS`], is stopped when the backend
+/// marks it removable — logged per instance — or else reported (the `unclaimed_instances` alert,
+/// and a warning) for the operator. The replica records were the only path the reconcile stopped
+/// replicas by, so an instance whose record was purged first (a project deleted before its
+/// replicas were retired, records lost) would otherwise run unrouted until removed by hand.
+#[allow(clippy::too_many_arguments)]
+async fn sweep_unclaimed_instances(
+    deploy: &DeployStore,
+    backends: &BackendRegistry,
+    declared_replicas: &BTreeMap<(String, String), Option<u32>>,
+    now: u64,
+    report: &mut ReconcileReport,
+) {
+    let claimed: BTreeSet<(String, String, u32)> = match deploy.list_all_replica_states().await {
+        Ok(states) => states
+            .into_iter()
+            .map(|s| (s.handle.project, s.handle.workload, s.handle.replica))
+            .collect(),
+        Err(e) => {
+            // Unknown claims: sweep nothing this tick.
+            report
+                .errors
+                .push(format!("unclaimed-instance sweep: list replicas: {e}"));
+            return;
+        }
+    };
+    let mut reported = Vec::new();
+    let mut enumerated = false;
+    for (id, backend) in backends {
+        let Some(instances) = backend.host_instances().await else {
+            continue;
+        };
+        enumerated = true;
+        for inst in instances {
+            let h = &inst.handle;
+            let project = if h.project.is_empty() {
+                crate::project::DEFAULT_PROJECT.to_string()
+            } else {
+                h.project.clone()
+            };
+            if claimed.contains(&(project.clone(), h.workload.clone(), h.replica)) {
+                continue;
+            }
+            match declared_replicas.get(&(project.clone(), h.workload.clone())) {
+                // Held (count unknown): every ordinal is claimed.
+                Some(None) => continue,
+                Some(Some(n)) if h.replica < *n => continue,
+                _ => {}
+            }
+            // Too young to be sure its launch has recorded it (an unknown age counts as old: the
+            // backends report creation times; the native marker's age stands in).
+            if inst
+                .created_at
+                .is_some_and(|t| now.saturating_sub(t) < UNCLAIMED_INSTANCE_GRACE_SECS)
+            {
+                continue;
+            }
+            let what = format!(
+                "{id}:{project}/{}/{} ({:?})",
+                h.workload, h.replica, inst.identity
+            );
+            if inst.removable {
+                match backend.stop(h).await {
+                    Ok(()) => {
+                        tracing::warn!(
+                            backend = %id,
+                            project = %project,
+                            workload = %h.workload,
+                            replica = h.replica,
+                            identity = ?inst.identity,
+                            reference = %h.backend_ref,
+                            "compute: removed an instance no replica record or workload claims",
+                        );
+                        report.stopped += 1;
+                    }
+                    Err(e) => report
+                        .errors
+                        .push(format!("unclaimed instance {what}: stop: {e}")),
+                }
+            } else {
+                tracing::warn!(
+                    backend = %id,
+                    project = %project,
+                    workload = %h.workload,
+                    replica = h.replica,
+                    identity = ?inst.identity,
+                    reference = %h.backend_ref,
+                    "compute: an instance no replica record or workload claims is still running; \
+                     not removed (its identity is not this node's own) — remove it by hand, or set \
+                     `compute.reap_unclaimed_legacy = true`",
+                );
+                reported.push(what);
+            }
+        }
+    }
+    // Only a node with a backend that can enumerate reports (or clears) the alert.
+    if enumerated {
+        crate::health_alert::held_records::report(UNCLAIMED_INSTANCES_SOURCE, reported);
+    }
 }
 
 /// Launch one replica from an ALREADY-MATERIALIZED artifact, returning its observed state. This
@@ -12922,6 +13262,313 @@ mod tests {
     /// upgrade / rollback) never halts compute fleet-wide: the pass still reconciles every OTHER
     /// project's workloads, and the undecodable one is HELD — reported, its replicas neither
     /// stopped nor their state deleted, never rescheduled.
+    /// A backend recording every stop.
+    #[derive(Default)]
+    struct StopRecorder(std::sync::Mutex<Vec<(String, String, u32)>>);
+    #[async_trait]
+    impl ComputeBackend for StopRecorder {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        fn capabilities(&self) -> Capabilities {
+            FakeBackend.capabilities()
+        }
+        async fn materialize(
+            &self,
+            project: &str,
+            workload: &str,
+            spec: &ComputeSpec,
+            auth: Option<&RegistryAuth>,
+        ) -> Result<Artifact, BackendError> {
+            FakeBackend.materialize(project, workload, spec, auth).await
+        }
+        async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
+            FakeBackend.launch(req).await
+        }
+        async fn stop(&self, h: &InstanceHandle) -> Result<(), BackendError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((h.project.clone(), h.workload.clone(), h.replica));
+            Ok(())
+        }
+        async fn health(&self, _h: &InstanceHandle) -> Result<Health, BackendError> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    /// A deleted workload's replicas are stopped and forgotten on the next pass (`compute rm` and
+    /// a project delete both only remove the workload record): the per-workload planning never
+    /// sees an undeclared workload, so this is what stops them. Another workload, in this or another
+    /// project, is untouched.
+    #[tokio::test]
+    async fn a_deleted_workloads_replicas_are_stopped_and_forgotten() {
+        let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
+        let hash = deploy.put_compute_spec(&spec(1, 128)).await.unwrap();
+        let wl = |name: &str, replicas: u32| ComputeWorkload {
+            version: 1,
+            name: name.into(),
+            active: hash.clone(),
+            replicas,
+            placement: Default::default(),
+            priority: Default::default(),
+        };
+        let acme = crate::project::ProjectRef::new("acme");
+        deploy
+            .set_compute_workload(acme, &wl("gone", 2))
+            .await
+            .unwrap();
+        deploy
+            .set_compute_workload(acme, &wl("kept", 1))
+            .await
+            .unwrap();
+        deploy
+            .set_compute_workload(crate::project::ProjectRef::DEFAULT, &wl("other", 1))
+            .await
+            .unwrap();
+        let recorder = Arc::new(StopRecorder::default());
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), recorder.clone());
+        let nodes = vec![fake_node()];
+        let policy = BackendPolicy::default();
+        let run = || {
+            reconcile_once(
+                &deploy,
+                &backends,
+                &nodes,
+                &policy,
+                &AlwaysActive,
+                None,
+                None,
+                None,
+                None,
+                BinPackTuning::default(),
+                None,
+                None,
+            )
+        };
+        assert_eq!(run().await.unwrap().launched, 4);
+        assert!(deploy.delete_compute_workload(acme, "gone").await.unwrap());
+        let r = run().await.unwrap();
+        assert_eq!(r.stopped, 2, "{:?}", r.errors);
+        let mut stopped = recorder.0.lock().unwrap().clone();
+        stopped.sort();
+        assert_eq!(
+            stopped,
+            vec![
+                ("acme".to_string(), "gone".to_string(), 0),
+                ("acme".to_string(), "gone".to_string(), 1)
+            ]
+        );
+        assert!(
+            deploy
+                .list_replica_states(acme, "gone")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            deploy
+                .list_replica_states(acme, "kept")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // Converged: nothing more is stopped.
+        assert_eq!(run().await.unwrap().stopped, 0);
+        assert_eq!(recorder.0.lock().unwrap().len(), 2);
+    }
+
+    /// A backend reporting a fixed set of host instances, and recording stops.
+    struct HostInstances {
+        instances: Vec<HostInstance>,
+        stopped: std::sync::Mutex<Vec<(String, String, u32)>>,
+    }
+    #[async_trait]
+    impl ComputeBackend for HostInstances {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        fn capabilities(&self) -> Capabilities {
+            FakeBackend.capabilities()
+        }
+        async fn materialize(
+            &self,
+            project: &str,
+            workload: &str,
+            spec: &ComputeSpec,
+            auth: Option<&RegistryAuth>,
+        ) -> Result<Artifact, BackendError> {
+            FakeBackend.materialize(project, workload, spec, auth).await
+        }
+        async fn launch(&self, req: &LaunchRequest) -> Result<Instance, BackendError> {
+            FakeBackend.launch(req).await
+        }
+        async fn stop(&self, h: &InstanceHandle) -> Result<(), BackendError> {
+            self.stopped
+                .lock()
+                .unwrap()
+                .push((h.project.clone(), h.workload.clone(), h.replica));
+            Ok(())
+        }
+        async fn health(&self, _h: &InstanceHandle) -> Result<Health, BackendError> {
+            Ok(Health::Healthy)
+        }
+        async fn host_instances(&self) -> Option<Vec<HostInstance>> {
+            Some(self.instances.clone())
+        }
+    }
+
+    /// The backstop sweep: an instance on this host that no replica record and no declared
+    /// workload claims is removed once past the grace period when it is this node's own, and only
+    /// REPORTED otherwise (an unlabelled container an older release launched); a claimed, a
+    /// declared-ordinal or a just-created one is never touched.
+    #[tokio::test]
+    async fn the_backstop_sweep_removes_only_unclaimed_own_instances_past_grace() {
+        let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));
+        let hash = deploy.put_compute_spec(&spec(1, 128)).await.unwrap();
+        let acme = crate::project::ProjectRef::new("acme");
+        deploy
+            .set_compute_workload(
+                acme,
+                &ComputeWorkload {
+                    version: 1,
+                    name: "web".into(),
+                    active: hash.clone(),
+                    replicas: 1,
+                    placement: Default::default(),
+                    priority: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let old = Some(1_000);
+        let inst = |p: &str, w: &str, r: u32, identity, created: Option<u64>, removable| {
+            HostInstance::new(
+                InstanceHandle::new(p.into(), w.into(), r, format!("boatramp-{p}-{w}-{r}")),
+                identity,
+                created,
+                removable,
+            )
+        };
+        let backend = Arc::new(HostInstances {
+            instances: vec![
+                // Claimed by the declared workload's ordinal 0 (the reconcile launches it).
+                inst("acme", "web", 0, InstanceIdentity::Owned, old, true),
+                // Unclaimed, ours, old: removed.
+                inst("gone", "api", 0, InstanceIdentity::Owned, old, true),
+                // Unclaimed, ours, but just created: left alone (its launch may not be recorded).
+                inst(
+                    "gone",
+                    "api",
+                    1,
+                    InstanceIdentity::Owned,
+                    Some(crate::time::now_unix()),
+                    true,
+                ),
+                // Unclaimed, inferred from its name (an 0.79 container): reported only.
+                inst(
+                    "tff-staging",
+                    "ingest",
+                    0,
+                    InstanceIdentity::Inferred,
+                    old,
+                    false,
+                ),
+            ],
+            stopped: std::sync::Mutex::default(),
+        });
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), backend.clone());
+        let r = reconcile_once(
+            &deploy,
+            &backends,
+            &[fake_node()],
+            &BackendPolicy::default(),
+            &AlwaysActive,
+            None,
+            None,
+            None,
+            None,
+            BinPackTuning::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let stopped = backend.stopped.lock().unwrap().clone();
+        assert!(
+            stopped.contains(&("gone".into(), "api".into(), 0)),
+            "{stopped:?} {:?}",
+            r.errors
+        );
+        assert!(
+            !stopped.contains(&("gone".into(), "api".into(), 1)),
+            "too young"
+        );
+        assert!(
+            !stopped.contains(&("tff-staging".into(), "ingest".into(), 0)),
+            "not ours"
+        );
+        assert!(
+            !stopped.contains(&("acme".into(), "web".into(), 0)),
+            "claimed"
+        );
+        let held = crate::health_alert::held_records::snapshot();
+        let reported = held
+            .get(UNCLAIMED_INSTANCES_SOURCE)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(
+            reported
+                .iter()
+                .next()
+                .unwrap()
+                .contains("tff-staging/ingest/0")
+        );
+        // A replica record claims an instance (whatever its workload): never swept.
+        let claimed = ObservedInstance {
+            handle: InstanceHandle::new("other".into(), "db".into(), 0, "x".into()),
+            node: 1,
+            backend: "fake".into(),
+            endpoint: Endpoint::new(Scheme::Http, "127.0.0.1".into(), 80),
+            region: None,
+            healthy: true,
+            started_at: Some(1),
+            phase: ReplicaPhase::Running,
+            readiness: Readiness::Provisioned,
+            data_dir: None,
+            snapshot: None,
+            active_spec: None,
+            binding_key_fp: None,
+        };
+        deploy
+            .set_replica_state(crate::project::ProjectRef::new("other"), &claimed)
+            .await
+            .unwrap();
+        let only = Arc::new(HostInstances {
+            instances: vec![inst("other", "db", 0, InstanceIdentity::Owned, old, true)],
+            stopped: std::sync::Mutex::default(),
+        });
+        let mut backends: BackendRegistry = BTreeMap::new();
+        backends.insert("fake".into(), only.clone());
+        let mut report = ReconcileReport::default();
+        sweep_unclaimed_instances(
+            &deploy,
+            &backends,
+            &BTreeMap::new(),
+            crate::time::now_unix(),
+            &mut report,
+        )
+        .await;
+        assert!(
+            only.stopped.lock().unwrap().is_empty(),
+            "a recorded replica is claimed"
+        );
+    }
+
     #[tokio::test]
     async fn an_undecodable_workload_is_held_and_never_halts_the_fleet() {
         let deploy = DeployStore::new(Arc::new(NullStorage), Arc::new(crate::kv::MemoryKv::new()));

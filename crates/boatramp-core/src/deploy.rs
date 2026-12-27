@@ -4891,7 +4891,8 @@ impl DeployStore {
         Ok(all)
     }
 
-    /// Remove a workload's desired state (the executor then stops its replicas).
+    /// Remove a workload's desired state. Its replicas are stopped and forgotten by the
+    /// reconcile's next pass (it retires every replica whose workload is no longer declared).
     /// Returns whether one existed.
     pub async fn delete_compute_workload(
         &self,

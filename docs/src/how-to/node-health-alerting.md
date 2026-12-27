@@ -77,6 +77,11 @@ three-node fleet pages once, not three times. A single node is always its own le
      project; move it to another name (`boatramp project clone`, or export + import) and delete it.
    - `compute_env_collision` (warning) — a compute workload's binding env vars collide, so only
      the first value reaches the workload.
+   - `unclaimed_instances` (warning) — compute instances on this host (docker containers) that
+     no replica record or declared workload claims, which the backstop sweep did not remove because
+     they are not provably this node's own (launched by 0.79 or earlier without labels, or by 0.80
+     without an owner). The message names each (`backend:project/workload/replica`). Remove them by
+     hand (`docker rm -f boatramp-…`), or set `compute.reap_unclaimed_legacy = true`.
    - `undecodable_records` (warning) — stored records this node cannot decode are held (kept, not
      acted on).
 

@@ -1606,7 +1606,15 @@ Things to know:
 
 ## Manage persistent volumes
 
-Unregistering a workload (`compute rm`) leaves its **persistent volume** on disk, so its
+Unregistering a workload (`compute rm`) stops its replicas on the next reconcile pass (each is
+stopped, its shim tokens released and its dynamic database credential revoked, then forgotten);
+`project rm --force` waits for that before purging the project. A replica instance that no record
+or workload claims any more (left by an older release, or whose records were lost) is stopped by a
+backstop sweep once unclaimed for 5 minutes, when this node can prove it is its own; a docker
+container launched by 0.79 or 0.80 is reported instead (the `unclaimed_instances` alert) unless
+`compute.reap_unclaimed_legacy = true`.
+
+Unregistering a workload leaves its **persistent volume** on disk, so its
 data survives an accidental delete and a re-`set`. List what's on the node and reclaim a
 volume you no longer need:
 

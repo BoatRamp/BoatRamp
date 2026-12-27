@@ -340,7 +340,7 @@ enum ComputeCommand {
         #[arg(long = "bind")]
         bind: Vec<String>,
     },
-    /// Remove a workload (its replicas are stopped).
+    /// Remove a workload (the next reconcile pass stops its replicas).
     Rm {
         /// Workload name.
         name: String,

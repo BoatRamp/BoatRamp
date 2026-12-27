@@ -140,6 +140,7 @@ over its file value; an unset one defers to the file/default). See
 | `BOATRAMP_COMPUTE_DOCKER_ENDPOINT` | `compute.docker_endpoint` | Remote-Docker endpoint mode: `published` (default) or `bridge`. |
 | `BOATRAMP_COMPUTE_DOCKER_VOLUME_MODE` | `compute.docker_volume_mode` | Remote-Docker volume mode: `named` (default) or `bind`. |
 | `BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD` | `compute.docker_network_guard` | `auto` (default) or `remote-acknowledged` (run without the inter-network guard on a daemon whose bridges are not visible here). |
+| `BOATRAMP_COMPUTE_REAP_UNCLAIMED_LEGACY` | `compute.reap_unclaimed_legacy` | `true` lets the backstop sweep remove an unclaimed docker container that is not provably this node's own (default `false`: reported only). |
 | `BOATRAMP_COMPUTE_DOCKER_EPHEMERAL_TIMEOUT_SECS` | `compute.docker_ephemeral_timeout_secs` | Backstop (seconds) for one export/import client run; `0` (default) = 6 h. |
 | `BOATRAMP_COMPUTE_DB_RELAY` | `compute.db_relay` | Run the host-side [database relay](../how-to/compute.md#the-database-relay-shared-managed-databases) that compute containers in every project reach a `tenant: shared` managed database through (default `true`). `false` ⇒ only `default`-project containers reach a shared server. |
 | `BOATRAMP_COMPUTE_DB_RELAY_PORTS` | `compute.db_relay_ports` | The relay's port range, `"<first>-<last>"` (default `15432-15531`; one port per shared server, kept for good). An invalid range is refused at load. |

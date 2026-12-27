@@ -85,6 +85,18 @@ fn owner_marker(project: &str, workload: &str, replica: u32) -> String {
     format!("{project}\n{workload}\n{replica}\n")
 }
 
+/// The `(project, workload, replica)` an owner marker names (see [`owner_marker`]).
+fn parse_owner_marker(marker: &str) -> Option<(String, String, u32)> {
+    let mut lines = marker.lines();
+    let (project, workload, replica) = (lines.next()?, lines.next()?, lines.next()?);
+    if lines.next().is_some() || project.is_empty() || workload.is_empty() {
+        return None;
+    }
+    let replica = replica.parse().ok()?;
+    (owner_marker(project, workload, replica) == marker)
+        .then(|| (project.to_string(), workload.to_string(), replica))
+}
+
 /// This backend's owner name in the shared [`crate::isolation::IsolationFabric`].
 const ISOLATION_OWNER: &str = "container";
 
@@ -1715,6 +1727,45 @@ impl ComputeBackend for ContainerBackend {
             .sync(ISOLATION_OWNER, membership)
             .await
             .map_err(|e| BackendError::Other(format!("per-project isolation: {e}")))
+    }
+
+    async fn host_instances(&self) -> Option<Vec<boatramp_core::compute::HostInstance>> {
+        use boatramp_core::compute::{HostInstance, InstanceIdentity};
+        // Every live container cgroup with this node's owner marker (written at launch since
+        // 0.79): the marker is in this node's data directory, so the container is provably ours.
+        // One without a marker (an older release, or not a replica) is never listed.
+        let root = std::path::Path::new("/sys/fs/cgroup/boatramp");
+        let entries = std::fs::read_dir(root).ok()?;
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) || !container_cgroup_alive(&id) {
+                continue;
+            }
+            let marker = self.owner_marker_path(&id);
+            let Some((project, workload, replica)) = std::fs::read_to_string(&marker)
+                .ok()
+                .as_deref()
+                .and_then(parse_owner_marker)
+            else {
+                continue;
+            };
+            // The marker's age stands in for the container's (both are written at launch).
+            let created = std::fs::metadata(&marker)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            out.push(HostInstance::new(
+                InstanceHandle::new(project, workload, replica, String::new()),
+                InstanceIdentity::Owned,
+                created,
+                true,
+            ));
+        }
+        Some(out)
     }
 
     async fn relay_guests(&self) -> Vec<boatramp_core::compute::RelayGuest> {

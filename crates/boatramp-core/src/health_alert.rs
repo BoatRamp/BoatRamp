@@ -398,6 +398,12 @@ pub mod signal {
     /// databases. Move it to another name. Reported through [`held_records`](super::held_records)
     /// under [`RESERVED_PROJECT_SOURCE`](super::RESERVED_PROJECT_SOURCE).
     pub const RESERVED_PROJECT_NAME: &str = "reserved_project_name";
+    /// A compute instance (container, VM) on this host that no replica record or declared
+    /// workload claims, which the backstop sweep may not remove on its own (its identity is not
+    /// provably this node's: a container an older release launched without labels). Reported
+    /// through [`held_records`](super::held_records) under
+    /// [`crate::compute::UNCLAIMED_INSTANCES_SOURCE`].
+    pub const UNCLAIMED_INSTANCES: &str = "unclaimed_instances";
 }
 
 /// The [`held_records`] source of a [`signal::RESERVED_PROJECT_NAME`] report (its keys: the

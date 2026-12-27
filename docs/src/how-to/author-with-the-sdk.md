@@ -510,7 +510,7 @@ These modules handle credentials and tenant identity, so their API shapes are de
   records where the id came from: `caller.verified_tenant()` / `caller.verifiedTenant()` (verified
   by a host lane — never by an in-guest authenticator), `tenancy::current_principal()` on the async
   lane, or an explicit `Tenant::chosen_by_app(..)` / `Tenant.chosenByApp(..)` when the application
-  itself decided. A plain string is not accepted, and in TypeScript a look-alike object is
+  itself decided. A plain string is not accepted, and in TypeScript a decoy object is
   refused at run time too.
 
 ```rust

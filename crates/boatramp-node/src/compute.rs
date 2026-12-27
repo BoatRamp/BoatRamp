@@ -511,6 +511,7 @@ pub async fn build_compute(
                     // networks kept apart even after a firewall reload) cannot be installed.
                     .with_network_guard_required(strict)
                     .with_network_guard_mode(cfg.docker_network_guard)
+                    .with_reap_unclaimed_legacy(cfg.reap_unclaimed_legacy)
                     .with_internal_dns_domain(&cfg.dns_domain)
                     // Node-global guest-log secret redaction (System·Admin opt-out; on by
                     // default). Never a tenant knob. The admission gate (tier 2) decides whether

@@ -255,6 +255,15 @@ pub(super) async fn delete_project(
     }
 }
 
+/// How long a project force-delete waits for the reconcile to retire the deleted workloads'
+/// replicas before purging their state (a few reconcile ticks).
+#[cfg(not(test))]
+const REPLICA_RETIRE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const REPLICA_RETIRE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// How often that wait looks.
+const REPLICA_RETIRE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The `?force=true` cascade. Enumerates the project's resources once (capturing the
 /// volume names before teardown drops them), then tears everything down in a fixed,
 /// dependency-safe order and returns the executed plan.
@@ -360,10 +369,32 @@ async fn force_delete_project(
         deprovisioner.deprovision_project(proj, &incarnation).await;
     }
 
-    // 3. Compute workloads.
+    // 3. Compute workloads — then WAIT for the reconcile to retire their replicas (stop each
+    //    container / VM, release its tokens, revoke its dynamic credential, forget it) before the
+    //    final purge erases the replica states: the states are what the reconcile stops them by.
+    //    Bounded: past the wait, whatever is still recorded is purged with the project, and the
+    //    node's backstop sweep (a live, labelled instance no replica state or workload claims)
+    //    stops it instead.
     for c in &plan.compute {
         if let Err(err) = deploy.delete_compute_workload(pref, &c.name).await {
             return deploy_error_response(err);
+        }
+    }
+    let deadline = std::time::Instant::now() + REPLICA_RETIRE_WAIT;
+    loop {
+        match deploy.list_project_replica_states(pref).await {
+            Ok(left) if left.is_empty() => break,
+            Ok(left) if std::time::Instant::now() >= deadline => {
+                tracing::warn!(
+                    project = proj,
+                    replicas = left.len(),
+                    "force-delete: replicas not yet retired by the reconcile; purging their state \
+                     (the backstop sweep stops what is still running)"
+                );
+                break;
+            }
+            Ok(_) => tokio::time::sleep(REPLICA_RETIRE_POLL).await,
+            Err(err) => return deploy_error_response(err),
         }
     }
     // 4. Functions (each a complete subtree sweep).
@@ -827,6 +858,88 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    fn running_replica(project: &str, workload: &str) -> boatramp_core::compute::ObservedInstance {
+        use boatramp_core::compute::{
+            Endpoint, InstanceHandle, ObservedInstance, ReplicaPhase, Scheme,
+        };
+        ObservedInstance {
+            handle: InstanceHandle::new(project.into(), workload.into(), 0, "c-0".into()),
+            node: 1,
+            backend: "docker".to_string(),
+            endpoint: Endpoint::new(Scheme::Http, "127.0.0.1".into(), 8080),
+            region: None,
+            healthy: true,
+            started_at: Some(1),
+            phase: ReplicaPhase::Running,
+            readiness: boatramp_core::compute::Readiness::Provisioned,
+            data_dir: None,
+            snapshot: None,
+            active_spec: None,
+            binding_key_fp: None,
+        }
+    }
+
+    /// The force-delete cascade waits for the reconcile to retire the deleted workloads' replicas
+    /// before purging their state (the state is what the reconcile stops them by): a replica the
+    /// reconcile retires during the wait is never purged out from under it.
+    #[tokio::test]
+    async fn force_delete_waits_for_the_replicas_to_be_retired_before_purging() {
+        let deploy = deploy();
+        seed_full_project(&deploy, "acme").await;
+        let pref = ProjectRef::new("acme");
+        deploy
+            .set_replica_state(pref, &running_replica("acme", "pg"))
+            .await
+            .unwrap();
+        // The "reconcile": retires the replica a moment after its workload is deleted.
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reconcile = {
+            let deploy = deploy.clone();
+            let retired = retired.clone();
+            tokio::spawn(async move {
+                loop {
+                    let gone = deploy
+                        .get_compute_workload(ProjectRef::new("acme"), "pg")
+                        .await
+                        .unwrap()
+                        .is_none();
+                    if gone {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        // Retired while the project (and so the replica's record) still exists:
+                        // the cascade has not purged yet.
+                        let before_purge = deploy.get_project("acme").await.unwrap().is_some();
+                        deploy
+                            .delete_replica_state(ProjectRef::new("acme"), "pg", 0)
+                            .await
+                            .unwrap();
+                        retired.store(before_purge, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+        };
+        let resp = delete_project(
+            State(deploy.clone()),
+            Extension(None),
+            Extension(None),
+            Extension(None),
+            Path("acme".to_string()),
+            Query(DeleteProjectQuery {
+                force: true,
+                dry_run: false,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        reconcile.await.unwrap();
+        assert!(
+            retired.load(std::sync::atomic::Ordering::SeqCst),
+            "the cascade waited for the reconcile to retire the replica"
+        );
+        assert!(deploy.get_project("acme").await.unwrap().is_none());
     }
 
     /// U14 data-retention: the force-delete cascade sweeps the tenant's parked cross-node

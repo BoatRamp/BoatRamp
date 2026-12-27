@@ -217,6 +217,8 @@ struct RunningVm {
     /// The `(project, workload, replica)` this VM runs: `stop`/`snapshot` act on it only for that
     /// owner (two pairs whose instance ids coincide never act on each other's VM).
     owner: (String, String, u32),
+    /// When this process started (or restored) it, unix seconds.
+    started_at: u64,
 }
 
 /// The embedded VMM compute backend. Each replica runs as a **jailed subprocess**
@@ -1103,6 +1105,24 @@ impl ComputeBackend for EmbeddedVmmBackend {
             .map_err(|e| BackendError::Other(format!("per-project isolation: {e}")))
     }
 
+    async fn host_instances(&self) -> Option<Vec<boatramp_core::compute::HostInstance>> {
+        // The VMs this process runs: each knows its owner, so every one is provably ours.
+        Some(
+            self.running_vms()
+                .values()
+                .map(|vm| {
+                    let (project, workload, replica) = vm.owner.clone();
+                    boatramp_core::compute::HostInstance::new(
+                        InstanceHandle::new(project, workload, replica, String::new()),
+                        boatramp_core::compute::InstanceIdentity::Owned,
+                        Some(vm.started_at),
+                        true,
+                    )
+                })
+                .collect(),
+        )
+    }
+
     async fn relay_guests(&self) -> Vec<boatramp_core::compute::RelayGuest> {
         self.running
             .lock()
@@ -1230,6 +1250,9 @@ impl ComputeBackend for EmbeddedVmmBackend {
                 ip,
                 tap,
                 owner: vm_owner(&req.project, &req.workload, req.replica),
+                started_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
             },
         );
         // The running VM owns the address now (`stop` releases it).
@@ -1459,6 +1482,9 @@ impl ComputeBackend for EmbeddedVmmBackend {
                 ip: addr,
                 tap,
                 owner: vm_owner(&snapshot.project, &snapshot.workload, snapshot.replica),
+                started_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
             },
         );
         lease.disarm();
@@ -1732,6 +1758,9 @@ mod tests {
                 ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
                 tap: TapNetwork::for_vm("acme-web-0", "brt-poison0"),
                 owner: vm_owner("acme", "web", 0),
+                started_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
             },
         );
         let mut vm = backend

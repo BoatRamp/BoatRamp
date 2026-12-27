@@ -2024,7 +2024,7 @@ async fn compute_priority_dry_run(
 /// window, so it stays small on purpose.
 const MANAGED_DEP_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Delete a workload (the scheduler then stops its replicas). When `name` backs a managed
+/// Delete a workload (the reconcile's next pass stops and forgets its replicas). When `name` backs a managed
 /// SQL dependency this project still declares — EITHER a node-static OR a project-declared
 /// binding — it is first **drained** (PLAN-managed-dependency-readiness WS5: "drain
 /// dependents before tearing down the DB"): every one of its replicas is marked unhealthy,

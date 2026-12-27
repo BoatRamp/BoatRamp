@@ -364,6 +364,23 @@ pub(crate) fn held_records_firing(
                     ),
                 };
             }
+            // Compute instances nothing claims, which the sweep may not remove on its own.
+            if source == boatramp_core::compute::UNCLAIMED_INSTANCES_SOURCE {
+                return FiringCondition {
+                    signal: signal::UNCLAIMED_INSTANCES,
+                    subject: "compute".to_string(),
+                    severity: AlertSeverity::Warning,
+                    current_value: keys.len() as f64,
+                    threshold: 0.0,
+                    message: format!(
+                        "{} compute instance(s) on this host are claimed by no replica record or \
+                         workload and were not removed (not provably this node's own): {}{more} — \
+                         remove them by hand, or set `compute.reap_unclaimed_legacy = true`",
+                        keys.len(),
+                        shown.join(", "),
+                    ),
+                };
+            }
             // A project under a reserved internal-DNS label (created before the reservation).
             if source == boatramp_core::health_alert::RESERVED_PROJECT_SOURCE {
                 return FiringCondition {

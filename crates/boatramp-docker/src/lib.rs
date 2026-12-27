@@ -259,6 +259,13 @@ pub struct DockerBackend {
     shared_servers: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// The DNS servers workload containers forward external names to (`None` ⇒ the daemon's).
     dns_servers: Option<Vec<String>>,
+    /// The replicas the reconcile's isolation view says this backend runs (`(project, workload,
+    /// replica)`): a container an older release launched without labels is recognised as one of
+    /// them by its exact name (see [`legacy_identity`]).
+    members: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String, u32)>>>,
+    /// `compute.reap_unclaimed_legacy`: the backstop sweep may remove an unclaimed container that
+    /// is not provably this node's own (unlabelled, or labelled without this node's owner).
+    reap_unclaimed_legacy: bool,
     /// One-shot containers this process is running right now (the stale sweep leaves them).
     ephemeral_in_flight: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
@@ -393,6 +400,8 @@ impl DockerBackend {
             network_guard: std::sync::Arc::default(),
             internal_domain: boatramp_core::compute::DEFAULT_INTERNAL_DNS_DOMAIN.to_string(),
             shared_servers: std::sync::Arc::default(),
+            members: std::sync::Arc::default(),
+            reap_unclaimed_legacy: false,
             dns_servers: None,
             ephemeral_in_flight: std::sync::Arc::default(),
         })
@@ -417,6 +426,8 @@ impl DockerBackend {
             network_guard: std::sync::Arc::default(),
             internal_domain: boatramp_core::compute::DEFAULT_INTERNAL_DNS_DOMAIN.to_string(),
             shared_servers: std::sync::Arc::default(),
+            members: std::sync::Arc::default(),
+            reap_unclaimed_legacy: false,
             dns_servers: None,
             ephemeral_in_flight: std::sync::Arc::default(),
         }
@@ -462,6 +473,16 @@ impl DockerBackend {
             .filter(|n| n.driver.as_deref().is_none_or(|d| d == "bridge"))
             .filter_map(|n| Some((n.name.clone()?, network_bridge_name(n)?)))
             .collect())
+    }
+
+    /// `compute.reap_unclaimed_legacy`: let the backstop sweep remove an unclaimed replica
+    /// container that is not provably this node's own — one an older release launched without
+    /// labels (identified by its exact name), or with labels but no owner. Off by default: such
+    /// a container is reported (the `unclaimed_instances` alert), not removed.
+    #[must_use]
+    pub fn with_reap_unclaimed_legacy(mut self, on: bool) -> Self {
+        self.reap_unclaimed_legacy = on;
+        self
     }
 
     /// The internal DNS domain shared servers' names live under (`compute.dns_domain`): a
@@ -1304,6 +1325,95 @@ async fn run_nft_script(script: String) -> Result<(), String> {
     .map_err(|e| format!("nft task: {e}"))?
 }
 
+/// The label naming the node that launched a replica container (its data directory's digest, as
+/// for one-shots): the backstop sweep removes an unclaimed container automatically only when it
+/// carries this node's own value.
+const OWNER_LABEL: &str = "boatramp.owner";
+
+/// A replica container's identity from its boatramp labels, when it carries all three.
+fn labelled_identity(labels: &HashMap<String, String>) -> Option<(String, String, u32)> {
+    if labels.get("boatramp.managed").map(String::as_str) != Some("true") {
+        return None;
+    }
+    Some((
+        labels.get("boatramp.project")?.clone(),
+        labels.get("boatramp.workload")?.clone(),
+        labels.get("boatramp.replica")?.parse().ok()?,
+    ))
+}
+
+/// The identity of an UNLABELLED replica container (0.79 and earlier labelled none), from an
+/// exact parse of boatramp's own naming: its name must be `boatramp-<instance id>` of exactly one
+/// `(project, workload, replica)` whose project network (`boatramp-net-<project>`, one boatramp
+/// created and labelled — `owned`, every release since per-project networks labels them) the
+/// container is attached to — the workload a valid resource name, the replica canonical digits. A
+/// container that merely looks similar (another network, a network boatramp did not create, a
+/// non-canonical ordinal, two readings) is never matched.
+fn legacy_identity(
+    c: &bollard::models::ContainerSummary,
+    owned: &std::collections::BTreeMap<String, String>,
+) -> Option<(String, String, u32)> {
+    let name = c
+        .names
+        .as_ref()?
+        .first()?
+        .trim_start_matches('/')
+        .to_string();
+    let networks: Vec<String> = c
+        .network_settings
+        .as_ref()
+        .and_then(|n| n.networks.as_ref())
+        .map(|n| {
+            n.keys()
+                .filter(|k| owned.contains_key(*k))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    legacy_identity_of(&name, &networks)
+}
+
+/// See [`legacy_identity`].
+fn legacy_identity_of(name: &str, networks: &[String]) -> Option<(String, String, u32)> {
+    let rest = name.strip_prefix("boatramp-")?;
+    let mut found: Vec<(String, String, u32)> = Vec::new();
+    for net in networks {
+        let Some(project) = net.strip_prefix(PROJECT_NETWORK_PREFIX) else {
+            continue;
+        };
+        if boatramp_core::project::validate_resource_name("project", project).is_err() {
+            continue;
+        }
+        let stem_and_replica = if project == boatramp_core::project::DEFAULT_PROJECT {
+            rest
+        } else {
+            match rest.strip_prefix(project).and_then(|r| r.strip_prefix('-')) {
+                Some(r) => r,
+                None => continue,
+            }
+        };
+        let Some((workload, replica)) = stem_and_replica.rsplit_once('-') else {
+            continue;
+        };
+        let Ok(replica) = replica.parse::<u32>() else {
+            continue;
+        };
+        if boatramp_core::project::validate_resource_name("workload", workload).is_err()
+            || container_name(project, workload, replica) != name
+        {
+            continue;
+        }
+        let id = (project.to_string(), workload.to_string(), replica);
+        if !found.contains(&id) {
+            found.push(id);
+        }
+    }
+    match found.len() {
+        1 => found.pop(),
+        _ => None,
+    }
+}
+
 /// Container name for a workload replica (`boatramp-<id>`), where the id is
 /// project-qualified for a non-`default` project so two projects' same-named
 /// workloads never collide on the docker daemon; `default` keeps the bare
@@ -2059,6 +2169,8 @@ impl ComputeBackend for DockerBackend {
                 ("boatramp.project".to_string(), req.project.clone()),
                 ("boatramp.workload".to_string(), req.workload.clone()),
                 ("boatramp.replica".to_string(), req.replica.to_string()),
+                // Which node launched it (the backstop sweep removes only its own unclaimed ones).
+                (OWNER_LABEL.to_string(), self.ephemeral_owner()),
             ])),
             // Run the entrypoint as this user (`uid[:gid]`) so a stock image runs
             // rootless against its pre-chowned volume — no capabilities needed. Passed
@@ -2291,6 +2403,21 @@ impl ComputeBackend for DockerBackend {
             .shared_servers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = view.shared_servers.clone();
+        *self
+            .members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = view
+            .members
+            .iter()
+            .map(|(p, w, r)| {
+                let p = if p.is_empty() {
+                    boatramp_core::project::DEFAULT_PROJECT.to_string()
+                } else {
+                    p.clone()
+                };
+                (p, w.clone(), *r)
+            })
+            .collect();
         self.warn_legacy_server_placement().await;
         self.sweep_stale_ephemerals().await;
         self.enforce_network_guard().await
@@ -2300,36 +2427,42 @@ impl ComputeBackend for DockerBackend {
         let Some(nets) = self.local_bridges().await else {
             return Vec::new();
         };
+        // Every running container: a labelled one is identified by its labels; one an older
+        // release launched WITHOUT labels (0.79 and earlier), by its exact name — and only while
+        // the reconcile's view says that very replica runs here (a record claims it).
         let Ok(listed) = self
             .docker
             .list_containers(Some(bollard::container::ListContainersOptions::<String> {
                 all: false,
-                filters: HashMap::from([(
-                    "label".to_string(),
-                    vec!["boatramp.managed=true".to_string()],
-                )]),
                 ..Default::default()
             }))
             .await
         else {
             return Vec::new();
         };
+        let members = self
+            .members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let mut out = Vec::new();
         for c in listed {
-            let labels = c.labels.unwrap_or_default();
+            let labels = c.labels.clone().unwrap_or_default();
             // A one-shot is never a guest (its image's labels could claim anything).
             if labels.contains_key(EPHEMERAL_LABEL) {
                 continue;
             }
-            let (Some(project), Some(workload), Some(replica)) = (
-                labels.get("boatramp.project"),
-                labels.get("boatramp.workload"),
-                labels
-                    .get("boatramp.replica")
-                    .and_then(|r| r.parse::<u32>().ok()),
-            ) else {
+            let identity = match labelled_identity(&labels) {
+                Some(id) => Some(id),
+                None if !labels.contains_key("boatramp.managed") => {
+                    legacy_identity(&c, &nets).filter(|id| members.contains(id))
+                }
+                None => None,
+            };
+            let Some((project, workload, replica)) = identity else {
                 continue;
             };
+            let project = &project;
             for (network, ep) in c
                 .network_settings
                 .and_then(|n| n.networks)
@@ -2359,6 +2492,58 @@ impl ComputeBackend for DockerBackend {
             }
         }
         out
+    }
+
+    async fn host_instances(&self) -> Option<Vec<boatramp_core::compute::HostInstance>> {
+        use boatramp_core::compute::{HostInstance, InstanceIdentity};
+        // Every container, running or not (a stopped orphan still holds its name and volumes).
+        let listed = self
+            .docker
+            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+                all: true,
+                ..Default::default()
+            }))
+            .await
+            .ok()?;
+        let owned = self.owned_networks().await.ok()?;
+        let owner = self.ephemeral_owner();
+        let mut out = Vec::new();
+        for c in listed {
+            let labels = c.labels.clone().unwrap_or_default();
+            if labels.contains_key(EPHEMERAL_LABEL) {
+                continue;
+            }
+            let name = c
+                .names
+                .as_ref()
+                .and_then(|n| n.first())
+                .map(|n| n.trim_start_matches('/').to_string())
+                .unwrap_or_default();
+            let (identity, (project, workload, replica)) = match labelled_identity(&labels) {
+                Some(id) if labels.get(OWNER_LABEL) == Some(&owner) => {
+                    (InstanceIdentity::Owned, id)
+                }
+                // Labelled by another node (or by 0.80, before the owner label): not ours to
+                // prove; and a container with only some boatramp labels is never guessed at.
+                Some(id) if !labels.contains_key(OWNER_LABEL) => (InstanceIdentity::Labelled, id),
+                Some(_) => continue,
+                None if labels.contains_key("boatramp.managed") => continue,
+                None => match legacy_identity(&c, &owned) {
+                    Some(id) => (InstanceIdentity::Inferred, id),
+                    None => continue,
+                },
+            };
+            let removable = identity == InstanceIdentity::Owned || self.reap_unclaimed_legacy;
+            out.push(HostInstance::new(
+                InstanceHandle::new(project, workload, replica, name),
+                identity,
+                u64::try_from(c.created.unwrap_or(0))
+                    .ok()
+                    .filter(|t| *t > 0),
+                removable,
+            ));
+        }
+        Some(out)
     }
 
     async fn relay_endpoints(&self) -> Option<boatramp_core::compute::RelayEndpoints> {
@@ -4450,6 +4635,93 @@ mod tests {
         // The monotonic sequence guarantees two back-to-back names never collide, even
         // within the same nanosecond — the daemon rejects a duplicate name.
         assert_ne!(a, b);
+    }
+
+    /// An unlabelled (0.79-era) replica container is identified only by an exact parse of
+    /// boatramp's own naming on its own project's network; anything merely similar is not.
+    #[test]
+    fn an_unlabelled_replica_is_identified_only_by_an_exact_name_on_its_network() {
+        let nets = |n: &[&str]| n.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let id = |p: &str, w: &str, r: u32| Some((p.to_string(), w.to_string(), r));
+        // A tenant project's replica on its project network.
+        assert_eq!(
+            legacy_identity_of(
+                "boatramp-tff-staging-floorplan-ingest-0",
+                &nets(&["boatramp-net-tff-staging"])
+            ),
+            id("tff-staging", "floorplan-ingest", 0)
+        );
+        // The default project's (bare name) on its network.
+        assert_eq!(
+            legacy_identity_of("boatramp-web-2", &nets(&["boatramp-net-default", "bridge"])),
+            id("default", "web", 2)
+        );
+        // Not on the parsed project's network, or on none: never.
+        assert_eq!(
+            legacy_identity_of("boatramp-tff-staging-api-0", &nets(&["bridge"])),
+            None
+        );
+        assert_eq!(
+            legacy_identity_of("boatramp-acme-api-0", &nets(&["boatramp-net-other"])),
+            None
+        );
+        // Not boatramp's naming: no prefix, no ordinal, a non-canonical ordinal, a one-shot.
+        assert_eq!(
+            legacy_identity_of("myapp-api-0", &nets(&["boatramp-net-default"])),
+            None
+        );
+        assert_eq!(
+            legacy_identity_of("boatramp-api", &nets(&["boatramp-net-default"])),
+            None
+        );
+        assert_eq!(
+            legacy_identity_of("boatramp-api-01", &nets(&["boatramp-net-default"])),
+            None
+        );
+        assert_eq!(
+            legacy_identity_of("boatramp-api-0x", &nets(&["boatramp-net-default"])),
+            None
+        );
+        // Two readings (a default workload `acme-api` AND project `acme`'s `api`): ambiguous,
+        // never matched.
+        assert_eq!(
+            legacy_identity_of(
+                "boatramp-acme-api-0",
+                &nets(&["boatramp-net-default", "boatramp-net-acme"])
+            ),
+            None
+        );
+        // An invalid workload name never parses.
+        assert_eq!(
+            legacy_identity_of("boatramp-a_b.c-0", &nets(&["boatramp-net-default"])),
+            None
+        );
+    }
+
+    #[test]
+    fn labelled_identity_needs_every_label() {
+        let l = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        assert_eq!(
+            labelled_identity(&l(&[
+                ("boatramp.managed", "true"),
+                ("boatramp.project", "acme"),
+                ("boatramp.workload", "api"),
+                ("boatramp.replica", "1")
+            ])),
+            Some(("acme".into(), "api".into(), 1))
+        );
+        assert_eq!(
+            labelled_identity(&l(&[
+                ("boatramp.managed", "true"),
+                ("boatramp.project", "acme")
+            ])),
+            None
+        );
     }
 
     #[test]

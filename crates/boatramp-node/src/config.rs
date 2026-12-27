@@ -1215,6 +1215,7 @@ const COMPUTE_ENV_VARS: &[&str] = &[
     "BOATRAMP_COMPUTE_DOCKER_ENDPOINT",
     "BOATRAMP_COMPUTE_DOCKER_VOLUME_MODE",
     "BOATRAMP_COMPUTE_DOCKER_NETWORK_GUARD",
+    "BOATRAMP_COMPUTE_REAP_UNCLAIMED_LEGACY",
     "BOATRAMP_COMPUTE_DB_RELAY",
     "BOATRAMP_COMPUTE_DB_RELAY_PORTS",
     "BOATRAMP_COMPUTE_DB_RELAY_MAX_SESSIONS_PER_TENANT",
@@ -1742,6 +1743,14 @@ pub struct ComputeConfig {
     /// `remote-acknowledged`: the operator vouches that host's firewall cannot flush Docker's
     /// rules, and launches proceed without the guard.
     pub docker_network_guard: boatramp_docker::DockerNetworkGuard,
+    /// Let the backstop sweep REMOVE a docker container that looks like an unclaimed replica
+    /// but is not provably this node's own: one 0.79 or earlier launched without labels
+    /// (identified by an exact parse of boatramp's naming on its project's network), or one
+    /// labelled without this node's owner (0.80). Default `false`: such a container is reported
+    /// (the `unclaimed_instances` alert) and left alone; a container this node labelled as its
+    /// own is removed either way once nothing claims it.
+    #[serde(default)]
+    pub reap_unclaimed_legacy: bool,
     /// Run the host-side database relay: compute guests reach a `tenant: shared` managed database
     /// through it (`<server>.shared.<dns_domain>:<relay port>`), each connection authorised by the
     /// guest's identity and its project's tenancy. Off ⇒ a shared database is reachable from
@@ -2229,6 +2238,7 @@ impl Default for ComputeConfig {
             docker_endpoint: boatramp_docker::DockerEndpoint::default(),
             docker_volume_mode: boatramp_docker::DockerVolumeMode::default(),
             docker_network_guard: boatramp_docker::DockerNetworkGuard::default(),
+            reap_unclaimed_legacy: false,
             db_relay: true,
             db_relay_ports: DEFAULT_DB_RELAY_PORTS.to_string(),
             db_relay_max_sessions_per_tenant: 256,

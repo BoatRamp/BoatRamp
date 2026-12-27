@@ -9,6 +9,13 @@ versions.
 
 ### Upgrade notes
 
+- **Compute containers left running by `compute rm` / `project rm`** (every earlier release left
+  them): the first pass after the upgrade stops the replicas of deleted workloads whose records
+  remain. A container whose records are gone (a deleted project) is stopped if this node can prove
+  it is its own; a docker container launched by 0.79 or 0.80 is only reported (the
+  `unclaimed_instances` alert, naming each) — remove it by hand, or set
+  `compute.reap_unclaimed_legacy = true` to let the sweep remove it. A docker project network left
+  behind is removed with its last container.
 - **Guests:** the published WIT is `boatramp:handlers@0.18.0`, which adds one interface,
   `messaging-ephemeral`. It is additive: already-deployed guests are unaffected, and a producer
   that does not use ephemeral publish keeps working on older hosts, rebuilt with the 0.81 SDKs or
@@ -107,6 +114,28 @@ versions.
 
 ### Fixed
 
+- **A deleted workload's replicas are stopped.** Since the reconcile began converging only
+  against declared workloads, `compute rm` and `project rm --force` removed a workload's record but
+  never stopped its replicas: the containers / microVMs kept running, unrouted, holding CPU,
+  memory, an IP and (docker) their project network, until removed by hand. The reconcile now
+  retires every replica whose workload is no longer declared on its next pass — the same path as
+  a scale-down: the instance stopped, its shim tokens released, its dynamic database credential
+  revoked, its parked snapshot removed, its record forgotten. `project rm --force` waits (up to a
+  minute) for that before purging the project's records. Their tokens, credentials and relay
+  access were already cut off with the project's incarnation and tenancy.
+- **A backstop sweep stops instances nothing claims.** Each pass, the leader asks each backend
+  for the replica instances on its host (docker containers, native containers, embedded microVMs)
+  and stops any that no replica record and no declared workload claims, past a 5-minute grace,
+  logging each. It removes only what is provably this node's own: a native container with this
+  node's owner marker, a microVM this process runs, a docker container labelled with this node's
+  owner (`boatramp.owner`, new on every container from this release). A docker container from an
+  older release — 0.79 and earlier launched them with no labels at all (identified only by an exact
+  parse of boatramp's naming on its project's network), 0.80 without an owner — is reported (the
+  new `unclaimed_instances` alert) and left alone, unless `compute.reap_unclaimed_legacy = true`.
+- **Shared-database consumers launched by 0.79 on docker are recognised by the relay.** 0.80
+  identified a docker guest by its labels only, so a 0.79-launched (unlabelled) replica was no
+  guest until relaunched; it is now recognised by its exact container name while its replica
+  record says it runs here.
 - **`boatramp-node`'s tests build on Windows again:** the control-socket file-mode tests use
   `std::os::unix` and are now Unix-only.
 - **Every publishable crate builds and passes `clippy -D warnings` with its default features and

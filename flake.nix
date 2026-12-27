@@ -1534,6 +1534,7 @@
                 "single_reconcile_live"
                 "native_project_isolation_live"
                 "native_db_relay_live"
+                "orphan_replicas_native_live"
               ];
 
           # The native container backend's OWN live seam (boatramp-container `container_live`):
@@ -1766,6 +1767,14 @@
             package = "boatramp-node";
             features = "sql-postgres,sql-mysql";
             testName = "db_relay_docker_live";
+          };
+
+          # Deleted / unclaimed replicas on the docker backend (incl. an unlabelled 0.79 container).
+          dockerOrphanReplicasTestBin = mkWorkspaceTestBin {
+            pname = "boatramp-docker-orphan-replicas-test";
+            package = "boatramp-node";
+            features = "sql-postgres,sql-mysql";
+            testName = "orphan_replicas_docker_live";
           };
 
           dockerSingleReconcileTestBin = mkWorkspaceTestBin {
@@ -3296,6 +3305,9 @@
                     ], 3600),
                     # The host-side database relay on the native bridge.
                     ("native_db_relay_live", "", 1, ["DB RELAY NATIVE OK:"], 1800),
+                    # Deleted / unclaimed replicas are retired (and an unmarked cgroup is not).
+                    ("orphan_replicas_native_live", "", 1,
+                     ["orphan_replicas_native_live: ALL ASSERTIONS HELD"], 1800),
                 ]
                 # Run EVERY gate before asserting (no fail-fast): one failing gate never hides
                 # another's result.
@@ -3985,6 +3997,7 @@
                   dockerSingleReconcileTestBin
                   dockerComputeReadinessTestBin
                   dockerDbRelayTestBin
+                  dockerOrphanReplicasTestBin
                   pkgs.skopeo
                   # The inter-network guard gate installs and flushes nftables tables.
                   pkgs.nftables
@@ -4125,6 +4138,23 @@
                 )
                 assert "DOCKER SINGLE REPROVISION OK:" in out, (
                     "docker managed-DB drop/re-provision never reached its marker"
+                )
+
+                # 6b) Deleted and unclaimed replicas are retired: `compute rm`, a same-name
+                # re-create's fresh network, the backstop sweep (grace period; an unlabelled 0.79
+                # container reported by default, removed on opt-in; decoys never touched).
+                machine.succeed("docker pull postgres:16", timeout=1800)
+                out = machine.succeed(
+                    "BOATRAMP_TEST_DOCKER=1 orphan_replicas_docker_live "
+                    "--ignored --test-threads=1 --nocapture 2>&1",
+                    timeout=1800,
+                )
+                print(out)
+                assert re.search(r"test result: ok\. 1 passed", out), (
+                    "docker orphaned-replica gate did not pass (a failure or silent skip)"
+                )
+                assert "orphan_replicas_docker_live: ALL ASSERTIONS HELD" in out, (
+                    "docker orphaned-replica gate never reached its marker"
                 )
 
                 # 7) Compute readiness (v0.79.0 item 5): a container binding its port late gets every
