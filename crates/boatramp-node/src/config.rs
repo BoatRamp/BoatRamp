@@ -2501,6 +2501,19 @@ pub struct HandlersConfig {
     /// durability are unaffected. Single-node only (cluster durability is
     /// replication). A node with `N > 0` logs a warning at startup.
     pub messaging_max_unflushed_msgs: Option<usize>,
+    /// **Ephemeral publish — payload cap**, bytes. A larger ephemeral (fan-out only, never stored)
+    /// publish is refused on every surface (guest, compute shim `413`, WebSocket inbound closes
+    /// `1009`). Absent ⇒ 64 KiB.
+    pub messaging_ephemeral_max_payload_bytes: Option<usize>,
+    /// **Ephemeral publish — default per-topic rate**, messages per second, for a topic whose
+    /// operator policy sets no `max_rate_per_sec` (a set one applies instead). A token bucket with a
+    /// one-second burst; a breach is refused (shim `429`). Absent ⇒ 100; `0` ⇒ no default per-topic
+    /// rate.
+    pub messaging_ephemeral_topic_rate_per_sec: Option<u32>,
+    /// **Ephemeral publish — node-wide rate**, messages per second across every topic on this node,
+    /// so many topics cannot add up to a flood (each peer relay is also bounded). Absent ⇒ 5000;
+    /// `0` ⇒ none.
+    pub messaging_ephemeral_node_rate_per_sec: Option<u32>,
     /// **Event-driven delivery — safety-net reconcile cadence** (ms). The coarse timer the delivery
     /// drainer falls back to when no fast-path wake fires: it drains the durable ready-set and fires
     /// lease-expiry redelivery via the per-message due-heap, so a dropped wake or a time-based

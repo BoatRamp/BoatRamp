@@ -887,12 +887,10 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
                     .with_capability(cluster_write_capability)
                     .with_protocol_view(protocol_view.clone()),
             );
-            let bus: Arc<dyn StreamBus> = Arc::new(HttpStreamBus::new(
-                node_id,
-                hubs.clone(),
-                peers.clone(),
-                mesh_clients.clone(),
-            ));
+            let bus: Arc<dyn StreamBus> = Arc::new(
+                HttpStreamBus::new(node_id, hubs.clone(), peers.clone(), mesh_clients.clone())
+                    .with_protocol_view(protocol_view.clone()),
+            );
             // The node's mesh router: consensus RPCs + client-write + stream relay.
             let router = raft_router(raft.clone())
                 .layer(axum::Extension(protocol_view.clone()))
@@ -929,12 +927,10 @@ pub async fn build_node(params: ClusterParams) -> Result<ClusterNode, BootstrapE
             let prober: Arc<dyn crate::protocol::ProtocolProber> = Arc::new(
                 crate::overlay::OverlayProtocolProber::new(overlay_mesh.clone()),
             );
-            let bus: Arc<dyn StreamBus> = Arc::new(OverlayStreamBus::new(
-                node_id,
-                hubs.clone(),
-                peers.clone(),
-                overlay_mesh,
-            ));
+            let bus: Arc<dyn StreamBus> = Arc::new(
+                OverlayStreamBus::new(node_id, hubs.clone(), peers.clone(), overlay_mesh)
+                    .with_protocol_view(protocol_view.clone()),
+            );
             // Serve the mesh ourselves over the QUIC endpoint; the caller must not serve the
             // (empty) router — the overlay has no axum surface.
             serve_mesh_gated(
@@ -1194,25 +1190,38 @@ mod tests {
             .await
             .expect("stream event should arrive over the mesh")
             .expect("stream live");
-        assert_eq!(ev.payload, b"hello");
+        assert_eq!(&ev.payload[..], b"hello");
 
-        // An ephemeral publish crosses the real mesh too (relayed under the empty id, so the
-        // receiving node keeps it out of its resume ring); the publishing node has no subscriber of
-        // its own here, so its count is 0.
-        assert_eq!(
-            nodes[&3]
-                .messaging
-                .publish_ephemeral("events", b"typing")
-                .await
-                .unwrap(),
-            0
-        );
-        let ev = tokio::time::timeout(Duration::from_secs(20), sub.next())
-            .await
-            .expect("an ephemeral event should arrive over the mesh")
-            .expect("stream live");
-        assert_eq!(ev.payload, b"typing");
+        // An ephemeral publish crosses the real mesh too, once the cluster has raised its wire
+        // protocol to 2 (the relay keeps ephemeral events local below it): relayed under the empty
+        // id (so the receiving node keeps it out of its resume ring) with the compact payload. The
+        // publishing node has no subscriber of its own here, so its count is 0. Retried until the
+        // raise lands — generous, so a contended run only waits longer.
+        let mut ev = None;
+        for _ in 0..600 {
+            assert_eq!(
+                nodes[&3]
+                    .messaging
+                    .publish_ephemeral("events", b"typing")
+                    .await
+                    .unwrap(),
+                0
+            );
+            if let Ok(Some(got)) =
+                tokio::time::timeout(Duration::from_millis(100), sub.next()).await
+            {
+                ev = Some(got);
+                break;
+            }
+        }
+        let ev = ev.expect("an ephemeral event should arrive over the mesh at protocol 2");
+        assert_eq!(&ev.payload[..], b"typing");
         assert!(ev.is_ephemeral());
+        // Drain any retries' copies still in flight before the durable checks below.
+        while tokio::time::timeout(Duration::from_millis(200), sub.next())
+            .await
+            .is_ok()
+        {}
 
         // Durable consumer path: publish, then claim from any node (the claim is
         // a leader proposal forwarded over the mesh).
@@ -1508,7 +1517,7 @@ mod tests {
                 refused,
                 Err(BootstrapError::ProtocolTooOld {
                     joiner: 0,
-                    required: 1,
+                    required: crate::raft::PROTOCOL,
                     ..
                 })
             ),
@@ -1644,7 +1653,10 @@ mod tests {
 
         // Before the pin, compact refuses to call any node ready.
         let early = nodes[&leader].compact_for_downgrade().await.unwrap();
-        assert!(!early.ready && early.active == 1, "{early:?}");
+        assert!(
+            !early.ready && early.active == crate::raft::PROTOCOL,
+            "{early:?}"
+        );
 
         let pinned = nodes[&leader].protocol.pin(Some(0)).await.unwrap();
         assert_eq!(pinned.active, 0);

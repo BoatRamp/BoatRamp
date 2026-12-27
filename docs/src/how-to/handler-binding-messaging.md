@@ -199,15 +199,31 @@ What it does and does not do:
   best effort and at most once: a subscriber whose 64-message buffer is full skips it.
 - **In a cluster** it is also relayed to the other nodes' subscribers over the same best-effort
   stream bus a normal publish's live copy uses. Those copies are **not** in the count, so `0` on a
-  cluster means "nobody on this node", not "nobody anywhere".
+  cluster means "nobody on this node", not "nobody anywhere". The relay to each peer goes through
+  a bounded queue; when a peer cannot keep up, events for it are dropped (counted in
+  `boatramp_stream_relay_dropped_total`). Cross-node delivery needs cluster
+  [protocol 2](./deploy-cluster.md#protocol-2-081-ephemeral-publishes-across-nodes): while any node
+  still runs 0.80, ephemeral publishes reach only the publishing node's subscribers.
+- **Bounded.** Nothing paces an ephemeral publish the way a durable commit paces a publish, so the
+  node limits it: a payload over `messaging_ephemeral_max_payload_bytes` (default 64 KiB) is refused,
+  as is a topic past `messaging_ephemeral_topic_rate_per_sec` (default 100 per second, unless the
+  topic's operator policy sets `max_rate_per_sec`) or the node past
+  `messaging_ephemeral_node_rate_per_sec` (default 5000 per second across all topics). See the
+  [`handlers` config](../reference/boatramp-cfg.md). Refusals are counted in
+  `boatramp_ephemeral_refused_total{reason}`.
 - **No resume.** The event carries no SSE `id:` and never enters the `Last-Event-ID` resume ring, so
   a reconnecting client is never replayed it. Because the `id:` field is omitted (not sent empty),
   the client's `Last-Event-ID` stays on the last *durable* event, so durable events on the same
   stream still resume correctly. Send the current state again when a client reconnects; do not rely
   on catching up on past ephemeral events.
+- **Subscribers can't tell it apart.** An SSE event from an ephemeral publish has no `id:` (but in
+  the browser `EventSource` keeps the previous `lastEventId`), and a WebSocket frame carries only
+  the payload — there is no per-frame metadata. If a client must tell presence from durable events
+  on one stream, say so in the payload (a `"type"` field) or use separate topics.
 - **Same rules as `publish`.** The same `wasi:messaging` grant (an ungranted component gets
   `access-denied`), the same namespacing (plain topics are component-private, `bus:` topics are
-  project-wide) and the topic's operator **rate limit** (`max_rate_per_sec`; a breach is `other`).
+  project-wide) and the topic's operator **rate limit** (`max_rate_per_sec`; a breach, like any
+  limit above, is `other`).
   The depth cap (`max_depth`) does not apply, since nothing joins the backlog. Like a normal
   publish's live copy it carries no signed tenant context.
 

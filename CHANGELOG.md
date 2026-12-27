@@ -17,6 +17,14 @@ versions.
   cleanly.
 - **Compute workers:** a messaging-shim publish over the topic's rate limit now answers `429` with
   `Retry-After` instead of `502` (see **Changed**).
+- **Clusters: the wire protocol goes to `2`.** The leader raises it once every node runs 0.81.
+  Until then (a rolling upgrade from 0.80), an ephemeral publish reaches only the publishing node's
+  subscribers. To roll back to 0.80, run `boatramp cluster protocol pin 1` first; protocol 2 adds no
+  log entries, so no `compact` is needed. See
+  [Protocol 2](docs/src/how-to/deploy-cluster.md#protocol-2-081-ephemeral-publishes-across-nodes).
+- **Library users:** `messaging::StreamEvent::payload` is now `bytes::Bytes`, and
+  `messaging::MessagingError` is `#[non_exhaustive]` with a new `PayloadTooLarge` variant. See
+  **Breaking changes (public library crates)**.
 
 ### Added
 
@@ -37,6 +45,23 @@ versions.
   that never calls it does not import the interface). A native compute worker gets
   `POST /publish-ephemeral/{topic}` on the messaging shim (`{"delivered": n}`). See
   [the messaging binding](docs/src/how-to/handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing).
+- **Ephemeral publishes are bounded by default.** Nothing paces them the way a durable commit paces
+  a publish, so each node limits them, on every surface (guest, compute shim, WebSocket inbound):
+  - a payload cap, `handlers.messaging_ephemeral_max_payload_bytes` (default 64 KiB); the guest
+    gets `other`, the shim `413`, and a WebSocket closes with `1009`;
+  - a default per-topic rate, `handlers.messaging_ephemeral_topic_rate_per_sec` (default 100 per
+    second) for a topic whose operator policy sets no `max_rate_per_sec` (a set one applies
+    instead);
+  - a node-wide rate across all topics, `handlers.messaging_ephemeral_node_rate_per_sec` (default
+    5000 per second).
+  Refusals are counted in `boatramp_ephemeral_refused_total{reason}`.
+- **Bounded cross-node live-stream relay.** Each node relays live events (a durable publish's live
+  copy, and ephemeral publishes) to each peer through a bounded queue drained by one task per
+  peer, instead of one task per event per peer. A peer that cannot keep up has events dropped for
+  it, counted in `boatramp_stream_relay_dropped_total`. From cluster protocol 2 the relayed payload
+  is base64 instead of a JSON number array (about a third the size). Ephemeral publishes kept on the
+  publishing node because the protocol is below 2 are counted in
+  `boatramp_ephemeral_relay_local_only_total`.
 - **`streams[].publish_ephemeral`** (default `false`): a WebSocket stream's client→server frames are
   published ephemerally to its `publish_topic`, so browsers can send their own presence and typing
   indicators without anything being queued. The same authorization, rate limit and frame-size limit
@@ -50,13 +75,26 @@ versions.
   (every bus in `boatramp-cluster` overrides it), and `config::StreamConfig` gains
   `publish_ephemeral` (with a builder setter; `StreamConfig` is `#[non_exhaustive]`).
 
+### Breaking changes (public library crates)
+
+- **`boatramp-core`:** `messaging::StreamEvent::payload` is `bytes::Bytes` (was `Vec<u8>`), so the
+  fan-out shares one buffer among all subscribers instead of copying it per subscriber; compare
+  with `&event.payload[..]`, or call `.to_vec()` where a `Vec` is needed. `messaging::MessagingError`
+  is now `#[non_exhaustive]` (match it with a `_` arm) and gains `PayloadTooLarge { topic, len, max }`.
+  Additive: `messaging::EphemeralLimits` (with `EphemeralGovernor`), `Messaging::set_ephemeral_limits`
+  (defaulted), `LogMessaging::with_ephemeral_limits`, and `messaging::ephemeral_metrics`.
+- **`boatramp-cluster`:** `raft::PROTOCOL` is `2`. The stream buses' relay moves to the new
+  `stream_relay` module (`Relay`, `RelayQueues`, `StreamBroadcast`); `HttpStreamBus` and
+  `OverlayStreamBus` gain `with_protocol_view`, without which they keep ephemeral events local and
+  use the legacy payload encoding. `RaftMessaging` gains `with_ephemeral_limits`.
+
 ### Changed
 
 - **The compute messaging shim answers a rate-limited publish with `429`.** A `POST /publish` or
   `POST /publish-ephemeral` over the topic's `max_rate_per_sec` now gets `429 Too Many Requests`
   with a `Retry-After` from the limiter (a one-per-second-or-faster rate retries after `1`s), so a
   worker can back off. It was a `502 messaging backend unavailable`, as if the backend had failed.
-  Genuine backend faults are still `502`.
+  An ephemeral body over the payload cap gets `413`. Genuine backend faults are still `502`.
 
 ### Fixed
 

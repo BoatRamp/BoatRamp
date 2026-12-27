@@ -387,14 +387,6 @@ impl HttpForwarder {
     }
 }
 
-/// A live stream event relayed between nodes over the mesh.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StreamBroadcast {
-    topic: String,
-    id: String,
-    payload: Vec<u8>,
-}
-
 /// Mount the cross-node stream fan-out receive endpoint (`/stream/broadcast`),
 /// delivering relayed events into this node's local [`StreamHubs`] (the
 /// `subscribe` source). Merge it with [`raft_router`] on the node's listener.
@@ -406,22 +398,21 @@ pub fn stream_router(hubs: Arc<StreamHubs>) -> Router {
 
 async fn stream_broadcast(
     State(hubs): State<Arc<StreamHubs>>,
-    Json(ev): Json<StreamBroadcast>,
+    Json(ev): Json<crate::stream_relay::StreamBroadcast>,
 ) -> Json<()> {
-    hubs.broadcast(&ev.topic, &ev.id, &ev.payload);
+    ev.deliver(&hubs);
     Json(())
 }
 
 /// The [`StreamBus`] for **real multi-host clusters**: delivers a published SSE
 /// event to this node's local hubs and relays it to every peer's
-/// `/stream/broadcast` over the mesh (fire-and-forget — at-most-once tolerates a
-/// dropped inter-node hop).
+/// `/stream/broadcast` over the mesh — best-effort, through a bounded per-peer queue
+/// ([`crate::stream_relay`]): at-most-once tolerates a dropped inter-node hop.
 #[derive(Clone)]
 pub struct HttpStreamBus {
-    self_id: NodeId,
     local: Arc<StreamHubs>,
     peers: Peers,
-    mesh: Arc<MeshClients>,
+    relay: Arc<crate::stream_relay::Relay>,
 }
 
 impl HttpStreamBus {
@@ -432,12 +423,36 @@ impl HttpStreamBus {
         peers: Peers,
         mesh: Arc<MeshClients>,
     ) -> Self {
+        let directory = peers.clone();
+        // One queued event → one POST to the peer's current address over its pinned mutual-TLS
+        // connection. An unknown or untrusted peer is skipped rather than dialled unauthenticated.
+        let send: crate::stream_relay::RelaySend = Arc::new(move |peer, body| {
+            let url = directory.get(peer);
+            let client = mesh.client(peer).ok();
+            Box::pin(async move {
+                if let (Some(url), Some(client)) = (url, client) {
+                    let _ = client
+                        .post(format!("{url}/stream/broadcast"))
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .send()
+                        .await;
+                }
+            })
+        });
         Self {
-            self_id,
             local: hubs,
             peers,
-            mesh,
+            relay: Arc::new(crate::stream_relay::Relay::new(self_id, send)),
         }
+    }
+
+    /// Gate the relay on the cluster's active protocol (ephemeral events and the compact payload
+    /// encoding need protocol 2 — see [`crate::stream_relay`]).
+    #[must_use]
+    pub fn with_protocol_view(self, view: crate::raft::ProtocolView) -> Self {
+        self.relay.set_protocol_view(view);
+        self
     }
 }
 
@@ -460,26 +475,8 @@ impl StreamBus for HttpStreamBus {
 impl HttpStreamBus {
     /// Relay an event to every peer's `/stream/broadcast` (not this node's own hubs).
     fn relay(&self, topic: &str, id: &str, payload: &[u8]) {
-        // Relay to peers, fire-and-forget (a dropped hop is tolerated), each over
-        // that peer's pinned mutual-TLS connection. Snapshot the live directory.
-        for (peer, url) in self.peers.snapshot() {
-            if peer == self.self_id {
-                continue;
-            }
-            // Skip an untrusted/unknown peer rather than dial it unauthenticated.
-            let Ok(client) = self.mesh.client(peer) else {
-                continue;
-            };
-            let url = format!("{url}/stream/broadcast");
-            let body = StreamBroadcast {
-                topic: topic.to_string(),
-                id: id.to_string(),
-                payload: payload.to_vec(),
-            };
-            tokio::spawn(async move {
-                let _ = client.post(url).json(&body).send().await;
-            });
-        }
+        self.relay
+            .relay(self.peers.snapshot().into_keys(), topic, id, payload);
     }
 }
 

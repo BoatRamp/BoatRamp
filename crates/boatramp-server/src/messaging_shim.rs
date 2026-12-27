@@ -624,7 +624,8 @@ async fn publish(
     }
 }
 
-/// The response for a refused or failed shim publish (durable or ephemeral). The topic's operator
+/// The response for a refused or failed shim publish (durable or ephemeral). An ephemeral payload
+/// over the node's cap is `413 Payload Too Large`, naming the cap. The topic's operator
 /// **rate limit** is the caller's to back off from, so `RateExceeded` is `429 Too Many Requests`
 /// with a `Retry-After` taken from the limiter's refill rate (a per-second token bucket: at `r ≥ 1`
 /// tokens/s the next token is at most one second away; a `0` rate never refills, so no
@@ -637,6 +638,14 @@ async fn publish_failure(
     err: boatramp_core::messaging::MessagingError,
     verb: &str,
 ) -> Response {
+    if let boatramp_core::messaging::MessagingError::PayloadTooLarge { len, max, .. } = &err {
+        // The ephemeral payload cap: the caller's to fix, so say what it is.
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("ephemeral payload of {len} bytes exceeds the {max}-byte cap\n"),
+        )
+            .into_response();
+    }
     if matches!(
         err,
         boatramp_core::messaging::MessagingError::RateExceeded(_)
@@ -1363,7 +1372,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["delivered"], 1);
-        assert_eq!(sub.next().await.unwrap().payload, b"typing");
+        assert_eq!(&sub.next().await.unwrap().payload[..], b"typing");
 
         // Nothing stored, nothing to claim.
         assert!(kv.list_prefix("").await.unwrap().is_empty());
@@ -1434,6 +1443,39 @@ mod tests {
             let (status, _) = request(&shim2, path, Some(&token2), b"x").await;
             assert_eq!(status, StatusCode::BAD_GATEWAY, "{path}");
         }
+    }
+
+    /// An ephemeral payload over the node's cap is `413` naming the cap, on the shim's
+    /// `/publish-ephemeral` — and nothing reaches the topic's subscribers.
+    #[tokio::test]
+    async fn an_oversized_ephemeral_publish_is_413() {
+        use boatramp_core::messaging::EphemeralLimits;
+        let shim = MessagingShim::new();
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> = Arc::new(
+            LogMessaging::new(storage, kv)
+                .with_ephemeral_limits(EphemeralLimits::default().with_max_payload_bytes(4)),
+        );
+        let mut sub = messaging.subscribe("default/bus/presence", None);
+        let token = token_of(
+            &resolver(&shim, messaging.clone())
+                .resolve("default", "mx", 0, &[messaging_binding("")])
+                .await,
+        );
+        let (status, body) =
+            request(&shim, "/publish-ephemeral/presence", Some(&token), b"12345").await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("4-byte cap"), "{body}");
+        let (status, _) =
+            request(&shim, "/publish-ephemeral/presence", Some(&token), b"1234").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            &sub.next().await.unwrap().payload[..],
+            b"1234",
+            "only the in-cap one"
+        );
     }
 
     /// A substrate whose every publish fails with a backend fault.

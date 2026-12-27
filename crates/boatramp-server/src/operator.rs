@@ -1846,6 +1846,7 @@ pub(super) async fn prometheus_metrics(
     let mut body = srvmetrics::server_metrics().render_prometheus();
     body.push_str(&boatramp_core::compute::isolation_metrics::render_prometheus());
     body.push_str(&boatramp_core::compute::db_relay_metrics::render_prometheus());
+    body.push_str(&boatramp_core::messaging::ephemeral_metrics::render_prometheus());
     // The active dynamic-config generation, as an info gauge whose `generation`
     // label is the `daemon/current` content address (`none` on the pure file
     // baseline). Scraping it across a cluster shows whether every node converged.

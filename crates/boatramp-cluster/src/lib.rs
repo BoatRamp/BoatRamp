@@ -26,6 +26,9 @@ pub mod http;
 pub mod mesh;
 
 #[cfg(feature = "http")]
+pub mod stream_relay;
+
+#[cfg(feature = "http")]
 pub mod node;
 
 #[cfg(feature = "overlay")]

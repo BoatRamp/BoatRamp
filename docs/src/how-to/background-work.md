@@ -276,9 +276,15 @@ ws.onmessage = async (e) => showPresence(JSON.parse(await e.data.text()));
 editor.oninput = () => ws.send(JSON.stringify({ user, typing: true }));
 ```
 
-The same authorization, rate limit and frame-size limit apply as for a durable `publish_topic`.
-`publish_ephemeral` needs `websocket: true` and a `publish_topic`; on any other stream the config
-is refused.
+The same authorization, rate limit and frame-size limit apply as for a durable `publish_topic`,
+plus the node's [ephemeral limits](./handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing):
+a frame over the ephemeral payload cap (64 KiB by default) closes the connection with `1009`
+(message too big), and a frame past the ephemeral rate is dropped. `publish_ephemeral` needs
+`websocket: true` and a `publish_topic`; on any other stream the config is refused.
+
+WebSocket frames carry only the payload: a client cannot tell a frame that came from an ephemeral
+publish from one that came from a durable publish. If it matters, mark it in the payload (for
+example a `"type": "presence"` field), or fan presence out on its own topic and stream.
 
 **Allow a cross-origin browser app:** a native (host-served) stream has no guest to
 emit `Access-Control-*`, so a cross-origin `EventSource` / `fetch` to the route is

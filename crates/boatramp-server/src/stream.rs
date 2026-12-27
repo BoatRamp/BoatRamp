@@ -800,7 +800,7 @@ fn serve_connect_stream(
     // Stream state: the merged payloads, the permits (held for the connection's lifetime), the
     // wire (for the terminal frame), and whether the terminal frame has been emitted.
     struct ConnectConn {
-        events: futures::stream::BoxStream<'static, Vec<u8>>,
+        events: futures::stream::BoxStream<'static, bytes::Bytes>,
         _site_permit: tokio::sync::OwnedSemaphorePermit,
         _ip_guard: IpStreamGuard,
         wire: boatramp_connect_frame::Wire,
@@ -1493,7 +1493,8 @@ pub(super) async fn serve_ws_stream(
                 // Forward a subscription payload to the client (binary frame).
                 event = downstream.next() => match event {
                     Some(payload) => {
-                        if sink.send(Message::Binary(payload)).await.is_err() {
+                        // tungstenite 0.24 frames own a `Vec`: the one copy is at the socket.
+                        if sink.send(Message::Binary(payload.to_vec())).await.is_err() {
                             break; // client gone
                         }
                     }
@@ -1504,14 +1505,27 @@ pub(super) async fn serve_ws_stream(
                     idle_deadline = ws_idle_deadline();
                     match msg {
                         Some(Ok(Message::Text(text))) => {
-                            if let Some(topic) = &publish_topic {
-                                inbound_publish(&*messaging, topic, text.as_bytes(), publish_ephemeral)
-                                    .await;
+                            if let Some(topic) = &publish_topic
+                                && let Err(close) = inbound_publish(
+                                    &*messaging,
+                                    topic,
+                                    text.as_bytes(),
+                                    publish_ephemeral,
+                                )
+                                .await
+                            {
+                                let _ = sink.send(Message::Close(Some(close))).await;
+                                break;
                             }
                         }
                         Some(Ok(Message::Binary(bytes))) => {
-                            if let Some(topic) = &publish_topic {
-                                inbound_publish(&*messaging, topic, &bytes, publish_ephemeral).await;
+                            if let Some(topic) = &publish_topic
+                                && let Err(close) =
+                                    inbound_publish(&*messaging, topic, &bytes, publish_ephemeral)
+                                        .await
+                            {
+                                let _ = sink.send(Message::Close(Some(close))).await;
+                                break;
                             }
                         }
                         // Ping/Pong/Close: tungstenite auto-answers pings; ignore the rest.
@@ -1550,18 +1564,30 @@ pub(super) async fn serve_ws_stream(
 /// Publish one client→server WebSocket frame onto the stream's (already scope-qualified)
 /// `publish_topic`: durably by default, or — with `publish_ephemeral` — fanned out to the topic's
 /// live subscribers only, storing nothing. Both go through the substrate's own gates (the topic's
-/// rate limit applies to either); a refused or failed publish drops the frame, as before.
+/// rate limit applies to either); a rate-limited or failed publish drops the frame, as before. An
+/// ephemeral frame over the node's ephemeral payload cap instead ends the connection with close
+/// code `1009` (message too big) and the cap in the reason — the client is sending frames this
+/// stream will never deliver.
 #[cfg(feature = "handlers")]
 async fn inbound_publish(
     messaging: &dyn boatramp_core::messaging::Messaging,
     topic: &str,
     payload: &[u8],
     ephemeral: bool,
-) {
-    if ephemeral {
-        let _ = messaging.publish_ephemeral(topic, payload).await;
-    } else {
+) -> Result<(), tokio_tungstenite::tungstenite::protocol::CloseFrame<'static>> {
+    use boatramp_core::messaging::MessagingError;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    if !ephemeral {
         let _ = messaging.publish(topic, payload).await;
+        return Ok(());
+    }
+    match messaging.publish_ephemeral(topic, payload).await {
+        Err(MessagingError::PayloadTooLarge { max, .. }) => Err(CloseFrame {
+            code: CloseCode::Size,
+            reason: format!("ephemeral frame over the {max}-byte cap").into(),
+        }),
+        _ => Ok(()),
     }
 }
 

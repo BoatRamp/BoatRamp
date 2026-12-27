@@ -7967,20 +7967,20 @@ async fn websocket_stream_fans_out_and_publishes() {
     assert_eq!(&event.payload[..], b"from-client", "upstream publish");
 }
 
-/// Browser presence over a WebSocket with `publish_ephemeral: true`: a frame one client sends is
-/// fanned out to the OTHER connected client (and the sender) through the stream's `publish_topic`,
-/// and nothing is stored — the KV keyspace is unchanged and there is nothing to claim. (Mutation:
-/// publishing those frames durably adds KV records and turns this red.)
+/// Serve a `/presence` WebSocket stream (topic and `publish_topic` both `presence`,
+/// `publish_ephemeral: true`) on a real listener over a `LogMessaging` with `limits`. Returns the
+/// port, the substrate and its KV.
 #[cfg(feature = "handlers")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_presence_frames_are_published_ephemerally() {
+async fn ws_presence_app(
+    limits: boatramp_core::messaging::EphemeralLimits,
+) -> (
+    u16,
+    Arc<boatramp_core::messaging::LogMessaging>,
+    Arc<MemoryKv>,
+) {
     use boatramp_core::config::{HandlersSiteConfig, StreamConfig};
-    use boatramp_core::kv::KvStore as _;
     use boatramp_core::messaging::{LogMessaging, Messaging};
     use boatramp_handlers::{HandlerEngine, Limits};
-    use futures::{SinkExt, StreamExt};
-    use std::time::Duration;
-    use tokio_tungstenite::tungstenite::Message;
 
     let storage = Arc::new(MemStorage::default());
     let kv = Arc::new(MemoryKv::new());
@@ -8018,7 +8018,8 @@ async fn websocket_presence_frames_are_published_ephemerally() {
         .await
         .unwrap();
 
-    let log = Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+    let log =
+        Arc::new(LogMessaging::new(storage.clone(), kv.clone()).with_ephemeral_limits(limits));
     let messaging: Arc<dyn Messaging> = log.clone();
     let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
     let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, Some(messaging));
@@ -8034,6 +8035,24 @@ async fn websocket_presence_frames_are_published_ephemerally() {
             tokio::spawn(boatramp_server::serve_router_conn(tcp, peer, app.clone()));
         }
     });
+    (port, log, kv)
+}
+
+/// Browser presence over a WebSocket with `publish_ephemeral: true`: a frame one client sends is
+/// fanned out to the OTHER connected client (and the sender) through the stream's `publish_topic`,
+/// and nothing is stored — the KV keyspace is unchanged and there is nothing to claim. (Mutation:
+/// publishing those frames durably adds KV records and turns this red.)
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_presence_frames_are_published_ephemerally() {
+    use boatramp_core::kv::KvStore as _;
+    use boatramp_core::messaging::Messaging;
+    use futures::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (port, log, kv) =
+        ws_presence_app(boatramp_core::messaging::EphemeralLimits::default()).await;
 
     // An in-process observer on the same key proves the subscription is live before anyone types.
     let mut observer = log.subscribe("default/blog/presence", None);
@@ -8101,6 +8120,57 @@ async fn websocket_presence_frames_are_published_ephemerally() {
             .unwrap()
             .is_empty(),
         "nothing to claim"
+    );
+}
+
+/// An ephemeral WebSocket frame over the node's ephemeral payload cap closes the connection with
+/// `1009` (message too big) and the cap in the reason, and reaches no subscriber; frames within the
+/// cap flow as usual before it.
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_ephemeral_websocket_frame_closes_with_1009() {
+    use boatramp_core::messaging::{EphemeralLimits, Messaging};
+    use futures::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let (port, log, _kv) =
+        ws_presence_app(EphemeralLimits::default().with_max_payload_bytes(8)).await;
+    let mut observer = log.subscribe("default/blog/presence", None);
+    let url = format!("ws://127.0.0.1:{port}/_sites/blog/presence");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connects");
+
+    ws.send(Message::Text("in-cap".into())).await.unwrap();
+    let seen = tokio::time::timeout(Duration::from_secs(30), observer.next())
+        .await
+        .expect("the in-cap frame is published")
+        .expect("an event");
+    assert_eq!(&seen.payload[..], b"in-cap");
+
+    ws.send(Message::Text("far over the cap".into()))
+        .await
+        .unwrap();
+    let close = loop {
+        match tokio::time::timeout(Duration::from_secs(30), ws.next())
+            .await
+            .expect("the server answers the oversized frame")
+        {
+            Some(Ok(Message::Close(frame))) => break frame,
+            Some(Ok(_)) => continue, // its own in-cap echo
+            other => panic!("expected a close frame, got {other:?}"),
+        }
+    };
+    let close = close.expect("a close frame with a code");
+    assert_eq!(close.code, CloseCode::Size);
+    assert!(close.reason.contains("8-byte cap"), "{}", close.reason);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), observer.next())
+            .await
+            .is_err(),
+        "the oversized frame reached no subscriber"
     );
 }
 

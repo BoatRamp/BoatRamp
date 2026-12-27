@@ -1743,6 +1743,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "axum-server",
+ "base64 0.22.1",
  "boatramp-core",
  "boatramp-overlay",
  "boatramp-rpktls",

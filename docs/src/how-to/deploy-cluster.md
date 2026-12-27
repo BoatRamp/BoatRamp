@@ -184,6 +184,7 @@ protocol** makes sure no such operation reaches the log until every node can rea
 | --- | --- | --- |
 | 0 | ≤ 0.78 | (baseline; a 0.78 node advertises nothing) |
 | 1 | 0.79 | conditional transactions: a guarded batch of writes applies as one atomic step cluster-wide (every site-config write, including `apply`, `boatramp gateway` and domain attach) |
+| 2 | 0.81 | the live-stream relay between nodes carries [ephemeral publishes](./handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing), and sends payloads as base64 instead of a JSON number array (a mesh wire change; no new log entries) |
 
 ```sh
 boatramp cluster protocol show --server https://10.0.0.1:8080
@@ -240,6 +241,18 @@ counts that node as `0`.
 
 To return to protocol 1 after the downgrade, upgrade every node, then run
 `boatramp cluster protocol unpin`.
+
+### Protocol 2 (0.81): ephemeral publishes across nodes
+
+During a rolling upgrade from 0.80, the protocol stays at `1` until the last node runs 0.81. Until
+then an ephemeral publish reaches only the subscribers on the node that published it (counted in
+`boatramp_ephemeral_relay_local_only_total`), and durable publishes' live copies keep the old
+payload encoding. A 0.80 node would treat an ephemeral event as a durable one with an empty id and
+reset its browsers' `Last-Event-ID`, which is why it is held back.
+
+To roll a 0.81 cluster back to 0.80, pin the protocol to `1` first (`boatramp cluster protocol pin
+1`); a node at 0.80 cannot read the protocol-2 relay payloads. Protocol 2 adds no log entries, so no
+`compact` is needed for it.
 
 ## Certificates in a cluster
 

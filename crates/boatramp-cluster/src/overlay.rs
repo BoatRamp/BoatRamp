@@ -98,14 +98,6 @@ struct MeshClientWrite {
     capability: Option<String>,
 }
 
-/// A live stream event relayed between nodes over the overlay mesh.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StreamBroadcast {
-    topic: String,
-    id: String,
-    payload: Vec<u8>,
-}
-
 /// A mesh transport failure (dial / stream / framing). Mapped to the right error at each seam.
 #[derive(Debug, thiserror::Error)]
 pub enum MeshError {
@@ -463,10 +455,9 @@ impl Forwarder for OverlayForwarder {
 /// dropped inter-node hop), each over that peer's key-pinned QUIC connection.
 #[derive(Clone)]
 pub struct OverlayStreamBus {
-    self_id: NodeId,
     local: Arc<StreamHubs>,
     peers: Peers,
-    mesh: Arc<OverlayMesh>,
+    relay: Arc<crate::stream_relay::Relay>,
 }
 
 impl OverlayStreamBus {
@@ -476,12 +467,25 @@ impl OverlayStreamBus {
         peers: Peers,
         mesh: Arc<OverlayMesh>,
     ) -> Self {
+        // One queued event → one `K_STREAM` RPC over the peer's key-pinned QUIC connection.
+        let send: crate::stream_relay::RelaySend = Arc::new(move |peer, body| {
+            let mesh = mesh.clone();
+            Box::pin(async move {
+                let _ = mesh.rpc(peer, K_STREAM, &body).await;
+            })
+        });
         Self {
-            self_id,
             local: hubs,
             peers,
-            mesh,
+            relay: Arc::new(crate::stream_relay::Relay::new(self_id, send)),
         }
+    }
+
+    /// Gate the relay on the cluster's active protocol (see [`crate::stream_relay`]).
+    #[must_use]
+    pub fn with_protocol_view(self, view: crate::raft::ProtocolView) -> Self {
+        self.relay.set_protocol_view(view);
+        self
     }
 }
 
@@ -504,23 +508,8 @@ impl StreamBus for OverlayStreamBus {
 impl OverlayStreamBus {
     /// Relay an event to every peer over the overlay mesh (not this node's own hubs).
     fn relay(&self, topic: &str, id: &str, payload: &[u8]) {
-        // Relay to peers, fire-and-forget. Snapshot the live directory.
-        for (peer, _url) in self.peers.snapshot() {
-            if peer == self.self_id {
-                continue;
-            }
-            let mesh = self.mesh.clone();
-            let body = StreamBroadcast {
-                topic: topic.to_string(),
-                id: id.to_string(),
-                payload: payload.to_vec(),
-            };
-            tokio::spawn(async move {
-                if let Ok(json) = serde_json::to_vec(&body) {
-                    let _ = mesh.rpc(peer, K_STREAM, &json).await;
-                }
-            });
-        }
+        self.relay
+            .relay(self.peers.snapshot().into_keys(), topic, id, payload);
     }
 }
 
@@ -639,8 +628,8 @@ async fn dispatch(
             write_lp(&mut send, &serde_json::to_vec(&crate::raft::PROTOCOL)?).await?;
         }
         K_STREAM => {
-            let ev: StreamBroadcast = serde_json::from_slice(&body)?;
-            ctx.hubs.broadcast(&ev.topic, &ev.id, &ev.payload);
+            let ev: crate::stream_relay::StreamBroadcast = serde_json::from_slice(&body)?;
+            ev.deliver(&ctx.hubs);
             write_lp(&mut send, &serde_json::to_vec(&())?).await?;
         }
         other => return Err(MeshError::Stream(format!("unknown mesh rpc kind {other}"))),

@@ -368,11 +368,15 @@ pub enum TxnOp {
 ///
 /// - `0` — every op through v0.78 (the implicit baseline; a v0.78 node advertises nothing).
 /// - `1` — [`WriteOp::Txn`] (v0.79).
+/// - `2` — the live-stream relay carries **ephemeral** events and encodes payloads compactly
+///   (v0.81, [`crate::stream_relay`]). A mesh wire change, not a replicated op: a 0.80 peer would
+///   ring an ephemeral event under its empty id and reset a browser's `Last-Event-ID`, and cannot
+///   decode the compact payload, so both wait until every member supports 2.
 ///
 /// **Rule for future changes:** a new op, OR a new field that changes what apply does for an
 /// existing op (an old replica would silently ignore a `serde(default)` field and diverge), bumps
 /// this and is gated on it.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// The minimum active protocol for proposing a [`WriteOp::Txn`].
 pub const TXN_MIN_PROTOCOL: u32 = 1;
@@ -527,6 +531,7 @@ pub fn protocol_min_version(protocol: u32) -> &'static str {
     match protocol {
         0 => "0.1.0",
         1 => "0.79.0",
+        2 => "0.81.0",
         _ => "a newer release",
     }
 }
@@ -3795,12 +3800,12 @@ mod tests {
             let mut active = 0;
             for _ in 0..200 {
                 active = kv.active_protocol().await;
-                if active >= 1 {
+                if active >= PROTOCOL {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert_eq!(active, 1, "raised once every member advertises");
+            assert_eq!(active, PROTOCOL, "raised once every member advertises");
         }
         let g2 = [boatramp_core::kv::Guard::new("rev", Some(b"2".to_vec()))];
         assert!(kvs[&3].write_batch_if(&g2, bump("3", "c")).await.unwrap());
@@ -3814,7 +3819,7 @@ mod tests {
         let leader_gate = &new[usize::try_from(leader - 1).unwrap()];
         assert_eq!(
             leader_gate.ratchet().await.unwrap(),
-            1,
+            PROTOCOL,
             "never lowered on its own"
         );
 
@@ -3832,7 +3837,7 @@ mod tests {
         tick_all(&new).await;
         assert_eq!(
             leader_gate.ratchet().await.unwrap(),
-            1,
+            PROTOCOL,
             "raised again once unpinned"
         );
 

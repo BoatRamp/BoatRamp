@@ -146,7 +146,11 @@ pub struct ClaimedMessage {
 pub use boatramp_types::config::StartPosition;
 
 /// Why a messaging operation failed.
+///
+/// `#[non_exhaustive]` (0.81): match it with a `_` arm, so a future refusal reason is not a
+/// breaking change.
 #[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum MessagingError {
     /// A backend (storage/KV) or transport failure.
     #[error("messaging backend error: {0}")]
@@ -168,6 +172,19 @@ pub enum MessagingError {
     /// enqueued. The producer must back off / retry.
     #[error("publish rejected: topic {0:?} exceeded its configured max_rate_per_sec")]
     RateExceeded(String),
+    /// An **ephemeral** publish was refused because its payload is larger than the node's ephemeral
+    /// payload cap ([`EphemeralLimits::max_payload_bytes`]): nothing was delivered.
+    #[error(
+        "ephemeral publish rejected: a {len}-byte payload on topic {topic:?} exceeds the {max}-byte cap"
+    )]
+    PayloadTooLarge {
+        /// The topic.
+        topic: String,
+        /// The payload's size in bytes.
+        len: usize,
+        /// The cap in bytes.
+        max: usize,
+    },
 }
 
 impl MessagingError {
@@ -452,6 +469,10 @@ pub trait Messaging: Send + Sync {
     ) -> Result<u32, MessagingError> {
         Ok(0)
     }
+
+    /// Apply the node's [`EphemeralLimits`] (start-up configuration). The default (a backend with
+    /// no live channel, so no ephemeral delivery to bound) ignores them.
+    fn set_ephemeral_limits(&self, _limits: EphemeralLimits) {}
 
     /// Atomically claim up to `max_batch` deliverable messages from `topic`,
     /// leasing each for `lease` (after which an un-acked message is redelivered).
@@ -1166,8 +1187,9 @@ pub struct StreamEvent {
     /// The publishing message's durable id (monotonic, sortable as a string), or
     /// empty for an ephemeral event.
     pub id: String,
-    /// The message body.
-    pub payload: Vec<u8>,
+    /// The message body. Reference-counted, so the fan-out hands every subscriber the same bytes
+    /// instead of copying them per subscriber.
+    pub payload: bytes::Bytes,
 }
 
 /// The `id` an **ephemeral** live event carries: empty, since no durable message
@@ -1828,6 +1850,322 @@ pub fn grouped_message_needed(states: &[GroupState], id: &str) -> bool {
         .any(|s| id > s.hwm.as_str() || s.in_flight.iter().any(|f| f.id == id))
 }
 
+/// The node's **ephemeral-publish limits** (0.81). An ephemeral publish stores nothing, so nothing
+/// paces it the way the durable commit paces a publish; these bound it instead. Configurable per
+/// node; the defaults suit presence and typing traffic.
+///
+/// - [`max_payload_bytes`](Self::max_payload_bytes): a larger payload is refused
+///   [`MessagingError::PayloadTooLarge`] on every surface (guest binding, compute shim, WebSocket
+///   inbound), before anything is delivered or relayed.
+/// - [`per_topic_rate_per_sec`](Self::per_topic_rate_per_sec): the default per-topic rate, used when
+///   the topic's operator policy sets no `max_rate_per_sec` (a set one applies instead, from the
+///   same bucket a durable publish draws on).
+/// - [`node_rate_per_sec`](Self::node_rate_per_sec): a node-wide ceiling across every topic, so many
+///   topics cannot add up to a flood.
+///
+/// Both rates are token buckets with a one-second burst; a breach is
+/// [`MessagingError::RateExceeded`]. `0` disables that rate (no limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EphemeralLimits {
+    /// The largest ephemeral payload accepted, in bytes (default 64 KiB).
+    pub max_payload_bytes: usize,
+    /// The default per-topic ephemeral rate, per second (default 100; `0` = none).
+    pub per_topic_rate_per_sec: u32,
+    /// The node-wide ephemeral rate, per second (default 5000; `0` = none).
+    pub node_rate_per_sec: u32,
+}
+
+impl Default for EphemeralLimits {
+    fn default() -> Self {
+        Self {
+            max_payload_bytes: DEFAULT_EPHEMERAL_MAX_PAYLOAD_BYTES,
+            per_topic_rate_per_sec: DEFAULT_EPHEMERAL_TOPIC_RATE,
+            node_rate_per_sec: DEFAULT_EPHEMERAL_NODE_RATE,
+        }
+    }
+}
+
+impl EphemeralLimits {
+    /// Set the payload cap (bytes).
+    #[must_use]
+    pub fn with_max_payload_bytes(mut self, v: usize) -> Self {
+        self.max_payload_bytes = v;
+        self
+    }
+    /// Set the default per-topic rate (`0` = none).
+    #[must_use]
+    pub fn with_per_topic_rate_per_sec(mut self, v: u32) -> Self {
+        self.per_topic_rate_per_sec = v;
+        self
+    }
+    /// Set the node-wide rate (`0` = none).
+    #[must_use]
+    pub fn with_node_rate_per_sec(mut self, v: u32) -> Self {
+        self.node_rate_per_sec = v;
+        self
+    }
+}
+
+/// The default ephemeral payload cap: 64 KiB.
+pub const DEFAULT_EPHEMERAL_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+/// The default per-topic ephemeral rate (messages per second).
+pub const DEFAULT_EPHEMERAL_TOPIC_RATE: u32 = 100;
+/// The default node-wide ephemeral rate (messages per second).
+pub const DEFAULT_EPHEMERAL_NODE_RATE: u32 = 5000;
+
+/// Above this many per-topic buckets, a new one first prunes the buckets that have refilled to
+/// full (an idle topic's bucket carries no state worth keeping), so a stream of distinct topic
+/// names cannot grow the map without bound.
+const EPHEMERAL_BUCKETS_SOFT_MAX: usize = 4096;
+
+/// A one-second-burst token bucket at `rate` tokens/sec (the shape every publish rate cap uses).
+#[derive(Debug, Clone, Copy)]
+struct RateBucket {
+    tokens: f64,
+    last_refill_ms: u64,
+}
+
+impl RateBucket {
+    fn full(rate: u32, now_ms: u64) -> Self {
+        Self {
+            tokens: f64::from(rate),
+            last_refill_ms: now_ms,
+        }
+    }
+
+    /// Refill for the time since the last call (capped at the burst), then take one token if there
+    /// is one.
+    fn try_take(&mut self, rate: u32, now_ms: u64) -> bool {
+        let cap = f64::from(rate);
+        let elapsed = now_ms.saturating_sub(self.last_refill_ms);
+        if elapsed > 0 {
+            self.tokens = (self.tokens + (elapsed as f64) * cap / 1000.0).min(cap);
+            self.last_refill_ms = now_ms;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether a token is available at `now_ms`, without taking it.
+    fn has_token(&self, rate: u32, now_ms: u64) -> bool {
+        let cap = f64::from(rate);
+        let elapsed = now_ms.saturating_sub(self.last_refill_ms);
+        (self.tokens + (elapsed as f64) * cap / 1000.0).min(cap) >= 1.0
+    }
+
+    /// Whether the bucket would be full at `now_ms` (nothing drawn recently).
+    fn is_full(&self, rate: u32, now_ms: u64) -> bool {
+        let cap = f64::from(rate);
+        let elapsed = now_ms.saturating_sub(self.last_refill_ms);
+        self.tokens + (elapsed as f64) * cap / 1000.0 >= cap
+    }
+}
+
+/// The admission gate every coordinator runs an ephemeral publish through (one implementation for
+/// the single-node and the cluster backend): the payload cap, the default per-topic rate (when the
+/// topic's own policy sets none) and the node-wide rate. Refusals are counted in
+/// [`ephemeral_metrics`].
+#[derive(Debug, Default)]
+pub struct EphemeralGovernor {
+    limits: std::sync::RwLock<EphemeralLimits>,
+    node: std::sync::Mutex<Option<RateBucket>>,
+    topics: std::sync::Mutex<HashMap<String, RateBucket>>,
+}
+
+impl EphemeralGovernor {
+    /// A governor enforcing `limits`.
+    pub fn new(limits: EphemeralLimits) -> Self {
+        Self {
+            limits: std::sync::RwLock::new(limits),
+            node: std::sync::Mutex::new(None),
+            topics: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The limits it enforces.
+    pub fn limits(&self) -> EphemeralLimits {
+        *self.limits.read().unwrap()
+    }
+
+    /// Replace the limits (node configuration at start-up); the buckets start over full.
+    pub fn set_limits(&self, limits: EphemeralLimits) {
+        *self.limits.write().unwrap() = limits;
+        *self.node.lock().unwrap() = None;
+        self.topics.lock().unwrap().clear();
+    }
+
+    /// The payload cap, checked before anything else (so an oversized payload costs no token).
+    pub fn check_payload(&self, topic: &str, len: usize) -> Result<(), MessagingError> {
+        let max = self.limits().max_payload_bytes;
+        if len > max {
+            ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_SIZE);
+            return Err(MessagingError::PayloadTooLarge {
+                topic: topic.to_string(),
+                len,
+                max,
+            });
+        }
+        Ok(())
+    }
+
+    /// Take one token from the DEFAULT per-topic bucket (a topic whose policy sets no rate of its
+    /// own). `0` = no default rate.
+    pub fn take_topic_default(&self, topic: &str) -> Result<(), MessagingError> {
+        let rate = self.limits().per_topic_rate_per_sec;
+        if rate == 0 {
+            return Ok(());
+        }
+        let now = now_unix_ms();
+        let mut topics = self.topics.lock().unwrap();
+        if !topics.contains_key(topic) && topics.len() >= EPHEMERAL_BUCKETS_SOFT_MAX {
+            topics.retain(|_, b| !b.is_full(rate, now));
+        }
+        let bucket = topics
+            .entry(topic.to_string())
+            .or_insert_with(|| RateBucket::full(rate, now));
+        if bucket.try_take(rate, now) {
+            Ok(())
+        } else {
+            ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_RATE);
+            Err(MessagingError::RateExceeded(topic.to_string()))
+        }
+    }
+
+    /// Refuse up front when the node-wide bucket is already empty — before a topic bucket is
+    /// created or drawn — so a flood of distinct topic names cannot grow the per-topic map faster
+    /// than the node rate admits.
+    pub fn node_exhausted(&self, topic: &str) -> Result<(), MessagingError> {
+        let rate = self.limits().node_rate_per_sec;
+        if rate == 0 {
+            return Ok(());
+        }
+        let now = now_unix_ms();
+        let node = self.node.lock().unwrap();
+        match node.as_ref() {
+            Some(bucket) if !bucket.has_token(rate, now) => {
+                ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_RATE);
+                Err(MessagingError::RateExceeded(topic.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Take one token from the node-wide bucket, AFTER the topic's own (so a refused noisy topic
+    /// never spends the budget every other topic shares). `0` = no node-wide rate.
+    pub fn take_node(&self, topic: &str) -> Result<(), MessagingError> {
+        let rate = self.limits().node_rate_per_sec;
+        if rate == 0 {
+            return Ok(());
+        }
+        let now = now_unix_ms();
+        let mut node = self.node.lock().unwrap();
+        let bucket = node.get_or_insert_with(|| RateBucket::full(rate, now));
+        if bucket.try_take(rate, now) {
+            Ok(())
+        } else {
+            ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_RATE);
+            Err(MessagingError::RateExceeded(topic.to_string()))
+        }
+    }
+
+    /// The whole admission, in order: the payload cap; an empty node-wide bucket (refused before any
+    /// topic state is touched); the topic's own operator rate (`policy_rate`, drawn through
+    /// `take_policy` from the bucket a durable publish shares) or, when the policy sets none, the
+    /// default per-topic ephemeral rate; then one token from the node-wide bucket.
+    pub fn admit(
+        &self,
+        topic: &str,
+        payload_len: usize,
+        policy_rate: Option<u32>,
+        take_policy: impl FnOnce(u32) -> bool,
+    ) -> Result<(), MessagingError> {
+        self.check_payload(topic, payload_len)?;
+        self.node_exhausted(topic)?;
+        match policy_rate {
+            Some(rate) => {
+                if !take_policy(rate) {
+                    ephemeral_metrics::inc(&ephemeral_metrics::REFUSED_RATE);
+                    return Err(MessagingError::RateExceeded(topic.to_string()));
+                }
+            }
+            None => self.take_topic_default(topic)?,
+        }
+        self.take_node(topic)
+    }
+
+    /// The number of per-topic default buckets held (for the bounded-map test).
+    #[doc(hidden)]
+    pub fn topic_buckets(&self) -> usize {
+        self.topics.lock().unwrap().len()
+    }
+}
+
+/// Process-wide counters for ephemeral publish and the cross-node live-stream relay, rendered into
+/// `/metrics` by the server.
+pub mod ephemeral_metrics {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Ephemeral publishes refused by a rate limit (topic default, topic policy or node-wide).
+    pub static REFUSED_RATE: AtomicU64 = AtomicU64::new(0);
+    /// Ephemeral publishes refused for an oversized payload.
+    pub static REFUSED_SIZE: AtomicU64 = AtomicU64::new(0);
+    /// Live-stream events (durable live copies and ephemeral) NOT relayed to a peer because that
+    /// peer's bounded relay queue was full.
+    pub static RELAY_DROPPED: AtomicU64 = AtomicU64::new(0);
+    /// Ephemeral events delivered on this node only because the cluster's active wire protocol is
+    /// below the one that relays them.
+    pub static RELAY_LOCAL_ONLY: AtomicU64 = AtomicU64::new(0);
+
+    /// Count one event.
+    pub fn inc(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Read a counter.
+    pub fn get(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+
+    /// The counters in Prometheus text format.
+    pub fn render_prometheus() -> String {
+        let mut out = String::new();
+        out.push_str(
+            "# HELP boatramp_ephemeral_refused_total Ephemeral publishes refused, by reason.\n\
+             # TYPE boatramp_ephemeral_refused_total counter\n",
+        );
+        out.push_str(&format!(
+            "boatramp_ephemeral_refused_total{{reason=\"rate\"}} {}\n",
+            get(&REFUSED_RATE)
+        ));
+        out.push_str(&format!(
+            "boatramp_ephemeral_refused_total{{reason=\"size\"}} {}\n",
+            get(&REFUSED_SIZE)
+        ));
+        out.push_str(
+            "# HELP boatramp_stream_relay_dropped_total Live-stream events not relayed to a peer because its relay queue was full.\n\
+             # TYPE boatramp_stream_relay_dropped_total counter\n",
+        );
+        out.push_str(&format!(
+            "boatramp_stream_relay_dropped_total {}\n",
+            get(&RELAY_DROPPED)
+        ));
+        out.push_str(
+            "# HELP boatramp_ephemeral_relay_local_only_total Ephemeral events kept on this node because the cluster protocol is below 2.\n\
+             # TYPE boatramp_ephemeral_relay_local_only_total counter\n",
+        );
+        out.push_str(&format!(
+            "boatramp_ephemeral_relay_local_only_total {}\n",
+            get(&RELAY_LOCAL_ONLY)
+        ));
+        out
+    }
+}
+
 /// True when `key` is a *direct* child of `prefix` (its id segment has no
 /// further `/`), so a parent topic's scan never includes its subtopics.
 pub fn is_direct_child(key: &str, prefix: &str) -> bool {
@@ -1883,7 +2221,7 @@ impl StreamHubs {
     pub fn broadcast(&self, topic: &str, id: &str, payload: &[u8]) {
         let event = StreamEvent {
             id: id.to_string(),
-            payload: payload.to_vec(),
+            payload: bytes::Bytes::copy_from_slice(payload),
         };
         self.fan_out(topic, event);
     }
@@ -1897,7 +2235,7 @@ impl StreamHubs {
     pub fn broadcast_ephemeral(&self, topic: &str, payload: &[u8]) -> u32 {
         let event = StreamEvent {
             id: EPHEMERAL_EVENT_ID.to_string(),
-            payload: payload.to_vec(),
+            payload: bytes::Bytes::copy_from_slice(payload),
         };
         self.fan_out(topic, event)
     }
@@ -2040,6 +2378,8 @@ pub struct LogMessaging {
     /// live `(tokens, last_refill_ms)` per rate-capped topic, refilled at the topic's configured rate.
     /// Only touched when a topic actually sets a rate cap, so an uncapped topic pays nothing.
     rate_buckets: std::sync::Mutex<HashMap<String, TokenBucket>>,
+    /// The ephemeral-publish limits (payload cap, default per-topic and node-wide rates).
+    ephemeral: EphemeralGovernor,
     /// The fast-path delivery **wake** (event-driven delivery, Part A #2): fired AFTER a publish /
     /// nack-to-now durably commits (B12) so the drainer re-checks the ready-set promptly. Lossy — a
     /// missed pulse only costs latency (the durable ready-set + safety-net are the authority).
@@ -2095,7 +2435,15 @@ impl LogMessaging {
             unflushed: std::sync::atomic::AtomicUsize::new(0),
             policy_cache: std::sync::Mutex::new(HashMap::new()),
             rate_buckets: std::sync::Mutex::new(HashMap::new()),
+            ephemeral: EphemeralGovernor::new(EphemeralLimits::default()),
         }
+    }
+
+    /// Set the node's [`EphemeralLimits`] (defaults otherwise).
+    #[must_use]
+    pub fn with_ephemeral_limits(self, limits: EphemeralLimits) -> Self {
+        self.ephemeral.set_limits(limits);
+        self
     }
 
     /// Opt into **relaxed publish durability** with an un-flushed budget of `max` messages (operator
@@ -2173,18 +2521,25 @@ impl LogMessaging {
         Ok(())
     }
 
-    /// The policy gate for an **ephemeral** publish: the topic's rate limit only (one token). Its
-    /// depth cap guards the stored backlog, which an ephemeral publish never adds to.
-    async fn enforce_ephemeral_policy(&self, topic: &str) -> Result<(), MessagingError> {
-        if let Some(rate) = self
+    /// The admission gate for an **ephemeral** publish, in order: the payload cap; the topic's own
+    /// policy rate (the bucket a durable publish draws on) or, when the policy sets none, the
+    /// default per-topic ephemeral rate; then the node-wide ephemeral rate. The topic's depth cap
+    /// does not apply — it guards the stored backlog, which an ephemeral publish never adds to.
+    async fn enforce_ephemeral_policy(
+        &self,
+        topic: &str,
+        payload_len: usize,
+    ) -> Result<(), MessagingError> {
+        // An oversized payload is refused before the policy is even resolved.
+        self.ephemeral.check_payload(topic, payload_len)?;
+        let policy_rate = self
             .resolve_policy(topic)
             .await?
-            .and_then(|p| p.max_rate_per_sec)
-            && !self.try_take_tokens(topic, rate, 1)
-        {
-            return Err(MessagingError::RateExceeded(topic.to_string()));
-        }
-        Ok(())
+            .and_then(|p| p.max_rate_per_sec);
+        self.ephemeral
+            .admit(topic, payload_len, policy_rate, |rate| {
+                self.try_take_tokens(topic, rate, 1)
+            })
     }
 
     /// Resolve `topic`'s policy (cached), enforce depth/rate for `n` messages (Feature B, fail-closed
@@ -2975,10 +3330,14 @@ impl Messaging for LogMessaging {
         Ok(())
     }
 
+    fn set_ephemeral_limits(&self, limits: EphemeralLimits) {
+        self.ephemeral.set_limits(limits);
+    }
+
     async fn publish_ephemeral(&self, topic: &str, payload: &[u8]) -> Result<u32, MessagingError> {
         // The topic's operator rate limit applies exactly as for a publish; nothing is built,
         // committed, marked ready or woken — the live fan-out is the whole publish.
-        self.enforce_ephemeral_policy(topic).await?;
+        self.enforce_ephemeral_policy(topic, payload.len()).await?;
         Ok(self.hubs.broadcast_ephemeral(topic, payload))
     }
 
@@ -5867,12 +6226,12 @@ mod tests {
         // so publish after subscribing.
         mq.publish("events", b"hello").await.unwrap();
         mq.publish("events", b"world").await.unwrap();
-        assert_eq!(sub.next().await.unwrap().payload, b"hello");
-        assert_eq!(sub.next().await.unwrap().payload, b"world");
+        assert_eq!(&sub.next().await.unwrap().payload[..], b"hello");
+        assert_eq!(&sub.next().await.unwrap().payload[..], b"world");
         // A different topic isn't delivered here.
         mq.publish("other", b"nope").await.unwrap();
         mq.publish("events", b"again").await.unwrap();
-        assert_eq!(sub.next().await.unwrap().payload, b"again");
+        assert_eq!(&sub.next().await.unwrap().payload[..], b"again");
     }
 
     #[tokio::test]
@@ -5887,16 +6246,160 @@ mod tests {
         mq.publish("events", b"three").await.unwrap();
         // Capture the id of the first event (the keepalive sub sees them live).
         let first = keepalive.next().await.unwrap();
-        assert_eq!(first.payload, b"one");
+        assert_eq!(&first.payload[..], b"one");
 
         // A late subscriber resuming from the first id gets the buffered tail
         // (two, three) before any live event.
         let mut resumed = mq.subscribe("events", Some(&first.id));
-        assert_eq!(resumed.next().await.unwrap().payload, b"two");
-        assert_eq!(resumed.next().await.unwrap().payload, b"three");
+        assert_eq!(&resumed.next().await.unwrap().payload[..], b"two");
+        assert_eq!(&resumed.next().await.unwrap().payload[..], b"three");
         // Then it switches to the live feed.
         mq.publish("events", b"four").await.unwrap();
-        assert_eq!(resumed.next().await.unwrap().payload, b"four");
+        assert_eq!(&resumed.next().await.unwrap().payload[..], b"four");
+    }
+
+    /// A coordinator with no ephemeral rates (the bulk fan-out tests publish hundreds in a burst).
+    fn unthrottled_mq() -> LogMessaging {
+        mq().with_ephemeral_limits(
+            EphemeralLimits::default()
+                .with_per_topic_rate_per_sec(0)
+                .with_node_rate_per_sec(0),
+        )
+    }
+
+    /// **Gate (E-M1a) — a default ephemeral rate applies with no topic policy.** Per topic (one
+    /// noisy topic is refused while another still flows), and node-wide (many topics cannot add up
+    /// past it). A topic refused by its own bucket spends none of the node budget; a topic policy's
+    /// `max_rate_per_sec` replaces the per-topic default. (Mutation-verified: dropping the default
+    /// topic bucket, or the node bucket, turns this red.)
+    #[tokio::test]
+    async fn ephemeral_publish_has_a_default_rate_per_topic_and_node_wide() {
+        let rate = |topic: u32, node: u32| {
+            mq().with_ephemeral_limits(
+                EphemeralLimits::default()
+                    .with_per_topic_rate_per_sec(topic)
+                    .with_node_rate_per_sec(node),
+            )
+        };
+        let refused =
+            |r: Result<u32, MessagingError>| matches!(r, Err(MessagingError::RateExceeded(_)));
+
+        // Per topic: a one-per-second default admits the first and refuses the second at once;
+        // another topic still has its own token.
+        let mq = rate(1, 0);
+        assert!(mq.publish_ephemeral("a", b"1").await.is_ok());
+        assert!(refused(mq.publish_ephemeral("a", b"2").await));
+        assert!(mq.publish_ephemeral("b", b"1").await.is_ok());
+
+        // Node-wide: two tokens across all topics; a topic refused by its own bucket spends none.
+        let mq = rate(1, 2);
+        assert!(mq.publish_ephemeral("a", b"1").await.is_ok()); // node: 1 left
+        assert!(refused(mq.publish_ephemeral("a", b"2").await)); // topic refuses; node keeps 1
+        assert!(mq.publish_ephemeral("b", b"1").await.is_ok()); // node: 0 left
+        assert!(
+            refused(mq.publish_ephemeral("c", b"1").await),
+            "the node-wide rate caps the sum over topics"
+        );
+
+        // A topic policy's rate replaces the per-topic default (the node rate still applies).
+        let mq = rate(1, 0);
+        mq.set_topic_policy("hot", TopicPolicy::new().with_max_rate_per_sec(Some(3)))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            assert!(mq.publish_ephemeral("hot", b"x").await.is_ok());
+        }
+        assert!(refused(mq.publish_ephemeral("hot", b"x").await));
+
+        // The defaults are on with no configuration at all.
+        let d = EphemeralLimits::default();
+        assert_eq!(d.per_topic_rate_per_sec, DEFAULT_EPHEMERAL_TOPIC_RATE);
+        assert_eq!(d.node_rate_per_sec, DEFAULT_EPHEMERAL_NODE_RATE);
+        assert_eq!(d.max_payload_bytes, 64 * 1024);
+    }
+
+    /// **Gate (E-M1b) — the ephemeral payload cap.** A payload over the cap is refused
+    /// `PayloadTooLarge` (naming the size and the cap) and reaches no subscriber; one exactly at the
+    /// cap is delivered. (Mutation-verified: dropping the check turns this red.)
+    #[tokio::test]
+    async fn ephemeral_publish_refuses_a_payload_over_the_cap() {
+        use futures::StreamExt;
+        let mq = mq().with_ephemeral_limits(EphemeralLimits::default().with_max_payload_bytes(8));
+        let mut sub = mq.subscribe("presence", None);
+        match mq.publish_ephemeral("presence", b"123456789").await {
+            Err(MessagingError::PayloadTooLarge { len: 9, max: 8, .. }) => {}
+            other => panic!("expected PayloadTooLarge, got {other:?}"),
+        }
+        assert_eq!(
+            mq.publish_ephemeral("presence", b"12345678").await.unwrap(),
+            1
+        );
+        assert_eq!(
+            &sub.next().await.unwrap().payload[..],
+            b"12345678",
+            "only the in-cap one"
+        );
+        let err = mq
+            .publish_ephemeral("presence", &[0; 9])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("8-byte cap"), "{err}");
+        // The default cap is 64 KiB.
+        let mq = unthrottled_mq();
+        assert!(mq.publish_ephemeral("t", &vec![0; 64 * 1024]).await.is_ok());
+        assert!(
+            mq.publish_ephemeral("t", &vec![0; 64 * 1024 + 1])
+                .await
+                .is_err()
+        );
+    }
+
+    /// The exporter renders every ephemeral / relay counter by name.
+    #[test]
+    fn ephemeral_metrics_render_every_counter() {
+        let text = ephemeral_metrics::render_prometheus();
+        for name in [
+            "boatramp_ephemeral_refused_total{reason=\"rate\"}",
+            "boatramp_ephemeral_refused_total{reason=\"size\"}",
+            "boatramp_stream_relay_dropped_total ",
+            "boatramp_ephemeral_relay_local_only_total ",
+        ] {
+            assert!(text.contains(name), "{name} missing:\n{text}");
+        }
+    }
+
+    /// The per-topic default buckets stay bounded: past the soft cap, idle (refilled) buckets are
+    /// pruned, and a node whose budget is spent refuses before creating a bucket for a new topic.
+    #[tokio::test]
+    async fn ephemeral_topic_buckets_stay_bounded() {
+        let gov = EphemeralGovernor::new(
+            EphemeralLimits::default()
+                .with_per_topic_rate_per_sec(1000)
+                .with_node_rate_per_sec(0),
+        );
+        for i in 0..EPHEMERAL_BUCKETS_SOFT_MAX {
+            gov.admit(&format!("t{i}"), 1, None, |_| true).unwrap();
+        }
+        assert_eq!(gov.topic_buckets(), EPHEMERAL_BUCKETS_SOFT_MAX);
+        // A millisecond refills every bucket at 1000/s; the next new topic prunes them.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        gov.admit("fresh", 1, None, |_| true).unwrap();
+        assert!(gov.topic_buckets() < 10, "{}", gov.topic_buckets());
+
+        // An exhausted node refuses a new topic without creating its bucket.
+        let gov = EphemeralGovernor::new(
+            EphemeralLimits::default()
+                .with_per_topic_rate_per_sec(1000)
+                .with_node_rate_per_sec(1),
+        );
+        gov.admit("first", 1, None, |_| true).unwrap();
+        assert!(gov.admit("second", 1, None, |_| true).is_err());
+        assert_eq!(
+            gov.topic_buckets(),
+            1,
+            "no bucket for a topic refused by the node"
+        );
     }
 
     /// Every KV key and every stored object, for the "an ephemeral publish stores NOTHING" gates.
@@ -5939,7 +6442,7 @@ mod tests {
             1
         );
         let got = sub.next().await.unwrap();
-        assert_eq!(got.payload, b"here");
+        assert_eq!(&got.payload[..], b"here");
         assert!(got.is_ephemeral(), "an ephemeral event carries no id");
 
         assert_eq!(
@@ -5966,16 +6469,16 @@ mod tests {
     #[tokio::test]
     async fn ephemeral_publish_counts_the_local_subscribers_it_reached() {
         use futures::StreamExt;
-        let mq = mq();
+        let mq = unthrottled_mq();
         let mut a = mq.subscribe("presence", None);
         let mut b = mq.subscribe("presence", None);
         let _other = mq.subscribe("elsewhere", None);
         assert_eq!(mq.publish_ephemeral("presence", b"1").await.unwrap(), 2);
-        assert_eq!(a.next().await.unwrap().payload, b"1");
-        assert_eq!(b.next().await.unwrap().payload, b"1");
+        assert_eq!(&a.next().await.unwrap().payload[..], b"1");
+        assert_eq!(&b.next().await.unwrap().payload[..], b"1");
         drop(b);
         assert_eq!(mq.publish_ephemeral("presence", b"2").await.unwrap(), 1);
-        assert_eq!(a.next().await.unwrap().payload, b"2");
+        assert_eq!(&a.next().await.unwrap().payload[..], b"2");
 
         // Fill `a`'s buffer without reading it; once full, a further event skips it.
         let mut handed = 0;
@@ -5992,7 +6495,7 @@ mod tests {
     #[tokio::test]
     async fn ephemeral_events_are_not_in_the_resume_ring() {
         use futures::StreamExt;
-        let mq = mq();
+        let mq = unthrottled_mq();
         // Never read: it only keeps the topic's hub (and ring) alive; its buffer fills and skips.
         let _hub = mq.subscribe("events", None);
         let mut keepalive = mq.subscribe("events", None);
@@ -6003,21 +6506,21 @@ mod tests {
             keepalive.next().await.unwrap();
         }
         mq.publish("events", b"durable-2").await.unwrap();
-        assert_eq!(first.payload, b"durable-1");
+        assert_eq!(&first.payload[..], b"durable-1");
         assert!(!first.is_ephemeral());
 
         let mut resumed = mq.subscribe("events", Some(&first.id));
         assert_eq!(
-            resumed.next().await.unwrap().payload,
+            &resumed.next().await.unwrap().payload[..],
             b"durable-2",
             "the ring replays durable events only"
         );
         // Resuming from the very start (an id below everything) replays only the two durable ones.
         let mut from_start = mq.subscribe("events", Some("0"));
-        assert_eq!(from_start.next().await.unwrap().payload, b"durable-1");
-        assert_eq!(from_start.next().await.unwrap().payload, b"durable-2");
+        assert_eq!(&from_start.next().await.unwrap().payload[..], b"durable-1");
+        assert_eq!(&from_start.next().await.unwrap().payload[..], b"durable-2");
         mq.publish("events", b"live").await.unwrap();
-        assert_eq!(from_start.next().await.unwrap().payload, b"live");
+        assert_eq!(&from_start.next().await.unwrap().payload[..], b"live");
     }
 
     /// The topic's operator rate limit applies to an ephemeral publish exactly as to a publish (and

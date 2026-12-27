@@ -454,6 +454,9 @@ pub struct RaftMessaging {
     /// live `(tokens, last_refill_ms)` per rate-capped topic. Per-node by design (a cluster-wide exact
     /// rate would need a replicated counter on the hot path). Only touched by rate-capped topics.
     rate_buckets: StdMutex<std::collections::HashMap<String, ClusterTokenBucket>>,
+    /// The ephemeral-publish limits (payload cap, default per-topic and node-wide rates) — the same
+    /// gate the single-node coordinator runs.
+    ephemeral: messaging::EphemeralGovernor,
     /// The fast-path delivery **wake** (event-driven delivery, Part A #2): fired AFTER a publish /
     /// nack / redrive proposal replicates+applies (B12) so this node's leader-gated drainer re-checks
     /// the ready-set promptly instead of waiting for the safety-net timer. Lossy — a missed pulse only
@@ -507,6 +510,7 @@ impl RaftMessaging {
             commit_queue: StdMutex::new(Vec::new()),
             commit_gate: futures::lock::Mutex::new(()),
             rate_buckets: StdMutex::new(std::collections::HashMap::new()),
+            ephemeral: messaging::EphemeralGovernor::new(messaging::EphemeralLimits::default()),
             wake: messaging::Wake::new(),
             last_rebuild_ms: AtomicU64::new(0),
             linearize: Arc::new(StdMutex::new(LinearizeSlots::default())),
@@ -518,6 +522,13 @@ impl RaftMessaging {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0),
         }
+    }
+
+    /// Set the node's [`messaging::EphemeralLimits`] (defaults otherwise).
+    #[must_use]
+    pub fn with_ephemeral_limits(self, limits: messaging::EphemeralLimits) -> Self {
+        self.ephemeral.set_limits(limits);
+        self
     }
 
     /// Resolve `topic`'s operator [`messaging::TopicPolicy`] (Feature A) by reading this node's
@@ -1157,19 +1168,25 @@ impl Messaging for RaftMessaging {
         Ok(())
     }
 
+    fn set_ephemeral_limits(&self, limits: messaging::EphemeralLimits) {
+        self.ephemeral.set_limits(limits);
+    }
+
     async fn publish_ephemeral(&self, topic: &str, payload: &[u8]) -> Result<u32, MessagingError> {
-        // The topic's operator rate limit applies exactly as for a publish (its depth cap guards the
-        // stored backlog, which this never adds to). Nothing is proposed, replicated or stored: the
-        // live fan-out — this node's subscribers (counted) and every peer's (best-effort) — is the
-        // whole publish.
-        if let Some(rate) = self
+        // The same admission gate as the single-node coordinator: the payload cap, then the topic's
+        // own policy rate (shared with a durable publish) or the default per-topic ephemeral rate,
+        // then the node-wide ephemeral rate. The depth cap does not apply (nothing joins the
+        // backlog). Nothing is proposed, replicated or stored: the live fan-out — this node's
+        // subscribers (counted) and every peer's (best-effort, bounded) — is the whole publish.
+        self.ephemeral.check_payload(topic, payload.len())?;
+        let policy_rate = self
             .resolve_policy(topic)
             .await?
-            .and_then(|p| p.max_rate_per_sec)
-            && !self.try_take_tokens(topic, rate, 1)
-        {
-            return Err(MessagingError::RateExceeded(topic.to_string()));
-        }
+            .and_then(|p| p.max_rate_per_sec);
+        self.ephemeral
+            .admit(topic, payload.len(), policy_rate, |rate| {
+                self.try_take_tokens(topic, rate, 1)
+            })?;
         Ok(self.bus.broadcast_ephemeral(&self.hubs, topic, payload))
     }
 
@@ -5816,14 +5833,14 @@ mod tests {
             .await
             .expect("event should arrive")
             .expect("stream is live");
-        assert_eq!(ev.payload, b"from-node-1");
+        assert_eq!(&ev.payload[..], b"from-node-1");
 
         mqs[&3].publish("events", b"from-node-3").await.unwrap();
         let ev = tokio::time::timeout(Duration::from_secs(20), sub.next())
             .await
             .expect("event should arrive")
             .expect("stream is live");
-        assert_eq!(ev.payload, b"from-node-3");
+        assert_eq!(&ev.payload[..], b"from-node-3");
 
         // A different topic isn't delivered to this subscriber.
         mqs[&1].publish("other", b"nope").await.unwrap();
@@ -5832,7 +5849,7 @@ mod tests {
             .await
             .expect("event should arrive")
             .expect("stream is live");
-        assert_eq!(ev.payload, b"local");
+        assert_eq!(&ev.payload[..], b"local");
 
         shutdown(rafts).await;
     }
@@ -5858,7 +5875,7 @@ mod tests {
             .await
             .expect("an ephemeral event crosses nodes")
             .expect("stream is live");
-        assert_eq!(ev.payload, b"typing");
+        assert_eq!(&ev.payload[..], b"typing");
         assert!(ev.is_ephemeral());
 
         // A local subscriber is counted; the remote one is not.
@@ -5870,12 +5887,12 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_eq!(local.next().await.unwrap().payload, b"here");
+        assert_eq!(&local.next().await.unwrap().payload[..], b"here");
         let ev = tokio::time::timeout(Duration::from_secs(20), remote.next())
             .await
             .expect("an ephemeral event crosses nodes")
             .expect("stream is live");
-        assert_eq!(ev.payload, b"here");
+        assert_eq!(&ev.payload[..], b"here");
 
         // Nothing replicated: no node indexes the topic or has anything to claim.
         for mq in mqs.values() {

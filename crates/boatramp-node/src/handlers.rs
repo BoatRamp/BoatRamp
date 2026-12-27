@@ -641,6 +641,29 @@ pub async fn build_handler_runtime(
                     .with_max_unflushed(max_unflushed),
             )
         });
+    // Ephemeral (fan-out only) publish limits — applied to whichever substrate serves (the
+    // single-node log or the cluster coordinator). Absent fields keep the defaults.
+    {
+        use boatramp_core::messaging::EphemeralLimits;
+        let d = EphemeralLimits::default();
+        let limits = d
+            .with_max_payload_bytes(
+                handlers_cfg
+                    .and_then(|h| h.messaging_ephemeral_max_payload_bytes)
+                    .unwrap_or(d.max_payload_bytes),
+            )
+            .with_per_topic_rate_per_sec(
+                handlers_cfg
+                    .and_then(|h| h.messaging_ephemeral_topic_rate_per_sec)
+                    .unwrap_or(d.per_topic_rate_per_sec),
+            )
+            .with_node_rate_per_sec(
+                handlers_cfg
+                    .and_then(|h| h.messaging_ephemeral_node_rate_per_sec)
+                    .unwrap_or(d.node_rate_per_sec),
+            );
+        messaging.set_ephemeral_limits(limits);
+    }
     // Keep a KV handle for the internal secret store before `kv` is moved into the
     // runtime below.
     let kv_for_secrets = kv.clone();

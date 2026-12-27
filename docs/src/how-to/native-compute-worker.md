@@ -43,9 +43,11 @@ a `wasi:messaging` producer publishes to and a consumer claims from.
 | `POST /ack` | Acknowledge one message: body `{"handle":"<opaque>"}`. Removes it from the queue. |
 | `POST /nack` | Negative-acknowledge: body `{"handle":"<opaque>"}`. Redelivers it (the attempt is charged again). |
 
-A publish (either route) over the topic's operator rate limit (`max_rate_per_sec`) answers
-`429 Too Many Requests` with a `Retry-After` (in seconds) — back off and retry. A messaging backend
-fault answers `502`.
+A publish (either route) over the topic's operator rate limit (`max_rate_per_sec`), or an ephemeral
+publish over the node's ephemeral rates, answers `429 Too Many Requests` (with a `Retry-After`, in
+seconds, when the topic's own rate is what refused it) — back off and retry. An ephemeral body over
+the node's ephemeral payload cap (64 KiB by default) answers `413`. A messaging backend fault
+answers `502`.
 
 A claimed message is `{"id","topic","attempts","payload_b64","handle"}` — the payload is
 base64 (standard), and `handle` is an opaque, self-contained string you hand back verbatim to

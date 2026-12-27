@@ -400,6 +400,61 @@ mod tests {
         );
     }
 
+    /// The node's ephemeral payload cap (enforced by the substrate) reaches the guest as a clear
+    /// `other` error naming the cap.
+    #[tokio::test]
+    async fn publish_ephemeral_over_the_cap_is_refused_with_a_clear_error() {
+        struct Capped;
+        #[async_trait::async_trait]
+        impl Messaging for Capped {
+            async fn publish(&self, _: &str, _: &[u8]) -> Result<(), MessagingError> {
+                Ok(())
+            }
+            async fn publish_ephemeral(
+                &self,
+                topic: &str,
+                p: &[u8],
+            ) -> Result<u32, MessagingError> {
+                Err(MessagingError::PayloadTooLarge {
+                    topic: topic.to_string(),
+                    len: p.len(),
+                    max: 3,
+                })
+            }
+            async fn claim(
+                &self,
+                _: &str,
+                _: Duration,
+                _: usize,
+                _: u32,
+            ) -> Result<Vec<ClaimedMessage>, MessagingError> {
+                Ok(Vec::new())
+            }
+            async fn ack(&self, _: &ClaimedMessage) -> Result<(), MessagingError> {
+                Ok(())
+            }
+            async fn nack(&self, _: &ClaimedMessage) -> Result<(), MessagingError> {
+                Ok(())
+            }
+        }
+        let binding = MessagingBinding {
+            messaging: Arc::new(Capped),
+            prefix: "blog/production/".to_string(),
+            bus_prefix: "acme/bus/".to_string(),
+            signed_context: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let mut host = MessagingHost::new(Some(&binding));
+        match host
+            .publish_ephemeral("presence".into(), b"four".to_vec())
+            .await
+        {
+            Err(messaging_types::Error::Other(msg)) => {
+                assert!(msg.contains("3-byte cap"), "{msg}");
+            }
+            other => panic!("expected `other`, got {other:?}"),
+        }
+    }
+
     /// Without the `wasi:messaging` grant, `publish-ephemeral` is refused `access-denied` — exactly
     /// like `publish`.
     #[tokio::test]
