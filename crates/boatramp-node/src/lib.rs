@@ -29,7 +29,7 @@ pub mod blob_fallback;
 /// v0.6.3 (so the daemon-mediated `POST /api/blob-drain` can drive it too); re-exported here so
 /// the offline CLI + `build_blobs` callers keep compiling unchanged (`boatramp_node::blob_migrate`).
 /// Gated on the exact set of node features that activate the optional `boatramp-storage` dep (every
-/// blob backend implies `fallback`; `cloudflare-kv`/`slatedb`/`handlers` pull it directly), so the
+/// blob backend implies `fallback`; `cloudflare-kv`/`slatedb`/`sql`/`handlers` pull it directly), so the
 /// re-export exists precisely when `boatramp_storage` is linkable — which is exactly when the offline
 /// `blob migrate` / `blob drain` client path (which needs a real backend) is reachable. A truly lean
 /// node (no storage) compiles fine with the re-export absent (nothing references it there).
@@ -37,6 +37,7 @@ pub mod blob_fallback;
     feature = "fallback",
     feature = "cloudflare-kv",
     feature = "slatedb",
+    feature = "sql",
     feature = "handlers"
 ))]
 pub use boatramp_storage::blob_migrate;

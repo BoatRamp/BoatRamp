@@ -98,7 +98,8 @@ pub(crate) struct SealedWebhookUrl(String);
 impl SealedWebhookUrl {
     /// Seal a resolved (already-unsealed) webhook URL into the redacting newtype. `pub(crate)` so the
     /// project-bus webhook sink can construct one from its OWN (project-scoped) sealed URL secret and
-    /// share the same never-logged egress path.
+    /// share the same never-logged egress path. (That sink is `handlers`-gated, like its only caller.)
+    #[cfg(feature = "handlers")]
     pub(crate) fn seal(url: String) -> Self {
         Self(url)
     }

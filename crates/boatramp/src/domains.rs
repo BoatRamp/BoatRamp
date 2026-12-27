@@ -236,9 +236,11 @@ pub enum DomainOutput {
         outcome: Option<AddCheckOutcome>,
     },
     /// `domain add --provider`: the host was already verified before the dance started.
+    #[cfg(feature = "acme-dns")]
     ProviderAlreadyVerified { host: String, site: String },
     /// `domain add --provider`: the challenge published + resolved; `attached` says
     /// whether it was also attached.
+    #[cfg(feature = "acme-dns")]
     ProviderVerified {
         host: String,
         site: String,
@@ -351,10 +353,12 @@ impl crate::output::Rendered for DomainOutput {
                     }
                 }
             }
+            #[cfg(feature = "acme-dns")]
             Self::ProviderAlreadyVerified { host, site } => writeln!(
                 w,
                 "{host} is already verified for {site}; run `domain verify {host}` to attach"
             ),
+            #[cfg(feature = "acme-dns")]
             Self::ProviderVerified {
                 host,
                 site,

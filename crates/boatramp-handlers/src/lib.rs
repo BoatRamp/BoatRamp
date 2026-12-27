@@ -32,11 +32,12 @@ pub mod tenant;
 /// at the crate root (NOT the `sql`-gated `tenant` module) so the always-compiled blob surface can
 /// consult it. Present ONLY under `cfg(test)` or the `pass-gate-mutation` feature; a shipped build has
 /// neither, so it is a dead `None` and the pass handling is unconditional. Mirrors the `blob-list` seam.
-#[cfg(any(test, feature = "pass-gate-mutation"))]
+/// Its callers (the blob binding and `tenant`) are compiled only with `engine` (`sql` implies it).
+#[cfg(all(feature = "engine", any(test, feature = "pass-gate-mutation")))]
 pub(crate) fn pass_mutation() -> Option<String> {
     std::env::var("BOATRAMP_PASS_MUTATION").ok()
 }
-#[cfg(not(any(test, feature = "pass-gate-mutation")))]
+#[cfg(all(feature = "engine", not(any(test, feature = "pass-gate-mutation"))))]
 #[inline]
 pub(crate) fn pass_mutation() -> Option<String> {
     None

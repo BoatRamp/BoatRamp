@@ -47,6 +47,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
+// The fabric (behind `build` / `backend`) is the only non-test user of the module path.
+#[cfg(any(feature = "build", feature = "backend"))]
 use boatramp_types::compute::nft_generation;
 pub use boatramp_types::compute::nft_generation::{generation_of, stamp_generation};
 
@@ -321,6 +323,7 @@ pub fn ruleset(model: &IsolationModel, subnet: &str, gateway: Ipv4Addr) -> Strin
 }
 
 /// One backend's contribution to the model.
+#[cfg(any(feature = "build", feature = "backend"))]
 #[derive(Debug, Clone, Default)]
 struct OwnerSlice {
     pattern: String,
@@ -332,8 +335,10 @@ struct OwnerSlice {
 
 /// How long a one-shot entry is kept regardless of whether its port exists yet: it is admitted
 /// BEFORE its interface is created, so a prune in between must not drop it.
+#[cfg(any(feature = "build", feature = "backend"))]
 const EPHEMERAL_PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
 
+#[cfg(any(feature = "build", feature = "backend"))]
 #[derive(Debug, Default)]
 struct FabricState {
     /// Consecutive failed applies (see [`APPLY_FAILURES_BEFORE_REVOKE`]).
@@ -348,6 +353,7 @@ struct FabricState {
     in_force: bool,
 }
 
+#[cfg(any(feature = "build", feature = "backend"))]
 impl FabricState {
     fn model(&self) -> IsolationModel {
         let mut m = IsolationModel {
@@ -1167,7 +1173,7 @@ mod tests {
     #[test]
     fn rule_counts_cover_every_chain_of_both_tables() {
         let s = ruleset(&model(), "10.0.0.0/24", Ipv4Addr::new(10, 0, 0, 1));
-        let counts = nft_generation::rule_counts(&s);
+        let counts = boatramp_types::compute::nft_generation::rule_counts(&s);
         let bridge = counts[&("bridge".to_string(), ISOLATION_TABLE.to_string())];
         let inet = counts[&("inet".to_string(), HOST_TABLE.to_string())];
         // Every non-hook chain line of each table is a rule.

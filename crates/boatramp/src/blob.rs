@@ -51,7 +51,7 @@ pub enum Error {
     },
     /// The offline copy engine reported an error (a storage failure or a failed verification).
     #[error(transparent)]
-    Migrate(#[from] boatramp_node::blob_migrate::MigrateError),
+    Migrate(#[from] boatramp_storage::blob_migrate::MigrateError),
     /// The daemon-mediated `blob drain` did not complete — the daemon reported a verify-failure
     /// (objects still absent from the primary) or a storage error. The streamed report already
     /// printed the detail; this maps to a non-zero exit.
@@ -89,9 +89,11 @@ pub enum Error {
     #[error(transparent)]
     KvOpen(#[from] Box<crate::serve::Error>),
     /// Reading the `projectmeta/` project set from the control-plane KV failed.
+    #[cfg(feature = "fallback")]
     #[error("reading the project set from the control-plane KV: {0}")]
     KvRead(String),
     /// The default-scope blob re-home engine (`blob rehome`) reported a storage/verification error.
+    #[cfg(feature = "fallback")]
     #[error("blob rehome: {0}")]
     Rehome(String),
 }
@@ -472,7 +474,8 @@ pub enum BlobOutput {
         /// The server's reconcile report object.
         report: serde_json::Value,
     },
-    /// `blob rehome` — the offline default-scope re-home summary.
+    /// `blob rehome` — the offline default-scope re-home summary (the `fallback`-gated command).
+    #[cfg(feature = "fallback")]
     Rehome {
         /// `"drain"` or `"retire"`.
         phase: &'static str,
@@ -522,6 +525,7 @@ impl crate::output::Rendered for BlobOutput {
             Self::Status { state } => write_status(state, w),
             Self::Verify { state } => write_verify(state, w),
             Self::Reconcile { report } => write_reconcile(report, w),
+            #[cfg(feature = "fallback")]
             Self::Rehome {
                 phase,
                 dry_run,
@@ -799,6 +803,7 @@ fn write_reconcile(report: &serde_json::Value, w: &mut dyn std::io::Write) -> st
 
 /// Render the `blob rehome` summary (human line).
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "fallback")]
 fn write_rehome(
     phase: &str,
     dry_run: bool,
@@ -1102,7 +1107,7 @@ async fn reconcile(cp: &client::ControlPlane, a: ReconcileArgs) -> Result<BlobOu
 /// omitted `--to` to the node config's OWN primary and an omitted `--from` to the node config's
 /// `[serve.blob_fallback]` secondary (the zero-downtime drain one-liner). It echoes the resolved
 /// backend identities, REFUSES if they resolve equal, then copies every object source→dest with the
-/// [`boatramp_node::blob_migrate`] engine — and, on a verified fallback→primary drain, prints the
+/// [`boatramp_storage::blob_migrate`] engine — and, on a verified fallback→primary drain, prints the
 /// "safe to remove [serve].blob_fallback" signal.
 async fn migrate(a: MigrateArgs) -> Result<BlobOutput> {
     let (source, dest) = resolve_sides(&a).await?;
@@ -1121,7 +1126,7 @@ async fn migrate(a: MigrateArgs) -> Result<BlobOutput> {
     // dest == the configured primary) — the case that, once verified, means the secondary is drained.
     let is_configured_drain = source.is_configured_fallback && dest.is_configured_primary;
 
-    let opts = boatramp_node::blob_migrate::MigrateOptions {
+    let opts = boatramp_storage::blob_migrate::MigrateOptions {
         concurrency: a.concurrency,
         verify: !a.no_verify,
         dry_run: a.dry_run,
@@ -1130,7 +1135,8 @@ async fn migrate(a: MigrateArgs) -> Result<BlobOutput> {
         // daemon-mediated `blob drain`, which wires an mpsc sink over the control-plane response).
         on_progress: None,
     };
-    let report = boatramp_node::blob_migrate::migrate(source.storage, dest.storage, &opts).await?;
+    let report =
+        boatramp_storage::blob_migrate::migrate(source.storage, dest.storage, &opts).await?;
 
     // A verified fallback→primary drain: the secondary now has no object the primary lacks.
     let drained = report.verified && is_configured_drain;

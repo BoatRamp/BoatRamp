@@ -426,6 +426,8 @@ pub(crate) const MYSQL_NO_CLIENT_COMMANDS: &str = "--binary-mode";
 
 /// Whether the client `argv` (possibly wrapped in `sh -c`) must only ever be fed NUL-free input:
 /// a `mysql` client in binary mode (see [`MYSQL_NO_CLIENT_COMMANDS`]).
+/// Used by the `project-export` driver.
+#[cfg(feature = "project-export")]
 pub(crate) fn input_must_be_nul_free(argv: &[String]) -> bool {
     argv.iter().any(|a| a.contains(MYSQL_NO_CLIENT_COMMANDS))
 }
@@ -436,6 +438,8 @@ pub(crate) const MYSQL_NO_LOCAL_INFILE: &str = "--local-infile=0";
 
 /// Whether a client `argv` (possibly wrapped in `sh -c`) that is fed input runs a `mysql` client
 /// without both input hardenings ([`MYSQL_NO_CLIENT_COMMANDS`], [`MYSQL_NO_LOCAL_INFILE`]).
+/// Used by the `project-export` driver (and the tests).
+#[cfg(any(feature = "project-export", test))]
 pub(crate) fn mysql_input_unhardened(argv: &[String]) -> bool {
     let tokens: Vec<&str> = argv
         .iter()

@@ -775,7 +775,7 @@ pub async fn spawn_blob_shim(
         resolver.with_blob_minter(minter, max_ttl_secs, max_bytes_ceiling)
     };
     #[cfg(not(feature = "blob-upload"))]
-    let _ = mint_slot;
+    let () = mint_slot;
     Some(
         crate::shim_port::Claimed::serve(
             "blob-shim",
@@ -1540,7 +1540,9 @@ mod tests {
     }
 
     /// Drive a LIST (`GET /{container}[?…]`) through the real router and parse the JSON body into
-    /// `(status, keys, cursor)`. A non-200 yields empty keys (the caller asserts the status).
+    /// `(status, keys, cursor)`. A non-200 yields empty keys (the caller asserts the status). Only
+    /// the `handlers`-gated LIST gate uses it.
+    #[cfg(feature = "handlers")]
     async fn list_keys(
         shim: &BlobShim,
         path: &str,

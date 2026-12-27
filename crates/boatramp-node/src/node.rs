@@ -261,6 +261,7 @@ pub async fn assemble(input: NodeInput<'_>) -> Result<RunningNode> {
     // runtime guest `dns-publish` register/route/unregister path (installed into the server's runtime
     // source below, when the `dns-publish` feature is compiled). `None` when no envelope is configured,
     // so the runtime path is fail-closed (every register is `access-denied`).
+    #[cfg(feature = "handlers")]
     let dns_cred_store = secrets_envelope.clone().map(|envelope| {
         Arc::new(boatramp_core::secret_store::TenantDnsCredStore::new(
             secrets_kv.clone(),

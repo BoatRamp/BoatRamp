@@ -1919,7 +1919,8 @@ pub(crate) struct ProbeSlots {
     >,
 }
 
-#[cfg(test)]
+// Read only by the `handlers`-gated server tests.
+#[cfg(all(test, feature = "handlers"))]
 pub(crate) const PROBE_SHARE: usize = PROBE_CONCURRENCY_PER_PROJECT;
 
 impl Default for ProbeSlots {

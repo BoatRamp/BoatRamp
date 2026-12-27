@@ -2069,7 +2069,9 @@ pub enum LocalView {
 /// [`Forwarder::ensure_linearizable`] for a forwarder that reaches the leader over the network
 /// (HTTP / overlay mesh): on the LEADER, a local read-index (`Raft::ensure_linearizable` — a quorum
 /// heartbeat round confirming leadership) plus a wait for the local apply to reach it; on a
-/// follower (or a leader that just lost leadership), [`LocalView::NeedsBarrier`].
+/// follower (or a leader that just lost leadership), [`LocalView::NeedsBarrier`]. Only the mesh
+/// transports (the `http` feature, which `overlay` builds on) and the tests call it.
+#[cfg(any(feature = "http", test))]
 pub(crate) async fn networked_ensure_linearizable(
     raft: &openraft::Raft<TypeConfig>,
 ) -> Result<LocalView, ForwardError> {

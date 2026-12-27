@@ -2429,6 +2429,7 @@ fn sql_readiness_view(db: &str, readiness: &boatramp_core::sql::SqlReadiness) ->
 /// string passed as the invoke body); `sql` is a DDL/DML script (rejected if it contains
 /// `CREATE EXTENSION`), `no_transaction` applying it outside the wrapping transaction (for
 /// `CREATE INDEX CONCURRENTLY`-class DDL); `extension` enables an allowlisted extension by name.
+#[cfg(feature = "handlers")]
 #[derive(Deserialize)]
 pub(super) struct MigrateStepInput {
     pub id: String,
@@ -2445,6 +2446,7 @@ pub(super) struct MigrateStepInput {
 /// A `function` step's reference: the project function name, an optional pinned component `version`
 /// (defaults to the function's active version), and an opaque `args` string handed to the function
 /// as the invoke request body.
+#[cfg(feature = "handlers")]
 #[derive(Deserialize)]
 pub(super) struct FunctionStepInput {
     pub name: String,
@@ -2456,6 +2458,7 @@ pub(super) struct FunctionStepInput {
 
 /// The uploaded bundle manifest (the blob body): the ordered step set. A hand-authored and a
 /// CLI-generated bundle serialize identically (JSON, stable field set), so they hash-agree (U1).
+#[cfg(feature = "handlers")]
 #[derive(Deserialize)]
 pub(super) struct BundleManifest {
     pub steps: Vec<MigrateStepInput>,
@@ -2473,6 +2476,8 @@ pub(super) struct MigrateTriggerRequest {
 }
 
 /// Which migrate verb to run (ungated so the axum handlers stay uniform across feature sets).
+// The non-`handlers` stub of `run_migrate_bundle` refuses before reading the mode.
+#[cfg_attr(not(feature = "handlers"), allow(dead_code))]
 enum MigrateModeArg {
     Apply,
     DryRun,
@@ -2481,6 +2486,7 @@ enum MigrateModeArg {
 
 /// Convert a wire step to the core [`MigrationStep`](boatramp_core::sql::MigrationStep), or a
 /// per-step error string (malformed step — not exactly one of function/sql/extension).
+#[cfg(feature = "handlers")]
 fn to_migration_step(
     s: MigrateStepInput,
 ) -> Result<boatramp_core::sql::MigrationStep, (String, String)> {
@@ -2514,6 +2520,7 @@ fn to_migration_step(
 }
 
 /// Parse an uploaded bundle blob into the ordered step set.
+#[cfg(feature = "handlers")]
 fn parse_bundle(bytes: &[u8]) -> Result<Vec<boatramp_core::sql::MigrationStep>, String> {
     let manifest: BundleManifest =
         serde_json::from_slice(bytes).map_err(|e| format!("bundle is not valid JSON: {e}"))?;
@@ -2675,6 +2682,7 @@ fn repair_cure_hint(msg: &str) -> String {
 /// Turn a [`MigrationReport`](boatramp_core::sql::MigrationReport) into a response: `200` when no
 /// step failed, `422` when one did (the body carries the structured report either way, so a thin
 /// client can always parse `failed{id,error}` AND branch on the status).
+#[cfg(feature = "handlers")]
 fn migration_report_response(report: boatramp_core::sql::MigrationReport) -> Response {
     let status = if report.failed.is_some() {
         StatusCode::UNPROCESSABLE_ENTITY
@@ -7986,6 +7994,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "handlers")]
     #[test]
     fn bundle_parses_function_sql_extension_and_rejects_ambiguity() {
         use boatramp_core::sql::MigrationAction;

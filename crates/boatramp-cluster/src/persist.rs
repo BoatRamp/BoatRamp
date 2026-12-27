@@ -359,7 +359,7 @@ impl PersistentStateMachine {
 /// the raw store, no state-machine construction.
 pub async fn has_committed_trust(kv: &Arc<dyn KvStore>) -> Result<bool, StorageError<NodeId>> {
     let keys = kv
-        .list_prefix(&sm_data_key(crate::mesh::TRUST_PREFIX))
+        .list_prefix(&sm_data_key(crate::raft::TRUST_PREFIX))
         .await
         .map_err(e_read_sm)?;
     Ok(!keys.is_empty())
@@ -642,18 +642,18 @@ mod tests {
     async fn seed_local_is_durable_across_a_reopen() {
         let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
         let sm = PersistentStateMachine::new(kv.clone()).await.unwrap();
-        let key = crate::mesh::trust_key(42, &[1, 2, 3]);
+        let key = crate::raft::trust_key_hex(42, "010203");
         sm.seed_local(vec![(key.clone(), Vec::new())])
             .await
             .unwrap();
         assert_eq!(
-            sm.list_prefix(crate::mesh::TRUST_PREFIX).await,
+            sm.list_prefix(crate::raft::TRUST_PREFIX).await,
             vec![key.clone()],
             "seeded trust is visible to the live read path"
         );
         let reopened = PersistentStateMachine::new(kv).await.unwrap();
         assert_eq!(
-            reopened.list_prefix(crate::mesh::TRUST_PREFIX).await,
+            reopened.list_prefix(crate::raft::TRUST_PREFIX).await,
             vec![key],
             "seeded trust survives a restart"
         );
@@ -673,7 +673,7 @@ mod tests {
             "an opened-but-empty store has no committed trust"
         );
         // Once trust is persisted (a completed found/join), it does.
-        sm.seed_local(vec![(crate::mesh::trust_key(7, &[9, 9]), Vec::new())])
+        sm.seed_local(vec![(crate::raft::trust_key_hex(7, "0909"), Vec::new())])
             .await
             .unwrap();
         assert!(

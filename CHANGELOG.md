@@ -107,6 +107,13 @@ versions.
 
 - **`boatramp-node`'s tests build on Windows again:** the control-socket file-mode tests use
   `std::os::unix` and are now Unix-only.
+- **Every publishable crate builds and passes `clippy -D warnings` with its default features and
+  with `--no-default-features`.** `boatramp-cluster` with only `raft` no longer reaches into the
+  `http`-gated mesh module; dead code behind features a build leaves out (in `boatramp-server`,
+  `boatramp-handlers`, `boatramp-firecracker`, `boatramp-node` and the `boatramp` CLI) is gated on
+  the features that use it; and a lean CLI build takes the blob-migrate engine from
+  `boatramp-storage` directly.
+
 ## [0.80.0] — 2026-12-26
 
 The next minor release, 0.80.0. It brings the **database relay**: compute containers in every

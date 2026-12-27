@@ -815,6 +815,7 @@ pub struct ControlPlane {
 /// (`kind` selecting the shape). For `presigned_put`, `url`/`method`/`required_headers` are set; for
 /// `temp_credentials`, the STS-style fields + the enforced/advisory contract. Fields for the other
 /// shape deserialize to their default (absent).
+#[cfg(feature = "blob-upload")]
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct MintUploadResult {
     /// `"presigned_put"` or `"temp_credentials"`.
@@ -1269,6 +1270,7 @@ impl ControlPlane {
     /// writer, so an operator can snapshot a guaranteed-bootable volume of the live node. Returns the
     /// server's confirmation line; a non-2xx (`403` insufficient right, `500` checkpoint error) is
     /// surfaced verbatim as [`ClientError::Refused`].
+    #[cfg(feature = "slatedb")]
     pub async fn kv_checkpoint(&self) -> Result<String> {
         let Self {
             http: client,
@@ -3364,6 +3366,7 @@ impl ControlPlane {
     /// perms (empty ⇒ write-only), the constraints, and `ttl_seconds` (clamped to the operator ceiling
     /// server-side). Returns the self-describing [`MintUploadResult`] (presigned-put or
     /// temp-credentials).
+    #[cfg(feature = "blob-upload")]
     #[allow(clippy::too_many_arguments)]
     pub async fn mint_upload(
         &self,
