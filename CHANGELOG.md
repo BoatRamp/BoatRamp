@@ -152,7 +152,8 @@ versions.
   machine id, so a data directory copied to another host takes a fresh id — a hostname, when that
   is all there is, only warns — and a corrupt file is set aside and replaced; without randomness
   the node runs with no owner id and only reports; another installation's containers it sees are
-  reported as such, never removed). A
+  listed for information — node health's `foreign_instances` at `info`, the new
+  `boatramp_compute_foreign_instances{backend}` gauge — never a warning and never removed). A
   docker container from an
   older release — 0.79 and earlier launched them with no labels at all (identified only by an exact
   parse of boatramp's naming on its project's network), 0.80 without an owner — is reported (the

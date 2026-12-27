@@ -81,10 +81,11 @@ three-node fleet pages once, not three times. A single node is always its own le
      no replica record or declared workload claims, which the backstop sweep did not remove because
      they are not provably this node's own (launched by 0.79 or earlier without labels, or by 0.80
      without an owner). The message names each (`backend:project/workload/replica`). Remove them by
-     hand (`docker rm -f boatramp-…`), or set `compute.reap_unclaimed_legacy = true`. On a docker
-     daemon shared by several installations it also lists the containers ANOTHER installation
-     labelled as its own and no record here claims, marked `(other installation's)` — never
-     removed by this node; check them on the installation that owns them.
+     hand (`docker rm -f boatramp-…`), or set `compute.reap_unclaimed_legacy = true`. Containers
+     ANOTHER installation labelled as its own (a docker daemon shared by several installations)
+     never raise it: they are listed for information only, in `GET /api/node-health`'s
+     `foreign_instances` section (`severity: "info"`) and the
+     `boatramp_compute_foreign_instances{backend}` gauge, and are never removed by this node.
    - `undecodable_records` (warning) — stored records this node cannot decode are held (kept, not
      acted on).
 

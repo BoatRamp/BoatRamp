@@ -134,8 +134,9 @@ Every earlier release left a deleted workload's replicas running: `compute rm` a
   (the node logs a warning at start while it is on).
 - **Several installations on one docker daemon:** each 0.81 node labels its containers with its
   own random id (kept in `<data_dir>/compute/docker-owner-id`, with the host's machine id), so none
-  ever removes another's; each lists the others' containers it sees in its `unclaimed_instances`
-  alert as `(other installation's)`, so a leak is visible. A data directory copied to another host
+  ever removes another's; each lists the others' containers it sees, for information only (node
+  health's `foreign_instances`, the `boatramp_compute_foreign_instances` gauge — never a warning),
+  so a leak there is visible. A data directory copied to another host
   is noticed at start by its machine id: the node logs a warning and takes a fresh id (the old
   file is kept as `docker-owner-id.copied-<time>`). A host with no `/etc/machine-id` is identified
   by its hostname, which may change across restarts: a different hostname is only warned about.

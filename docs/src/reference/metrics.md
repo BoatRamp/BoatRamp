@@ -26,6 +26,7 @@ Exported at `/api/metrics`.
 | `boatramp_isolation_reapplied_after_wipe_total` | counter | — | Times an isolation table (native or docker guard) was found missing, changed or emptied (a firewall reload, `nft flush ruleset`, `nft flush table`) and re-applied. |
 | `boatramp_isolation_bridge_conntrack_missing` | gauge | — | `1` when bridge connection tracking (`nf_conntrack_bridge`) is unavailable, so export/import grants are off; else `0`. |
 | `boatramp_docker_network_guard_active` | gauge | `state` | `1` for the docker inter-network guard's current state: `active`, `required-failing` (multi-tenant launches are refused), `single-tenant-warn`, `remote-acknowledged`. Present once a docker backend has reported. |
+| `boatramp_compute_foreign_instances` | gauge | `backend` | Instances on this host that ANOTHER boatramp installation labelled as its own and no record here claims (a docker daemon shared by several installations). Informational: never removed by this node and never an alert; listed in `GET /api/node-health` → `foreign_instances`. Present once a backend has listed its instances. |
 
 When this node runs the [database relay](../how-to/compute.md#the-database-relay-shared-managed-databases),
 the exporter also renders its per-`(project, server)` counters, as the relay last reported them

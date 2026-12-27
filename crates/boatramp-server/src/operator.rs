@@ -412,7 +412,29 @@ pub(super) async fn node_health(
             serde_json::Value::Array(unhealthy),
         );
     }
+    obj.insert("foreign_instances".into(), foreign_instances_section());
     Json(serde_json::Value::Object(obj)).into_response()
+}
+
+/// The `foreign_instances` node-health section: instances on this host that ANOTHER installation
+/// labelled as its own (a docker daemon shared by several installations), at `info` severity —
+/// for visibility only; this node never removes them.
+#[cfg(feature = "handlers")]
+fn foreign_instances_section() -> serde_json::Value {
+    serde_json::Value::Array(
+        boatramp_core::compute::isolation_metrics::foreign_instances()
+            .into_iter()
+            .flat_map(|(backend, instances)| {
+                instances.into_iter().map(move |instance| {
+                    serde_json::json!({
+                        "backend": backend,
+                        "instance": instance,
+                        "severity": "info",
+                    })
+                })
+            })
+            .collect(),
+    )
 }
 
 /// The versioned DLQ view schema (UX5): bumped only on a breaking shape change, so a client can
@@ -1979,5 +2001,26 @@ mod retention_merge_tests {
             Some(10),
             "the newly-specified axis is applied"
         );
+    }
+}
+
+#[cfg(all(test, feature = "handlers"))]
+mod foreign_tests {
+    /// Another installation's instances appear in node health at `info` severity, one entry each.
+    #[test]
+    fn node_health_lists_foreign_instances_at_info() {
+        boatramp_core::compute::isolation_metrics::set_foreign_instances(
+            "docker-nh-test",
+            vec!["acme/web/0".into()],
+        );
+        let section = super::foreign_instances_section();
+        let entry = section
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["backend"] == "docker-nh-test")
+            .expect("listed");
+        assert_eq!(entry["instance"], "acme/web/0");
+        assert_eq!(entry["severity"], "info");
     }
 }

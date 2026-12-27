@@ -632,7 +632,8 @@ pub enum InstanceIdentity {
     /// 0.80 wrote them): reported; removed only with `compute.reap_unclaimed_legacy`.
     Labelled,
     /// Labelled as ANOTHER installation's (its owner label names another node's id — a docker
-    /// daemon shared by several installations): reported so a leak there is visible, never
+    /// daemon shared by several installations): listed for information (the
+    /// `boatramp_compute_foreign_instances` gauge, node health), never a warning and never
     /// removed, whatever the configuration.
     Foreign,
     /// Inferred from boatramp's own naming alone (an exact parse of `boatramp-<instance id>` on
@@ -8734,6 +8735,7 @@ async fn sweep_unclaimed_instances(
             continue;
         };
         listed.push(id);
+        let mut foreign = Vec::new();
         for inst in instances {
             let h = &inst.handle;
             let project = if h.project.is_empty() {
@@ -8750,8 +8752,16 @@ async fn sweep_unclaimed_instances(
                 Some(Some(n)) if h.replica < *n => continue,
                 _ => {}
             }
+            // Another installation's (a shared daemon): informational only — its own records
+            // claim it there, so it is listed (the `boatramp_compute_foreign_instances` gauge,
+            // node health) and never removed, never a warning here.
+            if inst.identity == InstanceIdentity::Foreign {
+                foreign.push(format!("{project}/{}/{}", h.workload, h.replica));
+                continue;
+            }
             unclaimed.push((id, backend, inst, project));
         }
+        isolation_metrics::set_foreign_instances(id, foreign);
     }
     // Which are old enough, by BOTH clocks: this node's own first sight of each (so a skewed
     // daemon or host clock can never shorten the grace) and its recorded creation time (so a node
@@ -8778,13 +8788,10 @@ async fn sweep_unclaimed_instances(
             if now.saturating_sub(first) < UNCLAIMED_INSTANCE_GRACE_SECS {
                 continue;
             }
-            let what = match inst.identity {
-                InstanceIdentity::Foreign => format!(
-                    "{id}:{project}/{}/{} (other installation's)",
-                    h.workload, h.replica
-                ),
-                identity => format!("{id}:{project}/{}/{} ({identity:?})", h.workload, h.replica),
-            };
+            let what = format!(
+                "{id}:{project}/{}/{} ({:?})",
+                h.workload, h.replica, inst.identity
+            );
             match inst.created_at {
                 None => reported.push(what),
                 Some(t) if now.saturating_sub(t) < UNCLAIMED_INSTANCE_GRACE_SECS => {}
@@ -13743,12 +13750,15 @@ mod tests {
             !stopped.contains(&("theirs".into(), "app".into(), 0)),
             "another installation's instance was removed"
         );
-        assert_eq!(reported.len(), 3, "{reported:?}");
+        assert_eq!(reported.len(), 2, "{reported:?}");
         assert!(
-            reported
-                .iter()
-                .any(|k| k.contains("theirs/app/0 (other installation's)")),
-            "{reported:?}"
+            !reported.iter().any(|k| k.contains("theirs/app/0")),
+            "another installation's instance raised the warning: {reported:?}"
+        );
+        assert_eq!(
+            isolation_metrics::foreign_instances().get("fake").cloned(),
+            Some(vec!["theirs/app/0".to_string()]),
+            "another installation's instance is listed (informational)"
         );
         assert!(reported.iter().any(|k| k.contains("tff-staging/ingest/0")));
         assert!(reported.iter().any(|k| k.contains("gone/api/2")));

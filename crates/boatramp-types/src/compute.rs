@@ -2459,6 +2459,28 @@ pub mod isolation_metrics {
         DOCKER_GUARD_STATE.store(state as u8, Ordering::Relaxed);
     }
 
+    /// Per backend, the instances on this host that ANOTHER installation labelled as its own and
+    /// no record here claims (a docker daemon shared by several installations): informational —
+    /// never removed, never a warning (`boatramp_compute_foreign_instances{backend}`).
+    static FOREIGN_INSTANCES: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    /// Record `backend`'s current foreign instances (each `project/workload/replica`).
+    pub fn set_foreign_instances(backend: &str, instances: Vec<String>) {
+        FOREIGN_INSTANCES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(backend.to_string(), instances);
+    }
+
+    /// Every backend's current foreign instances (see [`set_foreign_instances`]).
+    pub fn foreign_instances() -> std::collections::BTreeMap<String, Vec<String>> {
+        FOREIGN_INSTANCES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Count one event.
     pub fn inc(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
@@ -2498,6 +2520,21 @@ pub mod isolation_metrics {
                 v.load(Ordering::Relaxed)
             ));
         }
+        let foreign = foreign_instances();
+        if !foreign.is_empty() {
+            out.push_str(
+                "# HELP boatramp_compute_foreign_instances Instances on this host another \
+                 installation labelled as its own and no record here claims (informational; never \
+                 removed).\n\
+                 # TYPE boatramp_compute_foreign_instances gauge\n",
+            );
+            for (backend, instances) in &foreign {
+                out.push_str(&format!(
+                    "boatramp_compute_foreign_instances{{backend=\"{backend}\"}} {}\n",
+                    instances.len()
+                ));
+            }
+        }
         let current = DOCKER_GUARD_STATE.load(Ordering::Relaxed);
         if current != 0 {
             out.push_str(
@@ -2536,6 +2573,10 @@ pub mod isolation_metrics {
                 text.contains("boatramp_docker_network_guard_active{state=\"required-failing\"} 1")
             );
             assert!(text.contains("boatramp_docker_network_guard_active{state=\"active\"} 0"));
+            super::set_foreign_instances("docker", vec!["a/b/0".into(), "c/d/1".into()]);
+            let text = super::render_prometheus();
+            assert!(text.contains("# TYPE boatramp_compute_foreign_instances gauge"));
+            assert!(text.contains("boatramp_compute_foreign_instances{backend=\"docker\"} 2"));
         }
     }
 }

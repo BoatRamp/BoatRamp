@@ -507,14 +507,24 @@ impl DeleteLease {
 }
 
 /// Remove `name`'s lease record if it is still `record` (ours — one taken over after expiry is
-/// the new holder's).
+/// the new holder's), in ONE guarded step: a takeover between any check and the delete can never
+/// lose the new holder's lease.
 async fn release_lease_record(deploy: &DeployStore, name: &str, record: &[u8]) {
     let key = delete_lease_key(name);
-    let kv = deploy.kv();
-    if kv.get_fresh(&key).await.ok().flatten().as_deref() == Some(record)
-        && let Err(err) = kv.delete(&key).await
+    let guard = boatramp_core::kv::Guard::new(key.clone(), Some(record.to_vec()));
+    match deploy
+        .kv()
+        .write_batch_if(&[guard], vec![boatramp_core::kv::WriteOp::Delete(key)])
+        .await
     {
-        tracing::warn!(project = %name, %err, "force-delete: releasing the delete lease");
+        Ok(true) => {}
+        Ok(false) => tracing::info!(
+            project = %name,
+            "force-delete: the delete lease is no longer ours (taken over); left in place"
+        ),
+        Err(err) => {
+            tracing::warn!(project = %name, %err, "force-delete: releasing the delete lease");
+        }
     }
 }
 
@@ -1801,6 +1811,25 @@ mod tests {
             StatusCode::CONFLICT
         );
         drop(lease);
+    }
+
+    /// A lease taken over (another holder's record now) is never deleted by our release.
+    #[tokio::test]
+    async fn releasing_never_deletes_a_lease_taken_over_meanwhile() {
+        let deploy = deploy();
+        let lease = DeleteLease::acquire(&deploy, "taken").await.unwrap();
+        let key = delete_lease_key("taken");
+        let theirs = lease_record("other", u64::MAX);
+        deploy.kv().put(&key, theirs.clone()).await.unwrap();
+        lease.release().await;
+        assert_eq!(
+            deploy.kv().get(&key).await.unwrap(),
+            Some(theirs.clone()),
+            "our release deleted the new holder's lease"
+        );
+        drop(lease);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(deploy.kv().get(&key).await.unwrap(), Some(theirs));
     }
 
     #[test]

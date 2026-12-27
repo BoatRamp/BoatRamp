@@ -303,13 +303,23 @@ async fn deleted_and_unclaimed_replicas_are_retired() {
         exists("boatramp-acme-web-0"),
         "installation B removed A's replica"
     );
-    // ...but B reports it, as another installation's, so a leak on a shared daemon is visible.
+    // ...it lists it, for information only (never the warning), so a leak on a shared daemon is
+    // visible without paging anyone.
     assert!(
+        !reported().iter().any(|k| k.contains("acme/web/0")),
+        "B raised the warning for A's replica: {:?}",
         reported()
-            .iter()
-            .any(|k| k.contains("acme/web/0 (other installation's)")),
-        "B did not report A's replica as another installation's: {:?}",
-        reported()
+    );
+    let foreign = boatramp_core::compute::isolation_metrics::foreign_instances();
+    assert!(
+        foreign
+            .get("docker")
+            .is_some_and(|f| f.iter().any(|i| i == "acme/web/0")),
+        "B did not list A's replica as another installation's: {foreign:?}"
+    );
+    assert!(
+        boatramp_core::compute::isolation_metrics::render_prometheus()
+            .contains("boatramp_compute_foreign_instances{backend=\"docker\"} 1"),
     );
     // Even with the opt-in, another installation's container is never B's to remove.
     let mut b_opted = BackendRegistry::new();
