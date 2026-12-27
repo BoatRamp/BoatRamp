@@ -485,7 +485,8 @@ mod host {
         p::publish_with_priority(topic, data, priority).map_err(err)
     }
     pub(super) fn publish_ephemeral(topic: &str, data: &[u8]) -> Result<u32, MessagingError> {
-        p::publish_ephemeral(topic, data).map_err(err)
+        crate::raw::boatramp::handlers::messaging_ephemeral::publish_ephemeral(topic, data)
+            .map_err(err)
     }
     pub(super) fn publish_batch(messages: Vec<(String, Vec<u8>)>) -> Result<(), MessagingError> {
         let out: Vec<t::Outgoing> = messages

@@ -20,7 +20,7 @@ mod generated {
     });
 }
 
-use generated::boatramp::handlers::{messaging_producer, messaging_types};
+use generated::boatramp::handlers::{messaging_ephemeral, messaging_producer, messaging_types};
 
 /// The reserved topic selector for the shared **project bus**. A guest that
 /// publishes (or a consumer that subscribes to) `bus:<topic>` addresses the
@@ -187,26 +187,6 @@ impl messaging_producer::Host for MessagingHost<'_> {
             .map_err(|err| messaging_types::Error::Other(err.to_string()))
     }
 
-    async fn publish_ephemeral(
-        &mut self,
-        topic: String,
-        data: Vec<u8>,
-    ) -> Result<u32, messaging_types::Error> {
-        let Some(binding) = self.binding else {
-            return Err(messaging_types::Error::AccessDenied);
-        };
-        // The same grant and host namespacing as `publish` (a `bus:` topic reaches the project bus,
-        // anything else the component-private prefix). No signed context is stamped: an ephemeral
-        // event is only ever a live copy, and a publish's live copy carries none either (the
-        // envelope rides the durable record, for the async-lane consumer — which never sees this).
-        let namespaced = binding.namespace(&topic);
-        binding
-            .messaging
-            .publish_ephemeral(&namespaced, &data)
-            .await
-            .map_err(|err| messaging_types::Error::Other(err.to_string()))
-    }
-
     async fn publish_batch(
         &mut self,
         messages: Vec<messaging_types::Outgoing>,
@@ -249,7 +229,31 @@ impl messaging_producer::Host for MessagingHost<'_> {
     }
 }
 
-/// Add the `messaging-producer` interface to `linker`, resolving the
+/// The `messaging-ephemeral` interface (fan-out only, WIT `0.18.0`): its own interface so a guest
+/// needs a 0.18+ host only when it imports it, on the SAME grant and view as the producer.
+impl messaging_ephemeral::Host for MessagingHost<'_> {
+    async fn publish_ephemeral(
+        &mut self,
+        topic: String,
+        data: Vec<u8>,
+    ) -> Result<u32, messaging_types::Error> {
+        let Some(binding) = self.binding else {
+            return Err(messaging_types::Error::AccessDenied);
+        };
+        // The same grant and host namespacing as `publish` (a `bus:` topic reaches the project bus,
+        // anything else the component-private prefix). No signed context is stamped: an ephemeral
+        // event is only ever a live copy, and a publish's live copy carries none either (the
+        // envelope rides the durable record, for the async-lane consumer — which never sees this).
+        let namespaced = binding.namespace(&topic);
+        binding
+            .messaging
+            .publish_ephemeral(&namespaced, &data)
+            .await
+            .map_err(|err| messaging_types::Error::Other(err.to_string()))
+    }
+}
+
+/// Add the `messaging-producer` and `messaging-ephemeral` interfaces to `linker`, resolving the
 /// per-invocation [`MessagingHost`] view via `host`.
 struct LinkData;
 impl wasmtime::component::HasData for LinkData {
@@ -260,11 +264,13 @@ pub fn add_to_linker<T: Send + 'static>(
     linker: &mut wasmtime::component::Linker<T>,
     host: fn(&mut T) -> MessagingHost<'_>,
 ) -> wasmtime::Result<()> {
-    messaging_producer::add_to_linker::<T, LinkData>(linker, host)
+    messaging_producer::add_to_linker::<T, LinkData>(linker, host)?;
+    messaging_ephemeral::add_to_linker::<T, LinkData>(linker, host)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::messaging_ephemeral::Host as _;
     use super::messaging_producer::Host;
     use super::*;
     use boatramp_core::messaging::{ClaimedMessage, MessagingError};

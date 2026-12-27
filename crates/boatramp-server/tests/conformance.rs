@@ -7967,6 +7967,143 @@ async fn websocket_stream_fans_out_and_publishes() {
     assert_eq!(&event.payload[..], b"from-client", "upstream publish");
 }
 
+/// Browser presence over a WebSocket with `publish_ephemeral: true`: a frame one client sends is
+/// fanned out to the OTHER connected client (and the sender) through the stream's `publish_topic`,
+/// and nothing is stored — the KV keyspace is unchanged and there is nothing to claim. (Mutation:
+/// publishing those frames durably adds KV records and turns this red.)
+#[cfg(feature = "handlers")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_presence_frames_are_published_ephemerally() {
+    use boatramp_core::config::{HandlersSiteConfig, StreamConfig};
+    use boatramp_core::kv::KvStore as _;
+    use boatramp_core::messaging::{LogMessaging, Messaging};
+    use boatramp_handlers::{HandlerEngine, Limits};
+    use futures::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let storage = Arc::new(MemStorage::default());
+    let kv = Arc::new(MemoryKv::new());
+    let deploy = DeployStore::new(storage.clone(), kv.clone());
+    // One topic both ways: every connected browser sees every other browser's presence frames.
+    let manifest = Manifest {
+        files: BTreeMap::new(),
+        config: DeployConfig {
+            streams: vec![
+                StreamConfig::builder("/presence")
+                    .topics(vec!["presence".to_string()])
+                    .websocket(true)
+                    .publish_topic(Some("presence".to_string()))
+                    .publish_ephemeral(true)
+                    .build(),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = deploy.put_manifest(&manifest).await.unwrap();
+    deploy
+        .activate(ProjectRef::DEFAULT, "blog", &id)
+        .await
+        .unwrap();
+    deploy
+        .set_site_config(
+            ProjectRef::DEFAULT,
+            "blog",
+            &SiteConfig {
+                handlers: Some(HandlersSiteConfig::builder().enabled(true).build()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let log = Arc::new(LogMessaging::new(storage.clone(), kv.clone()));
+    let messaging: Arc<dyn Messaging> = log.clone();
+    let engine = HandlerEngine::new(Limits::default(), 16).unwrap();
+    let runtime = HandlerRuntime::new(engine, kv.clone(), storage, None, Some(messaging));
+    let app = router(deploy, Auth::disabled(), runtime);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            tokio::spawn(boatramp_server::serve_router_conn(tcp, peer, app.clone()));
+        }
+    });
+
+    // An in-process observer on the same key proves the subscription is live before anyone types.
+    let mut observer = log.subscribe("default/blog/presence", None);
+    let url = format!("ws://127.0.0.1:{port}/_sites/blog/presence");
+    let (mut alice, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("alice connects");
+    let (mut bob, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("bob connects");
+
+    let before = kv.list_prefix("").await.unwrap();
+    // Wait (event-driven, generous) until both sockets' subscriptions are attached: a probe
+    // publish is retried until bob sees it.
+    let mut attached = false;
+    for _ in 0..200 {
+        log.publish_ephemeral("default/blog/presence", b"probe")
+            .await
+            .unwrap();
+        if let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_millis(100), bob.next()).await
+        {
+            attached = true;
+            break;
+        }
+    }
+    assert!(attached, "bob's subscription attaches");
+    // Drain any probe copies already queued for alice / the observer.
+    while tokio::time::timeout(Duration::from_millis(50), alice.next())
+        .await
+        .is_ok()
+    {}
+    while tokio::time::timeout(Duration::from_millis(50), observer.next())
+        .await
+        .is_ok()
+    {}
+    while tokio::time::timeout(Duration::from_millis(50), bob.next())
+        .await
+        .is_ok()
+    {}
+
+    alice
+        .send(Message::Text("alice is typing".into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(30), bob.next())
+        .await
+        .expect("bob receives alice's presence")
+        .expect("a frame")
+        .expect("ok frame");
+    assert_eq!(&got.into_data()[..], b"alice is typing");
+    let seen = tokio::time::timeout(Duration::from_secs(30), observer.next())
+        .await
+        .expect("the observer sees it")
+        .expect("an event");
+    assert!(seen.is_ephemeral(), "published ephemerally, not durably");
+
+    assert_eq!(
+        kv.list_prefix("").await.unwrap(),
+        before,
+        "an ephemeral presence frame stores nothing"
+    );
+    assert!(
+        log.claim("default/blog/presence", Duration::from_secs(30), 10, 5)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing to claim"
+    );
+}
+
 /// The operator DLQ endpoint (`POST …/_boatramp/dlq`) redrives and purges a
 /// consumer topic's dead-letter queue, namespacing the topic to the site.
 #[cfg(feature = "handlers")]

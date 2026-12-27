@@ -28,6 +28,7 @@ world imports {
   import boatramp:handlers/sql-query;
   import boatramp:handlers/orm;
   import boatramp:handlers/messaging-producer;
+  import boatramp:handlers/messaging-ephemeral;
   import boatramp:handlers/messaging-stats;
   import boatramp:handlers/tenant-secrets;
   import boatramp:handlers/sealed-state;

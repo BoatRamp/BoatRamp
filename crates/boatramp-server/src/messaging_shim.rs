@@ -620,14 +620,48 @@ async fn publish(
 
     match result {
         Ok(()) => (StatusCode::OK, topic).into_response(),
-        Err(err) => {
-            // A genuine substrate fault reaches ONLY the log with its real cause; the guest gets
-            // a coarse, non-leaking reason — the same discipline the blob shim's `storage_fault`
-            // enforces.
-            tracing::warn!(key, error = %err, "compute messaging-shim publish fault");
-            (StatusCode::BAD_GATEWAY, "messaging backend unavailable\n").into_response()
-        }
+        Err(err) => publish_failure(&*messaging, &key, err, "publish").await,
     }
+}
+
+/// The response for a refused or failed shim publish (durable or ephemeral). The topic's operator
+/// **rate limit** is the caller's to back off from, so `RateExceeded` is `429 Too Many Requests`
+/// with a `Retry-After` taken from the limiter's refill rate (a per-second token bucket: at `r ≥ 1`
+/// tokens/s the next token is at most one second away; a `0` rate never refills, so no
+/// `Retry-After`). Every other substrate error is a genuine fault: its real cause reaches ONLY the
+/// log and the caller gets a coarse, non-leaking `502` — the same discipline the blob shim's
+/// `storage_fault` enforces.
+async fn publish_failure(
+    messaging: &dyn Messaging,
+    key: &str,
+    err: boatramp_core::messaging::MessagingError,
+    verb: &str,
+) -> Response {
+    if matches!(
+        err,
+        boatramp_core::messaging::MessagingError::RateExceeded(_)
+    ) {
+        let rate = messaging
+            .topic_policy(key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|p| p.max_rate_per_sec);
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            "topic publish rate limit exceeded\n",
+        )
+            .into_response();
+        if let Some(rate) = rate.filter(|r| *r > 0) {
+            // ceil(1 / rate) seconds, which is 1 for every rate of at least one per second.
+            let secs = 1u32.div_ceil(rate).max(1);
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, axum::http::HeaderValue::from(secs));
+        }
+        return resp;
+    }
+    tracing::warn!(key, error = %err, verb, "compute messaging-shim publish fault");
+    (StatusCode::BAD_GATEWAY, "messaging backend unavailable\n").into_response()
 }
 
 /// `POST /publish-ephemeral/{*topic}`: the guest `publish-ephemeral` for a native workload. The SAME
@@ -650,11 +684,7 @@ async fn publish_ephemeral(
     };
     match messaging.publish_ephemeral(&key, &body).await {
         Ok(delivered) => Json(serde_json::json!({ "delivered": delivered })).into_response(),
-        Err(err) => {
-            // The same non-leaking fault discipline as `publish`.
-            tracing::warn!(key, error = %err, "compute messaging-shim ephemeral publish fault");
-            (StatusCode::BAD_GATEWAY, "messaging backend unavailable\n").into_response()
-        }
+        Err(err) => publish_failure(&*messaging, &key, err, "publish-ephemeral").await,
     }
 }
 
@@ -1346,6 +1376,92 @@ mod tests {
         let (status, msgs) = claim_via_shim(&shim, "presence", &bound).await;
         assert_eq!(status, StatusCode::OK);
         assert!(msgs.is_empty());
+    }
+
+    /// A topic rate-limit breach is the caller's to back off from: `429` with a `Retry-After` from
+    /// the limiter, on BOTH `/publish` and `/publish-ephemeral` (they draw from the same bucket). Any
+    /// other substrate error stays a coarse `502`.
+    #[tokio::test]
+    async fn a_rate_limited_publish_is_429_with_retry_after_on_both_routes() {
+        let shim = MessagingShim::new();
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::default());
+        let kv: Arc<dyn KvStore> = Arc::new(MemoryKv::new());
+        let messaging: Arc<dyn Messaging> = Arc::new(LogMessaging::new(storage, kv));
+        messaging
+            .set_topic_policy(
+                "default/bus/hot",
+                boatramp_core::messaging::TopicPolicy::new().with_max_rate_per_sec(Some(1)),
+            )
+            .await
+            .unwrap();
+        let limited = resolver(&shim, messaging.clone());
+        let token = token_of(
+            &limited
+                .resolve("default", "mx", 0, &[messaging_binding("")])
+                .await,
+        );
+
+        // The bucket starts full at one token: the first publish is admitted.
+        let (status, _) = request(&shim, "/publish/hot", Some(&token), b"1").await;
+        assert_eq!(status, StatusCode::OK);
+        for path in ["/publish/hot", "/publish-ephemeral/hot"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from("x"))
+                .unwrap();
+            let resp = shim.router().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{path}: one token/s ⇒ retry after a second"
+            );
+        }
+
+        // A genuine fault is still the coarse 502.
+        let failing: Arc<dyn Messaging> = Arc::new(FailingMessaging);
+        let shim2 = MessagingShim::new();
+        let token2 = token_of(
+            &resolver(&shim2, failing)
+                .resolve("default", "mx", 0, &[messaging_binding("")])
+                .await,
+        );
+        for path in ["/publish/t", "/publish-ephemeral/t"] {
+            let (status, _) = request(&shim2, path, Some(&token2), b"x").await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{path}");
+        }
+    }
+
+    /// A substrate whose every publish fails with a backend fault.
+    struct FailingMessaging;
+
+    #[async_trait::async_trait]
+    impl Messaging for FailingMessaging {
+        async fn publish(&self, _: &str, _: &[u8]) -> Result<(), MessagingError> {
+            Err(MessagingError::Backend("disk on fire".into()))
+        }
+        async fn publish_ephemeral(&self, _: &str, _: &[u8]) -> Result<u32, MessagingError> {
+            Err(MessagingError::Backend("disk on fire".into()))
+        }
+        async fn claim(
+            &self,
+            _: &str,
+            _: Duration,
+            _: usize,
+            _: u32,
+        ) -> Result<Vec<ClaimedMessage>, MessagingError> {
+            Ok(Vec::new())
+        }
+        async fn ack(&self, _: &ClaimedMessage) -> Result<(), MessagingError> {
+            Ok(())
+        }
+        async fn nack(&self, _: &ClaimedMessage) -> Result<(), MessagingError> {
+            Ok(())
+        }
     }
 
     #[tokio::test]

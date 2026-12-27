@@ -402,10 +402,10 @@ pub fn host_capability_features_detailed() -> Vec<CapabilityFeature> {
             lifecycle: Experimental,
         });
     }
-    // The EPHEMERAL publish (`messaging-producer.publish-ephemeral`, 0.18.0): fan a message out to the
-    // live subscribers attached right now and store nothing (presence / live-typing data). A new
-    // function on the existing `messaging-producer` interface, riding the same `wasi:messaging` grant,
-    // so it is available whenever handlers are compiled. A guest importing it declares
+    // The EPHEMERAL publish (the `messaging-ephemeral` interface, 0.18.0): fan a message out to the
+    // live subscribers attached right now and store nothing (presence / live-typing data). Its own
+    // interface on the same `wasi:messaging` grant, so it is available whenever handlers are compiled
+    // and only a guest that imports it needs a 0.18+ host. A guest importing it declares
     // `requires = ["messaging-ephemeral"]`; a host predating it refuses the deploy cleanly instead of
     // failing to link the import. Experimental until the shape settles.
     if cfg!(feature = "handlers") {

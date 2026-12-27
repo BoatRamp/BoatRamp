@@ -153,8 +153,12 @@ sends a message only to the [stream](./background-work.md#push-events-to-browser
 subscribers attached right now, and stores nothing:
 
 ```wit
+// interface boatramp:handlers/messaging-ephemeral
 publish-ephemeral: func(topic: string, data: list<u8>) -> result<u32, error>
 ```
+
+It is its own interface, `messaging-ephemeral`, on the same `wasi:messaging` grant. A component
+that never calls it does not import it, so it keeps running on hosts older than 0.81.
 
 A browser watches the document's presence feed through a `stream` route:
 
@@ -207,10 +211,13 @@ What it does and does not do:
   The depth cap (`max_depth`) does not apply, since nothing joins the backlog. Like a normal
   publish's live copy it carries no signed tenant context.
 
-A component that calls it requires the host's `messaging-ephemeral` feature (`boatramp function
-build` derives it), so a deploy to a host older than 0.81 is refused rather than failing to link.
-A native compute worker reaches it as `POST /publish-ephemeral/{topic}` on the
-[messaging shim](./native-compute-worker.md#messaging-shim--the-project-bus).
+A component that calls it imports `messaging-ephemeral` and requires the host's
+`messaging-ephemeral` feature (`boatramp function build` derives both), so a deploy to a host older
+than 0.81 is refused rather than failing to link. A native compute worker reaches it as
+`POST /publish-ephemeral/{topic}` on the
+[messaging shim](./native-compute-worker.md#messaging-shim--the-project-bus). A browser can send its
+own presence over a WebSocket stream with
+[`publish_ephemeral: true`](./background-work.md#push-events-to-browsers-over-sse-streams).
 
 ## Read bus stats (`messaging-stats`)
 

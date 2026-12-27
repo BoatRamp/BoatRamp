@@ -25,8 +25,7 @@ export {
   MessagingError,
   type MessagingErrorKind,
   publish,
-  publishEphemeral,
-  publishEphemeralJson,
   publishJson,
 } from "./producer.js";
+export { publishEphemeral, publishEphemeralJson } from "./ephemeral.js";
 export * as stats from "./stats.js";

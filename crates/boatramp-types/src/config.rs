@@ -328,6 +328,16 @@ impl DeployConfig {
                     stream.route
                 )));
             }
+            // `publish_ephemeral` changes how a WebSocket's client→server frames are published, so
+            // it means nothing without that inbound direction — refuse it loud rather than accept a
+            // setting that silently does nothing.
+            if stream.publish_ephemeral && (!stream.websocket || stream.publish_topic.is_none()) {
+                return Err(ConfigError::parse(format!(
+                    "stream {} sets publish_ephemeral but has no inbound publish — it applies to a \
+                     `websocket: true` stream's `publish_topic`; set both, or drop publish_ephemeral",
+                    stream.route
+                )));
+            }
             if let Some(authz) = &stream.authz {
                 let route_params: std::collections::BTreeSet<&str> =
                     pattern.param_names().iter().map(String::as_str).collect();
@@ -1933,6 +1943,14 @@ pub struct StreamConfig {
     /// sends are dropped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_topic: Option<String>,
+    /// Publish the client→server frames of a `websocket` stream **ephemerally** to
+    /// [`publish_topic`](Self::publish_topic): handed to the topic's live subscribers and never
+    /// stored (no queue record, no consumer delivery) — for browser-sent presence and typing
+    /// indicators. The same topic, scope, authorization, rate limit and frame-size limit as the
+    /// durable inbound publish. Off by default (each frame is durably enqueued). Requires
+    /// `websocket: true` and a `publish_topic` (refused at validate otherwise).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publish_ephemeral: bool,
     /// **Per-connection authorization (#11).** Absent ⇒ the stream is an unauthenticated broadcast of
     /// its (static) `topics` to every connection — today's behavior, backward-compatible. Present ⇒
     /// every connection is authorized BEFORE it attaches, and it receives ONLY the topics it is
@@ -2004,6 +2022,7 @@ impl StreamConfig {
                 topics: Vec::new(),
                 websocket: false,
                 publish_topic: None,
+                publish_ephemeral: false,
                 authz: None,
                 cors_allowed_origins: Vec::new(),
                 cors_allow_credentials: false,
@@ -2038,6 +2057,13 @@ impl StreamConfigBuilder {
     #[must_use]
     pub fn publish_topic(mut self, publish_topic: Option<String>) -> Self {
         self.inner.publish_topic = publish_topic;
+        self
+    }
+    /// Publish a `websocket` stream's client frames ephemerally (default `false`); see
+    /// [`StreamConfig::publish_ephemeral`].
+    #[must_use]
+    pub fn publish_ephemeral(mut self, publish_ephemeral: bool) -> Self {
+        self.inner.publish_ephemeral = publish_ephemeral;
         self
     }
     /// Set the per-connection authorization strategy. `None` ⇒ unauthenticated broadcast.
@@ -3827,6 +3853,54 @@ mod tests {
     #[test]
     fn rejects_unknown_field() {
         assert!(DeployConfig::from_ron("( nope: true )").is_err());
+    }
+
+    /// Strict config accepts a WebSocket stream's `publish_ephemeral` (in `streams`, next to
+    /// `publish_topic`), defaults it off, round-trips it, and refuses it — loudly — where it would do
+    /// nothing (an SSE stream, or a WebSocket with no `publish_topic`). A misspelling stays refused.
+    #[test]
+    fn stream_publish_ephemeral_parses_and_needs_a_websocket_publish_topic() {
+        let ok = DeployConfig::from_ron(
+            r#"( streams: [ ( route: "/live/doc/:doc", topics: ["bus:presence"],
+                 websocket: true, publish_topic: "bus:presence", publish_ephemeral: true ) ] )"#,
+        )
+        .expect("publish_ephemeral on a websocket stream with a publish_topic parses");
+        assert!(ok.streams[0].publish_ephemeral);
+        let back = ron::to_string(&ok).unwrap();
+        assert!(back.contains("publish_ephemeral:true"), "{back}");
+
+        let default = DeployConfig::from_ron(
+            r#"( streams: [ ( route: "/chat", topics: ["out"], websocket: true, publish_topic: "in" ) ] )"#,
+        )
+        .unwrap();
+        assert!(!default.streams[0].publish_ephemeral, "off by default");
+        assert!(
+            !ron::to_string(&default)
+                .unwrap()
+                .contains("publish_ephemeral"),
+            "an unset flag is not serialized (old configs round-trip unchanged)"
+        );
+
+        for (text, why) in [
+            (
+                r#"( streams: [ ( route: "/sse", topics: ["t"], publish_ephemeral: true ) ] )"#,
+                "an SSE stream has no inbound publish",
+            ),
+            (
+                r#"( streams: [ ( route: "/ws", topics: ["t"], websocket: true, publish_ephemeral: true ) ] )"#,
+                "a receive-only WebSocket has no inbound publish",
+            ),
+        ] {
+            let err = DeployConfig::from_ron(text).expect_err(why).to_string();
+            assert!(err.contains("publish_ephemeral"), "{why}: {err}");
+        }
+        assert!(
+            DeployConfig::from_ron(
+                r#"( streams: [ ( route: "/ws", topics: ["t"], websocket: true, publish_topic: "in", publish_ephemerall: true ) ] )"#,
+            )
+            .is_err(),
+            "an unknown stream key is still refused"
+        );
     }
 
     #[test]

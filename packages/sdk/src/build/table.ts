@@ -23,6 +23,7 @@ const marker = (token: string): Entry => ({ source: "marker", token });
 export const TABLE: readonly Entry[] = [
   // Interface-level: importing the interface is the need.
   imp("boatramp:handlers/messaging-stats", "messaging-stats"),
+  imp("boatramp:handlers/messaging-ephemeral", "messaging-ephemeral"),
   imp("boatramp:handlers/blob-upload", "blob-upload"),
   imp("boatramp:handlers/blob-list", "blob-list"),
   imp("boatramp:handlers/tenancy", "tenancy"),
@@ -45,12 +46,6 @@ export const TABLE: readonly Entry[] = [
       function: { interface: "boatramp:handlers/tenancy", function: "current-principal-issuer" },
     },
     token: "tenancy-persona-issuer",
-  },
-  {
-    source: {
-      function: { interface: "boatramp:handlers/messaging-producer", function: "publish-ephemeral" },
-    },
-    token: "messaging-ephemeral",
   },
   // Export-level.
   { source: { export: "boatramp:handlers/session-handler" }, token: "session" },

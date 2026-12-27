@@ -24,6 +24,7 @@ export default defineConfig({
       },
       { find: /^boatramp:handlers\/migrate-ddl$/, replacement: stub("migrate-ddl") },
       { find: /^boatramp:handlers\/messaging-producer$/, replacement: stub("messaging-producer") },
+      { find: /^boatramp:handlers\/messaging-ephemeral$/, replacement: stub("messaging-ephemeral") },
       { find: /^boatramp:handlers\/messaging-stats$/, replacement: stub("messaging-stats") },
       { find: /^boatramp:handlers\/http-egress$/, replacement: stub("http-egress") },
       { find: /^boatramp:handlers\/email-sender$/, replacement: stub("email-sender") },

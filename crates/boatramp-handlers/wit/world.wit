@@ -400,11 +400,18 @@ interface messaging-producer {
   /// Publish `data` to `topic` with a delivery PRIORITY: higher `priority` is
   /// delivered before lower, FIFO within a priority. `priority == 0` = normal.
   publish-with-priority: func(topic: string, data: list<u8>, priority: u8) -> result<_, error>;
+}
 
-  /// Publish `data` to `topic` EPHEMERALLY (`0.18.0`): hand it to the live
-  /// subscribers attached right now (SSE / WebSocket / Connect / GraphQL
-  /// subscription streams over the topic) and store NOTHING — no queue record,
-  /// TTL, dead-letter or consumer delivery. With nobody listening it is dropped.
+/// The **ephemeral** producer (`0.18.0`): fan-out only. Its own interface (not a
+/// `messaging-producer` function) so a guest needs a 0.18+ host only when it
+/// actually imports this; it rides the same `wasi:messaging` grant.
+interface messaging-ephemeral {
+  use messaging-types.{error};
+
+  /// Publish `data` to `topic` EPHEMERALLY: hand it to the live subscribers
+  /// attached right now (SSE / WebSocket / Connect / GraphQL subscription
+  /// streams over the topic) and store NOTHING — no queue record, TTL,
+  /// dead-letter or consumer delivery. With nobody listening it is dropped.
   /// For presence and live-typing data that is worthless once stale.
   ///
   /// Returns how many live subscribers ON THIS NODE it was handed to (best
@@ -431,6 +438,7 @@ interface messaging-handler {
 /// The producer capability world (imported into request handlers).
 world messaging-host {
   import messaging-producer;
+  import messaging-ephemeral;
 }
 
 /// A message-consumer component: it may publish, and it must handle deliveries.

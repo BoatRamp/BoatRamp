@@ -258,6 +258,28 @@ published onto that topic for a consumer to process:
   websocket: true, publish_topic: "bus:chat.in" ),
 ```
 
+**Browser presence over the WebSocket:** for frames that only matter to whoever is connected right
+now — "Ada is typing", cursor positions — add `publish_ephemeral: true`. Each frame the client sends
+is then handed to the topic's live subscribers and never stored, instead of being queued for a
+consumer. Point `publish_topic` at a topic the stream also fans out, and every connected browser
+sees every other browser's presence:
+
+```ron
+( route: "/live/doc/:doc", topics: ["bus:doc/{doc}/presence"],
+  websocket: true, publish_topic: "bus:doc/{doc}/presence", publish_ephemeral: true,
+  authz: scoped( ... ) ),  // gate `{doc}`: a templated publish_topic needs a membership check
+```
+
+```js
+const ws = new WebSocket(`wss://${location.host}/live/doc/${doc}`);
+ws.onmessage = async (e) => showPresence(JSON.parse(await e.data.text()));
+editor.oninput = () => ws.send(JSON.stringify({ user, typing: true }));
+```
+
+The same authorization, rate limit and frame-size limit apply as for a durable `publish_topic`.
+`publish_ephemeral` needs `websocket: true` and a `publish_topic`; on any other stream the config
+is refused.
+
 **Allow a cross-origin browser app:** a native (host-served) stream has no guest to
 emit `Access-Control-*`, so a cross-origin `EventSource` / `fetch` to the route is
 blocked by default (same-origin only). List the calling origins in

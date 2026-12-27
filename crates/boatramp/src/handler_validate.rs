@@ -204,9 +204,12 @@ mod imp {
             // "requires a SQL backend" activation check). Before this it mapped to
             // None → "disallowed", so an orm-importing guest was rejected at deploy.
             ("boatramp:handlers", "sql-query" | "sql-types" | "orm") => Some("sql"),
-            ("boatramp:handlers", "messaging-producer" | "messaging-types") => {
-                Some("wasi:messaging")
-            }
+            // `messaging-ephemeral` (fan-out only, 0.18.0) is its own interface on the SAME grant: a
+            // component granted `wasi:messaging` may import it; nothing else may.
+            (
+                "boatramp:handlers",
+                "messaging-producer" | "messaging-types" | "messaging-ephemeral",
+            ) => Some("wasi:messaging"),
             ("boatramp:handlers", "invoke" | "invoke-types") => Some("invoke"),
             // GraphQL is a distinct capability (federated subgraph access over the
             // project's composed supergraph). Always linked, so it is gated only by
@@ -364,12 +367,14 @@ mod imp {
     /// guest keeps linking; advertised as the `tenancy-persona-issuer` feature (a guest importing it
     /// declares that `requires`, and a pre-0.17 host refuses the deploy).
     ///
-    /// `0.18.0` (ephemeral publish): a NEW `messaging-producer.publish-ephemeral(topic, data) ->
-    /// result<u32, error>` function — fan-out to the live subscribers attached right now, storing
-    /// nothing; returns how many on THIS node it was handed to. A new function on an existing
-    /// interface, under the same `wasi:messaging` grant (additive: a guest that does not import it is
-    /// unaffected); advertised as the `messaging-ephemeral` feature (a guest importing it declares
-    /// that `requires`, and a pre-0.18 host refuses the deploy).
+    /// `0.18.0` (ephemeral publish): a NEW `messaging-ephemeral` interface carrying
+    /// `publish-ephemeral(topic, data) -> result<u32, error>` — fan-out to the live subscribers
+    /// attached right now, storing nothing; returns how many on THIS node it was handed to. Its OWN
+    /// interface (not a `messaging-producer` function) so a guest needs a 0.18+ host only when it
+    /// imports it — a producer rebuilt without calling it keeps the exact `messaging-producer`
+    /// import it had, and an older host keeps running it. Under the same `wasi:messaging` grant;
+    /// advertised as the `messaging-ephemeral` feature (a guest importing it declares that
+    /// `requires`, and a pre-0.18 host refuses the deploy).
     const HOST_HANDLERS_VERSION: (u64, u64, u64) = (0, 18, 0);
 
     /// The capability surface a host advertises (see the crate-level re-export).
@@ -931,6 +936,19 @@ mod imp {
                 .is_ok()
             );
             assert!(check_interface_policy(&producer, &http_export, &[], Role::Handler).is_err());
+            // The ephemeral producer is its own interface on the SAME grant: allowed under
+            // `wasi:messaging`, refused without it.
+            let ephemeral = [lbl("boatramp:handlers", "messaging-ephemeral")];
+            assert!(
+                check_interface_policy(
+                    &ephemeral,
+                    &http_export,
+                    &["wasi:messaging".into()],
+                    Role::Handler
+                )
+                .is_ok()
+            );
+            assert!(check_interface_policy(&ephemeral, &http_export, &[], Role::Handler).is_err());
 
             // A consumer must export boatramp:handlers/messaging-handler; a plain
             // http export does not satisfy the consumer role.

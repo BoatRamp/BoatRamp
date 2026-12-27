@@ -1464,6 +1464,9 @@ pub(super) async fn serve_ws_stream(
         .publish_topic
         .as_ref()
         .map(|topic| format!("{scope}/{}", substitute_template(topic, &params)));
+    // `publish_ephemeral`: the same topic, scope and frame limits, but each inbound frame is only
+    // fanned out to the topic's live subscribers and never stored (browser-sent presence / typing).
+    let publish_ephemeral = stream.publish_ephemeral;
 
     // The fan-out runs once the serve loop hands us the upgraded connection (after it
     // writes our 101). tungstenite drives the WebSocket framing over the raw stream.
@@ -1502,12 +1505,13 @@ pub(super) async fn serve_ws_stream(
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             if let Some(topic) = &publish_topic {
-                                let _ = messaging.publish(topic, text.as_bytes()).await;
+                                inbound_publish(&*messaging, topic, text.as_bytes(), publish_ephemeral)
+                                    .await;
                             }
                         }
                         Some(Ok(Message::Binary(bytes))) => {
                             if let Some(topic) = &publish_topic {
-                                let _ = messaging.publish(topic, &bytes).await;
+                                inbound_publish(&*messaging, topic, &bytes, publish_ephemeral).await;
                             }
                         }
                         // Ping/Pong/Close: tungstenite auto-answers pings; ignore the rest.
@@ -1541,6 +1545,24 @@ pub(super) async fn serve_ws_stream(
         axum::body::Body::empty(),
     )
         .into_response()
+}
+
+/// Publish one client→server WebSocket frame onto the stream's (already scope-qualified)
+/// `publish_topic`: durably by default, or — with `publish_ephemeral` — fanned out to the topic's
+/// live subscribers only, storing nothing. Both go through the substrate's own gates (the topic's
+/// rate limit applies to either); a refused or failed publish drops the frame, as before.
+#[cfg(feature = "handlers")]
+async fn inbound_publish(
+    messaging: &dyn boatramp_core::messaging::Messaging,
+    topic: &str,
+    payload: &[u8],
+    ephemeral: bool,
+) {
+    if ephemeral {
+        let _ = messaging.publish_ephemeral(topic, payload).await;
+    } else {
+        let _ = messaging.publish(topic, payload).await;
+    }
 }
 
 /// Render one messaging payload as an SSE event. A UTF-8 (CR-free) payload is

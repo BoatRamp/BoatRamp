@@ -57,6 +57,10 @@ const fn marker(token: &'static str) -> Entry {
 pub const TABLE: &[Entry] = &[
     // Interface-level: importing the interface is the need.
     import("boatramp:handlers/messaging-stats", "messaging-stats"),
+    import(
+        "boatramp:handlers/messaging-ephemeral",
+        "messaging-ephemeral",
+    ),
     import("boatramp:handlers/blob-upload", "blob-upload"),
     import("boatramp:handlers/blob-list", "blob-list"),
     import("boatramp:handlers/tenancy", "tenancy"),
@@ -86,13 +90,6 @@ pub const TABLE: &[Entry] = &[
             function: "current-principal-issuer",
         },
         token: "tenancy-persona-issuer",
-    },
-    Entry {
-        source: Source::Function {
-            interface: "boatramp:handlers/messaging-producer",
-            function: "publish-ephemeral",
-        },
-        token: "messaging-ephemeral",
     },
     // Export-level.
     Entry {

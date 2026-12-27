@@ -106,23 +106,24 @@ const WRAPPED: &[&str] = &[
     "boatramp:handlers/http-egress",           // `http::dynamic` · `http.dynamic`
     "boatramp:handlers/http-egress-types",     // via `http::dynamic`
     "boatramp:handlers/messaging-producer",    // `messaging` (publish, Message, batch)
-    "boatramp:handlers/messaging-handler",     // `#[consumer]` · `consumer(...)`
-    "boatramp:handlers/messaging-types",       // via `messaging`
-    "boatramp:handlers/messaging-stats",       // `messaging::stats` · `messaging.stats`
+    "boatramp:handlers/messaging-ephemeral", // `messaging::publish_ephemeral` · `publishEphemeral`
+    "boatramp:handlers/messaging-handler",   // `#[consumer]` · `consumer(...)`
+    "boatramp:handlers/messaging-types",     // via `messaging`
+    "boatramp:handlers/messaging-stats",     // `messaging::stats` · `messaging.stats`
     "boatramp:handlers/messaging-stats-types", // via `messaging::stats`
-    "wasi:keyvalue/store",                     // `kv`
-    "wasi:keyvalue/atomics",                   // `kv` increment
-    "wasi:keyvalue/batch",                     // `kv` get/set/delete many
-    "wasi:blobstore/blobstore",                // `blob`
-    "wasi:blobstore/container",                // `blob::Container`
-    "wasi:blobstore/types",                    // via `blob`
-    "boatramp:handlers/blob-list",             // `blob` list_page / listPage
-    "boatramp:handlers/email-sender",          // `email`
-    "boatramp:handlers/email-types",           // via `email`
-    "boatramp:handlers/invoke",                // `invoke`
-    "boatramp:handlers/invoke-types",          // via `invoke`
-    "boatramp:handlers/graphql",               // `graphql`
-    "boatramp:handlers/graphql-types",         // via `graphql`
+    "wasi:keyvalue/store",                   // `kv`
+    "wasi:keyvalue/atomics",                 // `kv` increment
+    "wasi:keyvalue/batch",                   // `kv` get/set/delete many
+    "wasi:blobstore/blobstore",              // `blob`
+    "wasi:blobstore/container",              // `blob::Container`
+    "wasi:blobstore/types",                  // via `blob`
+    "boatramp:handlers/blob-list",           // `blob` list_page / listPage
+    "boatramp:handlers/email-sender",        // `email`
+    "boatramp:handlers/email-types",         // via `email`
+    "boatramp:handlers/invoke",              // `invoke`
+    "boatramp:handlers/invoke-types",        // via `invoke`
+    "boatramp:handlers/graphql",             // `graphql`
+    "boatramp:handlers/graphql-types",       // via `graphql`
     // P3.
     "boatramp:handlers/run",                    // `run`
     "boatramp:handlers/run-types",              // via `run`

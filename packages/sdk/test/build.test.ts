@@ -289,6 +289,29 @@ describe("a full build", () => {
     expect(paged.requires).toEqual(["blob-list"]);
   });
 
+  test("ephemeral publish is its own import: a producer that never calls it stays on messaging-producer", async () => {
+    const files = (ephemeral: boolean) => ({
+      "src/index.ts": [
+        'import { handler } from "@boatramp/sdk";',
+        'import * as messaging from "@boatramp/sdk/messaging";',
+        `handler({ route: "/x", authorize: "public" }, () => ${
+          ephemeral ? 'String(messaging.publishEphemeral("bus:presence", "typing"))' : '(messaging.publish("bus:orders", "1"), "ok")'
+        });`,
+      ].join("\n"),
+    });
+    // A plain producer: exactly the pre-0.18 import, no `messaging-ephemeral`, no new requirement —
+    // so it keeps deploying on an older host.
+    const plain = await build({ projectDir: project(files(false)), out: "c.wasm", ...quiet });
+    expect(plain.componentImports).toContain("boatramp:handlers/messaging-producer");
+    expect(plain.componentImports).not.toContain("boatramp:handlers/messaging-ephemeral");
+    expect(plain.requires).toEqual([]);
+    // An ephemeral-only producer imports only the new interface and requires its feature.
+    const eph = await build({ projectDir: project(files(true)), out: "c.wasm", ...quiet });
+    expect(eph.componentImports).toContain("boatramp:handlers/messaging-ephemeral");
+    expect(eph.componentImports).not.toContain("boatramp:handlers/messaging-producer");
+    expect(eph.requires).toEqual(["messaging-ephemeral"]);
+  });
+
   test("an import outside the host WIT is refused", async () => {
     const dir = project({
       "src/index.ts":

@@ -1,5 +1,6 @@
 [
   { "source": { "import": "boatramp:handlers/messaging-stats" }, "token": "messaging-stats" },
+  { "source": { "import": "boatramp:handlers/messaging-ephemeral" }, "token": "messaging-ephemeral" },
   { "source": { "import": "boatramp:handlers/blob-upload" }, "token": "blob-upload" },
   { "source": { "import": "boatramp:handlers/blob-list" }, "token": "blob-list" },
   { "source": { "import": "boatramp:handlers/tenancy" }, "token": "tenancy" },
@@ -14,7 +15,6 @@
   { "source": { "import": "wasi:sockets/tcp" }, "token": "wasi:sockets" },
   { "source": { "function": { "interface": "boatramp:handlers/tenancy", "function": "current-principal" } }, "token": "tenancy-persona" },
   { "source": { "function": { "interface": "boatramp:handlers/tenancy", "function": "current-principal-issuer" } }, "token": "tenancy-persona-issuer" },
-  { "source": { "function": { "interface": "boatramp:handlers/messaging-producer", "function": "publish-ephemeral" } }, "token": "messaging-ephemeral" },
   { "source": { "export": "boatramp:handlers/session-handler" }, "token": "session" },
   { "source": { "export": "boatramp:handlers/tcp-connection-handler" }, "token": "tcp-listener" },
   { "source": "marker", "token": "orm-subquery" },

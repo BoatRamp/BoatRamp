@@ -4,34 +4,12 @@ import {
   publish as hostPublish,
   publishBatch as hostPublishBatch,
   publishDelayed as hostPublishDelayed,
-  publishEphemeral as hostPublishEphemeral,
   publishWithPriority as hostPublishWithPriority,
   publishWithTtl as hostPublishWithTtl,
 } from "boatramp:handlers/messaging-producer";
-import { CapabilityError, rethrowHost } from "../error.js";
+import { bytes, fail, MessagingError, type MessagingErrorKind } from "./error.js";
 
-
-/**
- * Why a publish failed — the host's `messaging-types.error`, every case kept (`access-denied`,
- * `other`), plus `invalid`: refused by the SDK before reaching the host (two delivery options on
- * one message, or a delivery option inside a batch — no host verb carries those).
- */
-export type MessagingErrorKind = "access-denied" | "other" | "invalid";
-
-/** A failed publish. */
-export class MessagingError extends CapabilityError<MessagingErrorKind> {
-  constructor(kind: MessagingErrorKind, detail = "", context?: string) {
-    super("messaging", kind, detail, context);
-    this.name = "MessagingError";
-  }
-}
-
-function fail(e: unknown, context: string): never {
-  rethrowHost(e, (kind, detail) => new MessagingError(kind as MessagingErrorKind, detail, context), "other");
-}
-
-const enc = /* @__PURE__ */ new TextEncoder();
-const bytes = (v: Uint8Array | string): Uint8Array => (typeof v === "string" ? enc.encode(v) : v);
+export { MessagingError, type MessagingErrorKind };
 
 /** When a published message becomes deliverable, and for how long it stays so. */
 export type Delivery =
@@ -120,35 +98,6 @@ export function publish(topic: string, data: Uint8Array | string): void {
 /** Publish `value` serialized as JSON to `topic`. */
 export function publishJson(topic: string, value: unknown): void {
   Message.json(topic, value).send();
-}
-
-/**
- * Publish `data` (a string is sent as UTF-8) to `topic` **ephemerally**: hand it to the live stream
- * subscribers attached right now (an SSE / WebSocket / Connect / GraphQL-subscription stream over the
- * topic) and store nothing — no queue record, no consumer delivery, no TTL or dead-letter. If nobody
- * is listening it is dropped. Meant for presence and live-typing data that is worthless once stale;
- * anything that must arrive goes through `publish`.
- *
- * Returns how many live subscribers **on this node** it was handed to (`0` = nobody here was
- * listening). Best effort and at most once: a subscriber whose buffer is full skips it, and in a
- * cluster the copies relayed to other nodes' subscribers are not counted. An ephemeral event has no
- * event id, so a client reconnecting with `Last-Event-ID` is never replayed it. Same topic
- * namespacing, grant and rate limit as `publish`. Requires the host's `messaging-ephemeral` feature
- * (`boatramp function build` derives it).
- *
- *   const watching = messaging.publishEphemeral("bus:doc/42/presence", JSON.stringify({ user, typing: true }));
- */
-export function publishEphemeral(topic: string, data: Uint8Array | string): number {
-  try {
-    return hostPublishEphemeral(topic, bytes(data));
-  } catch (e) {
-    fail(e, `publish-ephemeral ${JSON.stringify(topic)}`);
-  }
-}
-
-/** `publishEphemeral` with `value` serialized as JSON. */
-export function publishEphemeralJson(topic: string, value: unknown): number {
-  return publishEphemeral(topic, JSON.stringify(value));
 }
 
 /**

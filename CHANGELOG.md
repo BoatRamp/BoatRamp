@@ -9,36 +9,54 @@ versions.
 
 ### Upgrade notes
 
-- **Guests:** the published WIT is `boatramp:handlers@0.18.0`. It is additive: an already-deployed
-  guest is unaffected, and a guest that imports the new `publish-ephemeral` needs a 0.81+ host (it
-  requires the `messaging-ephemeral` feature, so an older host refuses the deploy cleanly). A
-  TypeScript component built with this SDK imports the whole `messaging-producer` interface, so any
-  TypeScript producer rebuilt with it requires `messaging-ephemeral` too (the same as
-  `tenancy-persona-issuer` in 0.17); a Rust component requires it only when it calls the function.
+- **Guests:** the published WIT is `boatramp:handlers@0.18.0`, which adds one interface,
+  `messaging-ephemeral`. It is additive: already-deployed guests are unaffected, and a producer
+  that does not use ephemeral publish keeps working on older hosts, rebuilt with the 0.81 SDKs or
+  not (it imports exactly what it did before). Only a guest that imports `messaging-ephemeral` needs
+  a 0.81+ host; it requires the `messaging-ephemeral` feature, so an older host refuses that deploy
+  cleanly.
+- **Compute workers:** a messaging-shim publish over the topic's rate limit now answers `429` with
+  `Retry-After` instead of `502` (see **Changed**).
 
 ### Added
 
 - **Ephemeral (fan-out only) publish** for presence, live typing and other data that is worthless
-  once stale. `messaging-producer.publish-ephemeral(topic, data) -> result<u32, error>` (WIT
-  `0.18.0`, advertised as the `messaging-ephemeral` feature) hands a message to the stream
-  subscribers attached right now (SSE, WebSocket, Connect, GraphQL subscriptions) and stores
-  nothing: no queue record, payload object, ready marker, TTL, dead-letter or scheduler work, so a
-  topic nobody watches no longer piles up a backlog or shows up as orphaned. With nobody listening
-  the message is dropped. It returns how many live subscribers on this node it reached; in a
-  cluster it is also relayed to the other nodes' subscribers over the existing best-effort stream
-  bus, and those are not counted. It has the same grant, namespacing (`bus:` and component-private
-  topics) and topic rate limit as `publish` (the depth cap does not apply). Its events carry no SSE
-  `id:` and never enter the `Last-Event-ID` resume ring, so a reconnecting client is never replayed
-  one and still resumes durable events from where it left off. SDKs: `messaging::publish_ephemeral`
-  / `publish_ephemeral_json` (Rust) and `messaging.publishEphemeral` / `publishEphemeralJson`
-  (TypeScript). A native compute worker gets `POST /publish-ephemeral/{topic}` on the messaging
-  shim (`{"delivered": n}`). See
+  once stale. The new `messaging-ephemeral` interface's `publish-ephemeral(topic, data) ->
+  result<u32, error>` (WIT `0.18.0`, the same `wasi:messaging` grant, advertised as the
+  `messaging-ephemeral` feature) hands a message to the stream subscribers attached right now (SSE,
+  WebSocket, Connect, GraphQL subscriptions) and stores nothing: no queue record, payload object,
+  ready marker, TTL, dead-letter or scheduler work, so a topic nobody watches no longer piles up a
+  backlog or shows up as orphaned. With nobody listening the message is dropped. It returns how many
+  live subscribers on this node it reached; in a cluster it is also relayed to the other nodes'
+  subscribers over the existing best-effort stream bus, and those are not counted. It has the same
+  namespacing (`bus:` and component-private topics) and topic rate limit as `publish` (the depth cap
+  does not apply). Its events carry no SSE `id:` and never enter the `Last-Event-ID` resume ring, so
+  a reconnecting client is never replayed one and still resumes durable events from where it left
+  off. SDKs: `messaging::publish_ephemeral` / `publish_ephemeral_json` (Rust) and
+  `messaging.publishEphemeral` / `publishEphemeralJson` (TypeScript, in its own module, so a bundle
+  that never calls it does not import the interface). A native compute worker gets
+  `POST /publish-ephemeral/{topic}` on the messaging shim (`{"delivered": n}`). See
   [the messaging binding](docs/src/how-to/handler-binding-messaging.md#ephemeral-publish-fan-out-live-store-nothing).
+- **`streams[].publish_ephemeral`** (default `false`): a WebSocket stream's client→server frames are
+  published ephemerally to its `publish_topic`, so browsers can send their own presence and typing
+  indicators without anything being queued. The same authorization, rate limit and frame-size limit
+  as the durable inbound publish; it needs `websocket: true` and a `publish_topic`, and a config that
+  sets it elsewhere is refused. See
+  [Push events to browsers over SSE](docs/src/how-to/background-work.md#push-events-to-browsers-over-sse-streams).
 - **Library users** (additive, no code change needed): `messaging::Messaging` gains the defaulted
   `publish_ephemeral` (a backend with no live channel returns `Ok(0)`), `messaging::StreamHubs`
   gains `broadcast_ephemeral`, `messaging::EPHEMERAL_EVENT_ID` marks an ephemeral `StreamEvent`
-  (`StreamEvent::is_ephemeral`), and the cluster `StreamBus` gains the defaulted
-  `broadcast_ephemeral` (every bus in `boatramp-cluster` overrides it).
+  (`StreamEvent::is_ephemeral`), the cluster `StreamBus` gains the defaulted `broadcast_ephemeral`
+  (every bus in `boatramp-cluster` overrides it), and `config::StreamConfig` gains
+  `publish_ephemeral` (with a builder setter; `StreamConfig` is `#[non_exhaustive]`).
+
+### Changed
+
+- **The compute messaging shim answers a rate-limited publish with `429`.** A `POST /publish` or
+  `POST /publish-ephemeral` over the topic's `max_rate_per_sec` now gets `429 Too Many Requests`
+  with a `Retry-After` from the limiter (a one-per-second-or-faster rate retries after `1`s), so a
+  worker can back off. It was a `502 messaging backend unavailable`, as if the backend had failed.
+  Genuine backend faults are still `502`.
 
 ### Fixed
 
