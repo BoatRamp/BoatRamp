@@ -197,14 +197,14 @@ pub enum CliError {
     /// parse as a `WorkerConfig` (U18 — the config is delivered over stdin, off argv).
     /// The worker reports this as a `String` at the process boundary (read + parse are
     /// one step), carried verbatim.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))] // `__vmm-run` is x86_64-only
     #[error("__vmm-run: invalid config: {0}")]
     VmmConfigParse(String),
     /// `__vmm-run`: building/booting/jailing the microVM failed. The embedded VMM
     /// worker reports failures as a `String` at this process boundary; carried
     /// verbatim (this is not a stringly-typed catch-all — it is the one foreign
     /// API whose error type is `String`).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))] // `__vmm-run` is x86_64-only
     #[error("vmm worker: {0}")]
     VmmWorker(String),
     /// `__vz-run`: the config JSON argument was missing.

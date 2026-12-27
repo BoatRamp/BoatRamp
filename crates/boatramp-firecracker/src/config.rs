@@ -132,14 +132,34 @@ pub(crate) fn env_cmdline_fragment(env: &std::collections::BTreeMap<String, Stri
 /// silently truncates — a cryptic boot failure. (The guest-secret env ultimately
 /// wants an off-cmdline channel — MMDS/vsock — so it isn't world-readable in the
 /// guest's `/proc/cmdline` at all; this bound guards the interim cmdline path.)
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the embedded VMM launch (Linux) uses it; unit-tested on every host
+// Only the embedded VMM backend (x86_64 Linux, `backend` + `embedded`) uses it; unit-tested on
+// every host.
+#[cfg_attr(
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "backend",
+        feature = "embedded"
+    )),
+    allow(dead_code)
+)]
 pub(crate) const MAX_ENV_CMDLINE_LEN: usize = 1024;
 
 /// Build the ` boatramp.env=<hex>` fragment and **reject** it if it exceeds
 /// [`MAX_ENV_CMDLINE_LEN`]. The embedded VMM launch path uses this (rather than the
 /// raw [`env_cmdline_fragment`]) so an over-large env surfaces as a clean launch
 /// error, not a silent guest boot failure.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the embedded VMM launch (Linux) uses it; unit-tested on every host
+// Only the embedded VMM backend (x86_64 Linux, `backend` + `embedded`) uses it; unit-tested on
+// every host.
+#[cfg_attr(
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "backend",
+        feature = "embedded"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn env_cmdline_fragment_bounded(
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<String, String> {
@@ -191,13 +211,33 @@ pub(crate) fn tmpfs_cmdline_fragment(mounts: &[boatramp_types::compute::Ephemera
 /// kernel `COMMAND_LINE_SIZE` budget with [`MAX_ENV_CMDLINE_LEN`]; cap it the same so a huge
 /// ephemeral-mount list fails FAST at launch with a clear error rather than silently
 /// overflowing the cmdline into a cryptic boot failure.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the embedded VMM launch (Linux) uses it; unit-tested on every host
+// Only the embedded VMM backend (x86_64 Linux, `backend` + `embedded`) uses it; unit-tested on
+// every host.
+#[cfg_attr(
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "backend",
+        feature = "embedded"
+    )),
+    allow(dead_code)
+)]
 pub(crate) const MAX_TMPFS_CMDLINE_LEN: usize = 1024;
 
 /// Build the ` boatramp.tmpfs=<hex>` fragment and **reject** it if it exceeds
 /// [`MAX_TMPFS_CMDLINE_LEN`]. The embedded VMM launch path uses this so an over-large mount
 /// list surfaces as a clean launch error, not a silent guest boot failure.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the embedded VMM launch (Linux) uses it; unit-tested on every host
+// Only the embedded VMM backend (x86_64 Linux, `backend` + `embedded`) uses it; unit-tested on
+// every host.
+#[cfg_attr(
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "backend",
+        feature = "embedded"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn tmpfs_cmdline_fragment_bounded(
     mounts: &[boatramp_types::compute::EphemeralMount],
 ) -> Result<String, String> {

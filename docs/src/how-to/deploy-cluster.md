@@ -246,8 +246,8 @@ To return to protocol 1 after the downgrade, upgrade every node, then run
 
 During a rolling upgrade from 0.80, the protocol stays at `1` until the last node runs 0.81. Until
 then an ephemeral publish reaches only the subscribers on the node that published it (counted in
-`boatramp_ephemeral_relay_local_only_total`), and durable publishes' live copies keep the old
-payload encoding. A 0.80 node would treat an ephemeral event as a durable one with an empty id and
+`boatramp_ephemeral_relay_local_only_total`), and durable publishes' live copies are relayed
+exactly as 0.80 relays them (one request per event, unbatched, never queued or dropped). A 0.80 node would treat an ephemeral event as a durable one with an empty id and
 reset its browsers' `Last-Event-ID`, which is why it is held back.
 
 To roll a 0.81 cluster back to 0.80, pin the protocol to `1` first (`boatramp cluster protocol pin

@@ -385,6 +385,12 @@ registry-preflight:
     node scripts/release-registry-guard.mjs preflight-crates {{ crate_order }}
     node scripts/release-registry-guard.mjs preflight-npm @boatramp @boatramp/sdk
 
+# Per-crate clippy with each publishable crate's own default features and with
+# `--no-default-features` (what a workspace `--all-features` build can't see). Nightly runs it on
+# Linux; pass crate names to sweep a subset.
+clippy-feature-sweep *crates:
+    scripts/clippy-feature-sweep.sh {{ crates }}
+
 # The static publish-order gate (no network): `crate_order` is complete and dependency-ordered.
 check-crate-order:
     node --test scripts/check-crate-order.test.mjs

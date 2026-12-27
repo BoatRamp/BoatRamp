@@ -18,6 +18,47 @@ jobs:
     uses: ./.github/workflows/preflight-matrix.yml
     secrets: inherit
 
+  # Per-crate feature sweep: clippy each publishable crate (the justfile's `crate_order`) with its
+  # OWN default features and with `--no-default-features`. The workspace `--all-features` gates
+  # unify features across crates, so they never see code that only breaks (or only goes unused)
+  # when one crate is built on its own — what a user of a single published crate gets. Linux, so
+  # Linux-only cfg paths are exercised. Cheap on a warm cache; not on the per-push gate.
+  clippy-feature-sweep:
+    name: clippy per-crate feature sweep (nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+      # aws-lc-rs (pulled by default `tls` features) needs cmake + nasm.
+      - name: Ensure build deps
+        run: |
+          if command -v cmake >/dev/null && command -v nasm >/dev/null; then
+            echo "cmake + nasm already present"
+          else
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake nasm
+          fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-19)
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: clippy-feature-sweep
+      - name: clippy each publishable crate, default and --no-default-features
+        run: scripts/clippy-feature-sweep.sh
+
   # The promote-splice e2e (cap-req 22 session->connection gate) runs HERE in Nightly, NOT the
   # per-push merge gate and NOT the reusable preflight-matrix. It is a full wasm-guest
   # session->promote->splice test that is timing-fragile under per-push runner load (the

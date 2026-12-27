@@ -7298,7 +7298,7 @@ mod tests {
         // P: drive one poll so it builds its ops and PUSHES its job, then blocks on the held gate —
         // then drop the future (cancel P after it enqueued but before it could commit).
         {
-            let mut p = Box::pin(mq.publish("t", b"P"));
+            let mut p = std::pin::pin!(mq.publish("t", b"P"));
             let polled = futures::poll!(p.as_mut());
             assert!(
                 polled.is_pending(),

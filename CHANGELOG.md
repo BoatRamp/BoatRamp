@@ -63,8 +63,10 @@ versions.
   publishes — drained (durable first) by one task per peer, instead of one task per event per
   peer. An ephemeral flood fills only its own queue, so it never displaces a durable live copy.
   From cluster protocol 2 the task sends up to 256 events (1 MiB) in one request and the payload is
-  base64 instead of a JSON number array (about a third the size); below it, one event per request
-  as before. Each request times out after 2 s, so a stuck peer cannot stall its queue. Drops are
+  base64 instead of a JSON number array (about a third the size). Each request times out after 2 s,
+  so a stuck peer cannot stall its queue. Below protocol 2 (a rolling upgrade from 0.80), durable
+  live copies are relayed exactly as 0.80 relays them — one task per event per peer, unbounded — so
+  a mixed cluster drops none that 0.80 would have delivered. Drops are
   counted in `boatramp_stream_relay_dropped_total{kind}`, timeouts in
   `boatramp_stream_relay_timeouts_total`. Ephemeral publishes kept on the
   publishing node because the protocol is below 2 are counted in
@@ -112,7 +114,9 @@ versions.
   `http`-gated mesh module; dead code behind features a build leaves out (in `boatramp-server`,
   `boatramp-handlers`, `boatramp-firecracker`, `boatramp-node` and the `boatramp` CLI) is gated on
   the features that use it; and a lean CLI build takes the blob-migrate engine from
-  `boatramp-storage` directly.
+  `boatramp-storage` directly. Linux builds other than x86_64 (aarch64) no longer carry
+  embedded-VMM-only code they never use. A nightly job (`scripts/clippy-feature-sweep.sh`, also
+  `just clippy-feature-sweep`) now checks every crate in `crate_order` this way on Linux.
 
 ## [0.80.0] — 2026-12-26
 

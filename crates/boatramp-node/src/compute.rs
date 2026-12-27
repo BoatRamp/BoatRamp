@@ -17,7 +17,8 @@ use std::sync::Arc;
 /// default kernel** — verifying against a static signing key. No daemon, or a hash
 /// that isn't the current signed default, has no signature source and so **fails
 /// closed** under strict: the kernel does not boot.
-#[cfg(target_os = "linux")]
+// Built only for the embedded VMM backend, which is x86_64 Linux only.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct PostureKernelVerifier {
     strict: bool,
     signing_keys: Vec<String>,
@@ -27,7 +28,7 @@ struct PostureKernelVerifier {
 
 // `KernelVerifier` requires `Debug`, but `DaemonRuntime` isn't `Debug` (it holds a
 // lock + a `Notify`); summarise instead of recursing into it.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl std::fmt::Debug for PostureKernelVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostureKernelVerifier")
@@ -39,7 +40,7 @@ impl std::fmt::Debug for PostureKernelVerifier {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl boatramp_firecracker::KernelVerifier for PostureKernelVerifier {
     // Fully-qualified: this module aliases `Result<T>` to its own error type.
     fn verify(&self, bytes: &[u8], expected_hash: &str) -> std::result::Result<(), String> {

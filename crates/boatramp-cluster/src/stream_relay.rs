@@ -6,7 +6,11 @@
 //!   cluster protocol [`STREAM_RELAY_MIN_PROTOCOL`] the payload travels base64 (`b64`) and events
 //!   travel in **batches** ([`RelayMessage::Batch`]); below it, one event per request with the
 //!   legacy JSON number array (`payload`) an older peer decodes. A receiver accepts all three.
-//! - **Two bounded queues per peer** ([`RelayQueues`]), one for durable live copies and one for
+//! - **Below protocol 2, durable live copies keep the 0.80 relay exactly**: one fire-and-forget
+//!   task per event per peer, unbounded, no timeout ([`RelayQueues::spawn_each`]). A durable publish
+//!   is paced by its commit, so it was never the amplifier, and a mixed cluster must not drop
+//!   durable live copies that 0.80 would have delivered. (Ephemeral events stay local below 2.)
+//! - **From protocol 2: two bounded queues per peer** ([`RelayQueues`]), one for durable live copies and one for
 //!   ephemeral events, drained by one sender task per peer that takes the DURABLE queue first. An
 //!   ephemeral flood fills only the ephemeral queue, so it never displaces a durable live copy (which
 //!   a remote resume ring needs). A full queue drops the event for that peer, counted per kind in
@@ -219,6 +223,14 @@ impl RelayQueues {
         }
     }
 
+    /// The pre-protocol-2 durable path, exactly as 0.80 relayed: one fire-and-forget task per event
+    /// per peer, unbounded, with no timeout and no queue (so nothing is ever dropped here).
+    pub fn spawn_each(&self, peers: &[NodeId], body: &bytes::Bytes) {
+        for &peer in peers {
+            tokio::spawn((self.send)(peer, body.clone()));
+        }
+    }
+
     fn spawn(&self, peer: NodeId) -> PeerQueues {
         let (durable_tx, durable_rx) =
             tokio::sync::mpsc::channel(self.config.durable_capacity.max(1));
@@ -359,9 +371,16 @@ impl Relay {
         if peers.is_empty() {
             return;
         }
+        let body = StreamBroadcast::encode(topic, id, payload, protocol_2);
+        if !protocol_2 {
+            // Below protocol 2 only durable copies get here (ephemeral ones returned above): keep
+            // the 0.80 behaviour exactly.
+            self.queues.spawn_each(&peers, &body);
+            return;
+        }
         let item = RelayItem {
-            body: StreamBroadcast::encode(topic, id, payload, protocol_2),
-            compact: protocol_2,
+            body,
+            compact: true,
         };
         self.queues.relay(&peers, kind, &item);
     }
@@ -530,6 +549,45 @@ mod tests {
         assert!(
             ephemeral_metrics::get(&ephemeral_metrics::RELAY_DROPPED_EPHEMERAL) - before > 1000,
             "the flood was shed from the ephemeral queue"
+        );
+    }
+
+    /// **Gate — no durable regression in a mixed cluster.** Below protocol 2 a burst of durable live
+    /// copies to a slow peer is relayed exactly as 0.80 did (a task per event, unbounded): every one
+    /// arrives, none is dropped, even far past the from-protocol-2 queue sizes. (Mutation-verified:
+    /// routing them through the bounded queue turns this red.)
+    #[tokio::test]
+    async fn below_protocol_2_a_durable_burst_to_a_slow_peer_drops_none() {
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let d = delivered.clone();
+        let send: RelaySend = Arc::new(move |_peer, body| {
+            let d = d.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                d.fetch_add(decoded(&body).len(), Ordering::Relaxed);
+            })
+        });
+        // Tiny bounded queues, so a queued path would visibly drop.
+        let relay = Relay::with_config(
+            1,
+            send,
+            RelayConfig {
+                durable_capacity: 8,
+                ephemeral_capacity: 8,
+                batch_max_events: 1,
+                ..RelayConfig::default()
+            },
+        );
+        relay.set_protocol_view(ProtocolView::default()); // active protocol 0/1
+        const BURST: usize = 2000;
+        for i in 0..BURST {
+            relay.relay([1, 2], "t", &format!("{i:08}"), b"durable");
+        }
+        settle_until(|| delivered.load(Ordering::Relaxed) == BURST).await;
+        assert_eq!(
+            delivered.load(Ordering::Relaxed),
+            BURST,
+            "every durable copy arrived"
         );
     }
 
