@@ -220,6 +220,8 @@ mod tests {
 
     /// H1 (unix leg): with auth disabled, a control socket with group/other bits is refused unless the
     /// posture opts in; owner-only is allowed.
+    // Unix-only: it sets real file modes (`std::os::unix`).
+    #[cfg(unix)]
     #[test]
     fn h1_unauthenticated_control_socket_requires_owner_only_mode() {
         let disabled = boatramp_server::Auth::disabled();
@@ -246,11 +248,13 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn set_mode(p: &std::path::Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    #[cfg(unix)]
     fn unix_at(path: std::path::PathBuf, mode: u32) -> ControlListenTarget {
         ControlListenTarget::Unix {
             path,
@@ -263,6 +267,8 @@ mod tests {
     /// platforms don't enforce socket-file modes on `connect()`, so a socket whose whole directory chain
     /// is group/other-traversable (e.g. under `/tmp`) is refused unless the posture opts in. A private
     /// directory anywhere on the resolved chain makes it acceptable.
+    // Unix-only: real directory modes under `/tmp`.
+    #[cfg(unix)]
     #[test]
     fn h1_unauthenticated_socket_in_world_traversable_dir_is_refused() {
         let disabled = boatramp_server::Auth::disabled();
