@@ -10,7 +10,7 @@ the owner's approval before its job runs.
 | Registry  | How the job authenticates | Credential lifetime |
 |-----------|---------------------------|---------------------|
 | crates.io | `rust-lang/crates-io-auth-action` (pinned by SHA) exchanges the OIDC token for a publish token, which goes to `just publish` as `CARGO_REGISTRY_TOKEN`. The action's post step revokes the token when the job ends. | 30 minutes per token |
-| npm       | npm CLI 11.21.3 (Trusted Publishing needs 11.5.1 or newer) exchanges the OIDC token itself during `npm publish`. A trusted publish gets provenance automatically, and `--provenance` stays in the command. | that one publish |
+| npm       | The npm CLI bundled with the job's exactly pinned Node (24.24.0 → npm 11.21.3; Trusted Publishing needs 11.5.1 or newer, asserted before publishing, nothing installed) exchanges the OIDC token itself during `npm publish`. A trusted publish gets provenance automatically, and `--provenance` stays in the command. | that one publish |
 
 Sources:
 - crates.io: <https://crates.io/docs/trusted-publishing>
@@ -42,6 +42,32 @@ four windows run out, the job fails. Re-running the job resumes the same way.
 Do this once, before the first release that carries this workflow. Every crate and the npm package
 already exist on their registries, which Trusted Publishing requires.
 
+### 0. Protect the publish environments (checked by every release)
+
+`just registry-preflight` (the release's `registry-preflight` job) runs
+`release-registry-guard.mjs preflight-environments BoatRamp/BoatRamp crates-io npm` and **fails
+the release** unless each environment:
+
+- has **required reviewers** (at least one), and
+- deploys **only from `v*` tags**: Settings → Environments → *env* → Deployment branches and tags →
+  **Selected branches and tags**, with exactly one rule, of type **Tag**, pattern `v*` (no branch
+  rules, no broader tag rule).
+
+The trusted publishers name the environment, so this rule is what keeps a branch push, or a
+workflow run on any other ref, from reaching a registry credential.
+
+**Recommended — a `v*` tag ruleset.** The environment rule trusts any tag named `v*`, so control
+who can create one: Settings → Rules → Rulesets → New ruleset → **New tag ruleset**:
+
+- Name `release tags`, Enforcement **Active**;
+- Target tags: **Include by pattern** `v*`;
+- Rules: **Restrict creations**, **Restrict updates**, **Restrict deletions**, **Block force
+  pushes**;
+- Bypass list: **Repository admin** only, so only the owner can cut a release tag, and no
+  published tag can be moved or deleted.
+
+The release guard does not read the ruleset; check it once by hand after saving.
+
 ### 1. crates.io: add the trusted publisher to every crate
 
 1. Make sure your crates.io account has a verified email address and a linked GitHub account.
@@ -66,7 +92,10 @@ already exist on their registries, which Trusted Publishing requires.
 
    The script adds, for each crate in `crate_order`: repository `BoatRamp/BoatRamp`, workflow
    `release.yml`, environment `crates-io`. It is idempotent, so re-running it reports `already
-   configured`. The token is read from the environment only, and is never stored or printed.
+   configured`. It also lists every OTHER trusted publisher already on a crate (another repository
+   or workflow, another environment, or one valid in any environment) and fails that crate unless
+   `--allow-extra`. An empty `TRUSTPUB_ENVIRONMENT` is refused unless `--any-environment`. The
+   token is read from the environment only, and is never stored or printed.
 5. Revoke the setup token on crates.io.
 
 Each crate's Settings → Trusted Publishing page should now list the GitHub configuration.
@@ -103,9 +132,26 @@ workflow. Once one has:
   2. Revoke the token at npmjs.com → Access Tokens.
   3. On `@boatramp/sdk` → Settings → Publishing access, select **Require two-factor
      authentication and disallow tokens**. This setting does not affect Trusted Publishing.
-- **Optional, crates.io:** each crate's settings has a "Trusted Publishing only" switch
-  (`trustpub_only`), which refuses token uploads for that crate. It also disables the break-glass
-  below until you switch it off again.
+
+### 4. Turn on "Trusted Publishing only" for every crate
+
+After the first trusted release published every crate, refuse token uploads for good: crates.io's
+per-crate **Trusted Publishing only** switch (`trustpub_only`). Use the same kind of token as in
+step 1 (scope `trusted-publishing`):
+
+```sh
+read -rs CRATES_IO_TOKEN && export CRATES_IO_TOKEN
+node scripts/configure-trusted-publishing.mjs --trustpub-only --dry-run   # expect "would set" ×31
+node scripts/configure-trusted-publishing.mjs --trustpub-only
+unset CRATES_IO_TOKEN                                                      # then revoke the token
+```
+
+The helper sets the switch on a crate **only** when this repository's trusted publisher is
+configured on it **and** the crate's newest version was itself published by Trusted Publishing
+from `BoatRamp/BoatRamp` — so it cannot lock a crate that no trusted release has reached yet (it
+fails that crate instead). Re-running reports `already Trusted Publishing only`.
+
+After this, the crates.io break-glass below needs the switch turned off first.
 
 ## Recovery: when an OIDC publish fails
 
@@ -122,9 +168,16 @@ registry takes effect on the re-run.
 | npm `ENEEDAUTH` / "Unable to authenticate" | The npm trusted publisher fields don't match (they are case-sensitive and need the `.yml` extension and environment `npm`), or direct `npm publish` isn't allowed | Fix the configuration on npmjs.com, then re-run |
 | npm refuses the publish after authenticating (403) | The configuration allows only `npm stage publish` (the default for configurations created after 2026-09-03) | Allow direct `npm publish`, then re-run |
 | A registry's OIDC exchange is down | The registry has an outage | Wait, then re-run. GitHub allows re-runs for 30 days |
+| `registry-preflight` fails: *environment '…' does not restrict deployments…* / *has no required reviewers* | An environment's protection was changed | Restore it ([step 0](#0-protect-the-publish-environments-checked-by-every-release)), then re-run |
+| `registry-preflight` fails: *dist-tag(s) […] point to the staged-publishing placeholder* | A staged publish left `latest` (or another tag) on the `0.0.0-stage` stub, so `npm install` would get the stub | `npm dist-tag add @boatramp/sdk@<real version> <tag>` (2FA), then re-run |
+| The helper fails a crate: *other trusted publisher(s) can also publish it* | The crate has another, or a broader (any-environment), trusted-publisher config | Delete it on crates.io unless it is intended; `--allow-extra` only reports it |
 
 **Break-glass, crates.io only.** If the crates.io token exchange stays broken, the owner can finish
-the publish from the tag with their own token:
+the publish from the tag with their own token. With "Trusted Publishing only" on (step 4), first
+switch it off on each crate still to publish (crate → Settings → Trusted Publishing), and turn it
+back on afterwards: after the NEXT trusted release, re-run
+`configure-trusted-publishing.mjs --trustpub-only` (its gate refuses a crate whose newest version
+was the token upload until a trusted release supersedes it).
 
 ```sh
 git checkout vX.Y.Z
@@ -149,7 +202,8 @@ that is not on crates.io yet, before any upload, naming this step. To add one:
 
 1. Publish its first version once, locally, with an owner token. A `0.0.0` placeholder from a
    commit on `main` works, or the real version from the release tag.
-2. Run `node scripts/configure-trusted-publishing.mjs` again. It adds the new crate only.
+2. Run `node scripts/configure-trusted-publishing.mjs` again. It adds the new crate only. After its
+   first trusted release, run it with `--trustpub-only` to lock it like the rest.
 3. Add the crate to `crate_order` (`just check-crate-order`), then release as usual.
 
 A new npm package is the same: publish its first version, add its trusted publisher, and add it to
@@ -157,7 +211,8 @@ A new npm package is the same: publish its first version, add its trusted publis
 public `0.0.0-stage` placeholder on the registry. The guard recognises npm's placeholder narrowly
 and treats it as harmless: the exact version, `stub: true`, npm's placeholder description, and a
 `package.json`-plus-README tarball with no code, published by a release identity or a GitHub
-trusted publisher. Anything else under that version still fails.
+trusted publisher. Anything else under that version still fails, and so does any dist-tag that
+points at the placeholder.
 
 ## What the registry guard accepts
 

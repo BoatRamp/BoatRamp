@@ -17,6 +17,7 @@ import {
   scopePackages,
   sha256Hex,
   requireExistingCrate,
+  environmentProblem,
   trustedPublisherProblem,
   stagePlaceholderProblem,
   stagePlaceholderTarballProblem,
@@ -351,4 +352,49 @@ test("npm: a placeholder tarball carrying code or other bytes is NOT benign", ()
   }
   // Bytes that do not match the manifest's integrity.
   assert.match(stagePlaceholderTarballProblem({ name: PKG, tgz: withCode, integrity: npmIntegrity(stubTgz) }), /integrity/);
+});
+
+// ---- O-L4: a dist-tag on the staged placeholder ---------------------------------------------------
+
+test("npm preflight fails while any dist-tag points to the staged placeholder", () => {
+  const pk = (tags) => ({ ...packument("boatramp", integrity, ["boatramp"]), "dist-tags": tags });
+  const pre = (tags) => preflightNpm({ name: "@boatramp/sdk", status: 200, packument: pk(tags), expected: DEFAULT_NPM_PUBLISHERS });
+  assert.equal(pre({ latest: "0.80.0" }).action, "ok");
+  for (const tags of [{ latest: "0.0.0-stage" }, { latest: "0.80.0", next: "0.0.0-stage" }]) {
+    const d = pre(tags);
+    assert.equal(d.action, "fail");
+    assert.match(d.reason, /0\.0\.0-stage/);
+  }
+});
+
+// ---- O-L3: the publish environments' protection ----------------------------------------------------
+
+const protectedEnv = (o = {}) => ({
+  protection_rules: [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { login: "giacomocariello" } }] }, { type: "branch_policy" }],
+  deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+  ...o,
+});
+const envCheck = (o = {}) =>
+  environmentProblem({ name: "crates-io", envStatus: 200, env: protectedEnv(), policiesStatus: 200, policies: { branch_policies: [{ name: "v*", type: "tag" }] }, ...o });
+
+test("a publish environment with required reviewers and only the v* tag rule passes", () => {
+  assert.equal(envCheck(), undefined);
+});
+
+test("a publish environment without reviewers or without the v*-tags-only rule FAILS", () => {
+  for (const [why, o] of [
+    ["missing", { envStatus: 404 }],
+    ["API error", { envStatus: 500 }],
+    ["no reviewer rule", { env: protectedEnv({ protection_rules: [{ type: "branch_policy" }] }) }],
+    ["a reviewer rule with nobody", { env: protectedEnv({ protection_rules: [{ type: "required_reviewers", reviewers: [] }] }) }],
+    ["no ref restriction (any branch or tag)", { env: protectedEnv({ deployment_branch_policy: null }) }],
+    ["protected branches instead of tags", { env: protectedEnv({ deployment_branch_policy: { protected_branches: true, custom_branch_policies: false } }) }],
+    ["policy lookup failed", { policiesStatus: 403 }],
+    ["no rules listed", { policies: { branch_policies: [] } }],
+    ["a branch rule too", { policies: { branch_policies: [{ name: "v*", type: "tag" }, { name: "main", type: "branch" }] } }],
+    ["a broader tag rule", { policies: { branch_policies: [{ name: "*", type: "tag" }] } }],
+    ["v* as a BRANCH rule", { policies: { branch_policies: [{ name: "v*", type: "branch" }] } }],
+  ]) {
+    assert.notEqual(envCheck(o), undefined, why);
+  }
 });

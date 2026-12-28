@@ -121,7 +121,40 @@ export function preflightNpm({ name, status, packument, expected }) {
   if (maint.length === 0 || foreignMaint.length > 0) {
     return fail(`${name}: npm maintainers [${maint.join(", ")}] include accounts outside the release identities [${expected.join(", ")}]`);
   }
+  // A dist-tag on npm's staged-publishing placeholder (O-L4) makes `npm install` (or `@tag`) resolve
+  // to the stub: refuse the release until a maintainer moves the tag to a real version.
+  const stagedTags = Object.entries(packument?.["dist-tags"] ?? {})
+    .filter(([, v]) => v === "0.0.0-stage")
+    .map(([t]) => t);
+  if (stagedTags.length > 0) {
+    return fail(`${name}: dist-tag(s) [${stagedTags.join(", ")}] point to the staged-publishing placeholder 0.0.0-stage — move them to a real version (npm dist-tag add ${name}@<version> <tag>)`);
+  }
   return ok("ok", `${name}: maintained by ${maint.join(", ")}`);
+}
+
+/** Why the GitHub deployment environment `name` does not protect a registry publish (`undefined`
+ * when it does): it must exist, require at least one reviewer, and deploy ONLY from refs matching
+ * the `v*` TAG pattern (custom deployment policies, not "protected branches", every policy a
+ * `v*` tag rule). `env` is `GET /repos/{repo}/environments/{name}`; `policies` is
+ * `GET …/deployment-branch-policies` (`branch_policies`). */
+export function environmentProblem({ name, envStatus, env, policiesStatus, policies }) {
+  if (envStatus === 404) return `environment '${name}' does not exist`;
+  if (envStatus !== 200) return `environment '${name}' lookup returned HTTP ${envStatus}`;
+  const rules = env?.protection_rules ?? [];
+  const reviewers = rules.filter((r) => r?.type === "required_reviewers").flatMap((r) => r?.reviewers ?? []);
+  if (reviewers.length === 0) return `environment '${name}' has no required reviewers`;
+  const dbp = env?.deployment_branch_policy;
+  if (!dbp || dbp.custom_branch_policies !== true || dbp.protected_branches !== false) {
+    return `environment '${name}' does not restrict deployments to selected refs (set Deployment branches and tags → Selected, with the tag rule v*)`;
+  }
+  if (policiesStatus !== 200) return `environment '${name}' deployment policies lookup returned HTTP ${policiesStatus}`;
+  const list = policies?.branch_policies ?? [];
+  if (list.length === 0) return `environment '${name}' has no deployment ref rule (add the tag rule v*)`;
+  const bad = list.filter((p) => !(p?.type === "tag" && p?.name === "v*"));
+  if (bad.length > 0) {
+    return `environment '${name}' also deploys from [${bad.map((p) => `${p?.type ?? "branch"}:${p?.name}`).join(", ")}] — only the tag rule v* is allowed`;
+  }
+  return undefined;
 }
 
 /** The release provenance a published `@boatramp/*` version must carry: built by THIS repository's
@@ -359,8 +392,8 @@ function provenanceIdentity() {
   };
 }
 
-async function getJson(url) {
-  const res = await fetch(url, { headers: { "user-agent": UA, accept: "application/json" } });
+async function getJson(url, extraHeaders = {}) {
+  const res = await fetch(url, { headers: { "user-agent": UA, accept: "application/json", ...extraHeaders } });
   const status = res.status;
   const json = status === 200 ? await res.json() : null;
   return { status, json };
@@ -471,6 +504,26 @@ async function main(argv) {
       console.log("ok");
       return 0;
     }
+    case "preflight-environments": {
+      // The release's registry environments still gate a publish: required reviewers, and
+      // deployments only from `v*` tags. GITHUB_TOKEN (optional; `actions: read`) is sent to
+      // api.github.com only, to avoid the unauthenticated rate limit.
+      const [repo, ...envs] = args;
+      if (!repo?.includes("/") || envs.length === 0) throw new Error("usage: preflight-environments <owner/repo> <environment>...");
+      const gh = { accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" };
+      if (process.env.GITHUB_TOKEN) gh.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+      let good = true;
+      for (const name of envs) {
+        const base = `https://api.github.com/repos/${repo}/environments/${encodeURIComponent(name)}`;
+        const env = await getJson(base, gh);
+        const pol = env.status === 200 ? await getJson(`${base}/deployment-branch-policies?per_page=100`, gh) : { status: 0, json: null };
+        const why = environmentProblem({ name, envStatus: env.status, env: env.json, policiesStatus: pol.status, policies: pol.json });
+        good = report(why ? fail(why) : ok("ok", `environment '${name}': required reviewers + v* tags only`)) && good;
+      }
+      if (!good) return 1;
+      console.log("ok");
+      return 0;
+    }
     case "verify-selftest": {
       // Proves the LOCAL verifier works end to end (trust root, Fulcio chain, Rekor, identity
       // pinning) on a public package with a known provenance identity: it must verify for its
@@ -493,7 +546,7 @@ async function main(argv) {
       return 0;
     }
     default:
-      throw new Error(`unknown command '${cmd ?? ""}' (crate | npm | preflight-crates | preflight-npm)`);
+      throw new Error(`unknown command '${cmd ?? ""}' (crate | npm | preflight-crates | preflight-npm | preflight-environments | verify-selftest)`);
   }
 }
 

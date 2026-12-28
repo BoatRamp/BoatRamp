@@ -379,7 +379,8 @@ sdk-publish-flags crate:
 # published in order); only a genuine packaging problem is a FAIL. Safe anytime.
 # Registry ownership preflight (the release `registry-preflight` job; no credentials): every crate
 # in `crate_order` is owned by the release owner on crates.io or not there yet (claimed by the
-# publish), and every `@boatramp/*` npm package has only release-identity publishers.
+# publish), every `@boatramp/*` npm package has only release-identity publishers, and the
+# `crates-io` / `npm` environments require a reviewer and deploy only from `v*` tags.
 registry-preflight:
     npm ci --prefix scripts/release-guard --no-audit --no-fund --silent
     # `--require-existing`: the release publishes by Trusted Publishing, which cannot create a crate,
@@ -387,6 +388,9 @@ registry-preflight:
     # first: docs/RELEASING.md "Adding a new crate".
     node scripts/release-registry-guard.mjs preflight-crates --require-existing {{ crate_order }}
     node scripts/release-registry-guard.mjs preflight-npm @boatramp @boatramp/sdk
+    # The publish environments still gate a release: required reviewers, deployments only from `v*`
+    # tags (docs/RELEASING.md "Environment protection"). Honours GITHUB_TOKEN for the API rate limit.
+    node scripts/release-registry-guard.mjs preflight-environments BoatRamp/BoatRamp crates-io npm
 
 # Per-crate clippy with each publishable crate's own default features and with
 # `--no-default-features` (what a workspace `--all-features` build can't see). Nightly runs it on
