@@ -7,9 +7,10 @@ versions.
 
 ## [Unreleased]
 
-## [0.81.0] — 2026-12-27
+## [0.81.1] — 2026-12-28
 
-The next minor release, 0.81.0. It adds **ephemeral publish**: fan-out-only messages (presence,
+The first published 0.81 release (0.81.0 was tagged but not released: its release run stopped at the
+registry ownership check before publishing anything). The next minor release after 0.80.0. It adds **ephemeral publish**: fan-out-only messages (presence,
 live typing) that reach the stream subscribers attached right now and store nothing, from guests
 (WIT `boatramp:handlers@0.18.0`, the Rust and TypeScript SDKs), compute workers and browsers over a
 WebSocket stream, bounded by default per payload, topic, project and node. The cross-node
@@ -211,6 +212,10 @@ you roll; coming from 0.79.x, read the 0.80.0 notes too.
 
 ### Fixed
 
+- **The release's npm ownership check accepts the owner's npm publishing account.** The registry
+  guard requires every npm maintainer of `@boatramp/*` to be an approved release identity; the list
+  now includes `boatramp`, the account that publishes `@boatramp/sdk` (it published 0.80.0). This
+  stopped the 0.81.0 release before it published.
 - **A guest that never yields can no longer stop handler timeouts.** Every handler timeout is an
   epoch deadline, and the epoch was advanced by a task on the same async runtime the guests run on.
   Wasm runs inside a task's poll, so a looping guest holds its worker until its deadline fires. When
@@ -289,6 +294,11 @@ you roll; coming from 0.79.x, read the 0.80.0 notes too.
   embedded-VMM-only code they never use. A nightly job (`scripts/clippy-feature-sweep.sh`, also
   `just clippy-feature-sweep`) now checks every crate in `crate_order` this way on Linux, and
   also fails on an unused-dependency warning.
+
+## [0.81.0] — 2026-12-27
+
+0.81.0 — tagged but not released (the release run stopped at the npm ownership check; its contents
+ship in 0.81.1).
 
 ## [0.80.0] — 2026-12-26
 

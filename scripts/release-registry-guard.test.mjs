@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_NPM_PUBLISHERS,
   DEFAULT_PROVENANCE,
   GITHUB_OIDC_ISSUER,
   signingIdentity,
@@ -209,4 +210,12 @@ test("npm preflight checks every package the scope search lists", () => {
   assert.deepEqual(scopePackages("@boatramp", ["@boatramp/sdk"], search), ["@boatramp/evil", "@boatramp/sdk"]);
   assert.equal(preflightNpm({ name: "@boatramp/sdk", status: 404, expected: npmExpected }).action, "ok");
   assert.equal(preflightNpm({ name: "@boatramp/evil", status: 200, packument: packument("squatter", integrity, ["squatter"]), expected: npmExpected }).action, "fail");
+});
+
+test("the default npm identities accept the published maintainer and still refuse any other", () => {
+  // @boatramp/sdk is maintained by the owner's `boatramp` npm account (it published 0.80.0).
+  const real = packument("boatramp", integrity, ["boatramp"]);
+  assert.equal(preflightNpm({ name: "@boatramp/sdk", status: 200, packument: real, expected: DEFAULT_NPM_PUBLISHERS }).action, "ok");
+  const coMaintained = packument("boatramp", integrity, ["boatramp", "someone-else"]);
+  assert.equal(preflightNpm({ name: "@boatramp/sdk", status: 200, packument: coMaintained, expected: DEFAULT_NPM_PUBLISHERS }).action, "fail");
 });

@@ -37,7 +37,9 @@ import { pathToFileURL } from "node:url";
  * who built a version is proven by its provenance, not an account name. Override
  * (comma-separated) with BOATRAMP_CRATES_OWNERS / BOATRAMP_NPM_PUBLISHERS. */
 export const DEFAULT_CRATES_OWNERS = ["giacomocariello"];
-export const DEFAULT_NPM_PUBLISHERS = ["giacomocariello"];
+// `boatramp` (staff@boatramp.cloud) is the owner's npm publishing account: it published
+// @boatramp/sdk 0.80.0 and is the package's maintainer (confirmed by the owner, 2026-12-28).
+export const DEFAULT_NPM_PUBLISHERS = ["giacomocariello", "boatramp"];
 
 const ok = (action, reason) => ({ action, reason });
 const fail = (reason) => ({ action: "fail", reason });
