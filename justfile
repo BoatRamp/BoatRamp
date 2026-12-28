@@ -382,7 +382,10 @@ sdk-publish-flags crate:
 # publish), and every `@boatramp/*` npm package has only release-identity publishers.
 registry-preflight:
     npm ci --prefix scripts/release-guard --no-audit --no-fund --silent
-    node scripts/release-registry-guard.mjs preflight-crates {{ crate_order }}
+    # `--require-existing`: the release publishes by Trusted Publishing, which cannot create a crate,
+    # so a crate new to crates.io fails HERE (before any approval), not mid-publish. Bootstrap it
+    # first: docs/RELEASING.md "Adding a new crate".
+    node scripts/release-registry-guard.mjs preflight-crates --require-existing {{ crate_order }}
     node scripts/release-registry-guard.mjs preflight-npm @boatramp @boatramp/sdk
 
 # Per-crate clippy with each publishable crate's own default features and with
@@ -448,8 +451,13 @@ publish:
     # re-stage it fresh from this exact tag before anything is packaged (D2).
     just sdk-stage-wit
     # Every crate name is ours or still free (404 = claimed by this publish) BEFORE anything is
-    # uploaded: a squatted name fails the release here, not halfway through.
-    node scripts/release-registry-guard.mjs preflight-crates {{ crate_order }}
+    # uploaded: a squatted name fails the release here, not halfway through. Under Trusted
+    # Publishing (the release workflow sets BOATRAMP_TRUSTED_PUBLISHING=1) a crate must already exist:
+    # an OIDC token cannot create one, so a new crate fails here, naming the bootstrap step.
+    req=""
+    if [[ "${BOATRAMP_TRUSTED_PUBLISHING:-}" == "1" ]]; then req="--require-existing"; fi
+    # shellcheck disable=SC2086 # $req is empty or exactly `--require-existing`
+    node scripts/release-registry-guard.mjs preflight-crates $req {{ crate_order }}
     for c in {{ crate_order }}; do
       flags="$(just sdk-publish-flags "$c")"
       # Package locally (reproducible from the tag) so the guard can compare bytes: an existing
@@ -465,6 +473,14 @@ publish:
         continue
       fi
       [[ "$decision" == "publish" ]] || { echo "unexpected guard decision '$decision' for $c" >&2; exit 1; }
+      # A short-lived (Trusted Publishing) token: the release workflow sets PUBLISH_TOKEN_DEADLINE
+      # (unix seconds) a margin before the token expires. Never START an upload past it — stop with
+      # exit 75 so the workflow mints a fresh token and re-runs this (resumable: everything already
+      # published is skipped by the guard above).
+      if [[ -n "${PUBLISH_TOKEN_DEADLINE:-}" ]] && (( $(date +%s) >= PUBLISH_TOKEN_DEADLINE )); then
+        echo "== token window used up before $c@$ver: stopping for a fresh token (exit 75) ==" >&2
+        exit 75
+      fi
       echo "== publish $c@$ver =="
       # `--no-verify`: skip cargo's per-crate verify BUILD. That build re-compiles each packaged
       # crate from its tarball; done 24× in sequence it accumulates target artifacts until the

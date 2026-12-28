@@ -30,6 +30,7 @@
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import { pathToFileURL } from "node:url";
 
 /** The release identities. crates.io: the accounts allowed to OWN a boatramp crate (every owner
@@ -65,7 +66,7 @@ export function preflightCrate({ name, ownersStatus, ownersJson, expected }) {
 
 /** The crates.io decision for `name@version`, given the owners lookup, the version lookup
  * (`/crates/<c>/<v>`) and the sha256 (hex) of the locally packaged `.crate`. */
-export function decideCrate({ name, version, ownersStatus, ownersJson, versionStatus, versionJson, localSha256, expected }) {
+export function decideCrate({ name, version, ownersStatus, ownersJson, versionStatus, versionJson, localSha256, expected, trustpubRepo = DEFAULT_TRUSTPUB_REPO }) {
   const owner = preflightCrate({ name, ownersStatus, ownersJson, expected });
   if (owner.action === "fail") return owner;
   if (versionStatus === 404) return ok("publish", `${name}@${version}: not published yet`);
@@ -75,13 +76,33 @@ export function decideCrate({ name, version, ownersStatus, ownersJson, versionSt
   }
   const v = versionJson?.version ?? {};
   const by = v.published_by?.login;
-  if (!by || !expected.includes(by)) {
-    return fail(`${name}@${version}: already on crates.io but published by '${by ?? "unknown"}', not the release owner — refusing to skip`);
+  // A Trusted Publishing upload has no user (`published_by` is null) and records the workflow that
+  // published it: accept exactly a GitHub publish from this repository (only the crate's owners —
+  // all release identities, checked above — can configure a trusted publisher for it).
+  const tp = v.trustpub_data;
+  const viaTrustedPublishing = !by && tp?.provider === "github" && tp?.repository === trustpubRepo;
+  if (!viaTrustedPublishing && (!by || !expected.includes(by))) {
+    const who = by ?? (tp ? `trusted publishing (${tp.provider ?? "?"} ${tp.repository ?? tp.project_path ?? "?"})` : "unknown");
+    return fail(`${name}@${version}: already on crates.io but published by '${who}', not the release owner or this repository's trusted publisher — refusing to skip`);
   }
   if (!localSha256 || typeof v.checksum !== "string" || v.checksum.toLowerCase() !== localSha256.toLowerCase()) {
     return fail(`${name}@${version}: already on crates.io with checksum ${v.checksum ?? "none"}, but the local package is ${localSha256 ?? "missing"} — refusing to skip`);
   }
-  return ok("skip", `${name}@${version}: already published by ${by} with the identical package`);
+  return ok("skip", `${name}@${version}: already published by ${by ?? `${trustpubRepo} (trusted publishing)`} with the identical package`);
+}
+
+/** The GitHub repository (`owner/name`) whose crates.io Trusted Publishing uploads are ours.
+ * Override with BOATRAMP_TRUSTPUB_REPO. */
+export const DEFAULT_TRUSTPUB_REPO = "BoatRamp/BoatRamp";
+
+/** Trusted Publishing cannot create a crate (crates.io requires the first upload to use an API
+ * token): a crate the release would publish that is not on crates.io yet must fail BEFORE the
+ * OIDC publish starts, naming the one-time bootstrap step. */
+export function requireExistingCrate({ name, ownersStatus }) {
+  if (ownersStatus === 404) {
+    return fail(`${name}: not on crates.io yet — Trusted Publishing cannot create a crate. Publish its first version once with an owner token, then add its trusted publisher (scripts/configure-trusted-publishing.mjs)`);
+  }
+  return ok("ok", `${name}: exists`);
 }
 
 /** Maintainer names of an npm packument / version manifest. */
@@ -170,6 +191,111 @@ export async function provenanceProblem({ attestationsJson, name, version, sha51
   return undefined;
 }
 
+/** A version published through npm Trusted Publishing records the provider on `_npmUser`
+ * (`{ name: "GitHub Actions", trustedPublisher: { id: "github", … } }`). Ours publish only from
+ * GitHub Actions, and the provenance (checked separately) pins the repository, workflow and tag —
+ * so any other provider is refused outright. A token publish (no `trustedPublisher`) is judged by
+ * its provenance alone. Returns the problem, or `undefined`. */
+export function trustedPublisherProblem(manifest) {
+  const tp = manifest?._npmUser?.trustedPublisher;
+  if (tp === undefined) return undefined;
+  if (tp?.id !== "github") return `it was published by a '${tp?.id ?? "unknown"}' trusted publisher, not GitHub Actions`;
+  return undefined;
+}
+
+/** npm's staged-publishing placeholder: `npm stage publish` of a package publishes this stub
+ * version publicly while the real version awaits approval
+ * (https://docs.npmjs.com/staged-publishing). It carries no provenance, so the provenance sweep
+ * would otherwise refuse it. */
+export const STAGE_PLACEHOLDER_VERSION = "0.0.0-stage";
+export const STAGE_PLACEHOLDER_DESCRIPTION = "Temporary package placeholder for staged publishing";
+/** The only manifest keys the placeholder carries (observed on real placeholders), plus npm's
+ * own bookkeeping fields. Anything else (scripts, bin, main, exports, dependencies…) refuses. */
+const STAGE_PLACEHOLDER_KEYS = new Set([
+  "name", "version", "_id", "stub", "maintainers", "dist", "_npmUser", "description", "directories",
+  "_nodeVersion", "_npmVersion", "_npmOperationalInternal", "_hasShrinkwrap",
+]);
+
+/** Why `manifest` (a packument `versions[v]` entry) is NOT npm's benign staged-publishing
+ * placeholder of OUR package `name` (`undefined` when it is). Narrow by design: the exact version,
+ * `stub: true`, the exact description, no manifest keys beyond the placeholder's, a two-file
+ * tarball of a few hundred bytes, and — when a publisher is recorded — one of our identities or a
+ * GitHub trusted publisher. The caller has already established the package is ours (every
+ * maintainer is a release identity); the tarball itself is checked by
+ * [`stagePlaceholderTarballProblem`]. */
+export function stagePlaceholderProblem({ name, version, manifest, expected }) {
+  if (version !== STAGE_PLACEHOLDER_VERSION) return "not the staged-publishing placeholder version";
+  const m = manifest ?? {};
+  if (m.name !== name || m.version !== version) return "a placeholder manifest for another package or version";
+  if (m.stub !== true) return "not marked as a stub";
+  if (m.description !== STAGE_PLACEHOLDER_DESCRIPTION) return "not npm's placeholder description";
+  const extra = Object.keys(m).filter((k) => !STAGE_PLACEHOLDER_KEYS.has(k));
+  if (extra.length > 0) return `placeholder carries unexpected fields [${extra.join(", ")}]`;
+  if (m.directories && Object.keys(m.directories).length > 0) return "placeholder declares directories";
+  if (m._hasShrinkwrap === true) return "placeholder declares a shrinkwrap";
+  const fileCount = m.dist?.fileCount;
+  const size = m.dist?.unpackedSize;
+  if (!(Number.isInteger(fileCount) && fileCount >= 1 && fileCount <= 2) || !(Number.isInteger(size) && size <= 4096)) {
+    return `placeholder tarball is not a tiny stub (${fileCount ?? "?"} files, ${size ?? "?"} bytes)`;
+  }
+  const by = m._npmUser;
+  if (by && !expected.includes(by.name) && by.trustedPublisher?.id !== "github") {
+    return `placeholder published by '${by.name ?? "unknown"}', not a release identity`;
+  }
+  return undefined;
+}
+
+/** The entries of an uncompressed ustar archive: `[{ path, size, type, data }]`. */
+function tarEntries(tar) {
+  const out = [];
+  for (let off = 0; off + 512 <= tar.length; ) {
+    const header = tar.subarray(off, off + 512);
+    if (header.every((b) => b === 0)) break;
+    const field = (start, len) => header.subarray(start, start + len).toString("utf8").replace(/\0.*$/s, "");
+    const prefix = field(345, 155);
+    const path = (prefix ? `${prefix}/` : "") + field(0, 100);
+    const size = Number.parseInt(field(124, 12).trim() || "0", 8);
+    const type = field(156, 1) || "0";
+    const data = tar.subarray(off + 512, off + 512 + size);
+    out.push({ path, size, type, data });
+    off += 512 + Math.ceil(size / 512) * 512;
+  }
+  return out;
+}
+
+/** Why the placeholder's tarball bytes are NOT the benign stub (`undefined` when they are): they
+ * must match the manifest's `dist.integrity`, and hold only `package/package.json` (exactly name,
+ * version, `stub: true` and the placeholder description) plus at most a `package/README.md` — no
+ * code. */
+export function stagePlaceholderTarballProblem({ name, tgz, integrity }) {
+  if (!integrity || npmIntegrity(tgz) !== integrity) return "placeholder tarball does not match its integrity";
+  let entries;
+  try {
+    entries = tarEntries(gunzipSync(tgz));
+  } catch (e) {
+    return `placeholder tarball is unreadable (${e.message})`;
+  }
+  const files = entries.filter((e) => e.type === "0" || e.type === "\0");
+  const others = entries.filter((e) => !(e.type === "0" || e.type === "\0" || e.type === "5"));
+  if (others.length > 0) return `placeholder tarball holds non-file entries [${others.map((e) => e.path).join(", ")}]`;
+  const paths = files.map((f) => f.path).sort();
+  const allowed = new Set(["package/package.json", "package/README.md"]);
+  if (!paths.includes("package/package.json") || paths.some((p) => !allowed.has(p))) {
+    return `placeholder tarball holds [${paths.join(", ")}], not just package.json (+ README.md)`;
+  }
+  let pkg;
+  try {
+    pkg = JSON.parse(files.find((f) => f.path === "package/package.json").data.toString("utf8"));
+  } catch {
+    return "placeholder package.json is unreadable";
+  }
+  const keys = Object.keys(pkg).sort().join(",");
+  if (keys !== "description,name,stub,version" || pkg.name !== name || pkg.version !== STAGE_PLACEHOLDER_VERSION || pkg.stub !== true || pkg.description !== STAGE_PLACEHOLDER_DESCRIPTION) {
+    return `placeholder package.json is not the stub (${keys})`;
+  }
+  return undefined;
+}
+
 /** The npm decision for `name@version` given the packument, the version's attestations and the
  * local tarball's integrity (`sha512-<base64>`): skip only OUR identical version (same bytes AND a
  * locally verified release provenance); anything else that exists fails. */
@@ -182,6 +308,8 @@ export async function decideNpm({ name, version, status, packument, attestations
   if (!localIntegrity || integrity !== localIntegrity) {
     return fail(`${name}@${version}: already on npm with integrity ${integrity ?? "none"}, but the local tarball is ${localIntegrity ?? "missing"} — refusing to skip`);
   }
+  const tpWhy = trustedPublisherProblem(m);
+  if (tpWhy) return fail(`${name}@${version}: already on npm, but ${tpWhy} — refusing to skip`);
   const why = await provenanceProblem({ attestationsJson, name, version, sha512Hex: integrityHex(localIntegrity), expected: provenance, verifyBundle });
   if (why) return fail(`${name}@${version}: already on npm, but ${why} — refusing to skip`);
   return ok("skip", `${name}@${version}: already published from ${provenance.repository} (${provenance.workflow}) with the identical tarball`);
@@ -263,6 +391,7 @@ async function main(argv) {
         ownersStatus: owners.status, ownersJson: owners.json,
         versionStatus: ver.status, versionJson: ver.json,
         localSha256: file ? sha256Hex(readFileSync(file)) : undefined,
+        trustpubRepo: process.env.BOATRAMP_TRUSTPUB_REPO || DEFAULT_TRUSTPUB_REPO,
       });
       if (!report(d)) return 1;
       console.log(d.action);
@@ -285,10 +414,13 @@ async function main(argv) {
       return 0;
     }
     case "preflight-crates": {
+      // `--require-existing`: the Trusted Publishing release path, which cannot create a crate.
+      const requireExisting = args.includes("--require-existing");
       let good = true;
-      for (const name of args) {
+      for (const name of args.filter((a) => a !== "--require-existing")) {
         const owners = await getJson(`${api}/${name}/owners`);
         good = report(preflightCrate({ name, ownersStatus: owners.status, ownersJson: owners.json, expected: cratesOwners })) && good;
+        if (requireExisting) good = report(requireExistingCrate({ name, ownersStatus: owners.status })) && good;
       }
       if (!good) return 1;
       console.log("ok");
@@ -308,8 +440,25 @@ async function main(argv) {
         const pre = preflightNpm({ name, status: p.status, packument: p.json, expected: npmPublishers });
         good = report(pre) && good;
         if (pre.action === "fail" || p.status !== 200) continue;
-        // Every published version must carry this repo's release provenance.
+        // Every published version must carry this repo's release provenance — except npm's own
+        // staged-publishing placeholder of OUR package, matched narrowly (manifest AND tarball).
         for (const [ver, m] of Object.entries(p.json?.versions ?? {})) {
+          if (ver === STAGE_PLACEHOLDER_VERSION) {
+            let why = stagePlaceholderProblem({ name, version: ver, manifest: m, expected: npmPublishers });
+            if (!why) {
+              const res = await fetch(m.dist.tarball, { headers: { "user-agent": UA } });
+              why = res.status === 200
+                ? stagePlaceholderTarballProblem({ name, tgz: Buffer.from(await res.arrayBuffer()), integrity: m.dist.integrity })
+                : `placeholder tarball fetch returned HTTP ${res.status}`;
+            }
+            good = (why ? report(fail(`${name}@${ver}: ${why}`)) : report(ok("ok", `${name}@${ver}: npm's staged-publishing placeholder (benign)`))) && good;
+            continue;
+          }
+          const tpWhy = trustedPublisherProblem(m);
+          if (tpWhy) {
+            good = report(fail(`${name}@${ver}: ${tpWhy}`)) && good;
+            continue;
+          }
           const att = await getJson(`https://registry.npmjs.org/-/npm/v1/attestations/${name}@${ver}`);
           const why = await provenanceProblem({
             attestationsJson: att.json, name, version: ver, sha512Hex: integrityHex(m?.dist?.integrity),

@@ -715,7 +715,7 @@ jobs:
   # the tag. So the irreversible step MUST go last: gating it on `container` means
   # the approval gate does not even appear until the images are published green, so
   # a reviewer cannot approve crates.io while GHCR is still in flight (the v0.28.0
-  # lapse). The environment also holds the `CRATES_IO_TOKEN` secret. The single
+  # lapse). No stored token: the job authenticates by Trusted Publishing (OIDC, below). The single
   # source of truth for order + safety is `just publish`: it refuses unless HEAD is
   # on an exact vX.Y.Z tag matching the workspace version, publishes the crates in
   # dependency order, and is resumable (skips versions already on crates.io) so a
@@ -756,14 +756,29 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     environment: crates-io
     runs-on: ubuntu-latest
+    # Trusted Publishing (OIDC): no stored crates.io token. `rust-lang/crates-io-auth-action`
+    # exchanges this job's GitHub OIDC token (repo BoatRamp/BoatRamp, workflow release.yml,
+    # environment crates-io — what each crate's trusted publisher names) for a short-lived publish
+    # token, and its post step revokes it when the job ends.
+    #
+    # The token lives 30 minutes (crates.io `ACCESS_TOKEN_LIFETIME`), but publishing all 31 crates
+    # can take longer (each `cargo publish` waits for the index, and crates.io rate-limits new
+    # versions). So the publish runs in up to four token WINDOWS: each mints a fresh token and runs
+    # `just publish` with a deadline 25 minutes after the mint; `just publish` never starts an
+    # upload past it and exits 75, and the next window resumes (the registry guard skips everything
+    # already published, so a window only ever continues where the previous one stopped). A
+    # window that finishes sets `done=true` and the rest are skipped; four windows not finishing is
+    # a failure (re-run the job: it resumes the same way).
     permissions:
       contents: read
+      id-token: write # Trusted Publishing: the OIDC token the auth action exchanges
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Full history + tags so `just publish`'s `git describe --exact-match`
           # resolves the vX.Y.Z tag it guards on.
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-19)
         with:
           toolchain: stable
@@ -774,11 +789,53 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-      - name: Publish workspace crates (dependency order, resumable)
+      - name: Mint a crates.io publish token (Trusted Publishing, window 1/4)
+        id: auth1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish workspace crates (window 1/4)
+        id: publish1
         env:
-          # cargo reads the crates.io token from this env var, so no `cargo login`.
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
-        run: just publish
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth1.outputs.token }}
+          BOATRAMP_TRUSTED_PUBLISHING: "1"
+        run: scripts/publish-crates-window.sh
+      - name: Mint a crates.io publish token (Trusted Publishing, window 2/4)
+        if: steps.publish1.outputs.done != 'true'
+        id: auth2
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish workspace crates (window 2/4)
+        if: steps.publish1.outputs.done != 'true'
+        id: publish2
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth2.outputs.token }}
+          BOATRAMP_TRUSTED_PUBLISHING: "1"
+        run: scripts/publish-crates-window.sh
+      - name: Mint a crates.io publish token (Trusted Publishing, window 3/4)
+        if: steps.publish1.outputs.done != 'true' && steps.publish2.outputs.done != 'true'
+        id: auth3
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish workspace crates (window 3/4)
+        if: steps.publish1.outputs.done != 'true' && steps.publish2.outputs.done != 'true'
+        id: publish3
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth3.outputs.token }}
+          BOATRAMP_TRUSTED_PUBLISHING: "1"
+        run: scripts/publish-crates-window.sh
+      - name: Mint a crates.io publish token (Trusted Publishing, window 4/4)
+        if: steps.publish1.outputs.done != 'true' && steps.publish2.outputs.done != 'true' && steps.publish3.outputs.done != 'true'
+        id: auth4
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish workspace crates (window 4/4)
+        if: steps.publish1.outputs.done != 'true' && steps.publish2.outputs.done != 'true' && steps.publish3.outputs.done != 'true'
+        id: publish4
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth4.outputs.token }}
+          BOATRAMP_TRUSTED_PUBLISHING: "1"
+        run: scripts/publish-crates-window.sh
+      - name: Every crate is published
+        if: steps.publish4.outputs.done != 'true' && steps.publish3.outputs.done != 'true' && steps.publish2.outputs.done != 'true' && steps.publish1.outputs.done != 'true'
+        run: |
+          echo "::error::four 25-minute token windows did not publish every crate; re-run this job (it resumes)"
+          exit 1
 
   # Publish the JavaScript/TypeScript handler SDK `@boatramp/sdk` (packages/sdk) to npm, in TWO
   # jobs so that no dependency code ever runs next to the publish credential:
@@ -791,10 +848,9 @@ jobs:
   #    re-stages the WIT and builds) and uploads it as an artifact. This is the only job that runs
   #    `npm ci` and package lifecycle scripts.
   #  - `npm` (environment `npm` — required reviewer = owner, `v*` tags only — and `id-token: write`
-  #    for provenance / Trusted Publishing): downloads that tarball and runs ONLY
+  #    for Trusted Publishing + provenance): downloads that tarball and runs ONLY
   #    `npm publish <tarball> --provenance --access public --ignore-scripts`. No checkout, no
-  #    `npm ci`, no scripts: a compromised dev dependency can never mint the OIDC token or see the
-  #    publish token.
+  #    `npm ci`, no scripts: a compromised dev dependency can never mint the OIDC token.
   #
   # Same gating as crates.io and for the same reason (an npm version can never be re-published — a
   # bad one can only be deprecated, then superseded by a bump + re-cut): only on a real `vX.Y.Z` tag
@@ -804,12 +860,12 @@ jobs:
   # already on npm is skipped ONLY when a release identity published it with this exact tarball
   # (npm-pack's registry guard); a foreign or different existing version FAILS.
   #
-  # AUTH: today `NPM_TOKEN` (an `npm` environment secret — a short-lived bootstrap token, needed
-  # because npm Trusted Publishing can only be configured on a package that already exists). After
-  # the FIRST publish: configure Trusted Publishing for `@boatramp/sdk` on npmjs.com (GitHub
-  # Actions, repo BoatRamp/BoatRamp, workflow `release.yml`, environment `npm`), then drop
-  # `NODE_AUTH_TOKEN` below and delete the `NPM_TOKEN` secret — the OIDC `id-token: write` the
-  # publish job already holds is all Trusted Publishing needs (and it already backs `--provenance`).
+  # AUTH: npm Trusted Publishing (OIDC) — no stored npm token. `@boatramp/sdk`'s trusted publisher
+  # on npmjs.com names GitHub Actions, repo BoatRamp/BoatRamp, workflow `release.yml`, environment
+  # `npm`, with direct `npm publish` allowed. npm CLI >= 11.5.1 exchanges this job's OIDC token
+  # (`id-token: write`) for a publish credential on its own when no token is configured, and a
+  # trusted publish carries provenance automatically (`--provenance` is kept, explicit and
+  # harmless). https://docs.npmjs.com/trusted-publishers
   #
   # Every third-party action on this path is pinned to a full commit SHA (version in the comment).
   npm-pack:
@@ -920,12 +976,27 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # npm provenance (and, later, Trusted Publishing)
+      id-token: write # npm Trusted Publishing (OIDC) + provenance
     steps:
+      # No `cache:` (never cache in a release job). `registry-url` writes the `.npmrc` that points npm
+      # at the public registry, as npm's Trusted Publishing example does; no real token is ever set
+      # (setup-node's NODE_AUTH_TOKEN placeholder is not a credential), and npm >= 11.5.1 exchanges
+      # the job's OIDC token for the publish credential before publishing.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
+
+      # Trusted Publishing needs npm CLI >= 11.5.1 (Node >= 22.14.0); pin the CLI rather than rely on
+      # whatever Node 24 bundles, and check it.
+      - name: Pin the npm CLI (Trusted Publishing needs >= 11.5.1)
+        run: |
+          set -euo pipefail
+          npm install -g --ignore-scripts npm@11.21.3
+          v="$(npm --version)"
+          # shellcheck disable=SC2016 # a JS template literal, not a shell expansion
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); if (a<11||(a===11&&(b<5||(b===5&&c<1)))) { console.error(`npm ${process.argv[1]} < 11.5.1`); process.exit(1) }' "$v"
+          echo "npm $v"
 
       # Idempotent re-runs: npm-pack's registry guard decided `skip` only for OUR identical
       # version already on npm (a previous, partially failed run); anything foreign failed there.
@@ -948,10 +1019,9 @@ jobs:
           name: npm-sdk-tarball
           path: npm-dist
 
-      - name: Publish the packed tarball (with provenance, no scripts)
+      - name: Publish the packed tarball (Trusted Publishing, with provenance, no scripts)
         if: steps.published.outputs.already != 'true'
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           TARBALL: ${{ needs.npm-pack.outputs.tarball }}
           VERSION: ${{ needs.npm-pack.outputs.version }}
           EXPECTED_SHA: ${{ needs.npm-pack.outputs.sha256 }}

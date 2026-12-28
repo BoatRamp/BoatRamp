@@ -1,0 +1,180 @@
+# Releasing: registry publishing (Trusted Publishing)
+
+The release workflow (`.github/workflows/release.yml`) publishes the workspace crates to crates.io
+(`crates-io` job, via `just publish`) and `@boatramp/sdk` to npm (`npm` job). Neither job holds a
+stored registry token. Both authenticate with **Trusted Publishing**: the registry trusts a GitHub
+Actions OIDC token issued to exactly this repository (`BoatRamp/BoatRamp`), this workflow
+(`release.yml`) and the job's environment (`crates-io` or `npm`). Each environment still requires
+the owner's approval before its job runs.
+
+| Registry  | How the job authenticates | Credential lifetime |
+|-----------|---------------------------|---------------------|
+| crates.io | `rust-lang/crates-io-auth-action` (pinned by SHA) exchanges the OIDC token for a publish token, which goes to `just publish` as `CARGO_REGISTRY_TOKEN`. The action's post step revokes the token when the job ends. | 30 minutes per token |
+| npm       | npm CLI 11.21.3 (Trusted Publishing needs 11.5.1 or newer) exchanges the OIDC token itself during `npm publish`. A trusted publish gets provenance automatically, and `--provenance` stays in the command. | that one publish |
+
+Sources:
+- crates.io: <https://crates.io/docs/trusted-publishing>
+- npm: <https://docs.npmjs.com/trusted-publishers> and <https://docs.npmjs.com/staged-publishing>
+
+## The 30-minute crates.io token and 31 crates
+
+A crates.io Trusted Publishing token lives 30 minutes. Publishing all of `crate_order` can take
+longer, because each `cargo publish` waits for the index and crates.io rate-limits new versions.
+
+The `crates-io` job therefore publishes in up to four **token windows**. Each window does three
+things:
+
+1. It mints a fresh token.
+2. It runs `scripts/publish-crates-window.sh`, which runs `just publish` with
+   `PUBLISH_TOKEN_DEADLINE` set to 25 minutes after the mint.
+3. `just publish` never *starts* an upload past the deadline. Instead it exits 75, and the window
+   reports `done=false`.
+
+The next window mints a new token and runs `just publish` again. The run is resumable: the
+registry guard skips every version that is already published, is identical and is ours. So each
+window continues exactly where the previous one stopped.
+
+The first window that finishes reports `done=true`, and the remaining windows are skipped. If all
+four windows run out, the job fails. Re-running the job resumes the same way.
+
+## One-time migration (owner)
+
+Do this once, before the first release that carries this workflow. Every crate and the npm package
+already exist on their registries, which Trusted Publishing requires.
+
+### 1. crates.io: add the trusted publisher to every crate
+
+1. Make sure your crates.io account has a verified email address and a linked GitHub account.
+2. Go to crates.io → Account Settings → API Tokens → New Token, and create a token with:
+   - endpoint scope **`trusted-publishing`** only;
+   - crate scope `boatramp` and `boatramp-*` (or no crate scope);
+   - a short expiry (for example, 1 day).
+3. From a checkout of this branch, run the dry run first:
+
+   ```sh
+   read -rs CRATES_IO_TOKEN && export CRATES_IO_TOKEN   # paste the token; it is not echoed
+   node scripts/configure-trusted-publishing.mjs --dry-run
+   ```
+
+   It should report `would add` for all 31 crates.
+4. Apply it, then clear the token from your shell:
+
+   ```sh
+   node scripts/configure-trusted-publishing.mjs
+   unset CRATES_IO_TOKEN
+   ```
+
+   The script adds, for each crate in `crate_order`: repository `BoatRamp/BoatRamp`, workflow
+   `release.yml`, environment `crates-io`. It is idempotent, so re-running it reports `already
+   configured`. The token is read from the environment only, and is never stored or printed.
+5. Revoke the setup token on crates.io.
+
+Each crate's Settings → Trusted Publishing page should now list the GitHub configuration.
+
+### 2. npm: add the trusted publisher to `@boatramp/sdk`
+
+Sign in to npmjs.com as the `boatramp` account and open `@boatramp/sdk` → **Settings** →
+**Trusted Publisher** → **GitHub Actions**. Enter the fields below. They are case-sensitive and
+must be exact.
+
+| Field | Value |
+|-------|-------|
+| Organization or user | `BoatRamp` |
+| Repository | `BoatRamp` |
+| Workflow filename | `release.yml` (the filename only, not the path) |
+| Environment name | `npm` |
+| Allowed actions | enable direct **`npm publish`** (`npm stage publish` is always allowed; dist-tag management is not needed) |
+
+Save the form, and confirm with 2FA when prompted.
+
+An existing configuration can't be edited. To change one, delete it and add it again.
+
+### 3. Release once on Trusted Publishing, then revoke the old tokens
+
+Do not revoke the old tokens until a release has published to both registries through this
+workflow. Once one has:
+
+- **crates.io**
+  1. Delete the `CRATES_IO_TOKEN` secret: repo Settings → Environments → `crates-io` →
+     Environment secrets. Delete any repository-level copy too.
+  2. Revoke that token at crates.io → Account Settings → API Tokens.
+- **npm**
+  1. Delete the `NPM_TOKEN` secret from the `npm` environment, and any repository-level copy.
+  2. Revoke the token at npmjs.com → Access Tokens.
+  3. On `@boatramp/sdk` → Settings → Publishing access, select **Require two-factor
+     authentication and disallow tokens**. This setting does not affect Trusted Publishing.
+- **Optional, crates.io:** each crate's settings has a "Trusted Publishing only" switch
+  (`trustpub_only`), which refuses token uploads for that crate. It also disables the break-glass
+  below until you switch it off again.
+
+## Recovery: when an OIDC publish fails
+
+Neither publish job is ever partly applied in a way that a re-run can't continue. Fix the cause,
+then **re-run the failed job**. Re-running uses the same tag and the same workflow file. Trusted
+publisher settings are checked when the token is exchanged, so a configuration fixed on the
+registry takes effect on the re-run.
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| crates.io auth step: *no Trusted Publishing config found* / 400 | A crate's configuration is missing, or its repo, workflow or environment doesn't match | Run `node scripts/configure-trusted-publishing.mjs --dry-run` to see which crate, apply it, then re-run |
+| `just publish` fails: *not on crates.io yet — Trusted Publishing cannot create a crate* | A new crate was added to `crate_order` | See [Adding a new crate](#adding-a-new-crate) |
+| A crates.io upload fails with 403 partway through | The token expired mid-upload, or crates.io refused the token | Re-run the job. Already-published crates are skipped |
+| npm `ENEEDAUTH` / "Unable to authenticate" | The npm trusted publisher fields don't match (they are case-sensitive and need the `.yml` extension and environment `npm`), or direct `npm publish` isn't allowed | Fix the configuration on npmjs.com, then re-run |
+| npm refuses the publish after authenticating (403) | The configuration allows only `npm stage publish` (the default for configurations created after 2026-09-03) | Allow direct `npm publish`, then re-run |
+| A registry's OIDC exchange is down | The registry has an outage | Wait, then re-run. GitHub allows re-runs for 30 days |
+
+**Break-glass, crates.io only.** If the crates.io token exchange stays broken, the owner can finish
+the publish from the tag with their own token:
+
+```sh
+git checkout vX.Y.Z
+cargo login
+just publish
+```
+
+This is resumable and skips what CI already published. The registry guard accepts versions that
+the owner published by token and versions that this repository published by Trusted Publishing, so
+later releases are unaffected.
+
+**npm has no local break-glass.** A local `npm publish` carries no provenance, and the release
+guard requires this repository's release provenance on *every* `@boatramp/*` version. Every later
+release's preflight would then refuse the package. Fix the trusted publisher configuration, or wait
+out the outage, and re-run the `npm` job.
+
+## Adding a new crate
+
+Trusted Publishing cannot create a crate: crates.io requires a token for a crate's first version.
+`just registry-preflight` and `just publish` (`preflight-crates --require-existing`) refuse a crate
+that is not on crates.io yet, before any upload, naming this step. To add one:
+
+1. Publish its first version once, locally, with an owner token. A `0.0.0` placeholder from a
+   commit on `main` works, or the real version from the release tag.
+2. Run `node scripts/configure-trusted-publishing.mjs` again. It adds the new crate only.
+3. Add the crate to `crate_order` (`just check-crate-order`), then release as usual.
+
+A new npm package is the same: publish its first version, add its trusted publisher, and add it to
+`registry-preflight`'s `preflight-npm` list. A first `npm stage publish` of a new package puts a
+public `0.0.0-stage` placeholder on the registry. The guard recognises npm's placeholder narrowly
+and treats it as harmless: the exact version, `stub: true`, npm's placeholder description, and a
+`package.json`-plus-README tarball with no code, published by a release identity or a GitHub
+trusted publisher. Anything else under that version still fails.
+
+## What the registry guard accepts
+
+`scripts/release-registry-guard.mjs` (unit-tested in the merge gate) skips an existing version
+only when it is provably ours:
+
+- **crates.io:**
+  - every owner of the crate is a release identity;
+  - the bytes are identical;
+  - and either the owner published it (`published_by`), or a GitHub Trusted Publishing upload from
+    `BoatRamp/BoatRamp` published it (`trustpub_data`).
+- **npm:**
+  - every maintainer is a release identity;
+  - the bytes are identical;
+  - a trusted publisher recorded on the version must be GitHub;
+  - and the version carries a Sigstore-verified SLSA provenance from
+    `https://github.com/BoatRamp/BoatRamp/.github/workflows/release.yml@refs/tags/v<version>`.
+    This is the same identity whether the publish used a token or Trusted Publishing.
+
+Anything else fails the release.

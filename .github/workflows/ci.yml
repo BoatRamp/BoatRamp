@@ -333,7 +333,7 @@ jobs:
       - name: Release registry guard decisions
         run: |
           set -euo pipefail
-          node --test scripts/release-registry-guard.test.mjs
+          node --test scripts/release-registry-guard.test.mjs scripts/configure-trusted-publishing.test.mjs
           # The LOCAL sigstore verifier end to end (trust root, Fulcio chain, Rekor, identity pin):
           # a public package's provenance verifies for its own identity and is rejected for ours.
           npm ci --prefix scripts/release-guard --no-audit --no-fund
