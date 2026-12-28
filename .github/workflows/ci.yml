@@ -336,7 +336,7 @@ jobs:
           node --test scripts/release-registry-guard.test.mjs scripts/configure-trusted-publishing.test.mjs
           # The LOCAL sigstore verifier end to end (trust root, Fulcio chain, Rekor, identity pin):
           # a public package's provenance verifies for its own identity and is rejected for ours.
-          npm ci --prefix scripts/release-guard --no-audit --no-fund
+          npm ci --prefix scripts/release-guard --no-audit --no-fund --ignore-scripts
           node scripts/release-registry-guard.mjs verify-selftest
       - name: Package contents + isolated packaged build (D2)
         run: |

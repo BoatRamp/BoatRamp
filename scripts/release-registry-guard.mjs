@@ -132,6 +132,14 @@ export function preflightNpm({ name, status, packument, expected }) {
   return ok("ok", `${name}: maintained by ${maint.join(", ")}`);
 }
 
+/** Non-fatal observations on a publish environment that passes [`environmentProblem`]: an
+ * environment whose admins can bypass its protection rules (`can_admins_bypass`, GitHub's default)
+ * lets a repository admin deploy without the reviewer. Accepted (docs/RELEASING.md step 0): the
+ * sole admin IS the reviewer, and the tag rule still applies. */
+export function environmentNotes({ name, env }) {
+  return env?.can_admins_bypass === false ? [] : [`admins can bypass the reviewer on ${name}`];
+}
+
 /** Why the GitHub deployment environment `name` does not protect a registry publish (`undefined`
  * when it does): it must exist, require at least one reviewer, and deploy ONLY from refs matching
  * the `v*` TAG pattern (custom deployment policies, not "protected branches", every policy a
@@ -140,6 +148,8 @@ export function preflightNpm({ name, status, packument, expected }) {
 export function environmentProblem({ name, envStatus, env, policiesStatus, policies }) {
   if (envStatus === 404) return `environment '${name}' does not exist`;
   if (envStatus !== 200) return `environment '${name}' lookup returned HTTP ${envStatus}`;
+  // `prevent_self_review` is deliberately NOT required: the release has a single owner, who both
+  // pushes the tag and is the required reviewer, so self-review must stay allowed.
   const rules = env?.protection_rules ?? [];
   const reviewers = rules.filter((r) => r?.type === "required_reviewers").flatMap((r) => r?.reviewers ?? []);
   if (reviewers.length === 0) return `environment '${name}' has no required reviewers`;
@@ -519,6 +529,7 @@ async function main(argv) {
         const pol = env.status === 200 ? await getJson(`${base}/deployment-branch-policies?per_page=100`, gh) : { status: 0, json: null };
         const why = environmentProblem({ name, envStatus: env.status, env: env.json, policiesStatus: pol.status, policies: pol.json });
         good = report(why ? fail(why) : ok("ok", `environment '${name}': required reviewers + v* tags only`)) && good;
+        if (!why) for (const note of environmentNotes({ name, env: env.json })) console.error(`release-registry-guard: note: ${note}`);
       }
       if (!good) return 1;
       console.log("ok");

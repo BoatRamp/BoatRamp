@@ -44,8 +44,9 @@ test("an empty environment is refused unless --any-environment (O-L2)", () => {
   assert.throws(() => resolveOptions(["--any-environment"], {}), /empty string/);
   assert.throws(() => resolveOptions(["--bogus"], {}), /unknown/);
   assert.throws(() => resolveOptions([], { TRUSTPUB_REPO: "a/b/c" }), /owner\/name/);
-  const o = resolveOptions(["--dry-run", "--allow-extra", "--trustpub-only"], {});
-  assert.deepEqual([o.dryRun, o.allowExtra, o.trustpubOnly], [true, true, true]);
+  const o = resolveOptions(["--dry-run", "--allow-extra"], {});
+  assert.deepEqual([o.dryRun, o.allowExtra, o.trustpubOnly], [true, true, false]);
+  assert.equal(resolveOptions(["--trustpub-only"], {}).trustpubOnly, true);
 });
 
 test("--trustpub-only applies only after a trusted release from this repo", () => {
@@ -62,4 +63,17 @@ test("--trustpub-only applies only after a trusted release from this repo", () =
   ]) {
     assert.notEqual(trustpubOnlyProblem({ newestVersion: "0.82.0", want, ...o }), undefined, why);
   }
+});
+
+test("--trustpub-only requires our config to be the only one, and matches workflow/environment when recorded (L1)", () => {
+  assert.throws(() => resolveOptions(["--trustpub-only", "--allow-extra"], {}), /only trusted publisher/);
+  const tp = (o) => ({ version: { trustpub_data: { provider: "github", repository: "BoatRamp/BoatRamp", run_id: "1", sha: "a", ...o } } });
+  const gate = (o) => trustpubOnlyProblem({ configured: true, newestVersion: "0.82.0", want, versionJson: tp(), ...o });
+  assert.equal(gate(), undefined);
+  assert.match(gate({ extraCount: 1 }), /only one/);
+  // Fields crates.io does not record today are checked if it ever does.
+  assert.equal(gate({ versionJson: tp({ workflow_filename: "release.yml", environment: "crates-io" }) }), undefined);
+  assert.match(gate({ versionJson: tp({ workflow_filename: "evil.yml" }) }), /workflow evil\.yml/);
+  assert.match(gate({ versionJson: tp({ environment: "other" }) }), /environment other/);
+  assert.match(gate({ versionJson: tp({ environment: null }) }), /environment \(none\)/);
 });

@@ -61,6 +61,13 @@ export function resolveOptions(argv, env) {
   } else if (environment === "") {
     throw new Error("an empty TRUSTPUB_ENVIRONMENT would trust the workflow in ANY environment; pass --any-environment to mean that");
   }
+  // crates.io records only the repository (plus run id and commit) of a trusted upload — not its
+  // workflow or environment — so the --trustpub-only gate cannot tell OUR config's uploads from
+  // another config's on the same repository. It therefore requires that our config be the crate's
+  // ONLY trusted publisher, which `--allow-extra` would waive.
+  if (has("--trustpub-only") && has("--allow-extra")) {
+    throw new Error("--trustpub-only needs this repository's config to be each crate's only trusted publisher; it cannot be combined with --allow-extra");
+  }
   return {
     dryRun: has("--dry-run"),
     allowExtra: has("--allow-extra"),
@@ -100,11 +107,21 @@ export function describeConfig(c) {
 }
 
 /** Why `trustpub_only` must NOT be set on this crate yet (`undefined` when it may): our trusted
- * publisher must be configured, and the crate's newest version must have been published by
- * Trusted Publishing from our repository — i.e. a trusted release already worked for it. */
-export function trustpubOnlyProblem({ configured, newestVersion, versionJson, want }) {
+ * publisher must be configured and be the crate's ONLY one (crates.io's `trustpub_data` names the
+ * repository but not the workflow or environment, so "from our repository" only means "from our
+ * config" when no other config exists), and the crate's newest version must have been published
+ * by Trusted Publishing from our repository — i.e. a trusted release already worked for it. Should
+ * crates.io ever record the workflow (`workflow_filename`) or `environment`, they must match too. */
+export function trustpubOnlyProblem({ configured, extraCount = 0, newestVersion, versionJson, want }) {
   if (!configured) return "this repository's trusted publisher is not configured on it (run without --trustpub-only first)";
+  if (extraCount > 0) return "it has other trusted publishers; the lock requires this repository's config to be the only one";
   const tp = versionJson?.version?.trustpub_data;
+  if (tp?.workflow_filename !== undefined && tp.workflow_filename !== want.workflow) {
+    return `its newest version ${newestVersion ?? "?"} was published by workflow ${tp.workflow_filename}, not ${want.workflow}`;
+  }
+  if (tp?.environment !== undefined && (tp.environment ?? null) !== (want.environment ?? null)) {
+    return `its newest version ${newestVersion ?? "?"} was published from environment ${tp.environment ?? "(none)"}, not ${want.environment ?? "(any)"}`;
+  }
   const repoOk = tp?.provider === "github" && tp?.repository?.toLowerCase() === `${want.owner}/${want.repo}`.toLowerCase();
   if (!repoOk) {
     return `its newest version ${newestVersion ?? "?"} was not published by Trusted Publishing from ${want.owner}/${want.repo} — run the first trusted release before --trustpub-only`;
@@ -194,7 +211,7 @@ async function main(argv) {
       }
       const newest = info.json?.crate?.newest_version;
       const ver = newest ? await call("GET", `/crates/${encodeURIComponent(crate)}/${encodeURIComponent(newest)}`, undefined) : { status: 0, json: null };
-      const why = trustpubOnlyProblem({ configured, newestVersion: newest, versionJson: ver.status === 200 ? ver.json : null, want });
+      const why = trustpubOnlyProblem({ configured, extraCount: extra.length, newestVersion: newest, versionJson: ver.status === 200 ? ver.json : null, want });
       if (why) throw new Error(`not setting Trusted Publishing only: ${why}`);
       if (dryRun) {
         console.log(`  ${crate}: would set Trusted Publishing only`);

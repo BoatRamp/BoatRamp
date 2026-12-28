@@ -381,15 +381,23 @@ sdk-publish-flags crate:
 # in `crate_order` is owned by the release owner on crates.io or not there yet (claimed by the
 # publish), every `@boatramp/*` npm package has only release-identity publishers, and the
 # `crates-io` / `npm` environments require a reviewer and deploy only from `v*` tags.
-registry-preflight:
-    npm ci --prefix scripts/release-guard --no-audit --no-fund --silent
+registry-preflight: registry-preflight-names registry-preflight-environments
+
+# The credential-free half of `registry-preflight`: crate and npm names, and every published
+# `@boatramp/*` version's provenance. `--ignore-scripts`: the pinned guard deps have no install
+# scripts, and none may ever run here.
+registry-preflight-names:
+    npm ci --prefix scripts/release-guard --no-audit --no-fund --silent --ignore-scripts
     # `--require-existing`: the release publishes by Trusted Publishing, which cannot create a crate,
     # so a crate new to crates.io fails HERE (before any approval), not mid-publish. Bootstrap it
     # first: docs/RELEASING.md "Adding a new crate".
     node scripts/release-registry-guard.mjs preflight-crates --require-existing {{ crate_order }}
     node scripts/release-registry-guard.mjs preflight-npm @boatramp @boatramp/sdk
-    # The publish environments still gate a release: required reviewers, deployments only from `v*`
-    # tags (docs/RELEASING.md "Environment protection"). Honours GITHUB_TOKEN for the API rate limit.
+
+# The publish environments still gate a release: required reviewers, deployments only from `v*`
+# tags (docs/RELEASING.md step 0). Honours GITHUB_TOKEN for the API rate limit — the release job
+# passes it to THIS recipe's step only (no npm install runs beside it).
+registry-preflight-environments:
     node scripts/release-registry-guard.mjs preflight-environments BoatRamp/BoatRamp crates-io npm
 
 # Per-crate clippy with each publishable crate's own default features and with

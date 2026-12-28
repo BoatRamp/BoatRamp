@@ -56,6 +56,13 @@ the release** unless each environment:
 The trusted publishers name the environment, so this rule is what keeps a branch push, or a
 workflow run on any other ref, from reaching a registry credential.
 
+The check also prints a non-fatal note, *admins can bypass the reviewer on <env>*, while an
+environment's "Allow administrators to bypass configured protection rules" is on (GitHub's
+default). That is accepted: the repository's sole admin is the owner, who is also the required
+reviewer, and the `v*` tag rule applies regardless. Turn it off if another admin is ever added.
+Self-review is deliberately allowed too ("Prevent self-review" off), because the owner both pushes
+the release tag and approves it.
+
 **Recommended — a `v*` tag ruleset.** The environment rule trusts any tag named `v*`, so control
 who can create one: Settings → Rules → Rulesets → New ruleset → **New tag ruleset**:
 
@@ -149,7 +156,12 @@ unset CRATES_IO_TOKEN                                                      # the
 The helper sets the switch on a crate **only** when this repository's trusted publisher is
 configured on it **and** the crate's newest version was itself published by Trusted Publishing
 from `BoatRamp/BoatRamp` — so it cannot lock a crate that no trusted release has reached yet (it
-fails that crate instead). Re-running reports `already Trusted Publishing only`.
+fails that crate instead). The lock also requires this repository's config to be the crate's
+**only** trusted publisher: crates.io records which repository made a trusted upload, but not
+which workflow or environment, so with any other config present "published from this repository"
+would not prove "published by the release job". `--trustpub-only` therefore refuses a crate with
+other configs and cannot be combined with `--allow-extra`. Re-running reports `already Trusted
+Publishing only`.
 
 After this, the crates.io break-glass below needs the switch turned off first.
 

@@ -18,6 +18,7 @@ import {
   sha256Hex,
   requireExistingCrate,
   environmentProblem,
+  environmentNotes,
   trustedPublisherProblem,
   stagePlaceholderProblem,
   stagePlaceholderTarballProblem,
@@ -397,4 +398,14 @@ test("a publish environment without reviewers or without the v*-tags-only rule F
   ]) {
     assert.notEqual(envCheck(o), undefined, why);
   }
+});
+
+test("an environment whose admins can bypass the reviewer passes with a note (L2)", () => {
+  assert.equal(envCheck({ env: protectedEnv({ can_admins_bypass: true }) }), undefined);
+  assert.deepEqual(environmentNotes({ name: "npm", env: protectedEnv({ can_admins_bypass: true }) }), ["admins can bypass the reviewer on npm"]);
+  assert.deepEqual(environmentNotes({ name: "npm", env: protectedEnv({}) }), ["admins can bypass the reviewer on npm"]); // unknown = assume bypass
+  assert.deepEqual(environmentNotes({ name: "npm", env: protectedEnv({ can_admins_bypass: false }) }), []);
+  // Self-review stays allowed: a sole owner is both the tag pusher and the reviewer.
+  const selfReview = protectedEnv({ protection_rules: [{ type: "required_reviewers", prevent_self_review: false, reviewers: [{ type: "User", reviewer: { login: "giacomocariello" } }] }] });
+  assert.equal(envCheck({ env: selfReview }), undefined);
 });
